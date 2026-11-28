@@ -5,6 +5,11 @@
 #include "air2spv.h"
 #include "metallib.h"
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/DomTreeUpdater.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/PostDominators.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -239,23 +244,23 @@ struct SpvEmitter {
   uint32_t ty_void = 0;
   uint32_t ty_bool = 0;
   uint32_t ty_fn_void = 0;
-  std::map<uint32_t, uint32_t> ty_int;
-  std::map<uint32_t, uint32_t> ty_float;
-  std::map<std::pair<uint32_t, uint32_t>, uint32_t> ty_vec;
+  llvm::SmallDenseMap<uint32_t, uint32_t, 8> ty_int;
+  llvm::SmallDenseMap<uint32_t, uint32_t, 4> ty_float;
+  llvm::SmallDenseMap<std::pair<uint32_t, uint32_t>, uint32_t, 16> ty_vec;
   std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, uint32_t> ty_coop_mat;
-  std::map<std::pair<uint32_t, uint32_t>, uint32_t> ty_ptr; /* (storage, pointee) */
-  std::map<std::pair<uint32_t, uint32_t>, uint32_t> ty_arr; /* (elem_ty, count) */
-  std::map<uint32_t, uint32_t> ty_rt_arr;
+  llvm::SmallDenseMap<std::pair<uint32_t, uint32_t>, uint32_t, 32> ty_ptr; /* (storage, pointee) */
+  llvm::SmallDenseMap<std::pair<uint32_t, uint32_t>, uint32_t, 16> ty_arr; /* (elem_ty, count) */
+  llvm::SmallDenseMap<uint32_t, uint32_t, 8> ty_rt_arr;
   std::map<std::vector<uint32_t>, uint32_t> ty_struct;
-  std::map<std::pair<uint32_t, uint64_t>, uint32_t> const_int;
-  std::map<std::pair<uint32_t, uint64_t>, uint32_t> const_fp;
+  llvm::DenseMap<std::pair<uint32_t, uint64_t>, uint32_t> const_int;
+  llvm::DenseMap<std::pair<uint32_t, uint64_t>, uint32_t> const_fp;
   uint32_t const_true = 0;
   uint32_t const_false = 0;
   std::map<std::pair<uint32_t, std::vector<uint32_t>>, uint32_t> const_comp;
-  std::map<uint32_t, uint32_t> undef_map;
-  std::map<uint32_t, uint32_t> null_map;
-  std::unordered_map<const llvm::Type *, uint32_t> ty_memo;
-  std::unordered_map<const llvm::Constant *, uint32_t> const_memo;
+  llvm::SmallDenseMap<uint32_t, uint32_t, 16> undef_map;
+  llvm::SmallDenseMap<uint32_t, uint32_t, 16> null_map;
+  llvm::DenseMap<const llvm::Type *, uint32_t> ty_memo;
+  llvm::DenseMap<const llvm::Constant *, uint32_t> const_memo;
   size_t total_emitted_words = 0;
 
   air2spv_caps_t hw_caps{};
@@ -312,18 +317,27 @@ struct SpvEmitter {
   }
 
   void decorate(uint32_t target, spv::Decoration dec, std::initializer_list<uint32_t> lits = {}) {
-    std::vector<uint32_t> args = {target, static_cast<uint32_t>(dec)};
-    for (uint32_t x : lits) args.push_back(x);
-    emit_op_vec(annotations, spv::OpDecorate, args);
+    size_t nargs = 2u + lits.size();
+    if (!check_op_budget(annotations, nargs)) return;
+    annotations.push_back((static_cast<uint32_t>(1u + nargs) << 16) |
+                          static_cast<uint32_t>(spv::OpDecorate));
+    annotations.push_back(target);
+    annotations.push_back(static_cast<uint32_t>(dec));
+    for (uint32_t x : lits) annotations.push_back(x);
   }
 
   void member_decorate(uint32_t struct_ty,
                        uint32_t member,
                        spv::Decoration dec,
                        std::initializer_list<uint32_t> lits = {}) {
-    std::vector<uint32_t> args = {struct_ty, member, static_cast<uint32_t>(dec)};
-    for (uint32_t x : lits) args.push_back(x);
-    emit_op_vec(annotations, spv::OpMemberDecorate, args);
+    size_t nargs = 3u + lits.size();
+    if (!check_op_budget(annotations, nargs)) return;
+    annotations.push_back((static_cast<uint32_t>(1u + nargs) << 16) |
+                          static_cast<uint32_t>(spv::OpMemberDecorate));
+    annotations.push_back(struct_ty);
+    annotations.push_back(member);
+    annotations.push_back(static_cast<uint32_t>(dec));
+    for (uint32_t x : lits) annotations.push_back(x);
   }
 
   uint32_t get_void() {
@@ -640,40 +654,66 @@ struct SpvEmitter {
       if (id) const_memo[c] = id;
       return id;
     }
-    if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(c)) {
-      if (ci->getBitWidth() == 1) {
-        uint32_t id = get_const_bool(!ci->isZero());
-        const_memo[c] = id;
-        return id;
+    auto emit_splat_composite = [&](uint32_t spv_ty, uint32_t elem_id, unsigned n) -> uint32_t {
+      if (!spv_ty || !elem_id) return 0;
+      std::vector<uint32_t> elems(n, elem_id);
+      auto key = std::make_pair(spv_ty, elems);
+      auto it = const_comp.find(key);
+      if (it != const_comp.end()) {
+        const_memo[c] = it->second;
+        return it->second;
       }
-      uint64_t val = 0;
-      if (!try_get_u64(ci, val)) {
-        fail("unsupported integer constant bit width in AIR");
-        return 0;
-      }
-      uint32_t id = get_const_int(ci->getBitWidth(), val);
-      if (id) const_memo[c] = id;
+      uint32_t id = alloc_id();
+      std::vector<uint32_t> args;
+      args.reserve(2u + n);
+      args.push_back(spv_ty);
+      args.push_back(id);
+      for (unsigned i = 0; i < n; i++) args.push_back(elem_id);
+      emit_op_vec(types_consts_vars, spv::OpConstantComposite, args);
+      if (!error.empty()) return 0;
+      const_comp[key] = id;
+      const_memo[c] = id;
       return id;
+    };
+    if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(c)) {
+      uint32_t scalar_id = 0;
+      if (ci->getBitWidth() == 1) {
+        scalar_id = get_const_bool(!ci->isZero());
+      } else {
+        uint64_t val = 0;
+        if (!try_get_u64(ci, val)) {
+          fail("unsupported integer constant bit width in AIR");
+          return 0;
+        }
+        scalar_id = get_const_int(ci->getBitWidth(), val);
+      }
+      if (!scalar_id) return 0;
+      if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
+        return emit_splat_composite(map_llvm_type(ty), scalar_id, vt->getNumElements());
+      }
+      const_memo[c] = scalar_id;
+      return scalar_id;
     }
     if (auto *cf = llvm::dyn_cast<llvm::ConstantFP>(c)) {
       llvm::APInt bits = cf->getValueAPF().bitcastToAPInt();
-      if (ty->isBFloatTy()) {
-        uint32_t id = get_const_int(16, bits.getZExtValue());
-        if (id) const_memo[c] = id;
-        return id;
+      llvm::Type *scalar_ty = ty->getScalarType();
+      uint32_t scalar_id = 0;
+      if (scalar_ty->isBFloatTy()) {
+        scalar_id = get_const_int(16, bits.getZExtValue());
+      } else if (scalar_ty->isHalfTy()) {
+        scalar_id = get_const_fp_bits(16, bits.getZExtValue());
+      } else if (scalar_ty->isFloatTy()) {
+        scalar_id = get_const_fp_bits(32, bits.getZExtValue());
+      } else {
+        fail("unsupported floating-point constant width");
+        return 0;
       }
-      if (ty->isHalfTy()) {
-        uint32_t id = get_const_fp_bits(16, bits.getZExtValue());
-        if (id) const_memo[c] = id;
-        return id;
+      if (!scalar_id) return 0;
+      if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
+        return emit_splat_composite(map_llvm_type(ty), scalar_id, vt->getNumElements());
       }
-      if (ty->isFloatTy()) {
-        uint32_t id = get_const_fp_bits(32, bits.getZExtValue());
-        if (id) const_memo[c] = id;
-        return id;
-      }
-      fail("unsupported floating-point constant width");
-      return 0;
+      const_memo[c] = scalar_id;
+      return scalar_id;
     }
     if (auto *cdv = llvm::dyn_cast<llvm::ConstantDataSequential>(c)) {
       uint32_t spv_ty = map_llvm_type(ty);
@@ -898,29 +938,30 @@ struct Compiler {
   BufferBinding buffers[kMaxBufferSlots];
   std::vector<MemArrayInfo> wg_arrays;
   std::vector<MemArrayInfo> fn_arrays;
-  std::unordered_map<const llvm::GlobalVariable *, uint32_t> wg_gv_map;
-  std::unordered_map<const llvm::Argument *, uint32_t> wg_arg_map;
-  std::unordered_map<const llvm::AllocaInst *, uint32_t> alloca_map;
-  std::unordered_map<uint32_t, std::pair<PtrKind, uint32_t>> ptr_alloca_roots;
-  std::unordered_map<const llvm::GlobalVariable *, FuncConstInfo> fc_map;
-  std::unordered_map<BuiltinKind, uint32_t> builtin_vars;
+  llvm::SmallDenseMap<const llvm::GlobalVariable *, uint32_t, 8> wg_gv_map;
+  llvm::SmallDenseMap<const llvm::Argument *, uint32_t, 8> wg_arg_map;
+  llvm::SmallDenseMap<const llvm::AllocaInst *, uint32_t, 8> alloca_map;
+  llvm::SmallDenseMap<uint32_t, std::pair<PtrKind, uint32_t>, 8> ptr_alloca_roots;
+  llvm::SmallDenseMap<const llvm::GlobalVariable *, FuncConstInfo, 16> fc_map;
+  llvm::SmallDenseMap<const llvm::Value *, uint32_t, 16> air_bool_fc_vals;
+  uint32_t builtin_vars[12] = {0};
 
-  std::unordered_map<const llvm::BasicBlock *, uint32_t> bb_label;
-  std::unordered_map<const llvm::BasicBlock *, uint32_t> bb_exit_label;
-  std::unordered_map<const llvm::BasicBlock *, MergeInfo> merges;
-  std::unordered_set<const llvm::BasicBlock *> continue_latches;
+  llvm::DenseMap<const llvm::BasicBlock *, uint32_t> bb_label;
+  llvm::DenseMap<const llvm::BasicBlock *, uint32_t> bb_exit_label;
+  llvm::DenseMap<const llvm::BasicBlock *, MergeInfo> merges;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 16> continue_latches;
   const llvm::BasicBlock *cur_bb = nullptr;
   uint32_t cur_exit_label = 0;
 
-  std::unordered_map<const llvm::Value *, uint32_t> val_map;
-  std::unordered_map<const llvm::Value *, PtrInfo> ptr_map;
-  std::unordered_map<const llvm::Value *, uint32_t> ptr_null_map;
-  std::unordered_map<const llvm::PHINode *, uint32_t> phi_ids;
-  std::unordered_map<const llvm::PHINode *, PtrInfo> ptr_phi_info;
-  std::unordered_map<const llvm::PHINode *, uint32_t> ptr_phi_null_ids;
-  std::unordered_set<const llvm::PHINode *> narrowed_i64_phis;
-  std::unordered_set<const llvm::Value *> narrowed_i64_set;
-  std::unordered_map<const llvm::Value *, uint32_t> narrowed_i64_vals;
+  llvm::DenseMap<const llvm::Value *, uint32_t> val_map;
+  llvm::DenseMap<const llvm::Value *, PtrInfo> ptr_map;
+  llvm::DenseMap<const llvm::Value *, uint32_t> ptr_null_map;
+  llvm::SmallDenseMap<const llvm::PHINode *, uint32_t, 32> phi_ids;
+  llvm::SmallDenseMap<const llvm::PHINode *, PtrInfo, 16> ptr_phi_info;
+  llvm::SmallDenseMap<const llvm::PHINode *, uint32_t, 16> ptr_phi_null_ids;
+  llvm::SmallPtrSet<const llvm::PHINode *, 16> narrowed_i64_phis;
+  llvm::SmallPtrSet<const llvm::Value *, 32> narrowed_i64_set;
+  llvm::DenseMap<const llvm::Value *, uint32_t> narrowed_i64_vals;
 
   enum class TraceState : uint8_t { Visiting, Failed, Resolved };
   enum class TraceRes : uint8_t { Failed, Cycle, Resolved };
@@ -929,7 +970,7 @@ struct Compiler {
     PtrKind kind = PtrKind::Invalid;
     uint32_t base = 0;
   };
-  using TraceCache = std::unordered_map<const llvm::Value *, TraceEntry>;
+  using TraceCache = llvm::DenseMap<const llvm::Value *, TraceEntry>;
 
   std::vector<uint32_t> cur_body;
   uint32_t buf_sub_off_ids[16] = {0};
@@ -940,10 +981,13 @@ struct Compiler {
     uint32_t elem_bits = 0; /* 16 (half) or 32 (float) */
     uint32_t use = 0;       /* spv::CooperativeMatrixUse* */
   };
-  std::unordered_map<const llvm::Value *, CoopMatInfo> coop_mat_vals;
+  llvm::SmallDenseMap<const llvm::Value *, CoopMatInfo, 16> coop_mat_vals;
 
   Compiler(llvm::Module &m, llvm::Function &f, const air2spv_caps_t &c)
       : mod(m), fn(f), dl(m.getDataLayout()) {
+    spv.annotations.reserve(256);
+    spv.types_consts_vars.reserve(1024);
+    cur_body.reserve(512);
     spv.hw_caps = c;
     spv.caps.insert(spv::CapabilityShader);
     spv.glsl_ext_id = spv.alloc_id();
@@ -1331,8 +1375,8 @@ struct Compiler {
   bool collect_ptr_roots(const llvm::Value *v,
                          std::vector<std::pair<PtrKind, uint32_t>> &out) const {
     out.clear();
-    std::unordered_set<const llvm::Value *> visited;
-    std::vector<const llvm::Value *> work;
+    llvm::SmallPtrSet<const llvm::Value *, 16> visited;
+    llvm::SmallVector<const llvm::Value *, 16> work;
     work.push_back(v);
     size_t steps = 0;
     auto is_nullish = [](const llvm::Value *x) {
@@ -1434,7 +1478,7 @@ struct Compiler {
   }
 
   void record_access_type_impl(BufferBinding &bb, llvm::Type *ty, bool is_store, bool is_atomic,
-                               std::unordered_set<const llvm::Type *> &seen, int depth) {
+                               llvm::SmallPtrSetImpl<const llvm::Type *> &seen, int depth) {
     if (!ty || depth > 16) {
       bb.all_half = false;
       bb.all_f32 = false;
@@ -1459,6 +1503,11 @@ struct Compiler {
       record_access_type_impl(bb, at->getElementType(), is_store, is_atomic, seen, depth + 1);
       return;
     }
+    record_scalar_access_type(bb, ty, is_store, is_atomic);
+  }
+
+  static void record_scalar_access_type(BufferBinding &bb, llvm::Type *ty, bool is_store,
+                                        bool is_atomic) {
     bb.saw_access = true;
     if (is_store) bb.has_store = true;
     if (is_atomic) bb.has_atomic = true;
@@ -1489,7 +1538,12 @@ struct Compiler {
   }
 
   void record_access_type(BufferBinding &bb, llvm::Type *ty, bool is_store, bool is_atomic) {
-    std::unordered_set<const llvm::Type *> seen;
+    if (!ty) return;
+    if (!ty->isAggregateType()) {
+      record_scalar_access_type(bb, ty, is_store, is_atomic);
+      return;
+    }
+    llvm::SmallPtrSet<const llvm::Type *, 8> seen;
     record_access_type_impl(bb, ty, is_store, is_atomic, seen, 0);
   }
 
@@ -1585,9 +1639,9 @@ struct Compiler {
     }
 
     /* 3b. Identify single-root pointer allocas (e.g. alloca [N x ptr addrspace(1/3)]). */
-    {
-      std::unordered_map<uint32_t, std::pair<PtrKind, uint32_t>> cand;
-      std::unordered_set<uint32_t> poisoned;
+    if (!fn_arrays.empty()) {
+      llvm::SmallDenseMap<uint32_t, std::pair<PtrKind, uint32_t>, 8> cand;
+      llvm::SmallDenseSet<uint32_t, 8> poisoned;
       bool changed = true;
       while (changed) {
         changed = false;
@@ -1769,8 +1823,8 @@ struct Compiler {
   }
 
   uint32_t get_or_create_builtin_var(BuiltinKind bk) {
-    auto it = builtin_vars.find(bk);
-    if (it != builtin_vars.end()) return it->second;
+    size_t idx = static_cast<size_t>(bk);
+    if (idx < 12u && builtin_vars[idx]) return builtin_vars[idx];
     uint32_t u32 = spv.get_int(32);
     uint32_t v3u = spv.get_vec(u32, 3);
     uint32_t id = 0;
@@ -1824,7 +1878,7 @@ struct Compiler {
       break;
     default: return 0;
     }
-    builtin_vars[bk] = id;
+    if (idx < 12u) builtin_vars[idx] = id;
     return id;
   }
 
@@ -3645,9 +3699,15 @@ struct Compiler {
 
   uint32_t emit_glsl_ext(uint32_t res_ty, uint32_t ext_op, std::initializer_list<uint32_t> ops) {
     uint32_t id = spv.alloc_id();
-    std::vector<uint32_t> args = {res_ty, id, spv.glsl_ext_id, ext_op};
-    for (uint32_t a : ops) args.push_back(a);
-    spv.emit_op_vec(cur_body, spv::OpExtInst, args);
+    size_t nargs = 4u + ops.size();
+    if (!spv.check_op_budget(cur_body, nargs)) return 0;
+    cur_body.push_back((static_cast<uint32_t>(1u + nargs) << 16) |
+                       static_cast<uint32_t>(spv::OpExtInst));
+    cur_body.push_back(res_ty);
+    cur_body.push_back(id);
+    cur_body.push_back(spv.glsl_ext_id);
+    cur_body.push_back(ext_op);
+    for (uint32_t a : ops) cur_body.push_back(a);
     return id;
   }
 
@@ -5266,6 +5326,34 @@ struct Compiler {
           if (it != fc_map.end()) {
             if (it->second.is_air_bool) {
               if (li->getType()->isIntegerTy(8)) {
+                bool can_keep_bool = !li->use_empty();
+                for (const llvm::User *u : li->users()) {
+                  if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(u)) {
+                    auto pred = ic->getPredicate();
+                    llvm::Value *other =
+                        (ic->getOperand(0) == li) ? ic->getOperand(1) : ic->getOperand(0);
+                    auto *ci = llvm::dyn_cast<llvm::ConstantInt>(other);
+                    uint64_t cv = 0;
+                    if ((pred == llvm::ICmpInst::ICMP_EQ || pred == llvm::ICmpInst::ICMP_NE) &&
+                        ci && try_get_u64(ci, cv) && (cv == 0 || cv == 1)) {
+                      continue;
+                    }
+                    can_keep_bool = false;
+                    break;
+                  }
+                  if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(u)) {
+                    if (tr->getType()->isIntegerTy(1)) continue;
+                  }
+                  if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(u)) {
+                    if (ze->getType()->isIntegerTy()) continue;
+                  }
+                  can_keep_bool = false;
+                  break;
+                }
+                if (can_keep_bool) {
+                  air_bool_fc_vals[li] = it->second.spv_id;
+                  return true;
+                }
                 uint32_t u8 = spv.get_int(8);
                 uint32_t c1 = spv.get_const_int(8, 1);
                 uint32_t c0 = spv.get_const_int(8, 0);
@@ -5553,6 +5641,30 @@ struct Compiler {
         }
         return spv.error.empty();
       }
+      if (op_ty->isIntegerTy(8) && !air_bool_fc_vals.empty()) {
+        auto it0 = air_bool_fc_vals.find(ic->getOperand(0));
+        auto it1 = air_bool_fc_vals.find(ic->getOperand(1));
+        if (it0 != air_bool_fc_vals.end() || it1 != air_bool_fc_vals.end()) {
+          uint32_t bid = (it0 != air_bool_fc_vals.end()) ? it0->second : it1->second;
+          llvm::Value *other =
+              (it0 != air_bool_fc_vals.end()) ? ic->getOperand(1) : ic->getOperand(0);
+          auto *ci = llvm::dyn_cast<llvm::ConstantInt>(other);
+          uint64_t cv = 0;
+          if (ci && try_get_u64(ci, cv) && (cv == 0 || cv == 1) &&
+              (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ ||
+               ic->getPredicate() == llvm::ICmpInst::ICMP_NE)) {
+            bool invert = (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ) ? (cv == 0) : (cv == 1);
+            if (invert) {
+              uint32_t nid = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpLogicalNot, {rty, nid, bid});
+              val_map[ic] = nid;
+            } else {
+              val_map[ic] = bid;
+            }
+            return spv.error.empty();
+          }
+        }
+      }
       uint32_t a = 0, b = 0;
       if (op_ty->isIntegerTy(64) &&
           (is_i64_index_only(ic->getOperand(0)) || is_i64_index_only(ic->getOperand(1)))) {
@@ -5743,6 +5855,24 @@ struct Compiler {
         spv.emit_op(cur_body, spv::OpUConvert, {rty, id, u32_src});
         val_map[cast] = id;
         return spv.error.empty();
+      }
+      if (sty->isIntegerTy(8) && !air_bool_fc_vals.empty()) {
+        if (auto bit = air_bool_fc_vals.find(src_v); bit != air_bool_fc_vals.end()) {
+          if (cast->getOpcode() == llvm::Instruction::Trunc && dty->isIntegerTy(1)) {
+            val_map[cast] = bit->second;
+            return true;
+          }
+          if (cast->getOpcode() == llvm::Instruction::ZExt && dty->isIntegerTy()) {
+            uint32_t bw = dty->getIntegerBitWidth();
+            uint32_t c_one = spv.get_const_int(bw, 1);
+            uint32_t c_zero = spv.get_const_int(bw, 0);
+            if (!c_one || !c_zero) return false;
+            uint32_t id = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpSelect, {rty, id, bit->second, c_one, c_zero});
+            val_map[cast] = id;
+            return spv.error.empty();
+          }
+        }
       }
       uint32_t src = get_val(src_v);
       if (!src) return false;
@@ -6056,17 +6186,33 @@ struct Compiler {
   }
 
   /* Guarantee SPIR-V 1.6 structured CFG invariants via targeted IR block splits. */
-  bool canonicalize_cfg_for_spirv() {
-    /* 1. Compute LoopInfo and normalize every loop (unique dedicated merge + dedicated continue). */
-    llvm::DominatorTree DT(fn);
-    llvm::LoopInfo LI(DT);
+  bool canonicalize_cfg_for_spirv(llvm::DominatorTree *ext_dt = nullptr,
+                                  llvm::LoopInfo *ext_li = nullptr) {
+    if (fn.size() <= 1) {
+      /* Single-block kernel: check for trivial self-loop just in case. */
+      llvm::Instruction *term = fn.getEntryBlock().getTerminator();
+      if (!term || term->getNumSuccessors() == 0) return true;
+    }
+
+    /* 1. Compute (or reuse) LoopInfo and normalize every loop (unique merge + unconditional continue). */
+    std::unique_ptr<llvm::DominatorTree> own_dt;
+    std::unique_ptr<llvm::LoopInfo> own_li;
+    if (!ext_dt || !ext_li) {
+      own_dt = std::make_unique<llvm::DominatorTree>(fn);
+      own_li = std::make_unique<llvm::LoopInfo>(*own_dt);
+      ext_dt = own_dt.get();
+      ext_li = own_li.get();
+    }
+    llvm::DominatorTree &DT = *ext_dt;
+    llvm::LoopInfo &LI = *ext_li;
 
     auto loops = LI.getLoopsInPreorder();
     std::reverse(loops.begin(), loops.end()); /* innermost first */
 
-    std::unordered_set<llvm::BasicBlock *> claimed_targets;
-    std::unordered_map<llvm::BasicBlock *, llvm::BasicBlock *> loop_merge_map;
-    std::unordered_map<llvm::BasicBlock *, llvm::BasicBlock *> loop_cont_map;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> claimed_targets;
+    llvm::SmallDenseMap<llvm::BasicBlock *, llvm::BasicBlock *, 16> loop_merge_map;
+    llvm::SmallDenseMap<llvm::BasicBlock *, llvm::BasicBlock *, 16> loop_cont_map;
+    bool did_loop_split = false;
 
     for (llvm::Loop *L : loops) {
       llvm::BasicBlock *H = L->getHeader();
@@ -6095,29 +6241,52 @@ struct Compiler {
       }
       if (has_ext_pred || is_parent_latch || claimed_targets.count(Exit) || Exit == H || Exit == Latch) {
         Exit = llvm::SplitBlockPredecessors(Exit, in_preds, ".spv.loop.merge", &DT, &LI);
+        did_loop_split = true;
       }
       claimed_targets.insert(Exit);
 
-      /* Self-loop (Header == Latch): split backedge into dedicated continue block. */
+      /* Self-loop (Header == Latch): split body out of Header so OpPhis live in a pure-PHI header
+         block and the loop body + exit branch live in Body (avoids backedge PHI aliasing in downstream
+         SPIR-V translators while keeping canonical structured loops). */
       if (Latch == H) {
         auto *bi = llvm::dyn_cast<llvm::BranchInst>(H->getTerminator());
         if (!bi) return spv.fail("unsupported terminator in self-loop header");
-        llvm::BasicBlock *Cont =
-            llvm::BasicBlock::Create(mod.getContext(), ".spv.loop.cont", &fn, Exit);
-        llvm::BranchInst::Create(H, Cont);
-        for (unsigned s = 0; s < bi->getNumSuccessors(); s++) {
-          if (bi->getSuccessor(s) == H) bi->setSuccessor(s, Cont);
-        }
-        for (llvm::PHINode &phi : H->phis()) {
-          for (unsigned k = 0; k < phi.getNumIncomingValues(); k++) {
-            if (phi.getIncomingBlock(k) == H) phi.setIncomingBlock(k, Cont);
+        llvm::BasicBlock *Body = H->splitBasicBlock(H->getFirstNonPHI(), ".spv.loop.body");
+        L->addBasicBlockToLoop(Body, LI);
+        Latch = Body;
+        did_loop_split = true;
+      }
+
+      /* Normalize conditional loop latches into a structured exit branch + unconditional continue
+         block (Latch -> (LatchCont | Exit), LatchCont -> Cont -> H) so loop exit conditions evaluate
+         strictly before backedge OpPhi updates in all SPIR-V consumers. */
+      if (auto *lbi = llvm::dyn_cast<llvm::BranchInst>(Latch->getTerminator())) {
+        if (lbi->isConditional() &&
+            ((lbi->getSuccessor(0) == H && lbi->getSuccessor(1) == Exit) ||
+             (lbi->getSuccessor(1) == H && lbi->getSuccessor(0) == Exit))) {
+          llvm::BasicBlock *LatchCont =
+              llvm::BasicBlock::Create(mod.getContext(), ".spv.loop.latch.cont", &fn, Exit);
+          llvm::BasicBlock *Cont =
+              llvm::BasicBlock::Create(mod.getContext(), ".spv.loop.cont", &fn, Exit);
+          llvm::BranchInst::Create(Cont, LatchCont);
+          llvm::BranchInst::Create(H, Cont);
+          for (unsigned s = 0; s < 2; s++) {
+            if (lbi->getSuccessor(s) == H) lbi->setSuccessor(s, LatchCont);
           }
+          for (llvm::PHINode &phi : H->phis()) {
+            for (unsigned k = 0; k < phi.getNumIncomingValues(); k++) {
+              if (phi.getIncomingBlock(k) == Latch) phi.setIncomingBlock(k, Cont);
+            }
+          }
+          L->addBasicBlockToLoop(LatchCont, LI);
+          L->addBasicBlockToLoop(Cont, LI);
+          Latch = Cont;
+          did_loop_split = true;
         }
-        L->addBasicBlockToLoop(Cont, LI);
-        Latch = Cont;
       }
 
       /* If Header's conditional branch keeps BOTH distinct arms inside L (inner if at header),
+         or Header computes a value fed directly back into its own PHI from Latch,
          or Header contains a multi-root selected pointer memory op (which emits an inline
          OpSelectionMerge diamond), split Header after PHIs so Header emits OpLoopMerge + OpBranch Body cleanly. */
       bool need_header_split = false;
@@ -6125,6 +6294,20 @@ struct Compiler {
         if (hbi->isConditional() && hbi->getSuccessor(0) != hbi->getSuccessor(1) &&
             L->contains(hbi->getSuccessor(0)) && L->contains(hbi->getSuccessor(1))) {
           need_header_split = true;
+        }
+      }
+      if (!need_header_split && !H->phis().empty()) {
+        for (llvm::PHINode &phi : H->phis()) {
+          for (unsigned k = 0; k < phi.getNumIncomingValues(); k++) {
+            if (phi.getIncomingBlock(k) != Latch) continue;
+            if (auto *inc_inst = llvm::dyn_cast<llvm::Instruction>(phi.getIncomingValue(k))) {
+              if (inc_inst->getParent() == H && !llvm::isa<llvm::PHINode>(inc_inst)) {
+                need_header_split = true;
+                break;
+              }
+            }
+          }
+          if (need_header_split) break;
         }
       }
       if (!need_header_split) {
@@ -6162,6 +6345,7 @@ struct Compiler {
         llvm::Instruction *split_pt = H->getFirstNonPHI();
         llvm::BasicBlock *Body = H->splitBasicBlock(split_pt, ".spv.loop.body");
         L->addBasicBlockToLoop(Body, LI);
+        did_loop_split = true;
       }
 
       claimed_targets.insert(Latch);
@@ -6169,11 +6353,12 @@ struct Compiler {
       loop_cont_map[H] = Latch;
     }
 
-    /* Recompute fresh DT, LI, PDT after loop splits. */
-    DT.recalculate(fn);
-    LI.releaseMemory();
-    LI.analyze(DT);
-    llvm::PostDominatorTree PDT(fn);
+    /* Recompute fresh DT, LI only when loop splits mutated the CFG. */
+    if (did_loop_split) {
+      DT.recalculate(fn);
+      LI.releaseMemory();
+      LI.analyze(DT);
+    }
 
     /* Record loop merges and continue latches. */
     for (auto &[H, Merge] : loop_merge_map) {
@@ -6190,16 +6375,22 @@ struct Compiler {
 
     /* 2. Assign exclusive OpSelectionMerge targets in reverse postorder (dominators/outer first),
           so inner selections sharing a post-dominator split strictly inside outer constructs. */
-    std::vector<llvm::BasicBlock *> work_bbs;
+    llvm::SmallVector<llvm::BasicBlock *, 32> cond_bbs;
     {
-      std::unordered_set<llvm::BasicBlock *> vis;
-      std::vector<std::pair<llvm::BasicBlock *, bool>> stk;
+      llvm::SmallPtrSet<llvm::BasicBlock *, 32> vis;
+      llvm::SmallVector<std::pair<llvm::BasicBlock *, bool>, 64> stk;
       stk.push_back({&fn.getEntryBlock(), false});
       while (!stk.empty()) {
         auto [bb, expanded] = stk.back();
         stk.pop_back();
         if (expanded) {
-          work_bbs.push_back(bb);
+          if (!merges.count(bb) && !continue_latches.count(bb)) {
+            if (auto *bi = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator())) {
+              if (bi->isConditional() && bi->getSuccessor(0) != bi->getSuccessor(1)) {
+                cond_bbs.push_back(bb);
+              }
+            }
+          }
           continue;
         }
         if (!bb || !vis.insert(bb).second) continue;
@@ -6210,54 +6401,62 @@ struct Compiler {
           if (!vis.count(succ)) stk.push_back({succ, false});
         }
       }
-      std::reverse(work_bbs.begin(), work_bbs.end());
+      std::reverse(cond_bbs.begin(), cond_bbs.end());
     }
 
-    for (llvm::BasicBlock *B : work_bbs) {
-      if (merges.count(B) || continue_latches.count(B)) continue;
-      auto *bi = llvm::dyn_cast<llvm::BranchInst>(B->getTerminator());
-      if (!bi || !bi->isConditional() || bi->getSuccessor(0) == bi->getSuccessor(1)) continue;
+    if (!cond_bbs.empty()) {
+      llvm::PostDominatorTree PDT(fn);
+      llvm::DomTreeUpdater DTU(&DT, &PDT, llvm::DomTreeUpdater::UpdateStrategy::Lazy);
+      bool dtu_dirty = false;
 
-      llvm::Loop *L = LI.getLoopFor(B);
-      llvm::BasicBlock *loop_merge = L ? loop_merge_map[L->getHeader()] : nullptr;
-      llvm::BasicBlock *loop_cont = L ? loop_cont_map[L->getHeader()] : nullptr;
+      for (llvm::BasicBlock *B : cond_bbs) {
+        if (dtu_dirty) {
+          DTU.flush();
+          dtu_dirty = false;
+        }
+        auto *bi = llvm::cast<llvm::BranchInst>(B->getTerminator());
 
-      llvm::BasicBlock *M = nullptr;
-      if (auto *pnode = PDT.getNode(B)) {
-        if (auto *idom = pnode->getIDom()) M = idom->getBlock();
-      }
-      /* If one branch breaks/continues out of L, the in-loop successor is the selection merge. */
-      if (!M || (L && LI.getLoopFor(M) != L) || M == loop_merge || M == loop_cont) {
-        llvm::BasicBlock *s0 = bi->getSuccessor(0);
-        llvm::BasicBlock *s1 = bi->getSuccessor(1);
-        bool s0_out = L && (!L->contains(s0) || s0 == loop_merge || s0 == loop_cont);
-        bool s1_out = L && (!L->contains(s1) || s1 == loop_merge || s1 == loop_cont);
-        if (s0_out && !s1_out) {
-          M = s1;
-        } else if (s1_out && !s0_out) {
-          M = s0;
-        }
-      }
-      if (!M) return spv.fail("unable to determine structured selection merge block");
+        llvm::Loop *L = LI.getLoopFor(B);
+        llvm::BasicBlock *loop_merge = L ? loop_merge_map[L->getHeader()] : nullptr;
+        llvm::BasicBlock *loop_cont = L ? loop_cont_map[L->getHeader()] : nullptr;
 
-      /* Ensure M is exclusive (not shared with another merge or loop continue/merge) and stays inside L. */
-      if (claimed_targets.count(M) || M == B || M == loop_merge || M == loop_cont ||
-          (L && !L->contains(M))) {
-        llvm::SmallVector<llvm::BasicBlock *, 8> dom_preds;
-        for (llvm::BasicBlock *P : llvm::predecessors(M)) {
-          if (DT.dominates(B, P)) dom_preds.push_back(P);
+        llvm::BasicBlock *M = nullptr;
+        if (auto *pnode = PDT.getNode(B)) {
+          if (auto *idom = pnode->getIDom()) M = idom->getBlock();
         }
-        if (dom_preds.empty()) {
-          return spv.fail("cannot split exclusive selection merge block");
+        /* If one branch breaks/continues out of L, the in-loop successor is the selection merge. */
+        if (!M || (L && LI.getLoopFor(M) != L) || M == loop_merge || M == loop_cont) {
+          llvm::BasicBlock *s0 = bi->getSuccessor(0);
+          llvm::BasicBlock *s1 = bi->getSuccessor(1);
+          bool s0_out = L && (!L->contains(s0) || s0 == loop_merge || s0 == loop_cont);
+          bool s1_out = L && (!L->contains(s1) || s1 == loop_merge || s1 == loop_cont);
+          if (s0_out && !s1_out) {
+            M = s1;
+          } else if (s1_out && !s0_out) {
+            M = s0;
+          }
         }
-        M = llvm::SplitBlockPredecessors(M, dom_preds, ".spv.sel.merge", &DT, &LI);
-        PDT.recalculate(fn);
-        if (!M || claimed_targets.count(M) || M == B || M == loop_merge || M == loop_cont) {
-          return spv.fail("failed to create exclusive selection merge block");
+        if (!M) return spv.fail("unable to determine structured selection merge block");
+
+        /* Ensure M is exclusive (not shared with another merge or loop continue/merge) and stays inside L. */
+        if (claimed_targets.count(M) || M == B || M == loop_merge || M == loop_cont ||
+            (L && !L->contains(M))) {
+          llvm::SmallVector<llvm::BasicBlock *, 8> dom_preds;
+          for (llvm::BasicBlock *P : llvm::predecessors(M)) {
+            if (DT.dominates(B, P)) dom_preds.push_back(P);
+          }
+          if (dom_preds.empty()) {
+            return spv.fail("cannot split exclusive selection merge block");
+          }
+          M = llvm::SplitBlockPredecessors(M, dom_preds, ".spv.sel.merge", &DTU, &LI);
+          dtu_dirty = true;
+          if (!M || claimed_targets.count(M) || M == B || M == loop_merge || M == loop_cont) {
+            return spv.fail("failed to create exclusive selection merge block");
+          }
         }
+        claimed_targets.insert(M);
+        merges[B] = MergeInfo{false, M, nullptr};
       }
-      claimed_targets.insert(M);
-      merges[B] = MergeInfo{false, M, nullptr};
     }
 
     if (fn.size() > kMaxBlocks) return spv.fail("CFG block count exceeds budget");
@@ -6266,9 +6465,9 @@ struct Compiler {
 
   /* Compute SPIR-V valid RPO iteratively (dominators before dominated; loop body before exit). */
   void compute_rpo(std::vector<llvm::BasicBlock *> &order) {
-    std::unordered_set<llvm::BasicBlock *> vis;
-    std::vector<llvm::BasicBlock *> post;
-    std::vector<std::pair<llvm::BasicBlock *, bool>> stk;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> vis;
+    llvm::SmallVector<llvm::BasicBlock *, 32> post;
+    llvm::SmallVector<std::pair<llvm::BasicBlock *, bool>, 64> stk;
     stk.push_back({&fn.getEntryBlock(), false});
     while (!stk.empty()) {
       auto [bb, expanded] = stk.back();
@@ -6282,7 +6481,7 @@ struct Compiler {
 
       /* Push successors in reverse order so merge/exit blocks are visited FIRST in DFS
          (and therefore appear AFTER loop/selection bodies in Reverse Post-Order). */
-      std::vector<llvm::BasicBlock *> children;
+      llvm::SmallVector<llvm::BasicBlock *, 4> children;
       if (auto it = merges.find(bb); it != merges.end()) {
         if (it->second.merge_bb) children.push_back(it->second.merge_bb);
         if (it->second.is_loop && it->second.continue_bb) children.push_back(it->second.continue_bb);
@@ -6298,9 +6497,11 @@ struct Compiler {
     order.assign(post.rbegin(), post.rend());
   }
 
-  bool compile(air2spv_result_t *out) {
+  bool compile(air2spv_result_t *out,
+               llvm::DominatorTree *ext_dt = nullptr,
+               llvm::LoopInfo *ext_li = nullptr) {
     if (!setup_memory_objects()) return false;
-    if (!canonicalize_cfg_for_spirv()) return false;
+    if (!canonicalize_cfg_for_spirv(ext_dt, ext_li)) return false;
 
     std::vector<llvm::BasicBlock *> order;
     compute_rpo(order);
@@ -6369,8 +6570,8 @@ struct Compiler {
     }
 
     /* Emit per-block instruction bodies in RPO order. */
-    std::unordered_map<llvm::BasicBlock *, std::vector<uint32_t>> bb_bodies;
-    std::unordered_map<llvm::BasicBlock *, std::vector<uint32_t>> bb_phis;
+    std::vector<std::vector<uint32_t>> bb_bodies(order.size());
+    std::vector<std::vector<uint32_t>> bb_phis(order.size());
 
     for (size_t bi = 0; bi < order.size(); bi++) {
       llvm::BasicBlock *bb = order[bi];
@@ -6438,12 +6639,14 @@ struct Compiler {
       }
 
       bb_exit_label[bb] = cur_exit_label;
-      bb_bodies[bb] = std::move(cur_body);
+      bb_bodies[bi] = std::move(cur_body);
     }
     cur_bb = nullptr;
 
     /* Populate OpPhi instructions now that all block instructions (including backedges) exist. */
-    for (llvm::BasicBlock *bb : order) {
+    for (size_t bi = 0; bi < order.size(); bi++) {
+      llvm::BasicBlock *bb = order[bi];
+      if (bb->phis().empty()) continue;
       std::vector<uint32_t> phi_words;
       for (llvm::PHINode &phi : bb->phis()) {
         uint32_t id = phi_ids[&phi];
@@ -6603,7 +6806,7 @@ struct Compiler {
         }
         if (!spv.error.empty()) return false;
       }
-      bb_phis[bb] = std::move(phi_words);
+      bb_phis[bi] = std::move(phi_words);
     }
 
     if (!spv.error.empty()) return false;
@@ -6692,14 +6895,14 @@ struct Compiler {
         }
         words.insert(words.end(), spv.entry_vars.begin(), spv.entry_vars.end());
       }
-      const auto &pw = bb_phis[bb];
+      const auto &pw = bb_phis[bi];
       if (!pw.empty()) {
         if (words.size() > kMaxSpirvWords - pw.size()) {
           return spv.fail("SPIR-V binary exceeds size cap");
         }
         words.insert(words.end(), pw.begin(), pw.end());
       }
-      const auto &bw = bb_bodies[bb];
+      const auto &bw = bb_bodies[bi];
       if (!bw.empty()) {
         if (words.size() > kMaxSpirvWords - bw.size()) {
           return spv.fail("SPIR-V binary exceeds size cap");
@@ -6796,9 +6999,10 @@ bool validate_function_tree_prepass(llvm::Function &root, std::string &err) {
   return scan(scan, &root);
 }
 
-bool inline_helpers(llvm::Function &fn, std::string &err) {
+bool inline_helpers(llvm::Function &fn, std::string &err, bool &did_inline) {
+  did_inline = false;
   for (int depth = 0; depth < kMaxInlineDepth; depth++) {
-    std::vector<llvm::CallInst *> to_inline;
+    llvm::SmallVector<llvm::CallInst *, 16> to_inline;
     size_t est_insts = 0;
     size_t est_blocks = fn.size();
     if (est_blocks > kMaxBlocks) {
@@ -6824,6 +7028,7 @@ bool inline_helpers(llvm::Function &fn, std::string &err) {
       }
     }
     if (to_inline.empty()) return true;
+    did_inline = true;
     for (llvm::CallInst *ci : to_inline) {
       llvm::Function *callee = ci->getCalledFunction();
       if (!callee || callee->isDeclaration()) continue;
@@ -6850,18 +7055,126 @@ bool inline_helpers(llvm::Function &fn, std::string &err) {
   return false;
 }
 
-bool is_cfg_cleanly_structured(llvm::Function &fn) {
-  llvm::DominatorTree DT(fn);
-  llvm::LoopInfo LI(DT);
+/* Thread LLVM correlated loop-cleanup blocks (e.g. `while.body -> cleanup -> while.end/while.cond`)
+   where every incoming edge determines the cleanup block's branch condition statically, avoiding
+   unnecessary StructurizeCFG flag overhead on hot loops. */
+bool simplify_correlated_cleanup_blocks(llvm::Function &fn) {
+  bool any_changed = false;
+  for (int round = 0; round < 16; round++) {
+    bool round_changed = false;
+    llvm::BasicBlock *entry = &fn.getEntryBlock();
+    for (auto it = fn.begin(), end = fn.end(); it != end;) {
+      llvm::BasicBlock *C = &*it++;
+      if (C == entry) continue;
+      auto *cbi = llvm::dyn_cast<llvm::BranchInst>(C->getTerminator());
+      if (!cbi || !cbi->isConditional()) continue;
+      llvm::BasicBlock *T = cbi->getSuccessor(0);
+      llvm::BasicBlock *F = cbi->getSuccessor(1);
+      if (T == C || F == C || T == F) continue;
+      if (&*C->getFirstNonPHIIt() != cbi) continue; /* must be pure PHIs + conditional branch */
+
+      /* Every user of a PHI in C must be a PHI in T or F referencing incoming block C. */
+      bool phis_safe = true;
+      for (llvm::PHINode &phi : C->phis()) {
+        for (const llvm::Use &u : phi.uses()) {
+          auto *uphi = llvm::dyn_cast<llvm::PHINode>(u.getUser());
+          if (!uphi || (uphi->getParent() != T && uphi->getParent() != F)) {
+            phis_safe = false;
+            break;
+          }
+          if (uphi->getIncomingBlock(u) != C) {
+            phis_safe = false;
+            break;
+          }
+        }
+        if (!phis_safe) break;
+      }
+      if (!phis_safe) continue;
+
+      llvm::Value *cond = cbi->getCondition();
+      llvm::SmallVector<std::pair<llvm::BasicBlock *, bool>, 4> preds;
+      bool all_known = true;
+      for (llvm::BasicBlock *P : llvm::predecessors(C)) {
+        if (P == C) {
+          all_known = false;
+          break;
+        }
+        int known = -1;
+        if (auto *pbi = llvm::dyn_cast<llvm::BranchInst>(P->getTerminator())) {
+          if (pbi->isConditional() && pbi->getCondition() == cond) {
+            if (pbi->getSuccessor(0) == C && pbi->getSuccessor(1) != C) known = 1;
+            else if (pbi->getSuccessor(1) == C && pbi->getSuccessor(0) != C) known = 0;
+          } else if (pbi->isUnconditional()) {
+            if (llvm::BasicBlock *Q = P->getSinglePredecessor()) {
+              if (Q != C && Q != P) {
+                if (auto *qbi = llvm::dyn_cast<llvm::BranchInst>(Q->getTerminator())) {
+                  if (qbi->isConditional() && qbi->getCondition() == cond) {
+                    if (qbi->getSuccessor(0) == P && qbi->getSuccessor(1) != P) known = 1;
+                    else if (qbi->getSuccessor(1) == P && qbi->getSuccessor(0) != P) known = 0;
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (known < 0) {
+          all_known = false;
+          break;
+        }
+        llvm::BasicBlock *dest = known ? T : F;
+        /* Avoid duplicate predecessor edges into dest. */
+        llvm::Instruction *pterm = P->getTerminator();
+        for (unsigned s = 0; s < pterm->getNumSuccessors(); s++) {
+          if (pterm->getSuccessor(s) == dest) {
+            all_known = false;
+            break;
+          }
+        }
+        if (!all_known) break;
+        preds.push_back({P, known != 0});
+      }
+      if (!all_known || preds.empty()) continue;
+
+      for (auto [P, b] : preds) {
+        llvm::BasicBlock *dest = b ? T : F;
+        llvm::Instruction *pterm = P->getTerminator();
+        for (unsigned s = 0; s < pterm->getNumSuccessors(); s++) {
+          if (pterm->getSuccessor(s) == C) pterm->setSuccessor(s, dest);
+        }
+        for (llvm::PHINode &dphi : dest->phis()) {
+          int cidx = dphi.getBasicBlockIndex(C);
+          if (cidx < 0) continue;
+          llvm::Value *v = dphi.getIncomingValue(cidx);
+          if (auto *cphi = llvm::dyn_cast<llvm::PHINode>(v)) {
+            if (cphi->getParent() == C) v = cphi->getIncomingValueForBlock(P);
+          }
+          dphi.addIncoming(v, P);
+        }
+      }
+      T->removePredecessor(C, /*KeepOneInputPHIs=*/false);
+      F->removePredecessor(C, /*KeepOneInputPHIs=*/false);
+      C->eraseFromParent();
+      round_changed = true;
+      any_changed = true;
+    }
+    if (!round_changed) break;
+  }
+  return any_changed;
+}
+
+bool is_cfg_cleanly_structured(llvm::Function &fn,
+                               const llvm::DominatorTree &DT,
+                               const llvm::LoopInfo &LI) {
+  if (fn.size() <= 1) return true;
 
   /* 1. Verify reducibility iteratively: every DFS back-edge must target a dominator. */
-  std::unordered_set<const llvm::BasicBlock *> visited;
-  std::unordered_set<const llvm::BasicBlock *> in_stack;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> visited;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> in_stack;
   struct Frame {
     const llvm::BasicBlock *bb;
     unsigned succ_idx;
   };
-  std::vector<Frame> stk;
+  llvm::SmallVector<Frame, 64> stk;
   const llvm::BasicBlock *entry = &fn.getEntryBlock();
   visited.insert(entry);
   in_stack.insert(entry);
@@ -6884,8 +7197,8 @@ bool is_cfg_cleanly_structured(llvm::Function &fn) {
   }
 
   /* 2. Verify every loop has a single latch and a single unique exit block. */
-  std::unordered_map<const llvm::BasicBlock *, const llvm::BasicBlock *> loop_exit_map;
-  std::unordered_map<const llvm::BasicBlock *, const llvm::BasicBlock *> loop_latch_map;
+  llvm::SmallDenseMap<const llvm::BasicBlock *, const llvm::BasicBlock *, 16> loop_exit_map;
+  llvm::SmallDenseMap<const llvm::BasicBlock *, const llvm::BasicBlock *, 16> loop_latch_map;
   for (llvm::Loop *L : LI.getLoopsInPreorder()) {
     const llvm::BasicBlock *H = L->getHeader();
     const llvm::BasicBlock *Latch = L->getLoopLatch();
@@ -6899,24 +7212,33 @@ bool is_cfg_cleanly_structured(llvm::Function &fn) {
 
   /* 3. Verify every non-loop conditional branch forms a single-entry selection construct
         (all blocks reachable before its post-dominator/loop targets are dominated by B). */
-  llvm::PostDominatorTree PDT(fn);
+  llvm::SmallVector<const llvm::BasicBlock *, 32> cond_bbs;
   for (llvm::BasicBlock &bb : fn) {
     if (!visited.count(&bb)) continue;
     auto *bi = llvm::dyn_cast<llvm::BranchInst>(bb.getTerminator());
     if (!bi || !bi->isConditional() || bi->getSuccessor(0) == bi->getSuccessor(1)) continue;
     if (loop_exit_map.count(&bb)) continue;
+    cond_bbs.push_back(&bb);
+  }
+  if (cond_bbs.empty()) return true;
 
-    llvm::Loop *L = LI.getLoopFor(&bb);
+  llvm::PostDominatorTree PDT(fn);
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 32> seen;
+  llvm::SmallVector<const llvm::BasicBlock *, 32> q;
+  for (const llvm::BasicBlock *bbp : cond_bbs) {
+    auto *bi = llvm::cast<llvm::BranchInst>(bbp->getTerminator());
+
+    llvm::Loop *L = LI.getLoopFor(bbp);
     const llvm::BasicBlock *l_exit = L ? loop_exit_map[L->getHeader()] : nullptr;
     const llvm::BasicBlock *l_latch = L ? loop_latch_map[L->getHeader()] : nullptr;
-    if (L && &bb == l_latch &&
+    if (L && bbp == l_latch &&
         ((bi->getSuccessor(0) == L->getHeader() && bi->getSuccessor(1) == l_exit) ||
          (bi->getSuccessor(1) == L->getHeader() && bi->getSuccessor(0) == l_exit))) {
       continue;
     }
 
     const llvm::BasicBlock *M = nullptr;
-    if (auto *pnode = PDT.getNode(&bb)) {
+    if (auto *pnode = PDT.getNode(bbp)) {
       if (auto *idom = pnode->getIDom()) M = idom->getBlock();
     }
     if (!M || (L && LI.getLoopFor(M) != L) || M == l_exit || M == l_latch) {
@@ -6927,9 +7249,9 @@ bool is_cfg_cleanly_structured(llvm::Function &fn) {
     }
     if (!M) return false;
 
-    std::unordered_set<const llvm::BasicBlock *> seen;
-    std::vector<const llvm::BasicBlock *> q;
-    seen.insert(&bb);
+    seen.clear();
+    q.clear();
+    seen.insert(bbp);
     for (unsigned s = 0; s < 2; s++) {
       const llvm::BasicBlock *succ = bi->getSuccessor(s);
       if (succ != M && succ != l_exit && succ != l_latch && seen.insert(succ).second) {
@@ -6939,7 +7261,7 @@ bool is_cfg_cleanly_structured(llvm::Function &fn) {
     while (!q.empty()) {
       const llvm::BasicBlock *cur = q.back();
       q.pop_back();
-      if (!DT.dominates(&bb, cur)) return false;
+      if (!DT.dominates(bbp, cur)) return false;
       const llvm::Instruction *cterm = cur->getTerminator();
       for (unsigned s = 0; s < cterm->getNumSuccessors(); s++) {
         const llvm::BasicBlock *nx = cterm->getSuccessor(s);
@@ -6951,7 +7273,15 @@ bool is_cfg_cleanly_structured(llvm::Function &fn) {
   return true;
 }
 
-bool prepare_llvm_function(llvm::Module &mod, llvm::Function &fn, std::string &err) {
+bool prepare_llvm_function(llvm::Module &mod,
+                           llvm::Function &fn,
+                           llvm::FunctionAnalysisManager &FAM,
+                           llvm::LoopAnalysisManager &LAM,
+                           llvm::CGSCCAnalysisManager &CGAM,
+                           llvm::ModuleAnalysisManager &MAM,
+                           bool &fam_initialized,
+                           std::string &err) {
+  fam_initialized = false;
   if (fn.isDeclaration() || fn.empty()) {
     err = "AIR kernel has no body";
     return false;
@@ -6961,77 +7291,100 @@ bool prepare_llvm_function(llvm::Module &mod, llvm::Function &fn, std::string &e
     return false;
   }
   if (!validate_function_tree_prepass(fn, err)) return false;
-  if (!inline_helpers(fn, err)) return false;
+  bool did_inline = false;
+  if (!inline_helpers(fn, err, did_inline)) return false;
 
-  /* Re-check post-inline switch counts and IR integrity before running passes. */
+  /* Scan once for switches, allocas, and multiple returns. */
   size_t post_switches = 0;
+  bool has_switch = false;
+  bool has_alloca = false;
+  llvm::SmallVector<llvm::ReturnInst *, 4> rets;
   for (llvm::BasicBlock &bb : fn) {
-    if (auto *sw = llvm::dyn_cast<llvm::SwitchInst>(bb.getTerminator())) {
+    llvm::Instruction *term = bb.getTerminator();
+    if (auto *sw = llvm::dyn_cast<llvm::SwitchInst>(term)) {
+      has_switch = true;
       size_t nc = sw->getNumCases();
-      if (nc > kMaxSwitchCasesSingle || nc > kMaxSwitchCasesTotal - post_switches) {
+      if (did_inline &&
+          (nc > kMaxSwitchCasesSingle || nc > kMaxSwitchCasesTotal - post_switches)) {
         err = "post-inline switch case count exceeds budget";
         return false;
       }
       post_switches += nc;
+    } else if (auto *ri = llvm::dyn_cast<llvm::ReturnInst>(term)) {
+      rets.push_back(ri);
+    }
+    if (!has_alloca) {
+      for (llvm::Instruction &inst : bb) {
+        if (llvm::isa<llvm::AllocaInst>(&inst)) {
+          has_alloca = true;
+          break;
+        }
+      }
     }
   }
 
-  std::string ver_str;
-  llvm::raw_string_ostream ver_os(ver_str);
-  if (llvm::verifyFunction(fn, &ver_os)) {
-    err = "malformed AIR bitcode: " + ver_str.substr(0, 256);
-    return false;
+  /* verifyModule() already verified fn before inlining; re-verify only when helpers were inlined. */
+  if (did_inline) {
+    std::string ver_str;
+    llvm::raw_string_ostream ver_os(ver_str);
+    if (llvm::verifyFunction(fn, &ver_os)) {
+      err = "malformed AIR bitcode: " + ver_str.substr(0, 256);
+      return false;
+    }
+  }
+
+#if LLVM_VERSION_MAJOR >= 22
+  if (rets.size() > 1 && fn.getReturnType()->isVoidTy()) {
+    auto *exit_bb = llvm::BasicBlock::Create(fn.getContext(), "unified.exit", &fn);
+    llvm::ReturnInst::Create(fn.getContext(), exit_bb);
+    for (llvm::ReturnInst *ri : rets) {
+      llvm::BranchInst::Create(exit_bb, ri->getIterator());
+      ri->eraseFromParent();
+    }
+  }
+#endif
+
+  /* Thread correlated loop-cleanup blocks before checking CFG structure. */
+  if (fn.size() > 2) {
+    simplify_correlated_cleanup_blocks(fn);
+  }
+
+  /* Fast exit for single-block kernels with no allocas or switches. */
+  if (fn.size() <= 1 && !has_alloca && !has_switch) {
+    (void)mod;
+    return true;
   }
 
   /* Run New Pass Manager: LowerSwitch -> UnifyExit -> Mem2Reg -> LoopSimplify.
      Only run StructurizeCFG when the CFG actually has irreducible/multi-exit loops,
      preserving tight 2-block native loops for GPU drivers. */
-  llvm::LoopAnalysisManager LAM;
-  llvm::FunctionAnalysisManager FAM;
-  llvm::CGSCCAnalysisManager CGAM;
-  llvm::ModuleAnalysisManager MAM;
   llvm::PassBuilder PB;
   PB.registerModuleAnalyses(MAM);
   PB.registerCGSCCAnalyses(CGAM);
   PB.registerFunctionAnalyses(FAM);
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  fam_initialized = true;
 
   llvm::FunctionPassManager FPM;
-  FPM.addPass(llvm::LowerSwitchPass());
+  if (has_switch) FPM.addPass(llvm::LowerSwitchPass());
 #if LLVM_VERSION_MAJOR < 22
-  FPM.addPass(llvm::UnifyFunctionExitNodesPass());
+  if (rets.size() > 1) FPM.addPass(llvm::UnifyFunctionExitNodesPass());
 #endif
-  FPM.addPass(llvm::PromotePass());
-  FPM.addPass(llvm::LoopSimplifyPass());
+  if (has_alloca) FPM.addPass(llvm::PromotePass());
+  if (fn.size() > 1) FPM.addPass(llvm::LoopSimplifyPass());
   FPM.run(fn, FAM);
 
-#if LLVM_VERSION_MAJOR >= 22
-  if (fn.getReturnType()->isVoidTy()) {
-    std::vector<llvm::ReturnInst *> rets;
-    for (llvm::BasicBlock &bb : fn) {
-      if (auto *ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator())) {
-        rets.push_back(ri);
-      }
-    }
-    if (rets.size() > 1) {
-      auto *exit_bb = llvm::BasicBlock::Create(fn.getContext(), "unified.exit", &fn);
-      llvm::ReturnInst::Create(fn.getContext(), exit_bb);
-      for (llvm::ReturnInst *ri : rets) {
-        llvm::BranchInst::Create(exit_bb, ri->getIterator());
-        ri->eraseFromParent();
-      }
+  if (fn.size() > 1) {
+    auto &DT = FAM.getResult<llvm::DominatorTreeAnalysis>(fn);
+    auto &LI = FAM.getResult<llvm::LoopAnalysis>(fn);
+    if (!is_cfg_cleanly_structured(fn, DT, LI)) {
       FAM.clear(fn, fn.getName());
+      llvm::FunctionPassManager SFPM;
+      SFPM.addPass(llvm::StructurizeCFGPass());
+      SFPM.addPass(llvm::LoopSimplifyPass());
+      SFPM.run(fn, FAM);
     }
-  }
-#endif
-
-  if (!is_cfg_cleanly_structured(fn)) {
-    FAM.clear(fn, fn.getName());
-    llvm::FunctionPassManager SFPM;
-    SFPM.addPass(llvm::StructurizeCFGPass());
-    SFPM.addPass(llvm::LoopSimplifyPass());
-    SFPM.run(fn, FAM);
   }
 
   size_t insts = 0;
@@ -7139,8 +7492,13 @@ extern "C" bool air2spv_compile_bitcode(const uint8_t *bc,
     return false;
   }
 
+  llvm::LoopAnalysisManager LAM;
+  llvm::FunctionAnalysisManager FAM;
+  llvm::CGSCCAnalysisManager CGAM;
+  llvm::ModuleAnalysisManager MAM;
+  bool fam_initialized = false;
   std::string prep_err;
-  if (!prepare_llvm_function(*mod, *fn, prep_err)) {
+  if (!prepare_llvm_function(*mod, *fn, FAM, LAM, CGAM, MAM, fam_initialized, prep_err)) {
     set_err(err_buf, err_cap, prep_err);
     return false;
   }
@@ -7150,7 +7508,9 @@ extern "C" bool air2spv_compile_bitcode(const uint8_t *bc,
     set_err(err_buf, err_cap, comp.spv.error);
     return false;
   }
-  if (!comp.compile(out)) {
+  auto *cached_dt = fam_initialized ? FAM.getCachedResult<llvm::DominatorTreeAnalysis>(*fn) : nullptr;
+  auto *cached_li = fam_initialized ? FAM.getCachedResult<llvm::LoopAnalysis>(*fn) : nullptr;
+  if (!comp.compile(out, cached_dt, cached_li)) {
     set_err(err_buf, err_cap, comp.spv.error);
     return false;
   }
