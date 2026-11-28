@@ -806,3 +806,79 @@ entry:
         }
     }
 }
+
+#[test]
+fn compile_metallib_handles_large_archive_and_long_kernel_name() {
+    let long_name = format!("mlx_large_archive_{}", "a".repeat(160));
+    assert!(long_name.len() > 127);
+    let ir = format!(
+        r#"
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32"
+
+define void @{long_name}(ptr addrspace(1) %out, i32 %gid) {{
+entry:
+  %p = getelementptr inbounds float, ptr addrspace(1) %out, i32 %gid
+  store float 1.0, ptr addrspace(1) %p, align 4
+  ret void
+}}
+
+!air.kernel = !{{!0}}
+!0 = !{{ptr @{long_name}, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4}}
+!3 = !{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}}
+!4 = !{{i32 1, !"air.thread_position_in_grid"}}
+"#
+    );
+    let bc = assemble_ir_to_bitcode(&ir);
+
+    // Build a >32 MiB synthetic MTLB container with the >127-char kernel name.
+    let mut entry_body = Vec::new();
+    entry_body.extend_from_slice(b"NAME");
+    entry_body.extend_from_slice(&((long_name.len() + 1) as u16).to_le_bytes());
+    entry_body.extend_from_slice(long_name.as_bytes());
+    entry_body.push(0);
+    entry_body.extend_from_slice(b"TYPE");
+    entry_body.extend_from_slice(&1u16.to_le_bytes());
+    entry_body.push(2);
+    entry_body.extend_from_slice(b"OFFT");
+    entry_body.extend_from_slice(&24u16.to_le_bytes());
+    entry_body.extend_from_slice(&0u64.to_le_bytes());
+    entry_body.extend_from_slice(&0u64.to_le_bytes());
+    entry_body.extend_from_slice(&0u64.to_le_bytes());
+    entry_body.extend_from_slice(b"MDSZ");
+    entry_body.extend_from_slice(&8u16.to_le_bytes());
+    entry_body.extend_from_slice(&(bc.len() as u64).to_le_bytes());
+    entry_body.extend_from_slice(b"ENDT");
+
+    let mut fn_entries = Vec::new();
+    fn_entries.extend_from_slice(&((4 + entry_body.len()) as u32).to_le_bytes());
+    fn_entries.extend_from_slice(&entry_body);
+
+    let pad = 34 * 1024 * 1024usize;
+    let fn_off = 88u64;
+    let fn_sz = fn_entries.len() as u64;
+    let bc_off = fn_off + 4 + fn_sz;
+    let bc_sz = (bc.len() + pad) as u64;
+    let declared_sz = bc_off + bc_sz;
+
+    let mut mlib = Vec::with_capacity(declared_sz as usize);
+    mlib.extend_from_slice(b"MTLB");
+    mlib.extend_from_slice(&[0u8; 12]);
+    mlib.extend_from_slice(&declared_sz.to_le_bytes());
+    mlib.extend_from_slice(&fn_off.to_le_bytes());
+    mlib.extend_from_slice(&fn_sz.to_le_bytes());
+    mlib.extend_from_slice(&[0u8; 32]);
+    mlib.extend_from_slice(&bc_off.to_le_bytes());
+    mlib.extend_from_slice(&bc_sz.to_le_bytes());
+    mlib.extend_from_slice(&1u32.to_le_bytes());
+    mlib.extend_from_slice(&fn_entries);
+    mlib.extend_from_slice(&bc);
+    mlib.resize(declared_sz as usize, 0);
+    assert!(mlib.len() > 32 * 1024 * 1024);
+
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let spv = compile_metallib_to_spirv(&mlib, &long_name, &caps)
+        .expect("large metallib with long kernel name must compile");
+    let _ = inspect_spirv(&spv.words);
+}

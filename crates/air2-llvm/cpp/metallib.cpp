@@ -187,6 +187,10 @@ extern "C" bool metallib_parse(const uint8_t *data,
     set_err(err_buf, err_cap, "MTLB function count exceeds limit");
     return false;
   }
+  if (fn_count > fn_sz / 4u) {
+    set_err(err_buf, err_cap, "MTLB function list truncated");
+    return false;
+  }
   if (fn_count == 0) {
     return true;
   }
@@ -219,7 +223,7 @@ extern "C" bool metallib_parse(const uint8_t *data,
     bool has_type = false;
     bool has_offt = false;
     bool has_mdsz = false;
-    char name_buf[128] = {0};
+    char name_buf[METALLIB_MAX_NAME_LEN + 1u] = {0};
     uint8_t fn_type = 0xFFu;
     uint64_t bc_rel_off = 0;
     uint64_t mdsz = 0;

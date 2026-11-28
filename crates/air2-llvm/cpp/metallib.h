@@ -12,17 +12,17 @@
 extern "C" {
 #endif
 
-#define METALLIB_MAX_BYTES (32u * 1024u * 1024u)
-#define METALLIB_MAX_FUNCS 4096u
+#define METALLIB_MAX_BYTES (256u * 1024u * 1024u)
+#define METALLIB_MAX_FUNCS 65536u
 #define METALLIB_MAX_BITCODE_BYTES (16u * 1024u * 1024u)
-#define METALLIB_MAX_NAME_LEN 127u
+#define METALLIB_MAX_NAME_LEN 512u
 
 #define METALLIB_FN_VERTEX 0u
 #define METALLIB_FN_FRAGMENT 1u
 #define METALLIB_FN_COMPUTE 2u
 
 typedef struct {
-  char name[128];
+  char name[METALLIB_MAX_NAME_LEN + 1u];
   uint8_t fn_type;
   const uint8_t *bitcode; /* Non-owning pointer into the parsed metallib buffer. */
   size_t bitcode_len;

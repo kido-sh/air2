@@ -5,10 +5,10 @@
 
 use crate::error::AirError;
 
-pub const METALLIB_MAX_BYTES: usize = 32 * 1024 * 1024;
-pub const METALLIB_MAX_FUNCS: usize = 4096;
+pub const METALLIB_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub const METALLIB_MAX_FUNCS: usize = 65536;
 pub const METALLIB_MAX_BITCODE_BYTES: usize = 16 * 1024 * 1024;
-pub const METALLIB_MAX_NAME_LEN: usize = 127;
+pub const METALLIB_MAX_NAME_LEN: usize = 512;
 
 pub const METALLIB_FN_VERTEX: u8 = 0;
 pub const METALLIB_FN_FRAGMENT: u8 = 1;
@@ -101,7 +101,7 @@ impl<'a> MetallibArchive<'a> {
         }
 
         let fn_entries = &slice[fn_off_usize + 4..fn_off_usize + 4 + fn_sz_usize];
-        let mut functions = Vec::with_capacity(fn_count.min(256));
+        let mut functions = Vec::with_capacity(fn_count.min(4096));
         let mut pos = 0usize;
 
         for _ in 0..fn_count {
@@ -439,4 +439,140 @@ fn read_be64(b: &[u8], off: usize) -> Result<u64, AirError> {
         .try_into()
         .unwrap();
     Ok(u64::from_be_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_synth_mtlb(entries: &[(&str, u8, &[u8])], extra_bc_pad: usize) -> Vec<u8> {
+        let mut fn_entries = Vec::new();
+        let mut bc_section = Vec::new();
+
+        for &(name, fn_type, bc) in entries {
+            let bc_rel_off = bc_section.len() as u64;
+            bc_section.extend_from_slice(bc);
+
+            let mut entry_body = Vec::new();
+            // NAME tag (NUL-terminated)
+            entry_body.extend_from_slice(b"NAME");
+            entry_body.extend_from_slice(&((name.len() + 1) as u16).to_le_bytes());
+            entry_body.extend_from_slice(name.as_bytes());
+            entry_body.push(0);
+            // TYPE tag
+            entry_body.extend_from_slice(b"TYPE");
+            entry_body.extend_from_slice(&1u16.to_le_bytes());
+            entry_body.push(fn_type);
+            // OFFT tag (24 bytes; bitcode relative offset at bytes 16..24)
+            entry_body.extend_from_slice(b"OFFT");
+            entry_body.extend_from_slice(&24u16.to_le_bytes());
+            entry_body.extend_from_slice(&0u64.to_le_bytes());
+            entry_body.extend_from_slice(&0u64.to_le_bytes());
+            entry_body.extend_from_slice(&bc_rel_off.to_le_bytes());
+            // MDSZ tag (8 bytes)
+            entry_body.extend_from_slice(b"MDSZ");
+            entry_body.extend_from_slice(&8u16.to_le_bytes());
+            entry_body.extend_from_slice(&(bc.len() as u64).to_le_bytes());
+            // ENDT tag
+            entry_body.extend_from_slice(b"ENDT");
+
+            let entry_sz = (4 + entry_body.len()) as u32;
+            fn_entries.extend_from_slice(&entry_sz.to_le_bytes());
+            fn_entries.extend_from_slice(&entry_body);
+        }
+
+        if extra_bc_pad > 0 {
+            bc_section.resize(bc_section.len() + extra_bc_pad, 0);
+        }
+
+        let fn_off = MTLB_HEADER_SIZE as u64;
+        let fn_sz = fn_entries.len() as u64;
+        let bc_off = fn_off + 4 + fn_sz;
+        let bc_sz = bc_section.len() as u64;
+        let declared_sz = bc_off + bc_sz;
+
+        let mut out = Vec::with_capacity(declared_sz as usize);
+        out.extend_from_slice(b"MTLB");
+        out.extend_from_slice(&[0u8; 12]);
+        out.extend_from_slice(&declared_sz.to_le_bytes());
+        out.extend_from_slice(&fn_off.to_le_bytes());
+        out.extend_from_slice(&fn_sz.to_le_bytes());
+        out.extend_from_slice(&[0u8; 32]);
+        out.extend_from_slice(&bc_off.to_le_bytes());
+        out.extend_from_slice(&bc_sz.to_le_bytes());
+        assert_eq!(out.len(), MTLB_HEADER_SIZE);
+
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&fn_entries);
+        out.extend_from_slice(&bc_section);
+        assert_eq!(out.len(), declared_sz as usize);
+        out
+    }
+
+    #[test]
+    fn parse_accepts_metallib_larger_than_32_mib() {
+        let bc = [0x42u8, 0x43, 0xC0, 0xDE, 0x01, 0x02, 0x03, 0x04];
+        let pad = 34 * 1024 * 1024;
+        let mlib = build_synth_mtlb(&[("large_archive_kernel", METALLIB_FN_COMPUTE, &bc)], pad);
+        assert!(mlib.len() > 32 * 1024 * 1024);
+
+        let parsed = MetallibArchive::parse(&mlib).expect("metallib >32 MiB should parse");
+        assert_eq!(parsed.functions.len(), 1);
+        assert_eq!(parsed.functions[0].name, "large_archive_kernel");
+        assert_eq!(parsed.functions[0].fn_type, METALLIB_FN_COMPUTE);
+        assert_eq!(parsed.functions[0].bitcode, &bc);
+    }
+
+    #[test]
+    fn parse_rejects_metallib_exceeding_max_bytes() {
+        let oversized = vec![0u8; METALLIB_MAX_BYTES + 1];
+        let err = MetallibArchive::parse(&oversized).expect_err("oversized metallib must fail");
+        assert!(err.to_string().contains("size out of bounds"));
+    }
+
+    #[test]
+    fn parse_accepts_long_kernel_names_over_127_chars_and_enforces_limit() {
+        let bc = [0x42u8, 0x43, 0xC0, 0xDE, 0xAA, 0xBB, 0xCC, 0xDD];
+        let name_200 = format!("steel_gemm_{}", "x".repeat(189));
+        assert_eq!(name_200.len(), 200);
+        let name_max = "k".repeat(METALLIB_MAX_NAME_LEN);
+        let name_too_long = "k".repeat(METALLIB_MAX_NAME_LEN + 1);
+
+        let mlib_ok = build_synth_mtlb(
+            &[
+                (name_200.as_str(), METALLIB_FN_COMPUTE, &bc),
+                (name_max.as_str(), METALLIB_FN_COMPUTE, &bc),
+            ],
+            0,
+        );
+        let parsed = MetallibArchive::parse(&mlib_ok).expect("names up to 512 chars should parse");
+        assert_eq!(parsed.functions.len(), 2);
+        assert_eq!(parsed.functions[0].name, name_200);
+        assert_eq!(parsed.functions[1].name, name_max);
+
+        let mlib_bad = build_synth_mtlb(&[(name_too_long.as_str(), METALLIB_FN_COMPUTE, &bc)], 0);
+        let err = MetallibArchive::parse(&mlib_bad).expect_err("name over limit must fail");
+        assert!(err.to_string().contains("name invalid"));
+    }
+
+    #[test]
+    fn parse_accepts_more_than_4096_functions_and_enforces_limit() {
+        let bc = [0x42u8, 0x43, 0xC0, 0xDE];
+        let names: Vec<String> = (0..5000).map(|i| format!("mlx_kernel_{i}")).collect();
+        let entries: Vec<(&str, u8, &[u8])> = names
+            .iter()
+            .map(|n| (n.as_str(), METALLIB_FN_COMPUTE, bc.as_slice()))
+            .collect();
+        let mlib = build_synth_mtlb(&entries, 0);
+        let parsed = MetallibArchive::parse(&mlib).expect("5000 functions should parse");
+        assert_eq!(parsed.functions.len(), 5000);
+        assert_eq!(parsed.functions[4999].name, "mlx_kernel_4999");
+
+        // Forged header declaring METALLIB_MAX_FUNCS + 1 must be rejected cleanly.
+        let mut bad = build_synth_mtlb(&[("k0", METALLIB_FN_COMPUTE, &bc)], 0);
+        bad[MTLB_HEADER_SIZE..MTLB_HEADER_SIZE + 4]
+            .copy_from_slice(&((METALLIB_MAX_FUNCS + 1) as u32).to_le_bytes());
+        let err = MetallibArchive::parse(&bad).expect_err("function count over limit must fail");
+        assert!(err.to_string().contains("function count exceeds limit"));
+    }
 }
