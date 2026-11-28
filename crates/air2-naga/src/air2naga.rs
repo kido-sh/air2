@@ -113,8 +113,10 @@ pub fn lower_kernel(
         )));
     }
 
-    // Inline any helper function calls inside the module (bounded).
-    let func = inline_helpers(air, raw_func)?;
+    // Inline any helper function calls inside the module (bounded) and simplify
+    // correlated loop-cleanup diamonds before CFG structurization.
+    let mut func = inline_helpers(air, raw_func)?;
+    air2_core::cfg::simplify_correlated_branches(&mut func);
     let fc_map = air.parse_function_constants()?;
 
     let mut ctx = LowerCtx::new(air, &func, &arg_meta, &fc_map, options)?;
@@ -542,6 +544,8 @@ enum PtrBase {
 #[derive(Debug, Clone, Copy)]
 enum ByteOffset {
     Const(u32),
+    /// Byte offset equal to `word_idx * 4` (guaranteed 4-byte aligned, avoids `* 4 >> 2`).
+    WordDynamic(naga::Handle<naga::Expression>),
     Dynamic(naga::Handle<naga::Expression>),
 }
 
@@ -725,12 +729,13 @@ impl<'a> LowerCtx<'a> {
         // 3. Declare module globals (workgroup shared memory, function constants, constant LUTs).
         self.setup_module_globals(&atomic_roots)?;
 
-        // 4. Collect PHIs, cross-block values, and allocas.
-        self.prescan_ssa_and_allocas()?;
-
-        // 5. Analyze CFG and build structured control flow tree.
+        // 4. Analyze CFG and build structured control flow tree first so we only
+        // allocate spill LocalVariables for values that escape their lexical scope.
         let cfg = CfgInfo::analyze(self.func)?;
         let tree = cfg.structurize(self.func);
+
+        // 5. Collect PHIs, lexical-scope-escaping values, and allocas.
+        self.prescan_ssa_and_allocas(&tree)?;
 
         // 6. Emit Naga statements into entry-point body.
         // Emit entry-point builtin adapters ONCE at the function entry so they dominate
@@ -1613,7 +1618,7 @@ impl<'a> LowerCtx<'a> {
 
     /// Pre-scan PHIs, cross-block SSA values, and `alloca` instructions so every
     /// `LocalVariable` is registered in `naga_fn.local_variables` before codegen.
-    fn prescan_ssa_and_allocas(&mut self) -> Result<(), AirError> {
+    fn prescan_ssa_and_allocas(&mut self, tree: &[StructuredNode]) -> Result<(), AirError> {
         let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
         let mut def_ty: HashMap<ValueId, TypeId> = HashMap::new();
 
@@ -1880,26 +1885,10 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        // Identify all cross-block value uses.
-        for (bi, bb) in self.func.blocks.iter().enumerate() {
-            for inst in &bb.insts {
-                if let AirInst::Phi { incoming, .. } = inst {
-                    for &(v, _) in incoming {
-                        if def_block.contains_key(&v) {
-                            self.cross_block_vals.insert(v);
-                        }
-                    }
-                } else {
-                    for_each_inst_operand(inst, &mut |v| {
-                        if let Some(&db) = def_block.get(&v) {
-                            if db != bi {
-                                self.cross_block_vals.insert(v);
-                            }
-                        }
-                    });
-                }
-            }
-        }
+        // Identify values that escape their lexical StructuredNode scope (or cross StateMachine
+        // blocks) so we only allocate LocalVariable spill slots where actually read across scopes.
+        let mut scope_defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new()];
+        self.collect_needed_spills(tree, &def_block, &mut scope_defs);
 
         // Allocate `LocalVariable` slots for PHIs and cross-block non-pointer values.
         let mut all_phis: BTreeSet<ValueId> = BTreeSet::new();
@@ -1990,6 +1979,116 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    fn collect_needed_spills(
+        &mut self,
+        nodes: &[StructuredNode],
+        def_block: &HashMap<ValueId, BlockId>,
+        scopes: &mut Vec<BTreeSet<ValueId>>,
+    ) {
+        let is_in_scope = |v: ValueId, scopes: &[BTreeSet<ValueId>]| -> bool {
+            scopes.iter().rev().any(|s| s.contains(&v))
+        };
+        for node in nodes {
+            match node {
+                StructuredNode::BasicBlock(bi) => {
+                    for inst in &self.func.blocks[*bi].insts {
+                        if let AirInst::Phi { result, .. } = inst {
+                            if let Some(top) = scopes.last_mut() {
+                                top.insert(*result);
+                            }
+                            continue;
+                        }
+                        for_each_inst_operand(inst, &mut |v| {
+                            if def_block.contains_key(&v) && !is_in_scope(v, scopes) {
+                                self.cross_block_vals.insert(v);
+                            }
+                        });
+                        if let Some(res) = inst.result_id() {
+                            if let Some(top) = scopes.last_mut() {
+                                top.insert(res);
+                            }
+                        }
+                    }
+                }
+                StructuredNode::PhiEdge { from, to } => {
+                    if let Some(phis) = self.block_phis.get(to) {
+                        for (_, _, incoming) in phis {
+                            for &(v, inc_from) in incoming {
+                                if inc_from == *from
+                                    && def_block.contains_key(&v)
+                                    && !is_in_scope(v, scopes)
+                                {
+                                    self.cross_block_vals.insert(v);
+                                }
+                            }
+                        }
+                    }
+                }
+                StructuredNode::If {
+                    cond_val,
+                    then_body,
+                    else_body,
+                } => {
+                    if def_block.contains_key(cond_val) && !is_in_scope(*cond_val, scopes) {
+                        self.cross_block_vals.insert(*cond_val);
+                    }
+                    scopes.push(BTreeSet::new());
+                    self.collect_needed_spills(then_body, def_block, scopes);
+                    scopes.pop();
+                    scopes.push(BTreeSet::new());
+                    self.collect_needed_spills(else_body, def_block, scopes);
+                    scopes.pop();
+                }
+                StructuredNode::Switch {
+                    cond_val,
+                    cases,
+                    default_body,
+                } => {
+                    if def_block.contains_key(cond_val) && !is_in_scope(*cond_val, scopes) {
+                        self.cross_block_vals.insert(*cond_val);
+                    }
+                    for (_, body) in cases {
+                        scopes.push(BTreeSet::new());
+                        self.collect_needed_spills(body, def_block, scopes);
+                        scopes.pop();
+                    }
+                    scopes.push(BTreeSet::new());
+                    self.collect_needed_spills(default_body, def_block, scopes);
+                    scopes.pop();
+                }
+                StructuredNode::Loop { body, .. } => {
+                    scopes.push(BTreeSet::new());
+                    self.collect_needed_spills(body, def_block, scopes);
+                    scopes.pop();
+                }
+                StructuredNode::StateMachine { blocks, .. } => {
+                    // Inside a state machine each block executes in an isolated switch arm, so
+                    // any cross-block value used inside the state machine must be spilled.
+                    for &bi in blocks {
+                        for inst in &self.func.blocks[bi].insts {
+                            if let AirInst::Phi { incoming, .. } = inst {
+                                for &(v, _) in incoming {
+                                    if def_block.contains_key(&v) {
+                                        self.cross_block_vals.insert(v);
+                                    }
+                                }
+                            } else {
+                                for_each_inst_operand(inst, &mut |v| {
+                                    if let Some(&db) = def_block.get(&v) {
+                                        if db != bi {
+                                            self.cross_block_vals.insert(v);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return => {}
+            }
+        }
+    }
+
     fn emit_nodes(
         &mut self,
         nodes: &[StructuredNode],
@@ -2009,24 +2108,29 @@ impl<'a> LowerCtx<'a> {
                     else_body,
                 } => {
                     let cond = self.eval_bool(*cond_val, out)?;
-                    let mut accept = naga::Block::new();
-                    self.push_scope();
-                    self.emit_nodes(then_body, &mut accept)?;
-                    self.pop_scope();
+                    if let Some(const_b) = self.try_eval_const_bool_expr(cond) {
+                        let chosen = if const_b { then_body } else { else_body };
+                        self.emit_nodes(chosen, out)?;
+                    } else {
+                        let mut accept = naga::Block::new();
+                        self.push_scope();
+                        self.emit_nodes(then_body, &mut accept)?;
+                        self.pop_scope();
 
-                    let mut reject = naga::Block::new();
-                    self.push_scope();
-                    self.emit_nodes(else_body, &mut reject)?;
-                    self.pop_scope();
+                        let mut reject = naga::Block::new();
+                        self.push_scope();
+                        self.emit_nodes(else_body, &mut reject)?;
+                        self.pop_scope();
 
-                    out.push(
-                        naga::Statement::If {
-                            condition: cond,
-                            accept,
-                            reject,
-                        },
-                        naga::Span::UNDEFINED,
-                    );
+                        out.push(
+                            naga::Statement::If {
+                                condition: cond,
+                                accept,
+                                reject,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                    }
                 }
                 StructuredNode::Switch {
                     cond_val,
@@ -2037,6 +2141,18 @@ impl<'a> LowerCtx<'a> {
                     let raw_sel = self.eval_value(*cond_val, out)?;
                     let selector = self.normalize_switch_selector(raw_sel, cond_ty, out)?;
                     let case_mask = self.switch_case_mask(cond_ty);
+                    if let Some(const_sel) = self.try_eval_const_u32_expr(selector) {
+                        let mut matched: Option<&[StructuredNode]> = None;
+                        for (vals, body_nodes) in cases {
+                            if vals.iter().any(|&v| ((v as u32) & case_mask) == const_sel) {
+                                matched = Some(body_nodes.as_slice());
+                                break;
+                            }
+                        }
+                        let chosen = matched.unwrap_or(default_body.as_slice());
+                        self.emit_nodes(chosen, out)?;
+                        continue;
+                    }
                     let mut seen_u32: BTreeSet<u32> = BTreeSet::new();
                     let mut naga_cases = Vec::new();
                     for (vals, body_nodes) in cases {
@@ -2395,7 +2511,7 @@ impl<'a> LowerCtx<'a> {
             if matches!(self.air.get_type(ty_id), Ok(AirType::Pointer { .. })) {
                 if let Some(&ppv) = self.ptr_phi_vars.get(&res_id) {
                     let pinfo = self.eval_ptr(src_val, out)?;
-                    let off_expr = self.offset_to_u32_expr(pinfo.offset);
+                    let off_expr = self.offset_to_u32_expr(pinfo.offset, out);
                     pending.push(PendingPhi::Ptr(ppv.offset_var, off_expr));
                 }
             } else if let Some(&lv) = self.spill_vars.get(&res_id) {
@@ -2550,7 +2666,7 @@ impl<'a> LowerCtx<'a> {
                 if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
                     let slot_off = match pinfo.offset {
                         ByteOffset::Const(c) => Some(c),
-                        ByteOffset::Dynamic(_) => None,
+                        ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => None,
                     };
                     let loaded_base = match pinfo.base {
                         PtrBase::Local { local } => self
@@ -2585,7 +2701,7 @@ impl<'a> LowerCtx<'a> {
                         if stored_ptr.base != PtrBase::Null {
                             let slot_off = match pinfo.offset {
                                 ByteOffset::Const(c) => Some(c),
-                                ByteOffset::Dynamic(_) => None,
+                                ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => None,
                             };
                             let key = (local, slot_off);
                             if let Some(&prev) = self.alloca_stored_ptr_base.get(&key) {
@@ -2603,7 +2719,7 @@ impl<'a> LowerCtx<'a> {
                                 .or_insert(stored_ptr.base);
                         }
                     }
-                    let off = self.offset_to_u32_expr(stored_ptr.offset);
+                    let off = self.offset_to_u32_expr(stored_ptr.offset, out);
                     self.store_u32_word(pinfo.base, pinfo.offset, off, out)?;
                 } else {
                     let rhs = self.eval_value(*val, out)?;
@@ -2673,8 +2789,8 @@ impl<'a> LowerCtx<'a> {
                             }
                         }
                     } else {
-                        let ol = self.offset_to_u32_expr(pl.offset);
-                        let or = self.offset_to_u32_expr(pr.offset);
+                        let ol = self.offset_to_u32_expr(pl.offset, out);
+                        let or = self.offset_to_u32_expr(pr.offset, out);
                         let nop = match pred {
                             CmpPred::IEq => naga::BinaryOperator::Equal,
                             CmpPred::INe => naga::BinaryOperator::NotEqual,
@@ -2721,8 +2837,8 @@ impl<'a> LowerCtx<'a> {
                         ));
                     }
                     let c = self.eval_bool(*cond, out)?;
-                    let ot = self.offset_to_u32_expr(pt.offset);
-                    let of = self.offset_to_u32_expr(pf.offset);
+                    let ot = self.offset_to_u32_expr(pt.offset, out);
+                    let of = self.offset_to_u32_expr(pf.offset, out);
                     let sel_off = self.emit_expr(
                         out,
                         naga::Expression::Select {
@@ -3537,7 +3653,7 @@ impl<'a> LowerCtx<'a> {
             }
             CastOp::PtrToInt => {
                 let p = self.eval_ptr(operand, out)?;
-                let off = self.offset_to_u32_expr(p.offset);
+                let off = self.offset_to_u32_expr(p.offset, out);
                 self.bind_val(result, off, out);
                 return Ok(());
             }
@@ -4738,6 +4854,95 @@ impl<'a> LowerCtx<'a> {
 
         let mut acc_const: i64 = 0;
         let mut acc_dyn: Option<naga::Handle<naga::Expression>> = None;
+        let mut all_word_aligned = match base_ptr.offset {
+            ByteOffset::Const(c) => (c & 3) == 0,
+            ByteOffset::WordDynamic(_) => true,
+            ByteOffset::Dynamic(_) => false,
+        };
+        if all_word_aligned {
+            let mut probe_ty = cur_ty;
+            for (step, &idx_val) in indices.iter().enumerate() {
+                if step == 0 {
+                    let (stride, _) = self.air.type_layout(probe_ty, 0)?;
+                    if self.const_i64(idx_val).is_none() && (stride & 3) != 0 {
+                        all_word_aligned = false;
+                        break;
+                    }
+                    if let Some(cidx) = self.const_i64(idx_val) {
+                        if (cidx.wrapping_mul(stride as i64) & 3) != 0 {
+                            all_word_aligned = false;
+                            break;
+                        }
+                    }
+                } else {
+                    match self.air.get_type(probe_ty)? {
+                        AirType::Struct { .. } => {
+                            let Some(field_idx) = self.const_u32(idx_val) else {
+                                all_word_aligned = false;
+                                break;
+                            };
+                            let (foff, fty) = self.air.struct_field_offset(probe_ty, field_idx)?;
+                            if (foff & 3) != 0 {
+                                all_word_aligned = false;
+                                break;
+                            }
+                            probe_ty = fty;
+                        }
+                        AirType::Array { elem, .. } | AirType::Vector { elem, .. } => {
+                            let elem = *elem;
+                            let (stride, _) = self.air.type_layout(elem, 0)?;
+                            if self.const_i64(idx_val).is_none() && (stride & 3) != 0 {
+                                all_word_aligned = false;
+                                break;
+                            }
+                            if let Some(cidx) = self.const_i64(idx_val) {
+                                if (cidx.wrapping_mul(stride as i64) & 3) != 0 {
+                                    all_word_aligned = false;
+                                    break;
+                                }
+                            }
+                            probe_ty = elem;
+                        }
+                        _ => {
+                            all_word_aligned = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let scale_step = |this: &mut Self,
+                          idx_u32: naga::Handle<naga::Expression>,
+                          factor: u32,
+                          out: &mut naga::Block|
+         -> naga::Handle<naga::Expression> {
+            if factor == 1 {
+                idx_u32
+            } else if factor.is_power_of_two() {
+                let sh = this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                    factor.trailing_zeros(),
+                )));
+                this.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: idx_u32,
+                        right: sh,
+                    },
+                )
+            } else {
+                let s_lit = this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(factor)));
+                this.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Multiply,
+                        left: idx_u32,
+                        right: s_lit,
+                    },
+                )
+            }
+        };
 
         for (step, &idx_val) in indices.iter().enumerate() {
             if step == 0 {
@@ -4746,21 +4951,8 @@ impl<'a> LowerCtx<'a> {
                     acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
                 } else if stride != 0 {
                     let idx_u32 = self.eval_value(idx_val, out)?;
-                    let term = if stride == 1 {
-                        idx_u32
-                    } else {
-                        let s_lit = self.add_pre_emit(naga::Expression::Literal(
-                            naga::Literal::U32(stride),
-                        ));
-                        self.emit_expr(
-                            out,
-                            naga::Expression::Binary {
-                                op: naga::BinaryOperator::Multiply,
-                                left: idx_u32,
-                                right: s_lit,
-                            },
-                        )
-                    };
+                    let factor = if all_word_aligned { stride >> 2 } else { stride };
+                    let term = scale_step(self, idx_u32, factor, out);
                     acc_dyn = Some(match acc_dyn {
                         None => term,
                         Some(prev) => self.emit_expr(
@@ -4789,21 +4981,8 @@ impl<'a> LowerCtx<'a> {
                             acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
                         } else if stride != 0 {
                             let idx_u32 = self.eval_value(idx_val, out)?;
-                            let term = if stride == 1 {
-                                idx_u32
-                            } else {
-                                let s_lit = self.add_pre_emit(naga::Expression::Literal(
-                                    naga::Literal::U32(stride),
-                                ));
-                                self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::Multiply,
-                                        left: idx_u32,
-                                        right: s_lit,
-                                    },
-                                )
-                            };
+                            let factor = if all_word_aligned { stride >> 2 } else { stride };
+                            let term = scale_step(self, idx_u32, factor, out);
                             acc_dyn = Some(match acc_dyn {
                                 None => term,
                                 Some(prev) => self.emit_expr(
@@ -4827,20 +5006,39 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        let delta = match (acc_dyn, acc_const as u32) {
-            (None, c) => ByteOffset::Const(c),
-            (Some(d), 0) => ByteOffset::Dynamic(d),
-            (Some(d), c) => {
-                let cl = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c)));
-                let sum = self.emit_expr(
-                    out,
-                    naga::Expression::Binary {
-                        op: naga::BinaryOperator::Add,
-                        left: d,
-                        right: cl,
-                    },
-                );
-                ByteOffset::Dynamic(sum)
+        let delta = if all_word_aligned {
+            match (acc_dyn, acc_const as u32) {
+                (None, c) => ByteOffset::Const(c),
+                (Some(w), 0) => ByteOffset::WordDynamic(w),
+                (Some(w), c) => {
+                    let cw = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c >> 2)));
+                    let sum = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: w,
+                            right: cw,
+                        },
+                    );
+                    ByteOffset::WordDynamic(sum)
+                }
+            }
+        } else {
+            match (acc_dyn, acc_const as u32) {
+                (None, c) => ByteOffset::Const(c),
+                (Some(d), 0) => ByteOffset::Dynamic(d),
+                (Some(d), c) => {
+                    let cl = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c)));
+                    let sum = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: d,
+                            right: cl,
+                        },
+                    );
+                    ByteOffset::Dynamic(sum)
+                }
             }
         };
         Ok(self.add_byte_offset(base_ptr, delta, out))
@@ -4854,6 +5052,34 @@ impl<'a> LowerCtx<'a> {
     ) -> PtrInfo {
         let new_off = match (base.offset, delta) {
             (ByteOffset::Const(a), ByteOffset::Const(b)) => ByteOffset::Const(a.wrapping_add(b)),
+            (ByteOffset::Const(0), ByteOffset::WordDynamic(w))
+            | (ByteOffset::WordDynamic(w), ByteOffset::Const(0)) => ByteOffset::WordDynamic(w),
+            (ByteOffset::Const(c), ByteOffset::WordDynamic(w))
+            | (ByteOffset::WordDynamic(w), ByteOffset::Const(c))
+                if (c & 3) == 0 =>
+            {
+                let cw = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c >> 2)));
+                let sum = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Add,
+                        left: w,
+                        right: cw,
+                    },
+                );
+                ByteOffset::WordDynamic(sum)
+            }
+            (ByteOffset::WordDynamic(a), ByteOffset::WordDynamic(b)) => {
+                let sum = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Add,
+                        left: a,
+                        right: b,
+                    },
+                );
+                ByteOffset::WordDynamic(sum)
+            }
             (ByteOffset::Const(0), ByteOffset::Dynamic(d))
             | (ByteOffset::Dynamic(d), ByteOffset::Const(0)) => ByteOffset::Dynamic(d),
             (ByteOffset::Const(c), ByteOffset::Dynamic(d))
@@ -4876,6 +5102,19 @@ impl<'a> LowerCtx<'a> {
                         op: naga::BinaryOperator::Add,
                         left: a,
                         right: b,
+                    },
+                );
+                ByteOffset::Dynamic(sum)
+            }
+            (a, b) => {
+                let ab = self.offset_to_u32_expr(a, out);
+                let bb = self.offset_to_u32_expr(b, out);
+                let sum = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Add,
+                        left: ab,
+                        right: bb,
                     },
                 );
                 ByteOffset::Dynamic(sum)
@@ -5022,6 +5261,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 let aligned_off = match pinfo.offset {
                     ByteOffset::Const(off) => ByteOffset::Const(off & !3),
+                    ByteOffset::WordDynamic(w) => ByteOffset::WordDynamic(w),
                     ByteOffset::Dynamic(d) => ByteOffset::Dynamic(d),
                 };
                 let w = self.load_u32_word(pinfo.base, aligned_off, out)?;
@@ -5046,6 +5286,13 @@ impl<'a> LowerCtx<'a> {
                             },
                         ))
                     }
+                    ByteOffset::WordDynamic(_) => Ok(self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: unpacked,
+                            index: 0,
+                        },
+                    )),
                     ByteOffset::Dynamic(d) => {
                         let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
                         let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
@@ -5119,12 +5366,35 @@ impl<'a> LowerCtx<'a> {
                 if len == 0 {
                     return Ok(self.add_pre_emit(naga::Expression::ZeroValue(nty)));
                 }
+                // Hoist a single `byte_off >> 2u` before loading consecutive 4-byte lanes
+                // so vec4 loads emit `buf[w], buf[w+1], buf[w+2], buf[w+3]` instead of 4 shifts.
+                let base_pinfo = if es == 4 {
+                    if let ByteOffset::Dynamic(d) = pinfo.offset {
+                        let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
+                        let w = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::ShiftRight,
+                                left: d,
+                                right: c2,
+                            },
+                        );
+                        PtrInfo {
+                            base: pinfo.base,
+                            offset: ByteOffset::WordDynamic(w),
+                        }
+                    } else {
+                        pinfo
+                    }
+                } else {
+                    pinfo
+                };
                 let mut comps = Vec::with_capacity(len as usize);
                 for i in 0..len {
                     let byte_off = i
                         .checked_mul(es)
                         .ok_or_else(|| AirError::Lower("vector load offset overflow".to_string()))?;
-                    let ep = self.add_byte_offset(pinfo, ByteOffset::Const(byte_off), out);
+                    let ep = self.add_byte_offset(base_pinfo, ByteOffset::Const(byte_off), out);
                     comps.push(self.emit_mem_load(ep, elem, out, depth + 1)?);
                 }
                 Ok(self.emit_expr(
@@ -5287,6 +5557,27 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 let (es, _) = self.air.type_layout(elem, 0)?;
+                let base_pinfo = if es == 4 {
+                    if let ByteOffset::Dynamic(d) = pinfo.offset {
+                        let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
+                        let w = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::ShiftRight,
+                                left: d,
+                                right: c2,
+                            },
+                        );
+                        PtrInfo {
+                            base: pinfo.base,
+                            offset: ByteOffset::WordDynamic(w),
+                        }
+                    } else {
+                        pinfo
+                    }
+                } else {
+                    pinfo
+                };
                 for i in 0..len {
                     let lane = self.emit_expr(
                         out,
@@ -5295,7 +5586,7 @@ impl<'a> LowerCtx<'a> {
                     let byte_off = i
                         .checked_mul(es)
                         .ok_or_else(|| AirError::Lower("vector store offset overflow".to_string()))?;
-                    let ep = self.add_byte_offset(pinfo, ByteOffset::Const(byte_off), out);
+                    let ep = self.add_byte_offset(base_pinfo, ByteOffset::Const(byte_off), out);
                     self.emit_mem_store(ep, elem, lane, out, depth + 1)?;
                 }
                 Ok(())
@@ -5380,6 +5671,13 @@ impl<'a> LowerCtx<'a> {
                 naga::Expression::AccessIndex {
                     base: base_expr,
                     index: c >> 2,
+                },
+            )),
+            ByteOffset::WordDynamic(widx) => Ok(self.emit_expr(
+                out,
+                naga::Expression::Access {
+                    base: base_expr,
+                    index: widx,
                 },
             )),
             ByteOffset::Dynamic(d) => {
@@ -5595,6 +5893,7 @@ impl<'a> LowerCtx<'a> {
 
         let aligned_off = match pinfo.offset {
             ByteOffset::Const(c) => ByteOffset::Const(c & !3),
+            ByteOffset::WordDynamic(w) => ByteOffset::WordDynamic(w),
             ByteOffset::Dynamic(d) => ByteOffset::Dynamic(d),
         };
         if Self::is_atomic_base(pinfo.base) {
@@ -5689,6 +5988,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
         let aligned_off = match pinfo.offset {
             ByteOffset::Const(c) => ByteOffset::Const(c & !3),
+            ByteOffset::WordDynamic(w) => ByteOffset::WordDynamic(w),
             ByteOffset::Dynamic(d) => ByteOffset::Dynamic(d),
         };
         let w = self.load_u32_word_aligned(pinfo.base, aligned_off, out)?;
@@ -5760,6 +6060,7 @@ impl<'a> LowerCtx<'a> {
         }
         let aligned_off = match pinfo.offset {
             ByteOffset::Const(c) => ByteOffset::Const(c & !3),
+            ByteOffset::WordDynamic(w) => ByteOffset::WordDynamic(w),
             ByteOffset::Dynamic(d) => ByteOffset::Dynamic(d),
         };
         let w = self.load_u32_word_aligned(pinfo.base, aligned_off, out)?;
@@ -5827,6 +6128,9 @@ impl<'a> LowerCtx<'a> {
             ByteOffset::Const(c) => self.add_pre_emit(naga::Expression::Literal(
                 naga::Literal::U32((c & sub_mask) << 3),
             )),
+            ByteOffset::WordDynamic(_) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)))
+            }
             ByteOffset::Dynamic(d) => {
                 let m = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(sub_mask)));
                 let rem = self.emit_expr(
@@ -6699,10 +7003,25 @@ impl<'a> LowerCtx<'a> {
         )
     }
 
-    fn offset_to_u32_expr(&mut self, offset: ByteOffset) -> naga::Handle<naga::Expression> {
+    fn offset_to_u32_expr(
+        &mut self,
+        offset: ByteOffset,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
         match offset {
             ByteOffset::Const(c) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c)))
+            }
+            ByteOffset::WordDynamic(w) => {
+                let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
+                self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: w,
+                        right: c2,
+                    },
+                )
             }
             ByteOffset::Dynamic(h) => h,
         }
@@ -6785,11 +7104,156 @@ impl<'a> LowerCtx<'a> {
             .append(expr, naga::Span::UNDEFINED)
     }
 
+    fn try_eval_const_u32_expr(&self, h: naga::Handle<naga::Expression>) -> Option<u32> {
+        match self.naga_fn.expressions[h] {
+            naga::Expression::Literal(naga::Literal::U32(v)) => Some(v),
+            naga::Expression::Literal(naga::Literal::I32(v)) => Some(v as u32),
+            naga::Expression::ZeroValue(ty)
+                if matches!(
+                    self.module.types[ty].inner,
+                    naga::TypeInner::Scalar(naga::Scalar::U32 | naga::Scalar::I32)
+                ) =>
+            {
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    fn try_eval_const_bool_expr(&self, h: naga::Handle<naga::Expression>) -> Option<bool> {
+        match self.naga_fn.expressions[h] {
+            naga::Expression::Literal(naga::Literal::Bool(b)) => Some(b),
+            naga::Expression::ZeroValue(ty) if ty == self.ty_bool => Some(false),
+            _ => None,
+        }
+    }
+
     fn emit_expr(
         &mut self,
         out: &mut naga::Block,
         expr: naga::Expression,
     ) -> naga::Handle<naga::Expression> {
+        // Lightweight constant folding on scalar literals (eliminates specialized function
+        // constant comparisons, redundant `4u & 31u` shift masks, and constant selects).
+        match expr {
+            naga::Expression::Binary { op, left, right } => {
+                if let (Some(a), Some(b)) = (
+                    self.try_eval_const_u32_expr(left),
+                    self.try_eval_const_u32_expr(right),
+                ) {
+                    let is_u32_pair = matches!(
+                        (&self.naga_fn.expressions[left], &self.naga_fn.expressions[right]),
+                        (
+                            naga::Expression::Literal(naga::Literal::U32(_))
+                                | naga::Expression::ZeroValue(_),
+                            naga::Expression::Literal(naga::Literal::U32(_))
+                                | naga::Expression::ZeroValue(_)
+                        )
+                    );
+                    if is_u32_pair {
+                        match op {
+                            naga::BinaryOperator::And => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(a & b),
+                                ));
+                            }
+                            naga::BinaryOperator::InclusiveOr => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(a | b),
+                                ));
+                            }
+                            naga::BinaryOperator::ExclusiveOr => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(a ^ b),
+                                ));
+                            }
+                            naga::BinaryOperator::Add => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(a.wrapping_add(b)),
+                                ));
+                            }
+                            naga::BinaryOperator::Subtract => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(a.wrapping_sub(b)),
+                                ));
+                            }
+                            naga::BinaryOperator::Multiply => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(a.wrapping_mul(b)),
+                                ));
+                            }
+                            naga::BinaryOperator::ShiftLeft => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(a.wrapping_shl(b & 31)),
+                                ));
+                            }
+                            naga::BinaryOperator::ShiftRight => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(a.wrapping_shr(b & 31)),
+                                ));
+                            }
+                            naga::BinaryOperator::Equal => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::Bool(a == b),
+                                ));
+                            }
+                            naga::BinaryOperator::NotEqual => {
+                                return self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::Bool(a != b),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let (Some(a), Some(b)) = (
+                    self.try_eval_const_bool_expr(left),
+                    self.try_eval_const_bool_expr(right),
+                ) {
+                    match op {
+                        naga::BinaryOperator::LogicalAnd | naga::BinaryOperator::And => {
+                            return self.add_pre_emit(naga::Expression::Literal(
+                                naga::Literal::Bool(a && b),
+                            ));
+                        }
+                        naga::BinaryOperator::LogicalOr | naga::BinaryOperator::InclusiveOr => {
+                            return self.add_pre_emit(naga::Expression::Literal(
+                                naga::Literal::Bool(a || b),
+                            ));
+                        }
+                        naga::BinaryOperator::Equal => {
+                            return self.add_pre_emit(naga::Expression::Literal(
+                                naga::Literal::Bool(a == b),
+                            ));
+                        }
+                        naga::BinaryOperator::NotEqual => {
+                            return self.add_pre_emit(naga::Expression::Literal(
+                                naga::Literal::Bool(a != b),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            naga::Expression::Unary {
+                op: naga::UnaryOperator::LogicalNot,
+                expr: inner,
+            } => {
+                if let Some(b) = self.try_eval_const_bool_expr(inner) {
+                    return self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(!b)));
+                }
+            }
+            naga::Expression::Select {
+                condition,
+                accept,
+                reject,
+            } => {
+                if let Some(b) = self.try_eval_const_bool_expr(condition) {
+                    return if b { accept } else { reject };
+                }
+            }
+            _ => {}
+        }
+
         let start = self.naga_fn.expressions.len();
         let h = self
             .naga_fn
@@ -6828,7 +7292,7 @@ impl<'a> LowerCtx<'a> {
             top.insert(vid, pinfo);
         }
         if let Some(&ppv) = self.ptr_phi_vars.get(&vid) {
-            let off = self.offset_to_u32_expr(pinfo.offset);
+            let off = self.offset_to_u32_expr(pinfo.offset, out);
             let ptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
             out.push(
                 naga::Statement::Store {
