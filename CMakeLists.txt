@@ -49,13 +49,22 @@ if(NOT AIR2_BUILD_SHARED)
   )
   if(LLVM_CONFIG_EXECUTABLE)
     execute_process(
-      COMMAND "${LLVM_CONFIG_EXECUTABLE}" --ldflags --libs core bitreader scalaropts transformutils analysis passes support
-      OUTPUT_VARIABLE AIR2_LLVM_LINK_RAW
+      COMMAND "${LLVM_CONFIG_EXECUTABLE}" --ldflags
+      OUTPUT_VARIABLE AIR2_LLVM_LDFLAGS_RAW
       OUTPUT_STRIP_TRAILING_WHITESPACE
     )
-    string(REPLACE "\n" " " AIR2_LLVM_LINK_RAW "${AIR2_LLVM_LINK_RAW}")
-    separate_arguments(AIR2_LLVM_LINK_FLAGS UNIX_COMMAND "${AIR2_LLVM_LINK_RAW}")
-    target_link_options(air2::air2 INTERFACE ${AIR2_LLVM_LINK_FLAGS})
+    string(REPLACE "\n" " " AIR2_LLVM_LDFLAGS_RAW "${AIR2_LLVM_LDFLAGS_RAW}")
+    separate_arguments(AIR2_LLVM_LDFLAGS UNIX_COMMAND "${AIR2_LLVM_LDFLAGS_RAW}")
+    target_link_options(air2::air2 INTERFACE ${AIR2_LLVM_LDFLAGS})
+
+    execute_process(
+      COMMAND "${LLVM_CONFIG_EXECUTABLE}" --libs core bitreader scalaropts transformutils analysis passes support
+      OUTPUT_VARIABLE AIR2_LLVM_LIBS_RAW
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    string(REPLACE "\n" " " AIR2_LLVM_LIBS_RAW "${AIR2_LLVM_LIBS_RAW}")
+    separate_arguments(AIR2_LLVM_LIBS UNIX_COMMAND "${AIR2_LLVM_LIBS_RAW}")
+    target_link_libraries(air2::air2 INTERFACE ${AIR2_LLVM_LIBS})
   endif()
   if(APPLE)
     target_link_libraries(air2::air2 INTERFACE c++ m pthread)
