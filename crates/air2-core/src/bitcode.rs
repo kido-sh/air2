@@ -3,13 +3,13 @@
 
 //! Pure-Rust LLVM IR Bitcode decoder for Apple AIR (v1 and v2, typed and opaque pointers).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::air_ir::{
     AirBasicBlock, AirConst, AirFunction, AirGlobal, AirInst, AirMd, AirModule, AirType, AirValue,
     AirValueKind, AtomicRmwOp, BinOp, BlockId, CastOp, CmpPred, MdId, TypeId, UnOp, ValueId,
 };
-use crate::bitstream::{BitRecord, BitstreamReader, StreamItem, BLOCKINFO_BLOCK_ID};
+use crate::bitstream::{BitRecordRef, BitstreamReader, StreamItemRef, BLOCKINFO_BLOCK_ID};
 use crate::error::AirError;
 use crate::metallib::unwrap_bitcode_slice;
 
@@ -149,8 +149,8 @@ pub fn parse_bitcode(raw: &[u8]) -> Result<AirModule, AirError> {
     let mut decoder = ModuleDecoder::new();
 
     loop {
-        match reader.next_item()? {
-            StreamItem::SubBlock {
+        match reader.next_item_ref()? {
+            StreamItemRef::SubBlock {
                 id,
                 code_len,
                 end_bit,
@@ -167,8 +167,8 @@ pub fn parse_bitcode(raw: &[u8]) -> Result<AirModule, AirError> {
                     reader.skip_subblock(end_bit)?;
                 }
             },
-            StreamItem::Record(_) => {}
-            StreamItem::EndBlock => break,
+            StreamItemRef::Record(_) => {}
+            StreamItemRef::EndBlock => break,
         }
     }
 
@@ -202,17 +202,19 @@ struct ModuleDecoder {
     seen_function_body: bool,
     total_const_data_elems: usize,
     total_local_values: usize,
+    i1_type_cache: Option<TypeId>,
+    ptr_type_cache: HashMap<(Option<TypeId>, u32), TypeId>,
 }
 
 impl ModuleDecoder {
     fn new() -> Self {
         Self {
             version: 1,
-            types: Vec::new(),
+            types: Vec::with_capacity(64),
             globals: Vec::new(),
-            functions: Vec::new(),
-            module_values: Vec::new(),
-            metadata: Vec::new(),
+            functions: Vec::with_capacity(32),
+            module_values: Vec::with_capacity(128),
+            metadata: Vec::with_capacity(128),
             named_metadata: BTreeMap::new(),
             sections: Vec::new(),
             strtab: Vec::new(),
@@ -223,6 +225,8 @@ impl ModuleDecoder {
             seen_function_body: false,
             total_const_data_elems: 0,
             total_local_values: 0,
+            i1_type_cache: None,
+            ptr_type_cache: HashMap::new(),
         }
     }
 
@@ -245,6 +249,9 @@ impl ModuleDecoder {
         pointee: Option<TypeId>,
         addr_space: u32,
     ) -> Result<TypeId, AirError> {
+        if let Some(&pos) = self.ptr_type_cache.get(&(pointee, addr_space)) {
+            return Ok(pos);
+        }
         if let Some(pos) = self.types.iter().position(|t| {
             matches!(
                 t,
@@ -254,6 +261,7 @@ impl ModuleDecoder {
                 } if *p == pointee && *a == addr_space
             )
         }) {
+            self.ptr_type_cache.insert((pointee, addr_space), pos);
             return Ok(pos);
         }
         if self.types.len() >= MAX_TYPES {
@@ -264,15 +272,20 @@ impl ModuleDecoder {
             pointee,
             addr_space,
         });
+        self.ptr_type_cache.insert((pointee, addr_space), id);
         Ok(id)
     }
 
     fn get_or_add_i1_type(&mut self) -> Result<TypeId, AirError> {
+        if let Some(pos) = self.i1_type_cache {
+            return Ok(pos);
+        }
         if let Some(pos) = self
             .types
             .iter()
             .position(|t| matches!(t, AirType::Int(1)))
         {
+            self.i1_type_cache = Some(pos);
             return Ok(pos);
         }
         if self.types.len() >= MAX_TYPES {
@@ -280,6 +293,7 @@ impl ModuleDecoder {
         }
         let id = self.types.len();
         self.types.push(AirType::Int(1));
+        self.i1_type_cache = Some(id);
         Ok(id)
     }
 
@@ -358,8 +372,8 @@ impl ModuleDecoder {
 
     fn parse_strtab_block(&mut self, reader: &mut BitstreamReader<'_>) -> Result<(), AirError> {
         loop {
-            match reader.next_item()? {
-                StreamItem::Record(rec) => {
+            match reader.next_item_ref()? {
+                StreamItemRef::Record(rec) => {
                     if let Some(blob) = rec.blob {
                         if self.strtab.len().saturating_add(blob.len()) > MAX_STRTAB_BYTES {
                             return Err(AirError::Bitcode("strtab size cap exceeded".to_string()));
@@ -367,16 +381,16 @@ impl ModuleDecoder {
                         self.strtab.extend_from_slice(blob);
                     }
                 }
-                StreamItem::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
-                StreamItem::EndBlock => return Ok(()),
+                StreamItemRef::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
+                StreamItemRef::EndBlock => return Ok(()),
             }
         }
     }
 
     fn parse_module_block(&mut self, reader: &mut BitstreamReader<'_>) -> Result<(), AirError> {
         loop {
-            match reader.next_item()? {
-                StreamItem::SubBlock {
+            match reader.next_item_ref()? {
+                StreamItemRef::SubBlock {
                     id,
                     code_len,
                     end_bit,
@@ -409,13 +423,13 @@ impl ModuleDecoder {
                     }
                     _ => reader.skip_subblock(end_bit)?,
                 },
-                StreamItem::Record(rec) => self.handle_module_record(rec)?,
-                StreamItem::EndBlock => return Ok(()),
+                StreamItemRef::Record(rec) => self.handle_module_record(rec)?,
+                StreamItemRef::EndBlock => return Ok(()),
             }
         }
     }
 
-    fn handle_module_record(&mut self, rec: BitRecord<'_>) -> Result<(), AirError> {
+    fn handle_module_record(&mut self, rec: BitRecordRef<'_, '_>) -> Result<(), AirError> {
         match rec.code {
             MODULE_CODE_VERSION => {
                 if let Some(&v) = rec.ops.first() {
@@ -423,16 +437,16 @@ impl ModuleDecoder {
                 }
             }
             MODULE_CODE_TRIPLE => {
-                self.target_triple = ops_to_string(&rec.ops);
+                self.target_triple = ops_to_string(rec.ops);
             }
             MODULE_CODE_DATALAYOUT => {
-                self.data_layout = ops_to_string(&rec.ops);
+                self.data_layout = ops_to_string(rec.ops);
             }
             MODULE_CODE_SECTIONNAME => {
                 if self.sections.len() >= MAX_SECTIONS {
                     return Err(AirError::Bitcode("section name table limit exceeded".to_string()));
                 }
-                self.sections.push(ops_to_string(&rec.ops));
+                self.sections.push(ops_to_string(rec.ops));
             }
             MODULE_CODE_GLOBALVAR => {
                 if self.globals.len() >= MAX_GLOBALS {
@@ -592,8 +606,8 @@ impl ModuleDecoder {
     fn parse_type_block(&mut self, reader: &mut BitstreamReader<'_>) -> Result<(), AirError> {
         let mut pending_struct_name: Option<String> = None;
         loop {
-            match reader.next_item()? {
-                StreamItem::Record(rec) => {
+            match reader.next_item_ref()? {
+                StreamItemRef::Record(rec) => {
                     if rec.code == TYPE_CODE_NUMENTRY {
                         let n = rec.ops.first().copied().unwrap_or(0) as usize;
                         if n > MAX_TYPES {
@@ -603,7 +617,7 @@ impl ModuleDecoder {
                         continue;
                     }
                     if rec.code == TYPE_CODE_STRUCT_NAME {
-                        pending_struct_name = Some(ops_to_string(&rec.ops));
+                        pending_struct_name = Some(ops_to_string(rec.ops));
                         continue;
                     }
                     if self.types.len() >= MAX_TYPES {
@@ -779,8 +793,8 @@ impl ModuleDecoder {
                     };
                     self.types.push(ty);
                 }
-                StreamItem::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
-                StreamItem::EndBlock => {
+                StreamItemRef::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
+                StreamItemRef::EndBlock => {
                     self.validate_types_acyclic()?;
                     return Ok(());
                 }
@@ -795,8 +809,8 @@ impl ModuleDecoder {
     ) -> Result<(), AirError> {
         let mut cur_ty: Option<TypeId> = None;
         loop {
-            match reader.next_item()? {
-                StreamItem::Record(rec) => {
+            match reader.next_item_ref()? {
+                StreamItemRef::Record(rec) => {
                     if rec.code == CST_CODE_SETTYPE {
                         let t = usize::try_from(rec.ops.first().copied().ok_or_else(|| {
                             AirError::Bitcode("SETTYPE missing type id".to_string())
@@ -869,7 +883,7 @@ impl ModuleDecoder {
                                     "cumulative constant data element cap exceeded".to_string(),
                                 ));
                             }
-                            AirConst::Data(rec.ops.clone())
+                            AirConst::Data(rec.ops.to_vec())
                         }
                         CST_CODE_CSTRING => {
                             self.total_const_data_elems = self
@@ -880,7 +894,8 @@ impl ModuleDecoder {
                                     "cumulative constant data element cap exceeded".to_string(),
                                 ));
                             }
-                            let mut d = rec.ops.clone();
+                            let mut d = Vec::with_capacity(rec.ops.len() + 1);
+                            d.extend_from_slice(rec.ops);
                             d.push(0);
                             AirConst::Data(d)
                         }
@@ -972,8 +987,8 @@ impl ModuleDecoder {
                         kind: AirValueKind::Const(c),
                     });
                 }
-                StreamItem::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
-                StreamItem::EndBlock => return Ok(()),
+                StreamItemRef::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
+                StreamItemRef::EndBlock => return Ok(()),
             }
         }
     }
@@ -981,8 +996,8 @@ impl ModuleDecoder {
     fn parse_metadata_block(&mut self, reader: &mut BitstreamReader<'_>) -> Result<(), AirError> {
         let mut pending_name: Option<String> = None;
         loop {
-            match reader.next_item()? {
-                StreamItem::Record(rec) => match rec.code {
+            match reader.next_item_ref()? {
+                StreamItemRef::Record(rec) => match rec.code {
                     METADATA_STRINGS => {
                         let count = rec.ops.first().copied().unwrap_or(0) as usize;
                         let blob_off = rec.ops.get(1).copied().unwrap_or(0) as usize;
@@ -1019,7 +1034,7 @@ impl ModuleDecoder {
                         if self.metadata.len() >= MAX_METADATA {
                             return Err(AirError::Bitcode("metadata cap exceeded".to_string()));
                         }
-                        self.metadata.push(AirMd::String(ops_to_string(&rec.ops)));
+                        self.metadata.push(AirMd::String(ops_to_string(rec.ops)));
                     }
                     METADATA_VALUE => {
                         if self.metadata.len() >= MAX_METADATA || rec.ops.len() < 2 {
@@ -1042,7 +1057,7 @@ impl ModuleDecoder {
                         self.metadata.push(AirMd::Node(ops));
                     }
                     METADATA_NAME => {
-                        pending_name = Some(ops_to_string(&rec.ops));
+                        pending_name = Some(ops_to_string(rec.ops));
                     }
                     METADATA_NAMED_NODE => {
                         if let Some(name) = pending_name.take() {
@@ -1066,16 +1081,16 @@ impl ModuleDecoder {
                     }
                     _ => {}
                 },
-                StreamItem::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
-                StreamItem::EndBlock => return Ok(()),
+                StreamItemRef::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
+                StreamItemRef::EndBlock => return Ok(()),
             }
         }
     }
 
     fn parse_module_vst(&mut self, reader: &mut BitstreamReader<'_>) -> Result<(), AirError> {
         loop {
-            match reader.next_item()? {
-                StreamItem::Record(rec) => match rec.code {
+            match reader.next_item_ref()? {
+                StreamItemRef::Record(rec) => match rec.code {
                     VST_CODE_ENTRY
                         if rec.ops.len() >= 2 && self.v1_value_names.len() < MAX_V1_VALUE_NAMES =>
                     {
@@ -1094,8 +1109,8 @@ impl ModuleDecoder {
                     }
                     _ => {}
                 },
-                StreamItem::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
-                StreamItem::EndBlock => return Ok(()),
+                StreamItemRef::SubBlock { end_bit, .. } => reader.skip_subblock(end_bit)?,
+                StreamItemRef::EndBlock => return Ok(()),
             }
         }
     }
@@ -1231,8 +1246,8 @@ impl ModuleDecoder {
         };
 
         loop {
-            match reader.next_item()? {
-                StreamItem::SubBlock {
+            match reader.next_item_ref()? {
+                StreamItemRef::SubBlock {
                     id,
                     code_len,
                     end_bit,
@@ -1264,7 +1279,7 @@ impl ModuleDecoder {
                     }
                     _ => reader.skip_subblock(end_bit)?,
                 },
-                StreamItem::Record(rec) => {
+                StreamItemRef::Record(rec) => {
                     if rec.code == FUNC_CODE_DECLAREBLOCKS {
                         if !blocks.is_empty() {
                             return Err(AirError::Bitcode(
@@ -1305,14 +1320,14 @@ impl ModuleDecoder {
                     let inst = match rec.code {
                         FUNC_CODE_INST_BINOP => {
                             let (lhs, ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
                                 &self.module_values,
                                 &mut local_values,
                             )?;
-                            let rhs = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                            let rhs = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                             let opcode = *rec
                                 .ops
                                 .get(op_i)
@@ -1329,7 +1344,7 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_UNOP => {
                             let (operand, ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1358,7 +1373,7 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_CAST => {
                             let (operand, _) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1388,14 +1403,14 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_CMP | FUNC_CODE_INST_CMP2 => {
                             let (lhs, op_ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
                                 &self.module_values,
                                 &mut local_values,
                             )?;
-                            let rhs = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                            let rhs = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                             let pred_raw = *rec
                                 .ops
                                 .get(op_i)
@@ -1416,15 +1431,15 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_SELECT => {
                             let (true_val, ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
                                 &self.module_values,
                                 &mut local_values,
                             )?;
-                            let false_val = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
-                            let cond = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                            let false_val = read_rel_val(rec.ops, &mut op_i, cur_id)?;
+                            let cond = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                             produced_ty = Some(ty);
                             AirInst::Select {
                                 result: cur_id,
@@ -1436,16 +1451,16 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_VSELECT => {
                             let (true_val, ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
                                 &self.module_values,
                                 &mut local_values,
                             )?;
-                            let false_val = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                            let false_val = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                             let (cond, _) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1463,7 +1478,7 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_LOAD | FUNC_CODE_INST_LOADATOMIC => {
                             let (ptr, ptr_ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1514,7 +1529,7 @@ impl ModuleDecoder {
                         | FUNC_CODE_INST_STOREATOMIC
                         | FUNC_CODE_INST_STOREATOMIC_OLD => {
                             let (ptr, _) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1526,7 +1541,7 @@ impl ModuleDecoder {
                                 FUNC_CODE_INST_STORE | FUNC_CODE_INST_STOREATOMIC
                             ) {
                                 read_val_type_pair(
-                                    &rec.ops,
+                                    rec.ops,
                                     &mut op_i,
                                     cur_id,
                                     self.types.len(),
@@ -1534,7 +1549,7 @@ impl ModuleDecoder {
                                     &mut local_values,
                                 )?
                             } else {
-                                let v = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                                let v = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                                 (v, 0)
                             };
                             let align_enc = rec.ops.get(op_i).copied().unwrap_or(0) as u32;
@@ -1563,7 +1578,7 @@ impl ModuleDecoder {
                                 None
                             };
                             let (base, base_ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1573,7 +1588,7 @@ impl ModuleDecoder {
                             let mut indices = Vec::new();
                             while op_i < rec.ops.len() {
                                 let (idx_v, _) = read_val_type_pair(
-                                    &rec.ops,
+                                    rec.ops,
                                     &mut op_i,
                                     cur_id,
                                     self.types.len(),
@@ -1737,7 +1752,7 @@ impl ModuleDecoder {
                                 None
                             };
                             let (callee, callee_ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1772,14 +1787,14 @@ impl ModuleDecoder {
                                     args.push(raw_md);
                                 } else {
                                     // Fixed parameters encode ONLY relative value ID (type known from FTy).
-                                    let av = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                                    let av = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                                     ensure_val_slot(&mut local_values, av, pty)?;
                                     args.push(av);
                                 }
                             }
                             while op_i < rec.ops.len() {
                                 let (av, _) = read_val_type_pair(
-                                    &rec.ops,
+                                    rec.ops,
                                     &mut op_i,
                                     cur_id,
                                     self.types.len(),
@@ -1804,7 +1819,7 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_EXTRACTELT => {
                             let (vec, vec_ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1812,7 +1827,7 @@ impl ModuleDecoder {
                                 &mut local_values,
                             )?;
                             let (index, _) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1837,16 +1852,16 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_INSERTELT => {
                             let (vec, vec_ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
                                 &self.module_values,
                                 &mut local_values,
                             )?;
-                            let elem = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                            let elem = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                             let (index, _) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1864,16 +1879,16 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_SHUFFLEVEC => {
                             let (v1, v1_ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
                                 &self.module_values,
                                 &mut local_values,
                             )?;
-                            let v2 = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                            let v2 = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                             let (mask, mask_ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1925,7 +1940,7 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_EXTRACTVAL => {
                             let (agg, mut ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1963,7 +1978,7 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_INSERTVAL => {
                             let (agg, agg_ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1971,7 +1986,7 @@ impl ModuleDecoder {
                                 &mut local_values,
                             )?;
                             let (elem, _) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -1990,7 +2005,7 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_FREEZE => {
                             let (val, ty) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -2006,7 +2021,7 @@ impl ModuleDecoder {
                         }
                         FUNC_CODE_INST_ATOMICRMW | FUNC_CODE_INST_ATOMICRMW_OLD => {
                             let (ptr, _) = read_val_type_pair(
-                                &rec.ops,
+                                rec.ops,
                                 &mut op_i,
                                 cur_id,
                                 self.types.len(),
@@ -2015,7 +2030,7 @@ impl ModuleDecoder {
                             )?;
                             let (val, ty) = if rec.code == FUNC_CODE_INST_ATOMICRMW {
                                 read_val_type_pair(
-                                    &rec.ops,
+                                    rec.ops,
                                     &mut op_i,
                                     cur_id,
                                     self.types.len(),
@@ -2023,7 +2038,7 @@ impl ModuleDecoder {
                                     &mut local_values,
                                 )?
                             } else {
-                                let v = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                                let v = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                                 let t = get_val_ty(
                                     self.types.len(),
                                     &self.module_values,
@@ -2052,7 +2067,7 @@ impl ModuleDecoder {
                                 None
                             } else {
                                 let (v, _) = read_val_type_pair(
-                                    &rec.ops,
+                                    rec.ops,
                                     &mut op_i,
                                     cur_id,
                                     self.types.len(),
@@ -2074,7 +2089,7 @@ impl ModuleDecoder {
                                 let true_dest = rec.ops[0] as BlockId;
                                 let false_dest = rec.ops[1] as BlockId;
                                 op_i = 2;
-                                let cond = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                                let cond = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                                 if true_dest >= blocks.len() || false_dest >= blocks.len() {
                                     return Err(AirError::Bitcode("CondBR target OOB".to_string()));
                                 }
@@ -2093,7 +2108,7 @@ impl ModuleDecoder {
                             }
                             let _cond_ty = rec.ops[0];
                             op_i = 1;
-                            let cond = read_rel_val(&rec.ops, &mut op_i, cur_id)?;
+                            let cond = read_rel_val(rec.ops, &mut op_i, cur_id)?;
                             let default_dest = rec.ops[op_i] as BlockId;
                             op_i += 1;
                             if default_dest >= blocks.len() {
@@ -2169,7 +2184,7 @@ impl ModuleDecoder {
                         cur_bb += 1;
                     }
                 }
-                StreamItem::EndBlock => {
+                StreamItemRef::EndBlock => {
                     self.total_local_values = self
                         .total_local_values
                         .saturating_add(local_values.len());

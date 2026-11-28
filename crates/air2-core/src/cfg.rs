@@ -64,6 +64,284 @@ pub enum StructuredNode {
     },
 }
 
+/// Simplify LLVM correlated loop-cleanup diamonds before CFG analysis.
+///
+/// Matches the common LLVM pattern:
+/// ```text
+///   D: br i1 %cond, label %C, label %B
+///   B: ... ; br label %C          (sole pred of B is D)
+///   C: %p = phi [v_d, %D], [v_b, %B] ; br i1 %cond, label %X, label %Y
+/// ```
+/// (and the symmetric case where `false_dest == C` and `true_dest == B`),
+/// where `C` has only predecessors `{D, B}`, contains only `Phi` instructions
+/// before its terminator, and `C`'s PHI results are only consumed by PHIs in
+/// `X` and `Y` along incoming edges from `C`.
+///
+/// Threading `D -> X` (or `Y`) and `B -> Y` (or `X`) removes the redundant
+/// branch test and intermediate PHI copies inside hot loops (such as
+/// `while (iter < N) { if (escape) break; ... }`).
+pub fn simplify_correlated_branches(func: &mut AirFunction) {
+    let n = func.blocks.len();
+    if n < 3 {
+        return;
+    }
+
+    // Iterate to a small bounded fixpoint (handles nested correlated cleanups).
+    for _pass in 0..8 {
+        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if let Some(term) = bb.insts.last() {
+                let mut add = |dst: BlockId| {
+                    if dst < n && !preds[dst].contains(&bi) {
+                        preds[dst].push(bi);
+                    }
+                };
+                match term {
+                    AirInst::Br { dest } => add(*dest),
+                    AirInst::CondBr {
+                        true_dest,
+                        false_dest,
+                        ..
+                    } => {
+                        add(*true_dest);
+                        add(*false_dest);
+                    }
+                    AirInst::Switch {
+                        default_dest,
+                        cases,
+                        ..
+                    } => {
+                        add(*default_dest);
+                        for &(_, dst) in cases {
+                            add(dst);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut changed = false;
+        for c in 1..n {
+            if preds[c].len() != 2 {
+                continue;
+            }
+            let c_bb = &func.blocks[c];
+            let Some(&AirInst::CondBr {
+                cond: c_cond,
+                true_dest: c_true,
+                false_dest: c_false,
+            }) = c_bb.insts.last()
+            else {
+                continue;
+            };
+            if c_true == c || c_false == c || c_true == c_false || c_true >= n || c_false >= n {
+                continue;
+            }
+            // All non-terminator instructions in `c` must be `Phi`.
+            if !c_bb.insts[..c_bb.insts.len() - 1]
+                .iter()
+                .all(|i| matches!(i, AirInst::Phi { .. }))
+            {
+                continue;
+            }
+
+            // Identify `(d, b, d_direct_is_true)` among the two predecessors of `c`.
+            let p0 = preds[c][0];
+            let p1 = preds[c][1];
+            let check_pair = |d: BlockId, b: BlockId| -> Option<bool> {
+                if d == c || b == c || d == b {
+                    return None;
+                }
+                let Some(&AirInst::CondBr {
+                    cond: d_cond,
+                    true_dest: d_t,
+                    false_dest: d_f,
+                }) = func.blocks[d].insts.last()
+                else {
+                    return None;
+                };
+                if d_cond != c_cond || d_t == d_f {
+                    return None;
+                }
+                if preds[b].len() != 1 || preds[b][0] != d {
+                    return None;
+                }
+                if !matches!(func.blocks[b].insts.last(), Some(AirInst::Br { dest }) if *dest == c)
+                {
+                    return None;
+                }
+                if d_t == c && d_f == b {
+                    Some(true)
+                } else if d_f == c && d_t == b {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
+
+            let Some((d, b, d_direct_is_true)) = check_pair(p0, p1)
+                .map(|t| (p0, p1, t))
+                .or_else(|| check_pair(p1, p0).map(|t| (p1, p0, t)))
+            else {
+                continue;
+            };
+
+            let d_target = if d_direct_is_true { c_true } else { c_false };
+            let b_target = if d_direct_is_true { c_false } else { c_true };
+
+            // Avoid creating duplicate predecessor edges into `d_target` or `b_target`.
+            if preds[d_target].contains(&d) || preds[b_target].contains(&b) {
+                continue;
+            }
+
+            // Collect `c`'s PHI mappings: phi_result -> (val_from_d, val_from_b).
+            let mut c_phi_map: BTreeMap<ValueId, (ValueId, ValueId)> = BTreeMap::new();
+            let mut phi_ok = true;
+            for inst in &func.blocks[c].insts[..func.blocks[c].insts.len() - 1] {
+                if let AirInst::Phi {
+                    result, incoming, ..
+                } = inst
+                {
+                    let mut vd = None;
+                    let mut vb = None;
+                    for &(v, from) in incoming {
+                        if from == d {
+                            vd = Some(v);
+                        } else if from == b {
+                            vb = Some(v);
+                        }
+                    }
+                    match (vd, vb) {
+                        (Some(x), Some(y)) => {
+                            c_phi_map.insert(*result, (x, y));
+                        }
+                        _ => {
+                            phi_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !phi_ok {
+                continue;
+            }
+
+            // Ensure none of `c`'s PHI results are used outside PHIs in `d_target`/`b_target`
+            // along incoming edge `c`.
+            if !c_phi_map.is_empty() {
+                let mut invalid_use = false;
+                'check_uses: for (bi, bb) in func.blocks.iter().enumerate() {
+                    if bi == c {
+                        continue;
+                    }
+                    for inst in &bb.insts {
+                        if let AirInst::Phi { incoming, .. } = inst {
+                            for &(v, from) in incoming {
+                                if c_phi_map.contains_key(&v)
+                                    && !((bi == d_target || bi == b_target) && from == c)
+                                {
+                                    invalid_use = true;
+                                    break 'check_uses;
+                                }
+                            }
+                        } else if inst_uses_any(inst, &c_phi_map) {
+                            invalid_use = true;
+                            break 'check_uses;
+                        }
+                    }
+                }
+                if invalid_use {
+                    continue;
+                }
+            }
+
+            // Rewrite PHIs in `d_target` (edge `c` -> edge `d`) and `b_target` (edge `c` -> edge `b`).
+            for inst in &mut func.blocks[d_target].insts {
+                if let AirInst::Phi { incoming, .. } = inst {
+                    for (v, from) in incoming.iter_mut() {
+                        if *from == c {
+                            *from = d;
+                            if let Some(&(vd, _)) = c_phi_map.get(v) {
+                                *v = vd;
+                            }
+                        }
+                    }
+                }
+            }
+            for inst in &mut func.blocks[b_target].insts {
+                if let AirInst::Phi { incoming, .. } = inst {
+                    for (v, from) in incoming.iter_mut() {
+                        if *from == c {
+                            *from = b;
+                            if let Some(&(_, vb)) = c_phi_map.get(v) {
+                                *v = vb;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Rewrite terminators of `d` and `b`.
+            if let Some(AirInst::CondBr {
+                true_dest,
+                false_dest,
+                ..
+            }) = func.blocks[d].insts.last_mut()
+            {
+                if d_direct_is_true {
+                    *true_dest = d_target;
+                } else {
+                    *false_dest = d_target;
+                }
+            }
+            if let Some(AirInst::Br { dest }) = func.blocks[b].insts.last_mut() {
+                *dest = b_target;
+            }
+            // Clear unreachable `c` so dead PHIs never confuse downstream passes.
+            func.blocks[c].insts.clear();
+            func.blocks[c].insts.push(AirInst::Unreachable);
+            changed = true;
+            break;
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn inst_uses_any(inst: &AirInst, set: &BTreeMap<ValueId, (ValueId, ValueId)>) -> bool {
+    let has = |v: ValueId| set.contains_key(&v);
+    match inst {
+        AirInst::BinOp { lhs, rhs, .. } | AirInst::Cmp { lhs, rhs, .. } => has(*lhs) || has(*rhs),
+        AirInst::UnOp { operand, .. } | AirInst::Cast { operand, .. } => has(*operand),
+        AirInst::Freeze { val, .. } => has(*val),
+        AirInst::Select {
+            cond,
+            true_val,
+            false_val,
+            ..
+        } => has(*cond) || has(*true_val) || has(*false_val),
+        AirInst::Load { ptr, .. } => has(*ptr),
+        AirInst::Store { val, ptr, .. } => has(*val) || has(*ptr),
+        AirInst::AtomicRmw { ptr, val, .. } => has(*ptr) || has(*val),
+        AirInst::Alloca { count, .. } => has(*count),
+        AirInst::Gep { base, indices, .. } => has(*base) || indices.iter().copied().any(has),
+        AirInst::ExtractElement { vec, index, .. } => has(*vec) || has(*index),
+        AirInst::InsertElement {
+            vec, elem, index, ..
+        } => has(*vec) || has(*elem) || has(*index),
+        AirInst::ShuffleVector { v1, v2, mask, .. } => has(*v1) || has(*v2) || has(*mask),
+        AirInst::ExtractValue { agg, .. } => has(*agg),
+        AirInst::InsertValue { agg, elem, .. } => has(*agg) || has(*elem),
+        AirInst::Call { callee, args, .. } => has(*callee) || args.iter().copied().any(has),
+        AirInst::Phi { incoming, .. } => incoming.iter().any(|&(v, _)| has(v)),
+        AirInst::CondBr { cond, .. } | AirInst::Switch { cond, .. } => has(*cond),
+        AirInst::Ret { val } => val.is_some_and(has),
+        AirInst::Br { .. } | AirInst::Fence | AirInst::Unreachable => false,
+    }
+}
+
 impl CfgInfo {
     pub fn analyze(func: &AirFunction) -> Result<Self, AirError> {
         let n = func.blocks.len();

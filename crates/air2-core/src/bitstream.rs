@@ -44,10 +44,34 @@ pub struct Abbrev {
     pub ops: Vec<AbbrevOp>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum FastAbbrevOp {
+    Literal(u64),
+    Fixed(u32),
+    Vbr(u32),
+    Char6,
+    Blob,
+    ArrayFixed(u32),
+    ArrayVbr(u32),
+    ArrayChar6,
+}
+
+#[derive(Debug, Clone)]
+struct FastAbbrev {
+    ops: Vec<FastAbbrevOp>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BitRecord<'a> {
     pub code: u32,
     pub ops: Vec<u64>,
+    pub blob: Option<&'a [u8]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BitRecordRef<'a, 'b> {
+    pub code: u32,
+    pub ops: &'b [u64],
     pub blob: Option<&'a [u8]>,
 }
 
@@ -62,19 +86,32 @@ pub enum StreamItem<'a> {
     EndBlock,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum StreamItemRef<'a, 'b> {
+    SubBlock {
+        id: u32,
+        code_len: u32,
+        end_bit: usize,
+    },
+    Record(BitRecordRef<'a, 'b>),
+    EndBlock,
+}
+
 struct BlockFrame {
     code_len: u32,
     end_bit: usize,
-    inherited_abbrevs: Arc<Vec<Abbrev>>,
-    local_abbrevs: Vec<Abbrev>,
+    inherited_abbrevs: Arc<Vec<FastAbbrev>>,
+    local_abbrevs: Vec<FastAbbrev>,
 }
 
 impl BlockFrame {
+    #[inline]
     fn total_abbrevs(&self) -> usize {
         self.inherited_abbrevs.len() + self.local_abbrevs.len()
     }
 
-    fn get_abbrev(&self, idx: usize) -> Option<&Abbrev> {
+    #[inline]
+    fn get_abbrev(&self, idx: usize) -> Option<&FastAbbrev> {
         let base_len = self.inherited_abbrevs.len();
         if idx < base_len {
             self.inherited_abbrevs.get(idx)
@@ -89,7 +126,9 @@ pub struct BitstreamReader<'a> {
     bit_pos: usize,
     total_bits: usize,
     frames: Vec<BlockFrame>,
-    blockinfo_abbrevs: BTreeMap<u32, Arc<Vec<Abbrev>>>,
+    blockinfo_abbrevs: BTreeMap<u32, Arc<Vec<FastAbbrev>>>,
+    empty_abbrevs: Arc<Vec<FastAbbrev>>,
+    scratch_ops: Vec<u64>,
     record_count: usize,
     total_decoded_ops: usize,
 }
@@ -107,8 +146,10 @@ impl<'a> BitstreamReader<'a> {
             data: raw,
             bit_pos: 32, // skip 4-byte magic (0x42, 0x43, 0xC0, 0xDE)
             total_bits,
-            frames: Vec::new(),
+            frames: Vec::with_capacity(8),
             blockinfo_abbrevs: BTreeMap::new(),
+            empty_abbrevs: Arc::new(Vec::new()),
+            scratch_ops: Vec::with_capacity(32),
             record_count: 0,
             total_decoded_ops: 0,
         })
@@ -132,6 +173,7 @@ impl<'a> BitstreamReader<'a> {
         self.bit_pos
     }
 
+    #[inline(always)]
     pub fn read_bits(&mut self, width: u32) -> Result<u64, AirError> {
         if width == 0 {
             return Ok(0);
@@ -147,14 +189,28 @@ impl<'a> BitstreamReader<'a> {
         if next > self.total_bits {
             return Err(AirError::Bitstream("unexpected EOF in bitstream".to_string()));
         }
+        let byte_idx = self.bit_pos >> 3;
+        let bit_in_byte = self.bit_pos & 7;
+        // Fast 64-bit word extraction: when w <= 56 and >= 8 bytes remain,
+        // bit_in_byte + w <= 63 so all requested bits lie in one little-endian u64.
+        if w <= 56 && byte_idx + 8 <= self.data.len() {
+            let word = u64::from_le_bytes(
+                self.data[byte_idx..byte_idx + 8]
+                    .try_into()
+                    .expect("8-byte slice"),
+            );
+            let mask = (1u64 << w) - 1;
+            self.bit_pos = next;
+            return Ok((word >> bit_in_byte) & mask);
+        }
         let mut out = 0u64;
         let mut bits_read = 0usize;
         while bits_read < w {
-            let byte_idx = self.bit_pos >> 3;
-            let bit_in_byte = self.bit_pos & 7;
-            let avail = (8 - bit_in_byte).min(w - bits_read);
+            let b_idx = self.bit_pos >> 3;
+            let b_in = self.bit_pos & 7;
+            let avail = (8 - b_in).min(w - bits_read);
             let mask = ((1u16 << avail) - 1) as u8;
-            let chunk = ((self.data[byte_idx] >> bit_in_byte) & mask) as u64;
+            let chunk = ((self.data[b_idx] >> b_in) & mask) as u64;
             out |= chunk << bits_read;
             self.bit_pos += avail;
             bits_read += avail;
@@ -162,6 +218,7 @@ impl<'a> BitstreamReader<'a> {
         Ok(out)
     }
 
+    #[inline]
     pub fn read_vbr(&mut self, width: u32) -> Result<u64, AirError> {
         if !(2..=32).contains(&width) {
             return Err(AirError::Bitstream(format!("invalid VBR width {width}")));
@@ -169,9 +226,13 @@ impl<'a> BitstreamReader<'a> {
         let data_bits = width - 1;
         let cont_mask = 1u64 << data_bits;
         let data_mask = cont_mask - 1;
-        let mut result = 0u64;
-        let mut shift = 0u32;
-        for _ in 0..64 {
+        let piece0 = self.read_bits(width)?;
+        if (piece0 & cont_mask) == 0 {
+            return Ok(piece0);
+        }
+        let mut result = piece0 & data_mask;
+        let mut shift = data_bits;
+        for _ in 1..64 {
             let piece = self.read_bits(width)?;
             let val = piece & data_mask;
             if shift < 64 {
@@ -212,7 +273,7 @@ impl<'a> BitstreamReader<'a> {
         self.frames.last().map_or(2, |f| f.code_len)
     }
 
-    fn read_abbrev_def(&mut self) -> Result<Abbrev, AirError> {
+    fn read_abbrev_def(&mut self) -> Result<FastAbbrev, AirError> {
         let num_ops = usize::try_from(self.read_vbr(5)?)
             .map_err(|_| AirError::Bitstream("abbrev op count overflow".to_string()))?;
         if num_ops == 0 || num_ops > MAX_ABBREV_OPS {
@@ -226,7 +287,7 @@ impl<'a> BitstreamReader<'a> {
             let is_lit = self.read_bits(1)?;
             if is_lit == 1 {
                 let v = self.read_vbr(8)?;
-                ops.push(AbbrevOp::Literal(v));
+                ops.push(FastAbbrevOp::Literal(v));
                 i += 1;
             } else {
                 let enc = self.read_bits(3)?;
@@ -237,7 +298,7 @@ impl<'a> BitstreamReader<'a> {
                         if w > 64 {
                             return Err(AirError::Bitstream("abbrev Fixed width > 64".to_string()));
                         }
-                        ops.push(AbbrevOp::Fixed(w));
+                        ops.push(FastAbbrevOp::Fixed(w));
                         i += 1;
                     }
                     2 => {
@@ -246,7 +307,7 @@ impl<'a> BitstreamReader<'a> {
                         if !(2..=32).contains(&w) {
                             return Err(AirError::Bitstream("abbrev VBR width invalid".to_string()));
                         }
-                        ops.push(AbbrevOp::Vbr(w));
+                        ops.push(FastAbbrevOp::Vbr(w));
                         i += 1;
                     }
                     3 => {
@@ -265,7 +326,7 @@ impl<'a> BitstreamReader<'a> {
                             ));
                         }
                         let eenc = self.read_bits(3)?;
-                        let elem_op = match eenc {
+                        let arr_op = match eenc {
                             1 => {
                                 let w = u32::try_from(self.read_vbr(5)?).map_err(|_| {
                                     AirError::Bitstream("array Fixed width overflow".to_string())
@@ -275,7 +336,7 @@ impl<'a> BitstreamReader<'a> {
                                         "array Fixed width must be in 1..=64".to_string(),
                                     ));
                                 }
-                                AbbrevOp::Fixed(w)
+                                FastAbbrevOp::ArrayFixed(w)
                             }
                             2 => {
                                 let w = u32::try_from(self.read_vbr(5)?).map_err(|_| {
@@ -286,20 +347,20 @@ impl<'a> BitstreamReader<'a> {
                                         "array VBR width invalid".to_string(),
                                     ));
                                 }
-                                AbbrevOp::Vbr(w)
+                                FastAbbrevOp::ArrayVbr(w)
                             }
-                            4 => AbbrevOp::Char6,
+                            4 => FastAbbrevOp::ArrayChar6,
                             _ => {
                                 return Err(AirError::Bitstream(
                                     "invalid array element encoding".to_string(),
                                 ));
                             }
                         };
-                        ops.push(AbbrevOp::Array(Box::new(elem_op)));
+                        ops.push(arr_op);
                         i += 2;
                     }
                     4 => {
-                        ops.push(AbbrevOp::Char6);
+                        ops.push(FastAbbrevOp::Char6);
                         i += 1;
                     }
                     5 => {
@@ -308,7 +369,7 @@ impl<'a> BitstreamReader<'a> {
                                 "abbrev Blob must be final operand".to_string(),
                             ));
                         }
-                        ops.push(AbbrevOp::Blob);
+                        ops.push(FastAbbrevOp::Blob);
                         i += 1;
                     }
                     _ => {
@@ -319,57 +380,111 @@ impl<'a> BitstreamReader<'a> {
                 }
             }
         }
-        Ok(Abbrev { ops })
+        Ok(FastAbbrev { ops })
     }
 
-    fn read_scalar_abbrev_op(&mut self, op: &AbbrevOp) -> Result<u64, AirError> {
+    #[inline(always)]
+    fn read_scalar_abbrev_op(&mut self, op: FastAbbrevOp) -> Result<u64, AirError> {
         match op {
-            AbbrevOp::Literal(v) => Ok(*v),
-            AbbrevOp::Fixed(w) => self.read_bits(*w),
-            AbbrevOp::Vbr(w) => self.read_vbr(*w),
-            AbbrevOp::Char6 => {
+            FastAbbrevOp::Literal(v) => Ok(v),
+            FastAbbrevOp::Fixed(w) => self.read_bits(w),
+            FastAbbrevOp::Vbr(w) => self.read_vbr(w),
+            FastAbbrevOp::Char6 => {
                 let idx = self.read_bits(6)? as usize;
                 Ok(CHAR6_TABLE[idx & 63] as u64)
             }
-            AbbrevOp::Array(_) | AbbrevOp::Blob => Err(AirError::Bitstream(
+            FastAbbrevOp::ArrayFixed(_)
+            | FastAbbrevOp::ArrayVbr(_)
+            | FastAbbrevOp::ArrayChar6
+            | FastAbbrevOp::Blob => Err(AirError::Bitstream(
                 "unexpected compound abbrev operand".to_string(),
             )),
         }
     }
 
-    fn read_abbreviated_record(&mut self, abbrev_id: u32) -> Result<BitRecord<'a>, AirError> {
+    fn read_abbreviated_record_into(
+        &mut self,
+        abbrev_id: u32,
+    ) -> Result<(u32, Option<&'a [u8]>), AirError> {
         let idx = (abbrev_id - FIRST_APPLICATION_ABBREV) as usize;
-        let abbrev = self
-            .frames
-            .last()
-            .and_then(|f| f.get_abbrev(idx))
-            .cloned()
-            .ok_or_else(|| AirError::Bitstream(format!("invalid abbrev ID {abbrev_id}")))?;
-        if abbrev.ops.is_empty() {
-            return Err(AirError::Bitstream("empty abbrev".to_string()));
+        let mut stack_ops = [FastAbbrevOp::Char6; 16];
+        let mut heap_ops: Vec<FastAbbrevOp> = Vec::new();
+        let op_len;
+        {
+            let abbrev = self
+                .frames
+                .last()
+                .and_then(|f| f.get_abbrev(idx))
+                .ok_or_else(|| AirError::Bitstream(format!("invalid abbrev ID {abbrev_id}")))?;
+            op_len = abbrev.ops.len();
+            if op_len == 0 {
+                return Err(AirError::Bitstream("empty abbrev".to_string()));
+            }
+            if op_len <= stack_ops.len() {
+                stack_ops[..op_len].copy_from_slice(&abbrev.ops);
+            } else {
+                heap_ops.extend_from_slice(&abbrev.ops);
+            }
         }
-        let code = u32::try_from(self.read_scalar_abbrev_op(&abbrev.ops[0])?)
+        let abbrev_ops: &[FastAbbrevOp] = if op_len <= stack_ops.len() {
+            &stack_ops[..op_len]
+        } else {
+            &heap_ops
+        };
+
+        let code = u32::try_from(self.read_scalar_abbrev_op(abbrev_ops[0])?)
             .map_err(|_| AirError::Bitstream("abbrev record code overflow".to_string()))?;
-        let mut ops = Vec::new();
+        self.scratch_ops.clear();
         let mut blob: Option<&'a [u8]> = None;
 
-        for op in &abbrev.ops[1..] {
+        for &op in &abbrev_ops[1..] {
             match op {
-                AbbrevOp::Array(elem_op) => {
+                FastAbbrevOp::ArrayFixed(w) => {
                     let count = usize::try_from(self.read_vbr(6)?)
                         .map_err(|_| AirError::Bitstream("abbrev array count overflow".to_string()))?;
-                    if ops.len().saturating_add(count) > MAX_RECORD_OPS {
+                    if self.scratch_ops.len().saturating_add(count) > MAX_RECORD_OPS {
                         return Err(AirError::Bitstream(
                             "abbreviated array exceeds operand cap".to_string(),
                         ));
                     }
                     self.charge_ops(count)?;
-                    ops.reserve(count.min(256));
+                    self.scratch_ops.reserve(count.min(256));
                     for _ in 0..count {
-                        ops.push(self.read_scalar_abbrev_op(elem_op)?);
+                        let v = self.read_bits(w)?;
+                        self.scratch_ops.push(v);
                     }
                 }
-                AbbrevOp::Blob => {
+                FastAbbrevOp::ArrayVbr(w) => {
+                    let count = usize::try_from(self.read_vbr(6)?)
+                        .map_err(|_| AirError::Bitstream("abbrev array count overflow".to_string()))?;
+                    if self.scratch_ops.len().saturating_add(count) > MAX_RECORD_OPS {
+                        return Err(AirError::Bitstream(
+                            "abbreviated array exceeds operand cap".to_string(),
+                        ));
+                    }
+                    self.charge_ops(count)?;
+                    self.scratch_ops.reserve(count.min(256));
+                    for _ in 0..count {
+                        let v = self.read_vbr(w)?;
+                        self.scratch_ops.push(v);
+                    }
+                }
+                FastAbbrevOp::ArrayChar6 => {
+                    let count = usize::try_from(self.read_vbr(6)?)
+                        .map_err(|_| AirError::Bitstream("abbrev array count overflow".to_string()))?;
+                    if self.scratch_ops.len().saturating_add(count) > MAX_RECORD_OPS {
+                        return Err(AirError::Bitstream(
+                            "abbreviated array exceeds operand cap".to_string(),
+                        ));
+                    }
+                    self.charge_ops(count)?;
+                    self.scratch_ops.reserve(count.min(256));
+                    for _ in 0..count {
+                        let c = self.read_bits(6)? as usize;
+                        self.scratch_ops.push(CHAR6_TABLE[c & 63] as u64);
+                    }
+                }
+                FastAbbrevOp::Blob => {
                     let byte_len = usize::try_from(self.read_vbr(6)?)
                         .map_err(|_| AirError::Bitstream("blob length overflow".to_string()))?;
                     if byte_len > MAX_BLOB_BYTES {
@@ -392,17 +507,18 @@ impl<'a> BitstreamReader<'a> {
                     self.align32()?;
                 }
                 _ => {
-                    if ops.len() >= MAX_RECORD_OPS {
+                    if self.scratch_ops.len() >= MAX_RECORD_OPS {
                         return Err(AirError::Bitstream(
                             "record exceeds operand cap".to_string(),
                         ));
                     }
                     self.charge_ops(1)?;
-                    ops.push(self.read_scalar_abbrev_op(op)?);
+                    let v = self.read_scalar_abbrev_op(op)?;
+                    self.scratch_ops.push(v);
                 }
             }
         }
-        Ok(BitRecord { code, ops, blob })
+        Ok((code, blob))
     }
 
     pub fn enter_subblock(&mut self, id: u32, code_len: u32, end_bit: usize) -> Result<(), AirError> {
@@ -416,7 +532,7 @@ impl<'a> BitstreamReader<'a> {
             .blockinfo_abbrevs
             .get(&id)
             .cloned()
-            .unwrap_or_else(|| Arc::new(Vec::new()));
+            .unwrap_or_else(|| Arc::clone(&self.empty_abbrevs));
         self.frames.push(BlockFrame {
             code_len,
             end_bit,
@@ -530,13 +646,14 @@ impl<'a> BitstreamReader<'a> {
                             "bitcode record count budget exceeded".to_string(),
                         ));
                     }
-                    let _ = self.read_abbreviated_record(abbrev_id)?;
+                    let _ = self.read_abbreviated_record_into(abbrev_id)?;
                 }
             }
         }
     }
 
-    pub fn next_item(&mut self) -> Result<StreamItem<'a>, AirError> {
+    /// Zero-allocation record reader returning a borrowed slice into an internal scratch buffer.
+    pub fn next_item_ref(&mut self) -> Result<StreamItemRef<'a, '_>, AirError> {
         loop {
             if let Some(frame) = self.frames.last() {
                 if self.bit_pos >= frame.end_bit {
@@ -544,7 +661,7 @@ impl<'a> BitstreamReader<'a> {
                 }
             }
             if self.frames.is_empty() && self.at_end() {
-                return Ok(StreamItem::EndBlock);
+                return Ok(StreamItemRef::EndBlock);
             }
             let cl = self.current_code_len();
             let abbrev_id = self.read_bits(cl)? as u32;
@@ -558,7 +675,7 @@ impl<'a> BitstreamReader<'a> {
                             ));
                         }
                     }
-                    return Ok(StreamItem::EndBlock);
+                    return Ok(StreamItemRef::EndBlock);
                 }
                 ENTER_SUBBLOCK => {
                     let id = u32::try_from(self.read_vbr(8)?)
@@ -594,7 +711,7 @@ impl<'a> BitstreamReader<'a> {
                             ));
                         }
                     }
-                    return Ok(StreamItem::SubBlock {
+                    return Ok(StreamItemRef::SubBlock {
                         id,
                         code_len: new_cl,
                         end_bit,
@@ -627,13 +744,15 @@ impl<'a> BitstreamReader<'a> {
                         ));
                     }
                     self.charge_ops(num_ops)?;
-                    let mut ops = Vec::with_capacity(num_ops.min(256));
+                    self.scratch_ops.clear();
+                    self.scratch_ops.reserve(num_ops.min(256));
                     for _ in 0..num_ops {
-                        ops.push(self.read_vbr(6)?);
+                        let v = self.read_vbr(6)?;
+                        self.scratch_ops.push(v);
                     }
-                    return Ok(StreamItem::Record(BitRecord {
+                    return Ok(StreamItemRef::Record(BitRecordRef {
                         code,
-                        ops,
+                        ops: &self.scratch_ops,
                         blob: None,
                     }));
                 }
@@ -644,10 +763,34 @@ impl<'a> BitstreamReader<'a> {
                             "bitcode record count budget exceeded".to_string(),
                         ));
                     }
-                    let rec = self.read_abbreviated_record(abbrev_id)?;
-                    return Ok(StreamItem::Record(rec));
+                    let (code, blob) = self.read_abbreviated_record_into(abbrev_id)?;
+                    return Ok(StreamItemRef::Record(BitRecordRef {
+                        code,
+                        ops: &self.scratch_ops,
+                        blob,
+                    }));
                 }
             }
+        }
+    }
+
+    pub fn next_item(&mut self) -> Result<StreamItem<'a>, AirError> {
+        match self.next_item_ref()? {
+            StreamItemRef::SubBlock {
+                id,
+                code_len,
+                end_bit,
+            } => Ok(StreamItem::SubBlock {
+                id,
+                code_len,
+                end_bit,
+            }),
+            StreamItemRef::Record(rec) => Ok(StreamItem::Record(BitRecord {
+                code: rec.code,
+                ops: rec.ops.to_vec(),
+                blob: rec.blob,
+            })),
+            StreamItemRef::EndBlock => Ok(StreamItem::EndBlock),
         }
     }
 }
