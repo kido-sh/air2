@@ -150,6 +150,7 @@ enum class PtrKind : uint8_t {
   Workgroup,
   Function,
   FuncConst,
+  MatAlloca,
 };
 
 struct PtrInfo {
@@ -186,6 +187,7 @@ struct BufferBinding {
   bool readonly = false;
   bool has_store = false;
   bool has_atomic = false;
+  bool has_f16_mat_access = false;
   bool all_half = true;
   bool all_f32 = true;
   bool saw_access = false;
@@ -977,6 +979,23 @@ struct Compiler {
   uint32_t wg_bytes_used = 0;
   uint32_t alloca_bytes_used = 0;
 
+  struct MatAllocaInfo {
+    const llvm::AllocaInst *ai = nullptr;
+    llvm::Type *leaf_vec_ty = nullptr;
+    uint32_t elem_bits = 0;   /* 16 (half) or 32 (float) */
+    uint32_t total_tiles = 0; /* >= 1 */
+    uint32_t tile_bytes = 0;  /* 128 (<64 x half>) or 256 (<64 x float>) or 4/8 (<2 x T>) */
+    uint32_t tile_shift = 0;  /* log2(tile_bytes) */
+    bool is_coop = false;
+    uint32_t coop_use = 0;
+    uint32_t var_id = 0;
+    uint32_t ptr_tile_ty = 0;
+    uint32_t tile_spv_ty = 0;
+  };
+  std::vector<MatAllocaInfo> mat_allocas;
+  llvm::SmallDenseMap<const llvm::AllocaInst *, uint32_t, 8> mat_alloca_map;
+  llvm::SmallPtrSet<const llvm::Instruction *, 16> skipped_m4_mat_vec2_insts;
+
   struct CoopMatInfo {
     uint32_t elem_bits = 0; /* 16 (half) or 32 (float) */
     uint32_t use = 0;       /* spv::CooperativeMatrixUse* */
@@ -1243,6 +1262,9 @@ struct Compiler {
       return finish(TraceRes::Failed, PtrKind::Invalid, 0);
     }
     if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(v)) {
+      if (auto mit = mat_alloca_map.find(ai); mit != mat_alloca_map.end()) {
+        return finish(TraceRes::Resolved, PtrKind::MatAlloca, mit->second);
+      }
       auto it = alloca_map.find(ai);
       if (it == alloca_map.end()) return finish(TraceRes::Failed, PtrKind::Invalid, 0);
       return finish(TraceRes::Resolved, PtrKind::Function, it->second);
@@ -1424,6 +1446,10 @@ struct Compiler {
         return false;
       }
       if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(cur)) {
+        if (auto mit = mat_alloca_map.find(ai); mit != mat_alloca_map.end()) {
+          add_root(PtrKind::MatAlloca, mit->second);
+          continue;
+        }
         auto it = alloca_map.find(ai);
         if (it == alloca_map.end()) return false;
         add_root(PtrKind::Function, it->second);
@@ -1610,6 +1636,95 @@ struct Compiler {
     }
 
     /* 3. Register remaining stack allocas (addrspace 0) after mem2reg. */
+    auto match_mat_alloca = [&](const llvm::AllocaInst *ai,
+                                uint64_t arr_cnt,
+                                llvm::Type *&out_leaf_ty,
+                                uint32_t &out_elem_bits,
+                                uint32_t &out_total_tiles) -> bool {
+      llvm::Type *cur = ai->getAllocatedType();
+      uint64_t total = arr_cnt;
+      for (int depth = 0; depth < 8; depth++) {
+        if (auto *at = llvm::dyn_cast<llvm::ArrayType>(cur)) {
+          uint64_t n = at->getNumElements();
+          if (n == 0 || total > 256u / n) return false;
+          total *= n;
+          cur = at->getElementType();
+        } else if (auto *st = llvm::dyn_cast<llvm::StructType>(cur)) {
+          if (st->isOpaque() || st->getNumElements() != 1u) return false;
+          cur = st->getElementType(0);
+        } else {
+          break;
+        }
+      }
+      auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(cur);
+      if (!vt || (vt->getNumElements() != 64u && vt->getNumElements() != 2u)) return false;
+      llvm::Type *et = vt->getElementType();
+      if (!et->isHalfTy() && !et->isFloatTy()) return false;
+      bool is_m4 = (vt->getNumElements() == 64u);
+
+      /* Verify all uses only load/store whole matrix tiles (no byte punning or memcpy). */
+      llvm::SmallPtrSet<const llvm::Value *, 32> seen;
+      llvm::SmallVector<const llvm::Value *, 32> work;
+      work.push_back(ai);
+      bool saw_mma_touch = is_m4;
+      while (!work.empty()) {
+        const llvm::Value *v = work.back();
+        work.pop_back();
+        if (!seen.insert(v).second) continue;
+        for (const llvm::User *usr : v->users()) {
+          if (llvm::isa<llvm::BitCastOperator>(usr) || llvm::isa<llvm::AddrSpaceCastOperator>(usr) ||
+              llvm::isa<llvm::FreezeInst>(usr) || llvm::isa<llvm::GEPOperator>(usr) ||
+              llvm::isa<llvm::PHINode>(usr) || llvm::isa<llvm::SelectInst>(usr)) {
+            work.push_back(usr);
+            continue;
+          }
+          if (auto *ci = llvm::dyn_cast<llvm::CallInst>(usr)) {
+            llvm::Function *callee = ci->getCalledFunction();
+            if (callee) {
+              llvm::StringRef cn = callee->getName();
+              if (cn.starts_with("llvm.lifetime.") || cn.starts_with("llvm.dbg.") ||
+                  cn.starts_with("llvm.assume") || cn.starts_with("llvm.invariant.")) {
+                continue;
+              }
+            }
+            return false;
+          }
+          if (auto *li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+            if (li->getPointerOperand() != v || li->getType() != cur) return false;
+            if (!saw_mma_touch) {
+              for (const llvm::User *lu : li->users()) {
+                if (auto *lci = llvm::dyn_cast<llvm::CallInst>(lu)) {
+                  if (lci->getCalledFunction() &&
+                      lci->getCalledFunction()->getName().starts_with("air.simdgroup_matrix_8x8_")) {
+                    saw_mma_touch = true;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          if (auto *si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+            if (si->getPointerOperand() != v || si->getValueOperand()->getType() != cur) return false;
+            if (!saw_mma_touch) {
+              if (auto *sci = llvm::dyn_cast<llvm::CallInst>(si->getValueOperand())) {
+                if (sci->getCalledFunction() &&
+                    sci->getCalledFunction()->getName().starts_with("air.simdgroup_matrix_8x8_")) {
+                  saw_mma_touch = true;
+                }
+              }
+            }
+            continue;
+          }
+          return false;
+        }
+      }
+      if (!saw_mma_touch || total == 0 || total > 256u) return false;
+      out_leaf_ty = cur;
+      out_elem_bits = et->isHalfTy() ? 16u : 32u;
+      out_total_tiles = static_cast<uint32_t>(total);
+      return true;
+    };
+
     for (llvm::BasicBlock &bb : fn) {
       for (llvm::Instruction &inst : bb) {
         if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
@@ -1619,8 +1734,32 @@ struct Compiler {
           uint64_t elem_sz = 0;
           uint64_t cnt = 0;
           if (!try_type_alloc_bytes(dl, ai->getAllocatedType(), elem_sz) ||
-              !try_get_u64(arr_sz, cnt) || cnt == 0 || elem_sz == 0 ||
-              cnt > kMaxAllocaBytes / elem_sz) {
+              !try_get_u64(arr_sz, cnt) || cnt == 0 || elem_sz == 0) {
+            return spv.fail("alloca size invalid or exceeds limit");
+          }
+          llvm::Type *leaf_ty = nullptr;
+          uint32_t mat_bits = 0, mat_tiles = 0;
+          if (match_mat_alloca(ai, cnt, leaf_ty, mat_bits, mat_tiles)) {
+            uint64_t tbytes = 0;
+            if (!try_type_alloc_bytes(dl, leaf_ty, tbytes) || tbytes == 0 ||
+                (tbytes & (tbytes - 1u)) != 0 || tbytes > 1024u) {
+              return spv.fail("invalid simdgroup_matrix alloca tile size");
+            }
+            uint32_t shift = 0;
+            while ((1ULL << shift) < tbytes) shift++;
+            uint32_t midx = static_cast<uint32_t>(mat_allocas.size());
+            MatAllocaInfo minfo;
+            minfo.ai = ai;
+            minfo.leaf_vec_ty = leaf_ty;
+            minfo.elem_bits = mat_bits;
+            minfo.total_tiles = mat_tiles;
+            minfo.tile_bytes = static_cast<uint32_t>(tbytes);
+            minfo.tile_shift = shift;
+            mat_allocas.push_back(minfo);
+            mat_alloca_map[ai] = midx;
+            continue;
+          }
+          if (cnt > kMaxAllocaBytes / elem_sz) {
             return spv.fail("alloca size invalid or exceeds limit");
           }
           uint64_t total = elem_sz * cnt;
@@ -1768,10 +1907,28 @@ struct Compiler {
           } else if (cname.starts_with("air.simdgroup_matrix_8x8_load") && ci->arg_size() >= 2) {
             if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(ci->getType())) {
               record_ptr_access(ci->getArgOperand(0), vt->getElementType(), false, false);
+              if (vt->getElementType()->isHalfTy() && collect_ptr_roots(ci->getArgOperand(0), roots)) {
+                for (const auto &rb : roots) {
+                  if (rb.first == PtrKind::Buffer && rb.second < kMaxBufferSlots) {
+                    buffers[rb.second].has_f16_mat_access = true;
+                  } else if (rb.first == PtrKind::Workgroup && rb.second < wg_stats.size()) {
+                    wg_stats[rb.second].has_f16_mat_access = true;
+                  }
+                }
+              }
             }
           } else if (cname.starts_with("air.simdgroup_matrix_8x8_store") && ci->arg_size() >= 3) {
             if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(ci->getArgOperand(0)->getType())) {
               record_ptr_access(ci->getArgOperand(1), vt->getElementType(), true, false);
+              if (vt->getElementType()->isHalfTy() && collect_ptr_roots(ci->getArgOperand(1), roots)) {
+                for (const auto &rb : roots) {
+                  if (rb.first == PtrKind::Buffer && rb.second < kMaxBufferSlots) {
+                    buffers[rb.second].has_f16_mat_access = true;
+                  } else if (rb.first == PtrKind::Workgroup && rb.second < wg_stats.size()) {
+                    wg_stats[rb.second].has_f16_mat_access = true;
+                  }
+                }
+              }
             }
           }
         }
@@ -1792,6 +1949,16 @@ struct Compiler {
       if (st.min_store_bytes == 2 && spv.hw_caps.has_int16 &&
           (!is_ssbo || spv.hw_caps.has_storage_16bit)) {
         return ElemKind::U16;
+      }
+      if (st.has_f16_mat_access) {
+        if (st.min_access_bytes == 1u && spv.hw_caps.has_int8 &&
+            (!is_ssbo || spv.hw_caps.has_storage_8bit)) {
+          return ElemKind::U8;
+        }
+        if (st.min_access_bytes >= 2u && spv.hw_caps.has_int16 &&
+            (!is_ssbo || spv.hw_caps.has_storage_16bit)) {
+          return ElemKind::U16;
+        }
       }
       return ElemKind::U32;
     };
@@ -2069,7 +2236,70 @@ struct Compiler {
      so narrowed i64 values never leak a u32 SSA ID into an un-narrowed i64 instruction. */
   void compute_narrowed_i64_set(const std::vector<llvm::BasicBlock *> &order) {
     narrowed_i64_set.clear();
+    skipped_m4_mat_vec2_insts.clear();
     std::unordered_set<const llvm::BasicBlock *> reachable(order.begin(), order.end());
+
+    /* Identify Metal 4 <2 x i64> insertelement chains consumed exclusively as
+       air.simdgroup_matrix_8x8_{load,store} extents/strides/origin operands so their
+       scalar i64 inputs can stay narrowed to u32 on non-Int64 GPUs. */
+    auto is_m4_mat_vec2_use = [](const llvm::Use &u) -> bool {
+      auto *ci = llvm::dyn_cast<llvm::CallInst>(u.getUser());
+      if (!ci || !ci->getCalledFunction()) return false;
+      llvm::StringRef cn = ci->getCalledFunction()->getName();
+      unsigned opno = u.getOperandNo();
+      if (cn.starts_with("air.simdgroup_matrix_8x8_load") && ci->arg_size() >= 4u) {
+        return opno >= 1u && opno <= 3u;
+      }
+      if (cn.starts_with("air.simdgroup_matrix_8x8_store") && ci->arg_size() >= 5u) {
+        return opno >= 2u && opno <= 4u;
+      }
+      return false;
+    };
+    llvm::SmallVector<const llvm::InsertElementInst *, 16> m4_vec2_cands;
+    for (llvm::BasicBlock *bb : order) {
+      for (llvm::Instruction &inst : *bb) {
+        auto *ie = llvm::dyn_cast<llvm::InsertElementInst>(&inst);
+        if (!ie) continue;
+        auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(ie->getType());
+        if (!vt || vt->getNumElements() != 2u || !vt->getElementType()->isIntegerTy()) continue;
+        auto *idx_c = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2));
+        uint64_t lane = 0;
+        if (!idx_c || !try_get_u64(idx_c, lane) || lane > 1u) continue;
+        m4_vec2_cands.push_back(ie);
+        skipped_m4_mat_vec2_insts.insert(ie);
+      }
+    }
+    if (!m4_vec2_cands.empty()) {
+      bool vchanged = true;
+      while (vchanged) {
+        vchanged = false;
+        for (const llvm::InsertElementInst *ie : m4_vec2_cands) {
+          if (!skipped_m4_mat_vec2_insts.count(ie)) continue;
+          const llvm::Value *base = ie->getOperand(0);
+          bool keep = llvm::isa<llvm::Constant>(base) ||
+                      (llvm::isa<llvm::Instruction>(base) &&
+                       skipped_m4_mat_vec2_insts.count(llvm::cast<llvm::Instruction>(base)));
+          if (keep) {
+            bool saw_use = false;
+            for (const llvm::Use &u : ie->uses()) {
+              auto *ui = llvm::dyn_cast<llvm::Instruction>(u.getUser());
+              if (!ui || !reachable.count(ui->getParent())) continue;
+              saw_use = true;
+              if (is_m4_mat_vec2_use(u)) continue;
+              if (skipped_m4_mat_vec2_insts.count(ui) && u.getOperandNo() == 0u) continue;
+              keep = false;
+              break;
+            }
+            if (!saw_use) keep = false;
+          }
+          if (!keep) {
+            skipped_m4_mat_vec2_insts.erase(ie);
+            vchanged = true;
+          }
+        }
+      }
+    }
+
     std::vector<const llvm::Instruction *> cands;
     std::unordered_set<const llvm::Value *> ptr_hi_tainted;
     for (llvm::BasicBlock *bb : order) {
@@ -2218,7 +2448,22 @@ struct Compiler {
             } else if (llvm::isa<llvm::ExtractElementInst>(usr)) {
               if (u.getOperandNo() != 1) { keep = false; break; }
             } else if (llvm::isa<llvm::InsertElementInst>(usr)) {
+              auto *ie = llvm::cast<llvm::InsertElementInst>(usr);
+              if (skipped_m4_mat_vec2_insts.count(ie) && u.getOperandNo() == 1u) {
+                continue;
+              }
               if (u.getOperandNo() != 2) { keep = false; break; }
+            } else if (auto *ci = llvm::dyn_cast<llvm::CallInst>(usr)) {
+              llvm::Function *callee = ci->getCalledFunction();
+              if (callee) {
+                llvm::StringRef cn = callee->getName();
+                if ((cn.starts_with("air.simdgroup_matrix_8x8_load") && u.getOperandNo() == 1u) ||
+                    (cn.starts_with("air.simdgroup_matrix_8x8_store") && u.getOperandNo() == 2u)) {
+                  continue;
+                }
+              }
+              keep = false;
+              break;
             } else if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(usr)) {
               if (tr->getType()->getIntegerBitWidth() > 32) { keep = false; break; }
             } else if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(usr)) {
@@ -2553,6 +2798,11 @@ struct Compiler {
       return {};
     }
     if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(v)) {
+      if (auto mit = mat_alloca_map.find(ai); mit != mat_alloca_map.end()) {
+        PtrInfo p{PtrKind::MatAlloca, mit->second, spv.get_const_u32(0), 0, 0};
+        ptr_map[v] = p;
+        return p;
+      }
       auto ait = alloca_map.find(ai);
       if (ait == alloca_map.end()) {
         spv.fail("untracked alloca pointer");
@@ -3711,74 +3961,260 @@ struct Compiler {
     return id;
   }
 
+  static bool is_metal4_mat_vec_type(const llvm::Type *ty) {
+    auto *vt = llvm::dyn_cast_or_null<llvm::FixedVectorType>(ty);
+    if (!vt || vt->getNumElements() != 64u) return false;
+    llvm::Type *et = vt->getElementType();
+    return et->isHalfTy() || et->isFloatTy();
+  }
+
   static uint32_t get_simdgroup_mat_elem_bits(llvm::Type *ty) {
     auto *vt = llvm::dyn_cast_or_null<llvm::FixedVectorType>(ty);
-    if (!vt || vt->getNumElements() != 2u) return 0u;
+    if (!vt || (vt->getNumElements() != 2u && vt->getNumElements() != 64u)) return 0u;
     llvm::Type *et = vt->getElementType();
     if (et->isHalfTy()) return 16u;
     if (et->isFloatTy()) return 32u;
     return 0u;
   }
 
-  bool can_use_coop_matrix_for(uint32_t elem_bits) const {
-    if (elem_bits == 16u) {
+  uint32_t get_mat_fallback_vec_type(uint32_t elem_bits) {
+    uint32_t fty = spv.get_float(elem_bits);
+    return fty ? spv.get_vec(fty, 2u) : 0u;
+  }
+
+  uint32_t get_mat_operand_val(llvm::Value *v, uint32_t expected_spv_ty) {
+    if (!v || !expected_spv_ty) return 0u;
+    if (llvm::isa<llvm::ConstantAggregateZero>(v)) return spv.get_null(expected_spv_ty);
+    if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
+      return spv.get_undef(expected_spv_ty);
+    }
+    if (auto *c = llvm::dyn_cast<llvm::Constant>(v)) {
+      if (is_metal4_mat_vec_type(c->getType())) {
+        uint32_t bits = get_simdgroup_mat_elem_bits(c->getType());
+        uint32_t fb_ty = get_mat_fallback_vec_type(bits);
+        if (auto *splat = c->getSplatValue()) {
+          uint32_t sv = get_val(splat);
+          if (!sv) return 0u;
+          uint32_t id = spv.alloc_id();
+          if (expected_spv_ty == fb_ty) {
+            spv.emit_op(cur_body, spv::OpCompositeConstruct, {expected_spv_ty, id, sv, sv});
+          } else {
+            spv.emit_op(cur_body, spv::OpCompositeConstruct, {expected_spv_ty, id, sv});
+          }
+          return id;
+        }
+        if (expected_spv_ty == fb_ty) {
+          llvm::Constant *e0 = c->getAggregateElement(0u);
+          llvm::Constant *e1 = c->getAggregateElement(1u);
+          uint32_t v0 = e0 ? get_val(e0) : spv.get_undef(spv.get_float(bits));
+          uint32_t v1 = e1 ? get_val(e1) : spv.get_undef(spv.get_float(bits));
+          if (!v0 || !v1) return 0u;
+          uint32_t id = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpCompositeConstruct, {expected_spv_ty, id, v0, v1});
+          return id;
+        }
+      }
+    }
+    return get_val(v);
+  }
+
+  bool can_use_coop_matrix_for_role(uint32_t elem_bits, uint32_t use) const {
+    bool fp16_ok = spv.hw_caps.has_coop_matrix_fp16_8x8 && spv.hw_caps.has_float16 &&
+                   spv.hw_caps.has_storage_16bit;
+    bool fp32_ok = spv.hw_caps.has_coop_matrix_fp32_8x8;
+    if (elem_bits == 16u) return fp16_ok;
+    if (elem_bits == 32u) {
+      if (use == static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAccumulatorKHR)) {
+        return fp32_ok || fp16_ok;
+      }
+      return fp32_ok;
+    }
+    return false;
+  }
+
+  bool is_mma_coop_eligible(uint32_t a_bits, uint32_t b_bits, uint32_t c_bits, uint32_t d_bits) const {
+    if (a_bits == 16u && b_bits == 16u && (c_bits == 16u || c_bits == 32u) && d_bits == c_bits) {
       return spv.hw_caps.has_coop_matrix_fp16_8x8 && spv.hw_caps.has_float16 &&
              spv.hw_caps.has_storage_16bit;
     }
-    if (elem_bits == 32u) {
+    if (a_bits == 32u && b_bits == 32u && c_bits == 32u && d_bits == 32u) {
       return spv.hw_caps.has_coop_matrix_fp32_8x8;
     }
     return false;
   }
 
-  static bool parse_mat_mem_args(llvm::CallInst *ci,
-                                 bool is_store,
-                                 llvm::Value *&ptr_v,
-                                 llvm::Value *&stride_v,
-                                 llvm::Value *&origin_v,
-                                 llvm::Value *&transpose_v) {
-    ptr_v = nullptr;
-    stride_v = nullptr;
-    origin_v = nullptr;
-    transpose_v = nullptr;
+  struct Vec2IntLanes {
+    bool static_decomposed = false;
+    llvm::Value *v0 = nullptr;
+    llvm::Value *v1 = nullptr;
+    bool has_c0 = false;
+    bool has_c1 = false;
+    int64_t c0 = 0;
+    int64_t c1 = 0;
+  };
+
+  static Vec2IntLanes extract_vec2_int_lanes(llvm::Value *v, int depth = 0) {
+    Vec2IntLanes res;
+    if (!v || depth > 8) return res;
+    if (llvm::isa<llvm::ConstantAggregateZero>(v)) {
+      res.static_decomposed = true;
+      res.has_c0 = res.has_c1 = true;
+      res.c0 = res.c1 = 0;
+      return res;
+    }
+    if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
+      res.static_decomposed = true;
+      return res;
+    }
+    if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+      int64_t sv = 0;
+      if (try_get_s64(ci, sv)) {
+        res.static_decomposed = true;
+        res.has_c0 = res.has_c1 = true;
+        res.c0 = res.c1 = sv;
+      }
+      return res;
+    }
+    if (auto *c = llvm::dyn_cast<llvm::Constant>(v)) {
+      if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(c->getType())) {
+        if (vt->getNumElements() == 2u && vt->getElementType()->isIntegerTy()) {
+          llvm::Constant *e0 = c->getAggregateElement(0u);
+          llvm::Constant *e1 = c->getAggregateElement(1u);
+          res.static_decomposed = true;
+          res.v0 = e0;
+          res.v1 = e1;
+          if (auto *c0 = llvm::dyn_cast_or_null<llvm::ConstantInt>(e0)) {
+            res.has_c0 = try_get_s64(c0, res.c0);
+          }
+          if (auto *c1 = llvm::dyn_cast_or_null<llvm::ConstantInt>(e1)) {
+            res.has_c1 = try_get_s64(c1, res.c1);
+          }
+          return res;
+        }
+      }
+    }
+    if (auto *ie = llvm::dyn_cast<llvm::InsertElementInst>(v)) {
+      auto *idx_c = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2));
+      uint64_t lane = 0;
+      if (!idx_c || !try_get_u64(idx_c, lane) || lane > 1u) return res;
+      res = extract_vec2_int_lanes(ie->getOperand(0), depth + 1);
+      if (!res.static_decomposed) return res;
+      llvm::Value *ins = ie->getOperand(1);
+      if (lane == 0u) {
+        res.v0 = ins;
+        res.has_c0 = false;
+        if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(ins)) {
+          res.has_c0 = try_get_s64(ci, res.c0);
+        }
+      } else {
+        res.v1 = ins;
+        res.has_c1 = false;
+        if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(ins)) {
+          res.has_c1 = try_get_s64(ci, res.c1);
+        }
+      }
+      return res;
+    }
+    return res;
+  }
+
+  struct ParsedMatMemArgs {
+    bool is_metal4 = false;
+    llvm::Value *ptr_v = nullptr;
+    /* Metal 3 fields */
+    llvm::Value *stride_v = nullptr;
+    llvm::Value *origin_v = nullptr;
+    llvm::Value *transpose_v = nullptr;
+    /* Metal 4 fields: (ptr, <2 x i64> extents, <2 x i64> strides, <2 x i64> origin) */
+    llvm::Value *strides_vec_v = nullptr;
+    Vec2IntLanes strides_lanes;
+    bool has_const_layout = false;
+    bool const_transpose = false;
+  };
+
+  static bool parse_mat_mem_args(llvm::CallInst *ci, bool is_store, ParsedMatMemArgs &out) {
+    out = ParsedMatMemArgs{};
     unsigned base = is_store ? 1u : 0u;
     if (ci->arg_size() < base + 2u) return false;
-    ptr_v = ci->getArgOperand(base);
-    stride_v = ci->getArgOperand(base + 1u);
+    out.ptr_v = ci->getArgOperand(base);
+    if (!out.ptr_v || !out.ptr_v->getType()->isPointerTy()) return false;
+
+    llvm::Value *a1 = ci->getArgOperand(base + 1u);
+    if (auto *vt1 = llvm::dyn_cast<llvm::FixedVectorType>(a1->getType())) {
+      /* Metal 4 (air64_v29): (ptr, <2 x i64> extents, <2 x i64> strides, <2 x i64> origin). */
+      if (vt1->getNumElements() != 2u || ci->arg_size() < base + 4u) return false;
+      out.is_metal4 = true;
+      out.strides_vec_v = ci->getArgOperand(base + 2u);
+      out.origin_v = ci->getArgOperand(base + 3u);
+      auto *vt2 = llvm::dyn_cast<llvm::FixedVectorType>(out.strides_vec_v->getType());
+      if (!vt2 || vt2->getNumElements() != 2u || !vt2->getElementType()->isIntegerTy()) return false;
+      out.strides_lanes = extract_vec2_int_lanes(out.strides_vec_v);
+      if (out.strides_lanes.static_decomposed) {
+        if (out.strides_lanes.has_c0 && out.strides_lanes.c0 == 1) {
+          out.has_const_layout = true;
+          out.const_transpose = false;
+        } else if (out.strides_lanes.has_c1 && out.strides_lanes.c1 == 1) {
+          out.has_const_layout = true;
+          out.const_transpose = true;
+        }
+      }
+      return true;
+    }
+
+    /* Metal 3: (ptr, i64 stride [, <2 x iN> origin] [, i1 transpose]). */
+    out.stride_v = a1;
     if (ci->arg_size() == base + 3u) {
       llvm::Value *a2 = ci->getArgOperand(base + 2u);
-      if (a2->getType()->isIntegerTy(1)) transpose_v = a2;
-      else if (a2->getType()->isVectorTy()) origin_v = a2;
+      if (a2->getType()->isIntegerTy(1)) out.transpose_v = a2;
+      else if (a2->getType()->isVectorTy()) out.origin_v = a2;
     } else if (ci->arg_size() >= base + 4u) {
-      origin_v = ci->getArgOperand(base + 2u);
-      transpose_v = ci->getArgOperand(base + 3u);
+      out.origin_v = ci->getArgOperand(base + 2u);
+      out.transpose_v = ci->getArgOperand(base + 3u);
     }
-    return ptr_v && ptr_v->getType()->isPointerTy();
+    if (!out.transpose_v) {
+      out.has_const_layout = true;
+      out.const_transpose = false;
+    } else if (auto *tc = llvm::dyn_cast<llvm::ConstantInt>(out.transpose_v)) {
+      out.has_const_layout = true;
+      out.const_transpose = !tc->isZero();
+    }
+    return true;
   }
 
   bool is_coop_mem_ptr_compatible(llvm::Value *ptr_v, uint32_t elem_bits) {
     std::vector<std::pair<PtrKind, uint32_t>> roots;
     if (!collect_ptr_roots(ptr_v, roots) || roots.size() != 1u) return false;
-    ElemKind req = (elem_bits == 16u) ? ElemKind::F16 : ElemKind::F32;
+    uint32_t mat_bytes = elem_bits / 8u;
+    if (mat_bytes != 2u && mat_bytes != 4u) return false;
+    ElemKind backing = ElemKind::U32;
     if (roots[0].first == PtrKind::Buffer) {
       if (roots[0].second >= kMaxBufferSlots) return false;
-      return buffers[roots[0].second].elem == req;
-    }
-    if (roots[0].first == PtrKind::Workgroup) {
+      backing = buffers[roots[0].second].elem;
+    } else if (roots[0].first == PtrKind::Workgroup) {
       if (roots[0].second >= wg_arrays.size()) return false;
-      return wg_arrays[roots[0].second].elem == req;
+      backing = wg_arrays[roots[0].second].elem;
+    } else {
+      return false;
     }
-    return false;
+    uint32_t pointee_bytes = elem_size_bytes(backing);
+    return pointee_bytes <= mat_bytes && (mat_bytes % pointee_bytes) == 0u;
   }
 
   void analyze_coop_matrix(const std::vector<llvm::BasicBlock *> &order) {
     coop_mat_vals.clear();
+    for (auto &ma : mat_allocas) {
+      ma.is_coop = false;
+      ma.coop_use = 0;
+    }
     if (!spv.hw_caps.has_coop_matrix_fp16_8x8 && !spv.hw_caps.has_coop_matrix_fp32_8x8) {
       return;
     }
     std::unordered_set<const llvm::BasicBlock *> reachable(order.begin(), order.end());
     std::unordered_map<const llvm::Value *, CoopMatInfo> roles;
+    std::unordered_map<uint32_t, CoopMatInfo> alloca_roles;
     std::unordered_set<const llvm::Value *> poisoned;
+    std::unordered_set<uint32_t> poisoned_allocas;
+    TraceCache ma_trace_cache;
 
     auto is_const_like = [](const llvm::Value *v) {
       return llvm::isa<llvm::Constant>(v);
@@ -3787,7 +4223,7 @@ struct Compiler {
     auto assign_role = [&](const llvm::Value *v, uint32_t use) {
       if (!v || is_const_like(v)) return;
       uint32_t bits = get_simdgroup_mat_elem_bits(v->getType());
-      if (!can_use_coop_matrix_for(bits)) {
+      if (!can_use_coop_matrix_for_role(bits, use)) {
         poisoned.insert(v);
         return;
       }
@@ -3796,6 +4232,20 @@ struct Compiler {
         roles[v] = CoopMatInfo{bits, use};
       } else if (it->second.use != use || it->second.elem_bits != bits) {
         poisoned.insert(v);
+      }
+    };
+
+    auto assign_alloca_role = [&](uint32_t midx, uint32_t bits, uint32_t use) {
+      if (midx >= mat_allocas.size()) return;
+      if (mat_allocas[midx].elem_bits != bits || !can_use_coop_matrix_for_role(bits, use)) {
+        poisoned_allocas.insert(midx);
+        return;
+      }
+      auto it = alloca_roles.find(midx);
+      if (it == alloca_roles.end()) {
+        alloca_roles[midx] = CoopMatInfo{bits, use};
+      } else if (it->second.use != use || it->second.elem_bits != bits) {
+        poisoned_allocas.insert(midx);
       }
     };
 
@@ -3808,29 +4258,62 @@ struct Compiler {
       return ci;
     };
 
+    auto trace_mat_alloca = [&](const llvm::Value *ptr_v, uint32_t &out_midx) -> bool {
+      PtrKind pk = PtrKind::Invalid;
+      uint32_t pb = 0;
+      if (!trace_ptr_root(ptr_v, pk, pb, ma_trace_cache) || pk != PtrKind::MatAlloca) {
+        return false;
+      }
+      out_midx = pb;
+      return pb < mat_allocas.size();
+    };
+
     /* 1. Seed MatrixA / MatrixB / MatrixAccumulator roles from MMA and store intrinsics. */
+    bool saw_eligible_mma = false;
     for (llvm::BasicBlock *bb : order) {
       for (llvm::Instruction &inst : *bb) {
         llvm::StringRef cname;
         const llvm::CallInst *ci = is_mat_call(&inst, cname);
         if (!ci) continue;
         if (cname.starts_with("air.simdgroup_matrix_8x8_multiply_accumulate") && ci->arg_size() >= 3) {
-          assign_role(ci->getArgOperand(0), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAKHR));
-          assign_role(ci->getArgOperand(1), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixBKHR));
-          assign_role(ci->getArgOperand(2), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAccumulatorKHR));
-          assign_role(ci, static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAccumulatorKHR));
+          uint32_t ab = get_simdgroup_mat_elem_bits(ci->getArgOperand(0)->getType());
+          uint32_t bb_bits = get_simdgroup_mat_elem_bits(ci->getArgOperand(1)->getType());
+          uint32_t cb = get_simdgroup_mat_elem_bits(ci->getArgOperand(2)->getType());
+          uint32_t db = get_simdgroup_mat_elem_bits(ci->getType());
+          if (!is_mma_coop_eligible(ab, bb_bits, cb, db)) {
+            poisoned.insert(ci);
+            if (!is_const_like(ci->getArgOperand(0))) poisoned.insert(ci->getArgOperand(0));
+            if (!is_const_like(ci->getArgOperand(1))) poisoned.insert(ci->getArgOperand(1));
+            if (!is_const_like(ci->getArgOperand(2))) poisoned.insert(ci->getArgOperand(2));
+          } else {
+            saw_eligible_mma = true;
+            assign_role(ci->getArgOperand(0), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAKHR));
+            assign_role(ci->getArgOperand(1), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixBKHR));
+            assign_role(ci->getArgOperand(2), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAccumulatorKHR));
+            assign_role(ci, static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAccumulatorKHR));
+          }
         } else if (cname.starts_with("air.simdgroup_matrix_8x8_multiply") && ci->arg_size() >= 2) {
-          assign_role(ci->getArgOperand(0), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAKHR));
-          assign_role(ci->getArgOperand(1), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixBKHR));
-          assign_role(ci, static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAccumulatorKHR));
+          uint32_t ab = get_simdgroup_mat_elem_bits(ci->getArgOperand(0)->getType());
+          uint32_t bb_bits = get_simdgroup_mat_elem_bits(ci->getArgOperand(1)->getType());
+          uint32_t db = get_simdgroup_mat_elem_bits(ci->getType());
+          if (!is_mma_coop_eligible(ab, bb_bits, db, db)) {
+            poisoned.insert(ci);
+            if (!is_const_like(ci->getArgOperand(0))) poisoned.insert(ci->getArgOperand(0));
+            if (!is_const_like(ci->getArgOperand(1))) poisoned.insert(ci->getArgOperand(1));
+          } else {
+            saw_eligible_mma = true;
+            assign_role(ci->getArgOperand(0), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAKHR));
+            assign_role(ci->getArgOperand(1), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixBKHR));
+            assign_role(ci, static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAccumulatorKHR));
+          }
         } else if (cname.starts_with("air.simdgroup_matrix_8x8_store") && ci->arg_size() >= 3) {
           assign_role(ci->getArgOperand(0), static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAccumulatorKHR));
         }
       }
     }
-    if (roles.empty()) return;
+    if (!saw_eligible_mma || roles.empty()) return;
 
-    /* 2. Propagate roles across PHINodes and SelectInsts. */
+    /* 2. Propagate roles across PHINodes, SelectInsts, and MatAlloca loads/stores. */
     bool changed = true;
     while (changed) {
       changed = false;
@@ -3876,14 +4359,54 @@ struct Compiler {
                 }
               }
             }
+          } else if (auto *li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+            uint32_t midx = 0;
+            if (!mat_allocas.empty() && trace_mat_alloca(li->getPointerOperand(), midx)) {
+              auto lit = roles.find(li);
+              auto ait = alloca_roles.find(midx);
+              size_t br = roles.size(), bp = poisoned.size();
+              size_t bar = alloca_roles.size(), bap = poisoned_allocas.size();
+              if (lit != roles.end()) {
+                assign_alloca_role(midx, lit->second.elem_bits, lit->second.use);
+              }
+              if (ait != alloca_roles.end()) {
+                assign_role(li, ait->second.use);
+              }
+              if (roles.size() != br || poisoned.size() != bp ||
+                  alloca_roles.size() != bar || poisoned_allocas.size() != bap) {
+                changed = true;
+              }
+            }
+          } else if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+            uint32_t midx = 0;
+            if (!mat_allocas.empty() && trace_mat_alloca(si->getPointerOperand(), midx)) {
+              const llvm::Value *sv = si->getValueOperand();
+              auto vit = roles.find(sv);
+              auto ait = alloca_roles.find(midx);
+              size_t br = roles.size(), bp = poisoned.size();
+              size_t bar = alloca_roles.size(), bap = poisoned_allocas.size();
+              if (vit != roles.end()) {
+                assign_alloca_role(midx, vit->second.elem_bits, vit->second.use);
+              }
+              if (ait != alloca_roles.end()) {
+                assign_role(sv, ait->second.use);
+              }
+              if (roles.size() != br || poisoned.size() != bp ||
+                  alloca_roles.size() != bar || poisoned_allocas.size() != bap) {
+                changed = true;
+              }
+            }
           }
         }
       }
     }
 
-    /* 3. Validate producers, consumers, and memory operands; poison entire incompatible groups. */
+    /* 3. Validate producers, consumers, MatAllocas, and memory operands; poison entire incompatible groups. */
     auto mark_poison = [&](const llvm::Value *v) {
       if (v && !is_const_like(v) && poisoned.insert(v).second) changed = true;
+    };
+    auto mark_alloca_poison = [&](uint32_t midx) {
+      if (poisoned_allocas.insert(midx).second) changed = true;
     };
 
     changed = true;
@@ -3894,30 +4417,49 @@ struct Compiler {
         const CoopMatInfo &info = kv.second;
         if (poisoned.count(v)) continue;
 
-        /* Producer must be a supported matrix intrinsic, PHI, or Select. */
+        /* Producer must be a supported matrix intrinsic, PHI, Select, or MatAlloca Load. */
         bool prod_ok = false;
         if (auto *inst = llvm::dyn_cast<llvm::Instruction>(v)) {
           llvm::StringRef cname;
           if (const llvm::CallInst *ci = is_mat_call(inst, cname)) {
             if (cname.starts_with("air.simdgroup_matrix_8x8_create") ||
-                cname.starts_with("air.simdgroup_matrix_8x8_fill")) {
+                cname.starts_with("air.simdgroup_matrix_8x8_fill") ||
+                cname.starts_with("air.simdgroup_matrix_8x8_init_filled")) {
               prod_ok = (ci->arg_size() >= 1);
             } else if (cname.starts_with("air.simdgroup_matrix_8x8_load")) {
-              llvm::Value *pv = nullptr, *sv = nullptr, *ov = nullptr, *tv = nullptr;
-              if (parse_mat_mem_args(const_cast<llvm::CallInst *>(ci), false, pv, sv, ov, tv) &&
-                  is_coop_mem_ptr_compatible(pv, info.elem_bits) &&
-                  (!tv || llvm::isa<llvm::ConstantInt>(tv))) {
+              ParsedMatMemArgs ma;
+              if (parse_mat_mem_args(const_cast<llvm::CallInst *>(ci), false, ma) &&
+                  is_coop_mem_ptr_compatible(ma.ptr_v, info.elem_bits) &&
+                  ma.has_const_layout) {
                 prod_ok = true;
               }
             } else if (cname.starts_with("air.simdgroup_matrix_8x8_multiply_accumulate")) {
+              uint32_t ab = ci->arg_size() >= 3 ? get_simdgroup_mat_elem_bits(ci->getArgOperand(0)->getType()) : 0u;
+              uint32_t bb_bits = ci->arg_size() >= 3 ? get_simdgroup_mat_elem_bits(ci->getArgOperand(1)->getType()) : 0u;
+              uint32_t cb = ci->arg_size() >= 3 ? get_simdgroup_mat_elem_bits(ci->getArgOperand(2)->getType()) : 0u;
+              uint32_t db = get_simdgroup_mat_elem_bits(ci->getType());
               prod_ok = (ci->arg_size() >= 3) &&
+                        is_mma_coop_eligible(ab, bb_bits, cb, db) &&
                         !poisoned.count(ci->getArgOperand(0)) &&
                         !poisoned.count(ci->getArgOperand(1)) &&
                         !poisoned.count(ci->getArgOperand(2));
             } else if (cname.starts_with("air.simdgroup_matrix_8x8_multiply")) {
+              uint32_t ab = ci->arg_size() >= 2 ? get_simdgroup_mat_elem_bits(ci->getArgOperand(0)->getType()) : 0u;
+              uint32_t bb_bits = ci->arg_size() >= 2 ? get_simdgroup_mat_elem_bits(ci->getArgOperand(1)->getType()) : 0u;
+              uint32_t db = get_simdgroup_mat_elem_bits(ci->getType());
               prod_ok = (ci->arg_size() >= 2) &&
+                        is_mma_coop_eligible(ab, bb_bits, db, db) &&
                         !poisoned.count(ci->getArgOperand(0)) &&
                         !poisoned.count(ci->getArgOperand(1));
+            }
+          } else if (auto *li = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+            uint32_t midx = 0;
+            if (trace_mat_alloca(li->getPointerOperand(), midx) &&
+                !poisoned_allocas.count(midx) &&
+                alloca_roles.count(midx) &&
+                alloca_roles[midx].use == info.use &&
+                alloca_roles[midx].elem_bits == info.elem_bits) {
+              prod_ok = true;
             }
           } else if (auto *phi = llvm::dyn_cast<llvm::PHINode>(inst)) {
             prod_ok = true;
@@ -3962,10 +4504,10 @@ struct Compiler {
           llvm::StringRef uname;
           if (const llvm::CallInst *uci = is_mat_call(ui, uname)) {
             if (uname.starts_with("air.simdgroup_matrix_8x8_store")) {
-              llvm::Value *pv = nullptr, *sv = nullptr, *ov = nullptr, *tv = nullptr;
-              if (!parse_mat_mem_args(const_cast<llvm::CallInst *>(uci), true, pv, sv, ov, tv) ||
-                  !is_coop_mem_ptr_compatible(pv, info.elem_bits) ||
-                  (tv && !llvm::isa<llvm::ConstantInt>(tv))) {
+              ParsedMatMemArgs ma;
+              if (!parse_mat_mem_args(const_cast<llvm::CallInst *>(uci), true, ma) ||
+                  !is_coop_mem_ptr_compatible(ma.ptr_v, info.elem_bits) ||
+                  !ma.has_const_layout) {
                 mark_poison(v);
                 break;
               }
@@ -3980,6 +4522,14 @@ struct Compiler {
             }
             mark_poison(v);
             break;
+          } else if (auto *si = llvm::dyn_cast<llvm::StoreInst>(ui)) {
+            uint32_t midx = 0;
+            if (si->getValueOperand() != v || !trace_mat_alloca(si->getPointerOperand(), midx) ||
+                poisoned_allocas.count(midx) || !alloca_roles.count(midx) ||
+                alloca_roles[midx].use != info.use || alloca_roles[midx].elem_bits != info.elem_bits) {
+              mark_poison(v);
+              break;
+            }
           } else if (llvm::isa<llvm::PHINode>(ui) || llvm::isa<llvm::SelectInst>(ui)) {
             if (poisoned.count(ui) || !roles.count(ui) || roles[ui].use != info.use) {
               mark_poison(v);
@@ -3992,77 +4542,181 @@ struct Compiler {
         }
       }
 
-      /* Propagate poisoning back through MMA calls so all operands fall back consistently. */
+      /* Propagate poisoning back through MMA calls and MatAllocas so groups fall back consistently. */
       for (llvm::BasicBlock *bb : order) {
         for (llvm::Instruction &inst : *bb) {
           llvm::StringRef cname;
-          const llvm::CallInst *ci = is_mat_call(&inst, cname);
-          if (!ci) continue;
-          if (cname.starts_with("air.simdgroup_matrix_8x8_multiply_accumulate") && ci->arg_size() >= 3) {
-            if (poisoned.count(ci) || poisoned.count(ci->getArgOperand(0)) ||
-                poisoned.count(ci->getArgOperand(1)) || poisoned.count(ci->getArgOperand(2))) {
-              mark_poison(ci);
-              mark_poison(ci->getArgOperand(0));
-              mark_poison(ci->getArgOperand(1));
-              mark_poison(ci->getArgOperand(2));
+          if (const llvm::CallInst *ci = is_mat_call(&inst, cname)) {
+            if (cname.starts_with("air.simdgroup_matrix_8x8_multiply_accumulate") && ci->arg_size() >= 3) {
+              if (poisoned.count(ci) || poisoned.count(ci->getArgOperand(0)) ||
+                  poisoned.count(ci->getArgOperand(1)) || poisoned.count(ci->getArgOperand(2))) {
+                mark_poison(ci);
+                mark_poison(ci->getArgOperand(0));
+                mark_poison(ci->getArgOperand(1));
+                mark_poison(ci->getArgOperand(2));
+              }
+            } else if (cname.starts_with("air.simdgroup_matrix_8x8_multiply") && ci->arg_size() >= 2) {
+              if (poisoned.count(ci) || poisoned.count(ci->getArgOperand(0)) ||
+                  poisoned.count(ci->getArgOperand(1))) {
+                mark_poison(ci);
+                mark_poison(ci->getArgOperand(0));
+                mark_poison(ci->getArgOperand(1));
+              }
             }
-          } else if (cname.starts_with("air.simdgroup_matrix_8x8_multiply") && ci->arg_size() >= 2) {
-            if (poisoned.count(ci) || poisoned.count(ci->getArgOperand(0)) ||
-                poisoned.count(ci->getArgOperand(1))) {
-              mark_poison(ci);
-              mark_poison(ci->getArgOperand(0));
-              mark_poison(ci->getArgOperand(1));
+          } else if (!mat_allocas.empty()) {
+            if (auto *li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+              uint32_t midx = 0;
+              if (trace_mat_alloca(li->getPointerOperand(), midx)) {
+                if (poisoned.count(li)) mark_alloca_poison(midx);
+                else if (poisoned_allocas.count(midx)) mark_poison(li);
+              }
+            } else if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+              uint32_t midx = 0;
+              if (trace_mat_alloca(si->getPointerOperand(), midx)) {
+                const llvm::Value *sv = si->getValueOperand();
+                if (poisoned.count(sv)) mark_alloca_poison(midx);
+                else if (poisoned_allocas.count(midx)) mark_poison(sv);
+              }
             }
           }
         }
       }
     }
 
+    /* Only enable SPV_KHR_cooperative_matrix when at least one MMA call survived unpoisoned. */
+    bool any_mma_survived = false;
+    for (const auto &kv : roles) {
+      if (poisoned.count(kv.first)) continue;
+      if (auto *ci = llvm::dyn_cast<llvm::CallInst>(kv.first)) {
+        if (ci->getCalledFunction() &&
+            ci->getCalledFunction()->getName().starts_with("air.simdgroup_matrix_8x8_multiply")) {
+          any_mma_survived = true;
+          break;
+        }
+      }
+    }
+    if (!any_mma_survived) return;
+
     for (const auto &kv : roles) {
       if (!poisoned.count(kv.first)) {
         coop_mat_vals[kv.first] = kv.second;
       }
     }
+    for (const auto &kv : alloca_roles) {
+      if (!poisoned_allocas.count(kv.first) && kv.first < mat_allocas.size()) {
+        mat_allocas[kv.first].is_coop = true;
+        mat_allocas[kv.first].coop_use = kv.second.use;
+      }
+    }
+  }
+
+  bool materialize_mat_allocas() {
+    for (auto &ma : mat_allocas) {
+      uint32_t tile_ty = ma.is_coop ? spv.get_coop_matrix_type(ma.elem_bits, ma.coop_use)
+                                    : get_mat_fallback_vec_type(ma.elem_bits);
+      if (!tile_ty) return false;
+      ma.tile_spv_ty = tile_ty;
+      ma.ptr_tile_ty = spv.get_ptr(spv::StorageClassFunction, tile_ty);
+      if (!ma.ptr_tile_ty) return false;
+      ma.var_id = spv.alloc_id();
+      if (ma.total_tiles == 1u) {
+        spv.emit_op(spv.entry_vars, spv::OpVariable,
+                    {ma.ptr_tile_ty, ma.var_id, static_cast<uint32_t>(spv::StorageClassFunction)});
+      } else {
+        uint32_t arr_ty = spv.get_array(tile_ty, ma.total_tiles);
+        uint32_t ptr_arr = spv.get_ptr(spv::StorageClassFunction, arr_ty);
+        if (!arr_ty || !ptr_arr) return false;
+        spv.emit_op(spv.entry_vars, spv::OpVariable,
+                    {ptr_arr, ma.var_id, static_cast<uint32_t>(spv::StorageClassFunction)});
+      }
+    }
+    return spv.error.empty();
+  }
+
+  bool emit_vec2_u32_lanes(llvm::Value *vec_v, const Vec2IntLanes &lanes,
+                           uint32_t &out_x, uint32_t &out_y, bool &is_zero) {
+    is_zero = false;
+    if (!vec_v) {
+      out_x = spv.get_const_u32(0u);
+      out_y = spv.get_const_u32(0u);
+      is_zero = true;
+      return true;
+    }
+    if (lanes.static_decomposed) {
+      if (lanes.has_c0 && lanes.has_c1 && lanes.c0 == 0 && lanes.c1 == 0) {
+        out_x = spv.get_const_u32(0u);
+        out_y = spv.get_const_u32(0u);
+        is_zero = true;
+        return true;
+      }
+      out_x = lanes.has_c0 ? spv.get_const_u32(static_cast<uint32_t>(lanes.c0))
+                           : (lanes.v0 ? get_index_u32(lanes.v0) : spv.get_const_u32(0u));
+      out_y = lanes.has_c1 ? spv.get_const_u32(static_cast<uint32_t>(lanes.c1))
+                           : (lanes.v1 ? get_index_u32(lanes.v1) : spv.get_const_u32(0u));
+      return out_x != 0 && out_y != 0;
+    }
+    auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(vec_v->getType());
+    if (!vt || vt->getNumElements() != 2u || !vt->getElementType()->isIntegerTy()) {
+      return spv.fail("unsupported simdgroup_matrix vector operand type");
+    }
+    uint32_t u32 = spv.get_int(32);
+    uint32_t ov = get_val(vec_v);
+    if (!ov) return false;
+    uint32_t ety_spv = spv.map_llvm_type(vt->getElementType());
+    if (!ety_spv) return false;
+    uint32_t rx = spv.alloc_id(), ry = spv.alloc_id();
+    spv.emit_op(cur_body, spv::OpCompositeExtract, {ety_spv, rx, ov, 0u});
+    spv.emit_op(cur_body, spv::OpCompositeExtract, {ety_spv, ry, ov, 1u});
+    if (vt->getElementType()->isIntegerTy(32)) {
+      out_x = rx;
+      out_y = ry;
+    } else {
+      out_x = spv.alloc_id();
+      out_y = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpUConvert, {u32, out_x, rx});
+      spv.emit_op(cur_body, spv::OpUConvert, {u32, out_y, ry});
+    }
+    return spv.error.empty();
   }
 
   uint32_t emit_coop_elem_ptr(llvm::Value *ptr_v,
                               uint32_t elem_bytes,
-                              uint32_t stride_id,
+                              uint32_t metal_stride_id,
                               llvm::Value *origin_v,
-                              bool transpose) {
+                              bool transpose,
+                              uint32_t &out_spv_stride_id) {
     PtrInfo p = resolve_ptr(ptr_v);
     if (p.kind != PtrKind::Buffer && p.kind != PtrKind::Workgroup) {
       spv.fail("cooperative matrix pointer must reference StorageBuffer or Workgroup memory");
       return 0;
     }
-    uint32_t byte_off = materialize_byte_off(p);
-    if (!byte_off) return 0;
-    uint32_t shift = (elem_bytes == 2u) ? 1u : 2u;
-    uint32_t elem_idx = emit_u32_shr_const(byte_off, shift);
+    uint32_t var_id = 0, ptr_elem_ty = 0;
+    ElemKind backing = ElemKind::U32;
+    bool is_ssbo = false;
+    if (!get_backing_info(p, var_id, ptr_elem_ty, backing, is_ssbo)) return 0;
+    uint32_t pointee_bytes = elem_size_bytes(backing);
+    if (pointee_bytes == 0 || pointee_bytes > elem_bytes || (elem_bytes % pointee_bytes) != 0) {
+      spv.fail("incompatible backing element size for cooperative matrix memory access");
+      return 0;
+    }
+    uint32_t scale = elem_bytes / pointee_bytes;
+    uint32_t pointee_shift = (pointee_bytes == 1u) ? 0u : (pointee_bytes == 2u ? 1u : 2u);
+    out_spv_stride_id = emit_u32_mul_const(metal_stride_id, scale);
+    uint32_t elem_idx = materialize_elem_idx(p, pointee_shift);
+    if (!elem_idx) return 0;
     if (origin_v) {
-      uint32_t u32 = spv.get_int(32);
       uint32_t ox = 0, oy = 0;
-      if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(origin_v->getType())) {
-        uint32_t ov = get_val(origin_v);
-        if (!ov) return 0;
-        uint32_t raw_x = spv.alloc_id(), raw_y = spv.alloc_id();
-        uint32_t ety_spv = spv.map_llvm_type(vt->getElementType());
-        spv.emit_op(cur_body, spv::OpCompositeExtract, {ety_spv, raw_x, ov, 0u});
-        spv.emit_op(cur_body, spv::OpCompositeExtract, {ety_spv, raw_y, ov, 1u});
-        if (vt->getElementType()->isIntegerTy(32)) {
-          ox = raw_x;
-          oy = raw_y;
-        } else {
-          ox = spv.alloc_id();
-          oy = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpUConvert, {u32, ox, raw_x});
-          spv.emit_op(cur_body, spv::OpUConvert, {u32, oy, raw_y});
-        }
+      bool is_zero = false;
+      Vec2IntLanes olanes = extract_vec2_int_lanes(origin_v);
+      if (!emit_vec2_u32_lanes(origin_v, olanes, ox, oy, is_zero)) return 0;
+      if (!is_zero) {
+        uint32_t u32 = spv.get_int(32);
         uint32_t major = transpose ? ox : oy;
         uint32_t minor = transpose ? oy : ox;
         uint32_t row_off = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpIMul, {u32, row_off, major, stride_id});
-        elem_idx = emit_u32_add(elem_idx, emit_u32_add(row_off, minor));
+        spv.emit_op(cur_body, spv::OpIMul, {u32, row_off, major, metal_stride_id});
+        uint32_t mat_delta = emit_u32_add(row_off, minor);
+        elem_idx = emit_u32_add(elem_idx, emit_u32_mul_const(mat_delta, scale));
       }
     }
     return emit_elem_ptr(p, elem_idx);
@@ -4164,10 +4818,13 @@ struct Compiler {
   bool emit_simdgroup_matrix_call(llvm::CallInst *ci, llvm::StringRef name) {
     uint32_t u32 = spv.get_int(32);
 
-    /* 1. air.simdgroup_matrix_8x8_create / fill */
+    /* 1. air.simdgroup_matrix_8x8_create / fill / init_filled */
     if (name.starts_with("air.simdgroup_matrix_8x8_create") ||
-        name.starts_with("air.simdgroup_matrix_8x8_fill")) {
+        name.starts_with("air.simdgroup_matrix_8x8_fill") ||
+        name.starts_with("air.simdgroup_matrix_8x8_init_filled")) {
       if (ci->arg_size() < 1) return spv.fail("missing simdgroup_matrix create scalar arg");
+      uint32_t elem_bits = get_simdgroup_mat_elem_bits(ci->getType());
+      if (!elem_bits) return spv.fail("unsupported simdgroup_matrix create result type");
       uint32_t scalar_id = get_val(ci->getArgOperand(0));
       if (!scalar_id) return false;
       auto cmit = coop_mat_vals.find(ci);
@@ -4179,7 +4836,7 @@ struct Compiler {
         val_map[ci] = id;
         return spv.error.empty();
       }
-      uint32_t vec_ty = spv.map_llvm_type(ci->getType());
+      uint32_t vec_ty = get_mat_fallback_vec_type(elem_bits);
       if (!vec_ty) return false;
       uint32_t id = spv.alloc_id();
       spv.emit_op(cur_body, spv::OpCompositeConstruct, {vec_ty, id, scalar_id, scalar_id});
@@ -4187,40 +4844,91 @@ struct Compiler {
       return spv.error.empty();
     }
 
+    auto emit_fallback_mat_elem_ptr = [&](const PtrInfo &base_ptr,
+                                          const ParsedMatMemArgs &ma,
+                                          uint32_t elem_bytes,
+                                          uint32_t row,
+                                          uint32_t col,
+                                          uint32_t ox,
+                                          uint32_t oy,
+                                          bool origin_zero,
+                                          uint32_t m3_stride,
+                                          uint32_t m3_trans,
+                                          uint32_t m4_col_stride,
+                                          uint32_t m4_row_stride) -> PtrInfo {
+      uint32_t elem_off = 0;
+      if (ma.is_metal4) {
+        uint32_t r = origin_zero ? row : emit_u32_add(row, oy);
+        uint32_t c = origin_zero ? col : emit_u32_add(col, ox);
+        uint32_t r_off = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIMul, {u32, r_off, r, m4_row_stride});
+        uint32_t c_off = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIMul, {u32, c_off, c, m4_col_stride});
+        elem_off = emit_u32_add(r_off, c_off);
+      } else {
+        uint32_t eff_r = spv.alloc_id(), eff_c = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSelect, {u32, eff_r, m3_trans, col, row});
+        spv.emit_op(cur_body, spv::OpSelect, {u32, eff_c, m3_trans, row, col});
+        if (!origin_zero) {
+          eff_r = emit_u32_add(eff_r, oy);
+          eff_c = emit_u32_add(eff_c, ox);
+        }
+        uint32_t r_off = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIMul, {u32, r_off, eff_r, m3_stride});
+        elem_off = emit_u32_add(r_off, eff_c);
+      }
+      uint32_t byte_delta = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpShiftLeftLogical,
+                  {u32, byte_delta, elem_off, spv.get_const_u32(elem_bytes == 2u ? 1u : 2u)});
+      uint32_t full_off = emit_u32_add(materialize_byte_off(base_ptr.primary_arm()), byte_delta);
+      return base_ptr.is_dual()
+                 ? PtrInfo{base_ptr.kind, base_ptr.base_id, full_off, 0, 0,
+                           base_ptr.sel_cond_id, base_ptr.alt_kind, base_ptr.alt_base_id,
+                           emit_u32_add(materialize_byte_off(base_ptr.alt_arm()), byte_delta)}
+                 : PtrInfo{base_ptr.kind, base_ptr.base_id, full_off, 0, 0};
+    };
+
     /* 2. air.simdgroup_matrix_8x8_load */
     if (name.starts_with("air.simdgroup_matrix_8x8_load")) {
-      llvm::Value *ptr_v = nullptr, *stride_v = nullptr, *origin_v = nullptr, *trans_v = nullptr;
-      if (!parse_mat_mem_args(ci, false, ptr_v, stride_v, origin_v, trans_v)) {
+      ParsedMatMemArgs ma;
+      if (!parse_mat_mem_args(ci, false, ma)) {
         return spv.fail("malformed air.simdgroup_matrix_8x8_load arguments");
       }
       uint32_t elem_bits = get_simdgroup_mat_elem_bits(ci->getType());
       if (!elem_bits) return spv.fail("unsupported simdgroup_matrix_8x8_load result type");
       uint32_t elem_bytes = elem_bits / 8u;
-      uint32_t stride_id = get_index_u32(stride_v);
-      if (!stride_id) return false;
 
       auto cmit = coop_mat_vals.find(ci);
       if (cmit != coop_mat_vals.end()) {
-        bool transpose = false;
-        if (auto *tc = llvm::dyn_cast_or_null<llvm::ConstantInt>(trans_v)) {
-          transpose = !tc->isZero();
+        bool transpose = ma.const_transpose;
+        uint32_t metal_stride_id = 0;
+        if (ma.is_metal4) {
+          uint32_t cs = 0, rs = 0;
+          bool sz = false;
+          if (!emit_vec2_u32_lanes(ma.strides_vec_v, ma.strides_lanes, cs, rs, sz)) return false;
+          metal_stride_id = transpose ? cs : rs;
+        } else {
+          metal_stride_id = get_index_u32(ma.stride_v);
         }
+        if (!metal_stride_id) return false;
         uint32_t cmat_ty = spv.get_coop_matrix_type(cmit->second.elem_bits, cmit->second.use);
         if (!cmat_ty) return false;
-        uint32_t ep = emit_coop_elem_ptr(ptr_v, elem_bytes, stride_id, origin_v, transpose);
+        uint32_t spv_stride_id = 0;
+        uint32_t ep = emit_coop_elem_ptr(ma.ptr_v, elem_bytes, metal_stride_id, ma.origin_v,
+                                         transpose, spv_stride_id);
         if (!ep) return false;
         uint32_t layout_id = spv.get_const_u32(
             transpose ? static_cast<uint32_t>(spv::CooperativeMatrixLayoutColumnMajorKHR)
                       : static_cast<uint32_t>(spv::CooperativeMatrixLayoutRowMajorKHR));
         uint32_t id = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpCooperativeMatrixLoadKHR,
-                    {cmat_ty, id, ep, layout_id, stride_id});
+                    {cmat_ty, id, ep, layout_id, spv_stride_id});
         val_map[ci] = id;
         return spv.error.empty();
       }
 
       /* Bit-exact subgroup/register fallback: 32 lanes x 2 elements (row = lane/4, col = (lane%4)*2 + e). */
-      PtrInfo base_ptr = resolve_ptr(ptr_v);
+      PtrInfo base_ptr = resolve_ptr(ma.ptr_v);
       if (base_ptr.kind == PtrKind::Invalid) return false;
       uint32_t lane = emit_sg32_lane_id();
       if (!lane) return false;
@@ -4229,50 +4937,33 @@ struct Compiler {
       spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, col_grp, lane, spv.get_const_u32(3u)});
       uint32_t col0 = spv.alloc_id();
       spv.emit_op(cur_body, spv::OpShiftLeftLogical, {u32, col0, col_grp, spv.get_const_u32(1u)});
-      uint32_t trans_id = trans_v ? get_val(trans_v) : spv.get_const_bool(false);
-      if (!trans_id) return false;
-      uint32_t ox = spv.get_const_u32(0u), oy = spv.get_const_u32(0u);
-      if (origin_v) {
-        if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(origin_v->getType())) {
-          uint32_t ov = get_val(origin_v);
-          uint32_t ety_spv = spv.map_llvm_type(vt->getElementType());
-          uint32_t rx = spv.alloc_id(), ry = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpCompositeExtract, {ety_spv, rx, ov, 0u});
-          spv.emit_op(cur_body, spv::OpCompositeExtract, {ety_spv, ry, ov, 1u});
-          if (vt->getElementType()->isIntegerTy(32)) {
-            ox = rx; oy = ry;
-          } else {
-            ox = spv.alloc_id(); oy = spv.alloc_id();
-            spv.emit_op(cur_body, spv::OpUConvert, {u32, ox, rx});
-            spv.emit_op(cur_body, spv::OpUConvert, {u32, oy, ry});
-          }
-        }
+
+      uint32_t m3_stride = 0, m3_trans = 0, m4_cs = 0, m4_rs = 0;
+      if (ma.is_metal4) {
+        bool sz = false;
+        if (!emit_vec2_u32_lanes(ma.strides_vec_v, ma.strides_lanes, m4_cs, m4_rs, sz)) return false;
+      } else {
+        m3_stride = get_index_u32(ma.stride_v);
+        m3_trans = ma.transpose_v ? get_val(ma.transpose_v) : spv.get_const_bool(false);
+        if (!m3_stride || !m3_trans) return false;
+      }
+      uint32_t ox = 0, oy = 0;
+      bool origin_zero = true;
+      if (ma.origin_v) {
+        Vec2IntLanes olanes = extract_vec2_int_lanes(ma.origin_v);
+        if (!emit_vec2_u32_lanes(ma.origin_v, olanes, ox, oy, origin_zero)) return false;
       }
       llvm::Type *elem_ty = llvm::cast<llvm::FixedVectorType>(ci->getType())->getElementType();
       uint32_t vals[2] = {0, 0};
       for (uint32_t e = 0; e < 2u; e++) {
         uint32_t col = e == 0 ? col0 : emit_u32_add(col0, spv.get_const_u32(1u));
-        uint32_t eff_r = spv.alloc_id(), eff_c = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpSelect, {u32, eff_r, trans_id, col, row});
-        spv.emit_op(cur_body, spv::OpSelect, {u32, eff_c, trans_id, row, col});
-        eff_r = emit_u32_add(eff_r, oy);
-        eff_c = emit_u32_add(eff_c, ox);
-        uint32_t r_off = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpIMul, {u32, r_off, eff_r, stride_id});
-        uint32_t elem_off = emit_u32_add(r_off, eff_c);
-        uint32_t byte_delta = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpShiftLeftLogical,
-                    {u32, byte_delta, elem_off, spv.get_const_u32(elem_bytes == 2u ? 1u : 2u)});
-        uint32_t full_off = emit_u32_add(materialize_byte_off(base_ptr.primary_arm()), byte_delta);
-        PtrInfo ep = base_ptr.is_dual()
-                         ? PtrInfo{base_ptr.kind, base_ptr.base_id, full_off, 0, 0,
-                                   base_ptr.sel_cond_id, base_ptr.alt_kind, base_ptr.alt_base_id,
-                                   emit_u32_add(materialize_byte_off(base_ptr.alt_arm()), byte_delta)}
-                         : PtrInfo{base_ptr.kind, base_ptr.base_id, full_off, 0, 0};
+        PtrInfo ep = emit_fallback_mat_elem_ptr(base_ptr, ma, elem_bytes, row, col, ox, oy,
+                                                origin_zero, m3_stride, m3_trans, m4_cs, m4_rs);
         vals[e] = emit_mem_load_ptr(ep, elem_ty);
         if (!vals[e]) return false;
       }
-      uint32_t vec_ty = spv.map_llvm_type(ci->getType());
+      uint32_t vec_ty = get_mat_fallback_vec_type(elem_bits);
+      if (!vec_ty) return false;
       uint32_t id = spv.alloc_id();
       spv.emit_op(cur_body, spv::OpCompositeConstruct, {vec_ty, id, vals[0], vals[1]});
       val_map[ci] = id;
@@ -4281,35 +4972,50 @@ struct Compiler {
 
     /* 3. air.simdgroup_matrix_8x8_store */
     if (name.starts_with("air.simdgroup_matrix_8x8_store")) {
-      llvm::Value *ptr_v = nullptr, *stride_v = nullptr, *origin_v = nullptr, *trans_v = nullptr;
-      if (!parse_mat_mem_args(ci, true, ptr_v, stride_v, origin_v, trans_v)) {
+      ParsedMatMemArgs ma;
+      if (!parse_mat_mem_args(ci, true, ma)) {
         return spv.fail("malformed air.simdgroup_matrix_8x8_store arguments");
       }
       llvm::Value *mat_v = ci->getArgOperand(0);
       uint32_t elem_bits = get_simdgroup_mat_elem_bits(mat_v->getType());
       if (!elem_bits) return spv.fail("unsupported simdgroup_matrix_8x8_store value type");
       uint32_t elem_bytes = elem_bits / 8u;
-      uint32_t mat_id = get_val(mat_v);
-      uint32_t stride_id = get_index_u32(stride_v);
-      if (!mat_id || !stride_id) return false;
 
       auto cmit = coop_mat_vals.find(mat_v);
       if (cmit != coop_mat_vals.end()) {
-        bool transpose = false;
-        if (auto *tc = llvm::dyn_cast_or_null<llvm::ConstantInt>(trans_v)) {
-          transpose = !tc->isZero();
+        uint32_t cmat_ty = spv.get_coop_matrix_type(cmit->second.elem_bits, cmit->second.use);
+        if (!cmat_ty) return false;
+        uint32_t mat_id = get_mat_operand_val(mat_v, cmat_ty);
+        if (!mat_id) return false;
+        bool transpose = ma.const_transpose;
+        uint32_t metal_stride_id = 0;
+        if (ma.is_metal4) {
+          uint32_t cs = 0, rs = 0;
+          bool sz = false;
+          if (!emit_vec2_u32_lanes(ma.strides_vec_v, ma.strides_lanes, cs, rs, sz)) return false;
+          metal_stride_id = transpose ? cs : rs;
+        } else {
+          metal_stride_id = get_index_u32(ma.stride_v);
         }
-        uint32_t ep = emit_coop_elem_ptr(ptr_v, elem_bytes, stride_id, origin_v, transpose);
+        if (!metal_stride_id) return false;
+        uint32_t spv_stride_id = 0;
+        uint32_t ep = emit_coop_elem_ptr(ma.ptr_v, elem_bytes, metal_stride_id, ma.origin_v,
+                                         transpose, spv_stride_id);
         if (!ep) return false;
         uint32_t layout_id = spv.get_const_u32(
             transpose ? static_cast<uint32_t>(spv::CooperativeMatrixLayoutColumnMajorKHR)
                       : static_cast<uint32_t>(spv::CooperativeMatrixLayoutRowMajorKHR));
-        spv.emit_op(cur_body, spv::OpCooperativeMatrixStoreKHR, {ep, mat_id, layout_id, stride_id});
+        spv.emit_op(cur_body, spv::OpCooperativeMatrixStoreKHR,
+                    {ep, mat_id, layout_id, spv_stride_id});
         return spv.error.empty();
       }
 
       /* Bit-exact subgroup/register fallback store. */
-      PtrInfo base_ptr = resolve_ptr(ptr_v);
+      uint32_t vec_ty = get_mat_fallback_vec_type(elem_bits);
+      if (!vec_ty) return false;
+      uint32_t mat_id = get_mat_operand_val(mat_v, vec_ty);
+      if (!mat_id) return false;
+      PtrInfo base_ptr = resolve_ptr(ma.ptr_v);
       if (base_ptr.kind == PtrKind::Invalid) return false;
       if (is_ptr_readonly(base_ptr)) return spv.fail("simdgroup_matrix_8x8_store to readonly buffer");
       uint32_t lane = emit_sg32_lane_id();
@@ -4319,48 +5025,31 @@ struct Compiler {
       spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, col_grp, lane, spv.get_const_u32(3u)});
       uint32_t col0 = spv.alloc_id();
       spv.emit_op(cur_body, spv::OpShiftLeftLogical, {u32, col0, col_grp, spv.get_const_u32(1u)});
-      uint32_t trans_id = trans_v ? get_val(trans_v) : spv.get_const_bool(false);
-      if (!trans_id) return false;
-      uint32_t ox = spv.get_const_u32(0u), oy = spv.get_const_u32(0u);
-      if (origin_v) {
-        if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(origin_v->getType())) {
-          uint32_t ov = get_val(origin_v);
-          uint32_t ety_spv = spv.map_llvm_type(vt->getElementType());
-          uint32_t rx = spv.alloc_id(), ry = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpCompositeExtract, {ety_spv, rx, ov, 0u});
-          spv.emit_op(cur_body, spv::OpCompositeExtract, {ety_spv, ry, ov, 1u});
-          if (vt->getElementType()->isIntegerTy(32)) {
-            ox = rx; oy = ry;
-          } else {
-            ox = spv.alloc_id(); oy = spv.alloc_id();
-            spv.emit_op(cur_body, spv::OpUConvert, {u32, ox, rx});
-            spv.emit_op(cur_body, spv::OpUConvert, {u32, oy, ry});
-          }
-        }
+
+      uint32_t m3_stride = 0, m3_trans = 0, m4_cs = 0, m4_rs = 0;
+      if (ma.is_metal4) {
+        bool sz = false;
+        if (!emit_vec2_u32_lanes(ma.strides_vec_v, ma.strides_lanes, m4_cs, m4_rs, sz)) return false;
+      } else {
+        m3_stride = get_index_u32(ma.stride_v);
+        m3_trans = ma.transpose_v ? get_val(ma.transpose_v) : spv.get_const_bool(false);
+        if (!m3_stride || !m3_trans) return false;
+      }
+      uint32_t ox = 0, oy = 0;
+      bool origin_zero = true;
+      if (ma.origin_v) {
+        Vec2IntLanes olanes = extract_vec2_int_lanes(ma.origin_v);
+        if (!emit_vec2_u32_lanes(ma.origin_v, olanes, ox, oy, origin_zero)) return false;
       }
       llvm::Type *elem_ty = llvm::cast<llvm::FixedVectorType>(mat_v->getType())->getElementType();
       uint32_t elem_spv = spv.map_llvm_type(elem_ty);
+      if (!elem_spv) return false;
       for (uint32_t e = 0; e < 2u; e++) {
         uint32_t ev = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpCompositeExtract, {elem_spv, ev, mat_id, e});
         uint32_t col = e == 0 ? col0 : emit_u32_add(col0, spv.get_const_u32(1u));
-        uint32_t eff_r = spv.alloc_id(), eff_c = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpSelect, {u32, eff_r, trans_id, col, row});
-        spv.emit_op(cur_body, spv::OpSelect, {u32, eff_c, trans_id, row, col});
-        eff_r = emit_u32_add(eff_r, oy);
-        eff_c = emit_u32_add(eff_c, ox);
-        uint32_t r_off = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpIMul, {u32, r_off, eff_r, stride_id});
-        uint32_t elem_off = emit_u32_add(r_off, eff_c);
-        uint32_t byte_delta = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpShiftLeftLogical,
-                    {u32, byte_delta, elem_off, spv.get_const_u32(elem_bytes == 2u ? 1u : 2u)});
-        uint32_t full_off = emit_u32_add(materialize_byte_off(base_ptr.primary_arm()), byte_delta);
-        PtrInfo ep = base_ptr.is_dual()
-                         ? PtrInfo{base_ptr.kind, base_ptr.base_id, full_off, 0, 0,
-                                   base_ptr.sel_cond_id, base_ptr.alt_kind, base_ptr.alt_base_id,
-                                   emit_u32_add(materialize_byte_off(base_ptr.alt_arm()), byte_delta)}
-                         : PtrInfo{base_ptr.kind, base_ptr.base_id, full_off, 0, 0};
+        PtrInfo ep = emit_fallback_mat_elem_ptr(base_ptr, ma, elem_bytes, row, col, ox, oy,
+                                                origin_zero, m3_stride, m3_trans, m4_cs, m4_rs);
         if (!emit_mem_store_ptr(ep, elem_ty, ev)) return false;
       }
       return spv.error.empty();
@@ -4372,23 +5061,26 @@ struct Compiler {
       if (ci->arg_size() < (is_mac ? 3u : 2u)) {
         return spv.fail("missing air.simdgroup_matrix_8x8_multiply arguments");
       }
-      uint32_t a_id = get_val(ci->getArgOperand(0));
-      uint32_t b_id = get_val(ci->getArgOperand(1));
-      if (!a_id || !b_id) return false;
+      uint32_t a_bits = get_simdgroup_mat_elem_bits(ci->getArgOperand(0)->getType());
+      uint32_t b_bits = get_simdgroup_mat_elem_bits(ci->getArgOperand(1)->getType());
+      uint32_t d_bits = get_simdgroup_mat_elem_bits(ci->getType());
+      if (!a_bits || !b_bits || !d_bits) {
+        return spv.fail("unsupported simdgroup_matrix_8x8_multiply operand or result type");
+      }
 
       auto cmit = coop_mat_vals.find(ci);
       if (cmit != coop_mat_vals.end()) {
+        uint32_t a_ty = spv.get_coop_matrix_type(
+            a_bits, static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixAKHR));
+        uint32_t b_ty = spv.get_coop_matrix_type(
+            b_bits, static_cast<uint32_t>(spv::CooperativeMatrixUseMatrixBKHR));
         uint32_t cmat_ty = spv.get_coop_matrix_type(cmit->second.elem_bits, cmit->second.use);
-        if (!cmat_ty) return false;
-        uint32_t c_id = 0;
-        if (is_mac) {
-          llvm::Value *cv = ci->getArgOperand(2);
-          if (llvm::isa<llvm::ConstantAggregateZero>(cv)) c_id = spv.get_null(cmat_ty);
-          else if (llvm::isa<llvm::UndefValue>(cv) || llvm::isa<llvm::PoisonValue>(cv)) c_id = spv.get_undef(cmat_ty);
-          else c_id = get_val(cv);
-        } else {
-          c_id = spv.get_null(cmat_ty);
-        }
+        if (!a_ty || !b_ty || !cmat_ty) return false;
+        uint32_t a_id = get_mat_operand_val(ci->getArgOperand(0), a_ty);
+        uint32_t b_id = get_mat_operand_val(ci->getArgOperand(1), b_ty);
+        if (!a_id || !b_id) return false;
+        uint32_t c_id = is_mac ? get_mat_operand_val(ci->getArgOperand(2), cmat_ty)
+                               : spv.get_null(cmat_ty);
         if (!c_id) return false;
         uint32_t id = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpCooperativeMatrixMulAddKHR, {cmat_ty, id, a_id, b_id, c_id});
@@ -4397,6 +5089,14 @@ struct Compiler {
       }
 
       /* Bit-exact subgroup/register 8x8 MMA fallback using subgroup shuffle + GLSL Fma. */
+      uint32_t a_vec_ty = get_mat_fallback_vec_type(a_bits);
+      uint32_t b_vec_ty = get_mat_fallback_vec_type(b_bits);
+      uint32_t d_vec_ty = get_mat_fallback_vec_type(d_bits);
+      if (!a_vec_ty || !b_vec_ty || !d_vec_ty) return false;
+      uint32_t a_id = get_mat_operand_val(ci->getArgOperand(0), a_vec_ty);
+      uint32_t b_id = get_mat_operand_val(ci->getArgOperand(1), b_vec_ty);
+      if (!a_id || !b_id) return false;
+
       llvm::Type *a_et = llvm::cast<llvm::FixedVectorType>(ci->getArgOperand(0)->getType())->getElementType();
       llvm::Type *b_et = llvm::cast<llvm::FixedVectorType>(ci->getArgOperand(1)->getType())->getElementType();
       llvm::Type *d_et = llvm::cast<llvm::FixedVectorType>(ci->getType())->getElementType();
@@ -4414,7 +5114,7 @@ struct Compiler {
 
       uint32_t acc0 = 0, acc1 = 0;
       if (is_mac) {
-        uint32_t c_id = get_val(ci->getArgOperand(2));
+        uint32_t c_id = get_mat_operand_val(ci->getArgOperand(2), d_vec_ty);
         if (!c_id) return false;
         acc0 = spv.alloc_id();
         acc1 = spv.alloc_id();
@@ -4456,9 +5156,8 @@ struct Compiler {
         acc1 = emit_glsl_ext(d_spv, GLSLstd450Fma, {a_val, bk1, acc1});
       }
 
-      uint32_t vec_ty = spv.map_llvm_type(ci->getType());
       uint32_t id = spv.alloc_id();
-      spv.emit_op(cur_body, spv::OpCompositeConstruct, {vec_ty, id, acc0, acc1});
+      spv.emit_op(cur_body, spv::OpCompositeConstruct, {d_vec_ty, id, acc0, acc1});
       val_map[ci] = id;
       return spv.error.empty();
     }
@@ -5304,6 +6003,9 @@ struct Compiler {
         inst.isTerminator()) {
       return true;
     }
+    if (skipped_m4_mat_vec2_insts.count(&inst)) {
+      return true;
+    }
     if (inst.getType()->isPointerTy()) {
       /* Pointer-producing ops are tracked symbolically by resolve_ptr(). */
       if (resolve_ptr(&inst).kind == PtrKind::Invalid) return false;
@@ -5378,6 +6080,23 @@ struct Compiler {
         }
         return spv.fail("invalid function constant load");
       }
+      if (ptr.kind == PtrKind::MatAlloca) {
+        if (ptr.is_dual() || ptr.base_id >= mat_allocas.size()) {
+          return spv.fail("invalid simdgroup_matrix alloca load");
+        }
+        const MatAllocaInfo &ma = mat_allocas[ptr.base_id];
+        uint32_t ep = ma.var_id;
+        if (ma.total_tiles > 1u) {
+          uint32_t tidx = materialize_elem_idx(ptr, ma.tile_shift);
+          if (!tidx) return false;
+          ep = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpAccessChain, {ma.ptr_tile_ty, ep, ma.var_id, tidx});
+        }
+        uint32_t res = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpLoad, {ma.tile_spv_ty, res, ep});
+        val_map[li] = res;
+        return spv.error.empty();
+      }
       uint32_t v = emit_mem_load_ptr(ptr, li->getType());
       if (!v) return false;
       val_map[li] = v;
@@ -5388,6 +6107,23 @@ struct Compiler {
       PtrInfo ptr = resolve_ptr(si->getPointerOperand());
       if (ptr.kind == PtrKind::Invalid || ptr.kind == PtrKind::FuncConst) {
         return spv.fail("invalid store destination");
+      }
+      if (ptr.kind == PtrKind::MatAlloca) {
+        if (ptr.is_dual() || ptr.base_id >= mat_allocas.size()) {
+          return spv.fail("invalid simdgroup_matrix alloca store");
+        }
+        const MatAllocaInfo &ma = mat_allocas[ptr.base_id];
+        uint32_t v = get_mat_operand_val(si->getValueOperand(), ma.tile_spv_ty);
+        if (!v) return false;
+        uint32_t ep = ma.var_id;
+        if (ma.total_tiles > 1u) {
+          uint32_t tidx = materialize_elem_idx(ptr, ma.tile_shift);
+          if (!tidx) return false;
+          ep = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpAccessChain, {ma.ptr_tile_ty, ep, ma.var_id, tidx});
+        }
+        spv.emit_op(cur_body, spv::OpStore, {ep, v});
+        return spv.error.empty();
       }
       if (is_ptr_readonly(ptr)) {
         return spv.fail("store to readonly buffer binding");
@@ -5478,6 +6214,132 @@ struct Compiler {
       if (!v) return false;
       val_map[fi] = v;
       return true;
+    }
+
+    if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+      auto cmit = coop_mat_vals.find(sel);
+      if (cmit != coop_mat_vals.end() || is_metal4_mat_vec_type(sel->getType())) {
+        uint32_t sel_rty = 0;
+        if (cmit != coop_mat_vals.end()) {
+          sel_rty = spv.get_coop_matrix_type(cmit->second.elem_bits, cmit->second.use);
+        } else {
+          sel_rty = get_mat_fallback_vec_type(get_simdgroup_mat_elem_bits(sel->getType()));
+        }
+        if (!sel_rty) return false;
+        uint32_t cond = get_val(sel->getCondition());
+        uint32_t tv = get_mat_operand_val(sel->getTrueValue(), sel_rty);
+        uint32_t fv = get_mat_operand_val(sel->getFalseValue(), sel_rty);
+        if (!cond || !tv || !fv) return false;
+        if (cmit == coop_mat_vals.end() && sel->getCondition()->getType()->isIntegerTy(1)) {
+          uint32_t vb = spv.get_vec(spv.get_bool(), 2u);
+          uint32_t splat = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpCompositeConstruct, {vb, splat, cond, cond});
+          cond = splat;
+        }
+        uint32_t id = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSelect, {sel_rty, id, cond, tv, fv});
+        val_map[sel] = id;
+        return spv.error.empty();
+      }
+    }
+
+    if (auto *ee = llvm::dyn_cast<llvm::ExtractElementInst>(&inst)) {
+      if (is_metal4_mat_vec_type(ee->getVectorOperand()->getType())) {
+        auto *ci = llvm::dyn_cast<llvm::ConstantInt>(ee->getIndexOperand());
+        uint32_t idx = 0;
+        if (!ci || !try_get_u32(ci, idx) || idx >= 2u) {
+          return spv.fail("simdgroup_matrix extractelement index out of thread-element bounds");
+        }
+        uint32_t vec_ty = get_mat_fallback_vec_type(
+            get_simdgroup_mat_elem_bits(ee->getVectorOperand()->getType()));
+        uint32_t elem_spv = spv.map_llvm_type(ee->getType());
+        if (!vec_ty || !elem_spv) return false;
+        uint32_t vec = get_mat_operand_val(ee->getVectorOperand(), vec_ty);
+        if (!vec) return false;
+        uint32_t id = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpCompositeExtract, {elem_spv, id, vec, idx});
+        val_map[ee] = id;
+        return spv.error.empty();
+      }
+    }
+
+    if (auto *ie = llvm::dyn_cast<llvm::InsertElementInst>(&inst)) {
+      if (is_metal4_mat_vec_type(ie->getType())) {
+        auto *ci = llvm::dyn_cast<llvm::ConstantInt>(ie->getOperand(2));
+        uint32_t idx = 0;
+        if (!ci || !try_get_u32(ci, idx) || idx >= 2u) {
+          return spv.fail("simdgroup_matrix insertelement index out of thread-element bounds");
+        }
+        uint32_t vec_ty = get_mat_fallback_vec_type(get_simdgroup_mat_elem_bits(ie->getType()));
+        if (!vec_ty) return false;
+        uint32_t vec = get_mat_operand_val(ie->getOperand(0), vec_ty);
+        uint32_t elem = get_val(ie->getOperand(1));
+        if (!vec || !elem) return false;
+        uint32_t id = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpCompositeInsert, {vec_ty, id, elem, vec, idx});
+        val_map[ie] = id;
+        return spv.error.empty();
+      }
+    }
+
+    if (auto *sv = llvm::dyn_cast<llvm::ShuffleVectorInst>(&inst)) {
+      if (is_metal4_mat_vec_type(sv->getType()) ||
+          is_metal4_mat_vec_type(sv->getOperand(0)->getType())) {
+        auto *dst_vt = llvm::dyn_cast<llvm::FixedVectorType>(sv->getType());
+        auto *src_vt = llvm::dyn_cast<llvm::FixedVectorType>(sv->getOperand(0)->getType());
+        if (!dst_vt || !src_vt) {
+          return spv.fail("unsupported simdgroup_matrix shufflevector type");
+        }
+        bool dst_is_m4 = is_metal4_mat_vec_type(dst_vt);
+        bool src_is_m4 = is_metal4_mat_vec_type(src_vt);
+        uint32_t src_n = src_vt->getNumElements();
+        uint32_t src_eff = src_is_m4 ? 2u : src_n;
+        uint32_t out_lanes = dst_is_m4 ? 2u : dst_vt->getNumElements();
+        if (src_eff < 2u || src_eff > 4u || out_lanes < 2u || out_lanes > 4u) {
+          return spv.fail("unsupported simdgroup_matrix shufflevector width");
+        }
+        uint32_t dst_spv = dst_is_m4
+                               ? get_mat_fallback_vec_type(get_simdgroup_mat_elem_bits(dst_vt))
+                               : spv.map_llvm_type(dst_vt);
+        uint32_t src_spv = src_is_m4
+                               ? get_mat_fallback_vec_type(get_simdgroup_mat_elem_bits(src_vt))
+                               : spv.map_llvm_type(src_vt);
+        if (!dst_spv || !src_spv) return false;
+        uint32_t v1 = src_is_m4 ? get_mat_operand_val(sv->getOperand(0), src_spv)
+                                : get_val(sv->getOperand(0));
+        uint32_t v2 = src_is_m4 ? get_mat_operand_val(sv->getOperand(1), src_spv)
+                                : get_val(sv->getOperand(1));
+        if (!v1 || !v2) return false;
+        std::vector<uint32_t> spv_mask;
+        spv_mask.reserve(out_lanes);
+        bool is_ident_v1 = (src_eff == out_lanes);
+        for (uint32_t k = 0; k < out_lanes; k++) {
+          int m = sv->getMaskValue(static_cast<int>(k));
+          uint32_t mapped = 0xFFFFFFFFu;
+          if (m < 0) {
+            mapped = 0xFFFFFFFFu;
+          } else if (static_cast<uint32_t>(m) < src_eff) {
+            mapped = static_cast<uint32_t>(m);
+          } else if (static_cast<uint32_t>(m) >= src_n &&
+                     static_cast<uint32_t>(m) < src_n + src_eff) {
+            mapped = src_eff + (static_cast<uint32_t>(m) - src_n);
+          } else {
+            return spv.fail("simdgroup_matrix shufflevector lane out of thread-element bounds");
+          }
+          if (mapped != k) is_ident_v1 = false;
+          spv_mask.push_back(mapped);
+        }
+        if (is_ident_v1) {
+          val_map[sv] = v1;
+          return spv.error.empty();
+        }
+        uint32_t id = spv.alloc_id();
+        std::vector<uint32_t> args = {dst_spv, id, v1, v2};
+        args.insert(args.end(), spv_mask.begin(), spv_mask.end());
+        spv.emit_op_vec(cur_body, spv::OpVectorShuffle, args);
+        val_map[sv] = id;
+        return spv.error.empty();
+      }
     }
 
     uint32_t rty = spv.map_llvm_type(inst.getType());
@@ -6508,6 +7370,7 @@ struct Compiler {
     if (order.empty()) return spv.fail("empty function CFG");
     compute_narrowed_i64_set(order);
     analyze_coop_matrix(order);
+    if (!materialize_mat_allocas()) return false;
 
     /* Assign SPIR-V block labels & pre-allocate PHI result IDs (including pointer PHIs). */
     for (llvm::BasicBlock *bb : order) {
@@ -6555,6 +7418,12 @@ struct Compiler {
           phi_ids[&phi] = id;
         } else if (auto cmit = coop_mat_vals.find(&phi); cmit != coop_mat_vals.end()) {
           uint32_t ty = spv.get_coop_matrix_type(cmit->second.elem_bits, cmit->second.use);
+          if (!ty) return false;
+          uint32_t id = spv.alloc_id();
+          val_map[&phi] = id;
+          phi_ids[&phi] = id;
+        } else if (is_metal4_mat_vec_type(phi.getType())) {
+          uint32_t ty = get_mat_fallback_vec_type(get_simdgroup_mat_elem_bits(phi.getType()));
           if (!ty) return false;
           uint32_t id = spv.alloc_id();
           val_map[&phi] = id;
@@ -6724,11 +7593,14 @@ struct Compiler {
           spv.emit_op_vec(phi_words, spv::OpPhi, sel_args);
         } else {
         auto cmit = coop_mat_vals.find(&phi);
+        bool is_m4_mat_phi = (cmit == coop_mat_vals.end()) && is_metal4_mat_vec_type(phi.getType());
         uint32_t ty = (cmit != coop_mat_vals.end())
                           ? spv.get_coop_matrix_type(cmit->second.elem_bits, cmit->second.use)
-                          : ((phi.getType()->isPointerTy() || is_narrow_i64)
-                                 ? spv.get_int(32)
-                                 : spv.map_llvm_type(phi.getType()));
+                          : (is_m4_mat_phi
+                                 ? get_mat_fallback_vec_type(get_simdgroup_mat_elem_bits(phi.getType()))
+                                 : ((phi.getType()->isPointerTy() || is_narrow_i64)
+                                        ? spv.get_int(32)
+                                        : spv.map_llvm_type(phi.getType())));
         std::vector<uint32_t> args = {ty, id};
         std::unordered_map<uint32_t, uint32_t> seen_pred;
         for (unsigned k = 0; k < phi.getNumIncomingValues(); k++) {
@@ -6737,14 +7609,8 @@ struct Compiler {
           if (lit == bb_exit_label.end()) continue; /* skip unreachable pred */
           llvm::Value *inc = phi.getIncomingValue(k);
           uint32_t inc_id = 0;
-          if (cmit != coop_mat_vals.end()) {
-            if (llvm::isa<llvm::ConstantAggregateZero>(inc)) {
-              inc_id = spv.get_null(ty);
-            } else if (llvm::isa<llvm::UndefValue>(inc) || llvm::isa<llvm::PoisonValue>(inc)) {
-              inc_id = spv.get_undef(ty);
-            } else {
-              inc_id = get_val(inc);
-            }
+          if (cmit != coop_mat_vals.end() || is_m4_mat_phi) {
+            inc_id = get_mat_operand_val(inc, ty);
             if (!inc_id) return false;
           } else if (phi.getType()->isPointerTy()) {
             if (llvm::isa<llvm::UndefValue>(inc) || llvm::isa<llvm::PoisonValue>(inc)) {
