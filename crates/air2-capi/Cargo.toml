@@ -1,0 +1,21 @@
+[package]
+name = "air2-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Stable versioned C99 ABI library (libair2) for kido-sh/air2"
+
+[lib]
+name = "air2"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["llvm"]
+llvm = ["dep:air2-llvm"]
+
+[dependencies]
+air2-core = { path = "../air2-core" }
+air2-naga = { path = "../air2-naga" }
+air2-llvm = { path = "../air2-llvm", optional = true }

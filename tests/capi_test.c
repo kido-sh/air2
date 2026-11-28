@@ -1,0 +1,348 @@
+/*
+ * Copyright (c) 2026 The air2 authors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Standalone C99 integration test linking directly against include/air2.h and libair2.a.
+ */
+#include "air2.h"
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint8_t *read_file_all(const char *path, size_t *out_len) {
+  FILE *f = fopen(path, "rb");
+  if (!f) {
+    fprintf(stderr, "capi_test: failed to open %s\n", path);
+    return NULL;
+  }
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  assert(sz > 0);
+  uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+  assert(buf != NULL);
+  size_t rd = fread(buf, 1, (size_t)sz, f);
+  fclose(f);
+  assert(rd == (size_t)sz);
+  *out_len = (size_t)sz;
+  return buf;
+}
+
+static bool spirv_has_spec_id(const uint8_t *bytes, size_t len, uint32_t target_id) {
+  assert(len >= 20 && (len & 3u) == 0);
+  size_t words = len / 4u;
+  uint32_t magic = 0;
+  memcpy(&magic, bytes, 4);
+  assert(magic == 0x07230203u);
+  size_t i = 5;
+  while (i < words) {
+    uint32_t hdr = 0;
+    memcpy(&hdr, bytes + i * 4u, 4);
+    uint32_t wc = hdr >> 16;
+    uint32_t op = hdr & 0xFFFFu;
+    assert(wc >= 1 && i + wc <= words);
+    if (op == 71u && wc >= 4u) { /* OpDecorate */
+      uint32_t dec = 0, val = 0;
+      memcpy(&dec, bytes + (i + 2u) * 4u, 4);
+      memcpy(&val, bytes + (i + 3u) * 4u, 4);
+      if (dec == 1u && val == target_id) { /* DecorationSpecId */
+        return true;
+      }
+    }
+    i += wc;
+  }
+  return false;
+}
+
+static bool spirv_has_capability(const uint8_t *bytes, size_t len, uint32_t cap) {
+  size_t words = len / 4u;
+  size_t i = 5;
+  while (i < words) {
+    uint32_t hdr = 0;
+    memcpy(&hdr, bytes + i * 4u, 4);
+    uint32_t wc = hdr >> 16;
+    uint32_t op = hdr & 0xFFFFu;
+    assert(wc >= 1 && i + wc <= words);
+    if (op == 17u && wc >= 2u) { /* OpCapability */
+      uint32_t c = 0;
+      memcpy(&c, bytes + (i + 1u) * 4u, 4);
+      if (c == cap) return true;
+    }
+    i += wc;
+  }
+  return false;
+}
+
+/* Mock C frontend returning a copy of a preloaded .metallib to verify hub-and-spoke + free_air. */
+typedef struct {
+  const uint8_t *mlib;
+  size_t mlib_len;
+  int lower_calls;
+  int free_calls;
+} mock_frontend_ctx_t;
+
+static air2_status_t mock_lower_to_air(void *user_ctx,
+                                       const uint8_t *input,
+                                       size_t input_len,
+                                       const char *kernel_name,
+                                       uint8_t **out_air,
+                                       size_t *out_air_len,
+                                       uint32_t *out_air_format,
+                                       char *err_buf,
+                                       size_t err_cap) {
+  (void)input;
+  (void)input_len;
+  (void)kernel_name;
+  mock_frontend_ctx_t *mc = (mock_frontend_ctx_t *)user_ctx;
+  mc->lower_calls++;
+  uint8_t *copy = (uint8_t *)malloc(mc->mlib_len);
+  if (!copy) {
+    snprintf(err_buf, err_cap, "OOM in mock frontend");
+    return AIR2_ERR_INTERNAL;
+  }
+  memcpy(copy, mc->mlib, mc->mlib_len);
+  *out_air = copy;
+  *out_air_len = mc->mlib_len;
+  *out_air_format = AIR2_INPUT_METALLIB;
+  return AIR2_OK;
+}
+
+static void mock_free_air(void *user_ctx, uint8_t *air, size_t air_len) {
+  (void)air_len;
+  mock_frontend_ctx_t *mc = (mock_frontend_ctx_t *)user_ctx;
+  mc->free_calls++;
+  free(air);
+}
+
+static void write_le32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xFFu);
+  p[1] = (uint8_t)((v >> 8) & 0xFFu);
+  p[2] = (uint8_t)((v >> 16) & 0xFFu);
+  p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void write_le64(uint8_t *p, uint64_t v) {
+  write_le32(p, (uint32_t)(v & 0xFFFFFFFFu));
+  write_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void test_tier0_archive_extraction(void) {
+  /* Build synthetic Mach-O 64 for Apple G18 with 0x40 NOP preamble + 8-byte kernel. */
+  uint8_t payload[0x48];
+  memset(payload, 0, sizeof(payload));
+  payload[0] = 0xA3u;
+  payload[1] = 0x00u;
+  payload[2] = 0x01u;
+  payload[3] = 0x00u;
+  payload[10] = 0x08u;
+  payload[11] = 0x04u;
+  for (size_t k = 12; k < 0x40; k += 2) {
+    payload[k] = 0x08u;
+    payload[k + 1] = 0x00u;
+  }
+  const uint8_t body[8] = {0x00, 0xD1, 0xCA, 0xFE, 0xBA, 0xBE, 0x12, 0x34};
+  memcpy(payload + 0x40, body, sizeof(body));
+
+  const uint32_t seg_sz = 72u + 80u;
+  const uint32_t text_foff = 32u + seg_sz;
+  uint8_t bin[32u + 72u + 80u + sizeof(payload)];
+  memset(bin, 0, sizeof(bin));
+
+  /* Mach-O 64 header */
+  write_le32(bin + 0, 0xFEEDFACFu);
+  write_le32(bin + 4, 0x01000013u); /* CPU_TYPE_APPLEGPU */
+  write_le32(bin + 8, 0x01C3u);     /* Apple G18 */
+  write_le32(bin + 12, 1u);         /* MH_OBJECT */
+  write_le32(bin + 16, 1u);         /* ncmds */
+  write_le32(bin + 20, seg_sz);     /* sizeofcmds */
+
+  /* LC_SEGMENT_64 */
+  uint8_t *seg = bin + 32;
+  write_le32(seg + 0, 0x19u);
+  write_le32(seg + 4, seg_sz);
+  memcpy(seg + 8, "__TEXT", 6);
+  write_le64(seg + 32, sizeof(payload));
+  write_le64(seg + 40, text_foff);
+  write_le64(seg + 48, sizeof(payload));
+  write_le32(seg + 64, 1u);
+
+  /* section_64 */
+  uint8_t *sec = seg + 72;
+  memcpy(sec + 0, "__text", 6);
+  memcpy(sec + 16, "__TEXT", 6);
+  write_le64(sec + 40, sizeof(payload));
+  write_le32(sec + 48, text_foff);
+
+  memcpy(bin + text_foff, payload, sizeof(payload));
+
+  char err[256] = {0};
+  air2_native_binary_t out;
+  air2_status_t st =
+      air2_archive_extract_native(bin, sizeof(bin), AIR2_ARCH_APPLE_G18, &out, err, sizeof(err));
+  assert(st == AIR2_OK);
+  assert(out.preamble_stripped == true);
+  assert(out.arch == AIR2_ARCH_APPLE_G18);
+  assert(out.code_len == sizeof(body));
+  assert(memcmp(out.code, body, sizeof(body)) == 0);
+  air2_binary_free(&out);
+  assert(out.code == NULL && out.code_len == 0);
+
+  /* Architecture mismatch must return AIR2_ERR_ARCH_MISMATCH for Tier-1 fallthrough. */
+  st = air2_archive_extract_native(bin, sizeof(bin), AIR2_ARCH_APPLE_G14, &out, err, sizeof(err));
+  assert(st == AIR2_ERR_ARCH_MISMATCH);
+
+  /* Truncated input must return AIR2_ERR_PARSE cleanly. */
+  st = air2_archive_extract_native(bin, 16, AIR2_ARCH_ANY, &out, err, sizeof(err));
+  assert(st == AIR2_ERR_PARSE);
+}
+
+int main(int argc, char **argv) {
+  const char *mlib_path =
+      (argc > 1) ? argv[1] : "crates/air2-naga/tests/fixtures/real_apple_kernels.metallib";
+  const char *coop_bc_path = (argc > 2) ? argv[2] : NULL;
+
+  assert(air2_abi_version() == AIR2_ABI_VERSION);
+
+  /* 1. Inspect real Apple .metallib */
+  size_t mlib_len = 0;
+  uint8_t *mlib = read_file_all(mlib_path, &mlib_len);
+  assert(mlib != NULL);
+
+  char err[512] = {0};
+  air2_metallib_index_t idx;
+  assert(air2_metallib_inspect(mlib, mlib_len, &idx, err, sizeof(err)) == AIR2_OK);
+  assert(idx.count == 6);
+  air2_index_free(&idx);
+  assert(idx.funcs == NULL && idx.count == 0);
+
+  /* 2. Compile SPIR-V under VulkanGeneric (SpecId 65536) and HikariG18 (SpecId 1000) */
+  air2_target_caps_t vk_caps;
+  assert(air2_caps_init_preset(&vk_caps, AIR2_PROFILE_VULKAN_GENERIC) == AIR2_OK);
+  assert(vk_caps.struct_size == sizeof(air2_target_caps_t));
+  assert(vk_caps.local_size_spec_id_base == 65536u);
+
+  air2_compile_result_t spv_vk;
+  assert(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &vk_caps, &spv_vk, err,
+                                     sizeof(err)) == AIR2_OK);
+  assert(spv_vk.target_format == AIR2_TARGET_SPIRV);
+  assert(spv_vk.binding_mask == 0xFu);
+  assert(spirv_has_spec_id(spv_vk.data, spv_vk.data_len, 65536u));
+  air2_result_free(&spv_vk);
+
+  air2_target_caps_t g18_caps;
+  assert(air2_caps_init_preset(&g18_caps, AIR2_PROFILE_HIKARI_G18) == AIR2_OK);
+  assert(g18_caps.local_size_spec_id_base == 1000u);
+
+  air2_compile_result_t spv_g18;
+  assert(air2_compile_metallib_spirv(mlib, mlib_len, "matmul_tiled", &g18_caps, &spv_g18, err,
+                                     sizeof(err)) == AIR2_OK);
+  assert(spirv_has_spec_id(spv_g18.data, spv_g18.data_len, 1000u));
+  air2_result_free(&spv_g18);
+
+  /* 3. Compile WGSL from .metallib */
+  air2_target_caps_t webgpu_caps;
+  assert(air2_caps_init_preset(&webgpu_caps, AIR2_PROFILE_WEBGPU) == AIR2_OK);
+  air2_compile_result_t wgsl_res;
+  assert(air2_compile_metallib_wgsl(mlib, mlib_len, "vec_add", &webgpu_caps, &wgsl_res, err,
+                                    sizeof(err)) == AIR2_OK);
+  assert(wgsl_res.target_format == AIR2_TARGET_WGSL);
+  assert(wgsl_res.data != NULL && wgsl_res.data_len > 32);
+  assert(strstr((const char *)wgsl_res.data, "@compute") != NULL ||
+         memcmp(wgsl_res.data, "struct", 6) == 0 || wgsl_res.data_len > 100);
+  air2_result_free(&wgsl_res);
+
+  /* 4. Reject bad struct_size and truncated/invalid inputs cleanly */
+  air2_target_caps_t bad_caps = vk_caps;
+  bad_caps.struct_size = 8u;
+  air2_compile_result_t bad_res;
+  assert(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &bad_caps, &bad_res, err,
+                                     sizeof(err)) == AIR2_ERR_INVALID_ARG);
+  assert(air2_compile_metallib_spirv(mlib, 16, "vec_add", &vk_caps, &bad_res, err, sizeof(err)) ==
+         AIR2_ERR_COMPILE ||
+         air2_compile_metallib_spirv(mlib, 16, "vec_add", &vk_caps, &bad_res, err, sizeof(err)) ==
+         AIR2_ERR_PARSE);
+  assert(air2_compile_bitcode_wgsl((const uint8_t *)"NOPE", 4, "k", &webgpu_caps, &bad_res, err,
+                                   sizeof(err)) == AIR2_ERR_PARSE);
+
+  /* 5. Optional coop-matrix bitcode test (ON vs OFF) when path passed as argv[2] */
+  if (coop_bc_path) {
+    size_t bc_len = 0;
+    uint8_t *bc = read_file_all(coop_bc_path, &bc_len);
+    assert(bc != NULL);
+
+    air2_target_caps_t cm_on = g18_caps;
+    cm_on.has_coop_matrix_fp16_8x8 = true;
+    air2_compile_result_t r_on;
+    assert(air2_compile_bitcode_spirv(bc, bc_len, "gemm_fp16_8x8", &cm_on, &r_on, err,
+                                      sizeof(err)) == AIR2_OK);
+    assert(spirv_has_capability(r_on.data, r_on.data_len, 6022u)); /* CooperativeMatrixKHR */
+    assert(spirv_has_spec_id(r_on.data, r_on.data_len, 1000u));
+    air2_result_free(&r_on);
+
+    air2_target_caps_t cm_off = vk_caps;
+    cm_off.has_coop_matrix_fp16_8x8 = false;
+    air2_compile_result_t r_off;
+    assert(air2_compile_bitcode_spirv(bc, bc_len, "gemm_fp16_8x8", &cm_off, &r_off, err,
+                                      sizeof(err)) == AIR2_OK);
+    assert(!spirv_has_capability(r_off.data, r_off.data_len, 6022u));
+    assert(spirv_has_spec_id(r_off.data, r_off.data_len, 65536u));
+    air2_result_free(&r_off);
+    free(bc);
+  }
+
+  /* 6. Tier-0 MTLBinaryArchive Mach-O extraction tests */
+  test_tier0_archive_extraction();
+
+  /* 7. Hub-and-spoke air2_context_t + pluggable air2_frontend_t tests */
+  air2_context_t *ctx = air2_context_create();
+  assert(ctx != NULL);
+
+  /* Unregistered foreign format -> AIR2_ERR_NO_FRONTEND */
+  const uint8_t fake_src[] = "kernel void vec_add() {}";
+  air2_compile_result_t ctx_res;
+  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, AIR2_INPUT_MSL_SOURCE,
+                              AIR2_TARGET_SPIRV, "vec_add", &vk_caps, &ctx_res, err,
+                              sizeof(err)) == AIR2_ERR_NO_FRONTEND);
+
+  /* Register mock custom frontend -> compile to BOTH SPIR-V AND WGSL, verify free_air called */
+  mock_frontend_ctx_t mctx = {mlib, mlib_len, 0, 0};
+  const uint32_t custom_fmt = AIR2_INPUT_CUSTOM_BASE + 7u;
+  air2_frontend_t fe;
+  memset(&fe, 0, sizeof(fe));
+  fe.struct_size = sizeof(air2_frontend_t);
+  fe.abi_version = AIR2_ABI_VERSION;
+  fe.name = "mock-c-frontend";
+  fe.input_format = custom_fmt;
+  fe.lower_to_air = mock_lower_to_air;
+  fe.free_air = mock_free_air;
+  fe.user_ctx = &mctx;
+  assert(air2_context_register_frontend(ctx, &fe) == AIR2_OK);
+
+  /* One-shot custom -> SPIR-V */
+  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
+                              "vec_add", &g18_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+  assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, 1000u));
+  air2_result_free(&ctx_res);
+  assert(mctx.lower_calls == 1 && mctx.free_calls == 1);
+
+  /* One-shot custom -> WGSL */
+  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_WGSL,
+                              "vec_add", &webgpu_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+  assert(ctx_res.data_len > 32);
+  air2_result_free(&ctx_res);
+  assert(mctx.lower_calls == 2 && mctx.free_calls == 2);
+
+  /* Backend error still invokes free_air cleanly (missing kernel name) */
+  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
+                              "does_not_exist", &vk_caps, &ctx_res, err, sizeof(err)) != AIR2_OK);
+  assert(mctx.lower_calls == 3 && mctx.free_calls == 3);
+
+  air2_context_destroy(ctx);
+  free(mlib);
+
+  printf("capi_test: ALL C99 ABI checks passed\n");
+  return 0;
+}

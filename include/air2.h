@@ -1,0 +1,253 @@
+/*
+ * Copyright (c) 2026 The air2 authors
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Stable C99 ABI for kido-sh/air2 (Apple AIR and MTLBinaryArchive compiler).
+ */
+#ifndef AIR2_H
+#define AIR2_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define AIR2_ABI_VERSION 1u
+
+#define AIR2_SUBGROUP_BASIC            (1u << 0)
+#define AIR2_SUBGROUP_VOTE             (1u << 1)
+#define AIR2_SUBGROUP_ARITHMETIC       (1u << 2)
+#define AIR2_SUBGROUP_BALLOT           (1u << 3)
+#define AIR2_SUBGROUP_SHUFFLE          (1u << 4)
+#define AIR2_SUBGROUP_SHUFFLE_RELATIVE (1u << 5)
+#define AIR2_SUBGROUP_ALL                                                      \
+  (AIR2_SUBGROUP_BASIC | AIR2_SUBGROUP_VOTE | AIR2_SUBGROUP_ARITHMETIC |       \
+   AIR2_SUBGROUP_BALLOT | AIR2_SUBGROUP_SHUFFLE |                              \
+   AIR2_SUBGROUP_SHUFFLE_RELATIVE)
+
+/* Built-in and reserved hub-and-spoke input format IDs. */
+#define AIR2_INPUT_METALLIB    1u
+#define AIR2_INPUT_AIR_BITCODE 2u
+#define AIR2_INPUT_MSL_SOURCE  3u
+#define AIR2_INPUT_CUDA_PTX    4u
+#define AIR2_INPUT_ROCM_BC     5u
+#define AIR2_INPUT_CUSTOM_BASE 0x10000u
+
+/* Built-in and custom hub-and-spoke target format IDs. */
+#define AIR2_TARGET_SPIRV       1u
+#define AIR2_TARGET_WGSL        2u
+#define AIR2_TARGET_CUSTOM_BASE 0x10000u
+
+/* Metal library function types. */
+#define AIR2_FN_VERTEX   0u
+#define AIR2_FN_FRAGMENT 1u
+#define AIR2_FN_COMPUTE  2u
+
+typedef enum air2_status {
+  AIR2_OK = 0,
+  AIR2_ERR_INVALID_ARG = 1,
+  AIR2_ERR_PARSE = 2,
+  AIR2_ERR_NOT_FOUND = 3,
+  AIR2_ERR_ARCH_MISMATCH = 4,
+  AIR2_ERR_COMPILE = 5,
+  AIR2_ERR_UNSUPPORTED = 6,
+  AIR2_ERR_NO_FRONTEND = 7,
+  AIR2_ERR_NO_BACKEND = 8,
+  AIR2_ERR_INTERNAL = 9
+} air2_status_t;
+
+typedef enum air2_profile {
+  AIR2_PROFILE_VULKAN_GENERIC = 0,
+  AIR2_PROFILE_HIKARI_G18 = 1,
+  AIR2_PROFILE_MALI_PANVK = 2,
+  AIR2_PROFILE_BROADCOM_V3D = 3,
+  AIR2_PROFILE_WEBGPU = 4
+} air2_profile_t;
+
+typedef enum air2_gpu_arch {
+  AIR2_ARCH_ANY = 0,
+  AIR2_ARCH_APPLE_G13 = 1,
+  AIR2_ARCH_APPLE_G14 = 2,
+  AIR2_ARCH_APPLE_G15 = 3,
+  AIR2_ARCH_APPLE_G16 = 4,
+  AIR2_ARCH_APPLE_G17 = 5,
+  AIR2_ARCH_APPLE_G18 = 6
+} air2_gpu_arch_t;
+
+/*
+ * Forward-compatible versioned target capability descriptor.
+ * Always initialize with air2_caps_init_preset() before customizing fields.
+ */
+typedef struct air2_target_caps {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  uint32_t local_size_spec_id_base; /* 0 -> 65536 default; Hikari G18 uses 1000. */
+  uint32_t max_workgroup_memory;
+  uint32_t subgroup_ops;
+  uint32_t subgroup_size;
+  uint32_t ssbo_offset_align;
+  uint32_t wgsl_workgroup_size[3]; /* Optional static WGSL workgroup size (0 -> 64,1,1). */
+  bool has_float16;
+  bool has_bfloat16;
+  bool has_int16;
+  bool has_int8;
+  bool has_storage_16bit;
+  bool has_storage_8bit;
+  bool has_int64;
+  bool has_coop_matrix_fp16_8x8;
+  bool has_coop_matrix_fp32_8x8;
+  uint8_t _pad[3];
+  uint32_t reserved[8];
+} air2_target_caps_t;
+
+typedef struct air2_metallib_func {
+  char *name;
+  uint8_t fn_type;
+  uint8_t _pad[7];
+  size_t bitcode_len;
+} air2_metallib_func_t;
+
+typedef struct air2_metallib_index {
+  air2_metallib_func_t *funcs;
+  size_t count;
+} air2_metallib_index_t;
+
+typedef struct air2_compile_result {
+  uint8_t *data;
+  size_t data_len;
+  uint32_t target_format;
+  uint32_t binding_mask;
+  uint32_t readonly_mask;
+  uint32_t workgroup_size[3];
+  char *entry_point;
+} air2_compile_result_t;
+
+typedef struct air2_native_binary {
+  uint8_t *code;
+  size_t code_len;
+  uint32_t arch;
+  uint32_t cputype;
+  uint32_t cpusubtype;
+  bool preamble_stripped;
+  uint8_t _pad[3];
+  size_t macho_offset;
+} air2_native_binary_t;
+
+/* Opaque, thread-safe reusable compiler session handle. */
+typedef struct air2_context air2_context_t;
+
+/*
+ * Pluggable frontend callback converting foreign shader input into Apple AIR
+ * (either AIR2_INPUT_METALLIB or AIR2_INPUT_AIR_BITCODE).
+ */
+typedef air2_status_t (*air2_lower_to_air_fn)(void *user_ctx,
+                                              const uint8_t *input,
+                                              size_t input_len,
+                                              const char *kernel_name,
+                                              uint8_t **out_air,
+                                              size_t *out_air_len,
+                                              uint32_t *out_air_format,
+                                              char *err_buf,
+                                              size_t err_cap);
+
+/* Callback releasing intermediate AIR allocated by air2_lower_to_air_fn. */
+typedef void (*air2_free_air_fn)(void *user_ctx, uint8_t *air, size_t air_len);
+
+typedef struct air2_frontend {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  const char *name;
+  uint32_t input_format;
+  uint32_t flags;
+  air2_lower_to_air_fn lower_to_air;
+  air2_free_air_fn free_air;
+  void *user_ctx;
+  uint64_t reserved[4];
+} air2_frontend_t;
+
+/* Query the compiled library ABI version (AIR2_ABI_VERSION). */
+uint32_t air2_abi_version(void);
+
+/* Initialize a versioned air2_target_caps_t struct from a preset profile. */
+air2_status_t air2_caps_init_preset(air2_target_caps_t *caps, air2_profile_t profile);
+
+/* Inspect all functions inside a .metallib (MTLB or Mach-O FAT) archive. */
+air2_status_t air2_metallib_inspect(const uint8_t *mlib,
+                                    size_t mlib_len,
+                                    air2_metallib_index_t *out,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+void air2_index_free(air2_metallib_index_t *idx);
+
+/* Stateless convenience compilation entrypoints. */
+air2_status_t air2_compile_metallib_spirv(const uint8_t *mlib,
+                                          size_t mlib_len,
+                                          const char *kernel_name,
+                                          const air2_target_caps_t *caps,
+                                          air2_compile_result_t *out,
+                                          char *err_buf,
+                                          size_t err_cap);
+
+air2_status_t air2_compile_bitcode_spirv(const uint8_t *bc,
+                                         size_t bc_len,
+                                         const char *kernel_name,
+                                         const air2_target_caps_t *caps,
+                                         air2_compile_result_t *out,
+                                         char *err_buf,
+                                         size_t err_cap);
+
+air2_status_t air2_compile_metallib_wgsl(const uint8_t *mlib,
+                                         size_t mlib_len,
+                                         const char *kernel_name,
+                                         const air2_target_caps_t *caps,
+                                         air2_compile_result_t *out,
+                                         char *err_buf,
+                                         size_t err_cap);
+
+air2_status_t air2_compile_bitcode_wgsl(const uint8_t *bc,
+                                        size_t bc_len,
+                                        const char *kernel_name,
+                                        const air2_target_caps_t *caps,
+                                        air2_compile_result_t *out,
+                                        char *err_buf,
+                                        size_t err_cap);
+
+void air2_result_free(air2_compile_result_t *res);
+
+/* Tier-0 MTLBinaryArchive / Mach-O 64 __TEXT,__text native binary extractor. */
+air2_status_t air2_archive_extract_native(const uint8_t *archive,
+                                          size_t archive_len,
+                                          air2_gpu_arch_t arch_filter,
+                                          air2_native_binary_t *out,
+                                          char *err_buf,
+                                          size_t err_cap);
+
+void air2_binary_free(air2_native_binary_t *bin);
+
+/* Reusable hub-and-spoke compilation context and pluggable frontend API. */
+air2_context_t *air2_context_create(void);
+void air2_context_destroy(air2_context_t *ctx);
+
+air2_status_t air2_context_register_frontend(air2_context_t *ctx,
+                                             const air2_frontend_t *frontend);
+
+air2_status_t air2_context_compile(air2_context_t *ctx,
+                                   const uint8_t *input,
+                                   size_t input_len,
+                                   uint32_t input_format,
+                                   uint32_t target_format,
+                                   const char *kernel_name,
+                                   const air2_target_caps_t *caps,
+                                   air2_compile_result_t *out,
+                                   char *err_buf,
+                                   size_t err_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AIR2_H */
