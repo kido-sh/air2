@@ -66,6 +66,8 @@ constexpr size_t kMaxInsts = 65536u;
 constexpr size_t kMaxSpirvWords = 2u * 1024u * 1024u;
 constexpr uint32_t kMaxWorkgroupBytes = 65536u;
 constexpr uint32_t kMaxAllocaBytes = 65536u;
+constexpr uint32_t kMaxConstLutBytes = 65536u;
+constexpr uint32_t kMaxConstLutTotalBytes = 131072u;
 constexpr uint32_t kDefaultDynWgBytes = 16384u;
 constexpr int kMaxInlineDepth = 16;
 constexpr size_t kMaxStructMembers = 256u;
@@ -152,6 +154,7 @@ enum class PtrKind : uint8_t {
   Function,
   FuncConst,
   MatAlloca,
+  ConstLut,
 };
 
 struct PtrInfo {
@@ -213,6 +216,116 @@ struct FuncConstInfo {
   uint32_t spv_id = 0;
   bool is_air_bool = false;
 };
+
+bool is_gv_used_in_fn(const llvm::GlobalVariable &gv, const llvm::Function &fn) {
+  llvm::SmallPtrSet<const llvm::User *, 16> seen;
+  llvm::SmallVector<const llvm::User *, 16> work;
+  for (const llvm::User *u : gv.users()) work.push_back(u);
+  while (!work.empty()) {
+    const llvm::User *u = work.pop_back_val();
+    if (!u || !seen.insert(u).second) continue;
+    if (auto *inst = llvm::dyn_cast<llvm::Instruction>(u)) {
+      if (inst->getFunction() == &fn) return true;
+      continue;
+    }
+    if (llvm::isa<llvm::Constant>(u)) {
+      for (const llvm::User *cu : u->users()) work.push_back(cu);
+    }
+  }
+  return false;
+}
+
+bool serialize_const_to_bytes(const llvm::DataLayout &dl,
+                              const llvm::Constant *c,
+                              std::vector<uint8_t> &buf,
+                              size_t offset,
+                              int depth) {
+  if (!c || depth > 16) return false;
+  llvm::Type *ty = c->getType();
+  uint64_t sz = 0;
+  if (!try_type_alloc_bytes(dl, ty, sz) || offset > buf.size() || sz > buf.size() - offset) {
+    return false;
+  }
+  if (llvm::isa<llvm::ConstantAggregateZero>(c) || llvm::isa<llvm::UndefValue>(c) ||
+      llvm::isa<llvm::PoisonValue>(c)) {
+    return true;
+  }
+  if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(c)) {
+    uint64_t v = 0;
+    if (!try_get_u64(ci, v)) return false;
+    uint32_t nb = std::max(1u, (ci->getBitWidth() + 7u) / 8u);
+    if (nb > sz) return false;
+    for (uint32_t b = 0; b < nb; b++) {
+      buf[offset + b] = static_cast<uint8_t>((v >> (b * 8u)) & 0xFFu);
+    }
+    return true;
+  }
+  if (auto *cf = llvm::dyn_cast<llvm::ConstantFP>(c)) {
+    llvm::APInt bits = cf->getValueAPF().bitcastToAPInt();
+    uint32_t nb = bits.getBitWidth() / 8u;
+    if (nb == 0 || nb > 8u || nb > sz) return false;
+    uint64_t v = bits.getZExtValue();
+    for (uint32_t b = 0; b < nb; b++) {
+      buf[offset + b] = static_cast<uint8_t>((v >> (b * 8u)) & 0xFFu);
+    }
+    return true;
+  }
+  if (auto *cds = llvm::dyn_cast<llvm::ConstantDataSequential>(c)) {
+    llvm::StringRef raw = cds->getRawDataValues();
+    if (raw.size() <= sz && raw.size() == static_cast<size_t>(cds->getNumElements()) *
+                                              cds->getElementByteSize()) {
+      std::memcpy(buf.data() + offset, raw.data(), raw.size());
+      return true;
+    }
+    uint64_t esz = cds->getElementByteSize();
+    for (unsigned i = 0; i < cds->getNumElements(); i++) {
+      if (!serialize_const_to_bytes(dl, cds->getElementAsConstant(i), buf,
+                                    offset + static_cast<size_t>(i) * static_cast<size_t>(esz),
+                                    depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (auto *ca = llvm::dyn_cast<llvm::ConstantArray>(c)) {
+    uint64_t esz = 0;
+    if (!try_type_alloc_bytes(dl, ca->getType()->getElementType(), esz)) return false;
+    for (unsigned i = 0; i < ca->getNumOperands(); i++) {
+      if (!serialize_const_to_bytes(dl, ca->getOperand(i), buf,
+                                    offset + static_cast<size_t>(i) * static_cast<size_t>(esz),
+                                    depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (auto *cv = llvm::dyn_cast<llvm::ConstantVector>(c)) {
+    uint64_t esz = 0;
+    if (!try_type_alloc_bytes(dl, cv->getType()->getElementType(), esz)) return false;
+    for (unsigned i = 0; i < cv->getNumOperands(); i++) {
+      if (!serialize_const_to_bytes(dl, cv->getOperand(i), buf,
+                                    offset + static_cast<size_t>(i) * static_cast<size_t>(esz),
+                                    depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(c)) {
+    auto *st = cs->getType();
+    if (st->isOpaque() || st->getNumElements() > kMaxStructMembers) return false;
+    const llvm::StructLayout *sl = dl.getStructLayout(st);
+    for (unsigned i = 0; i < st->getNumElements(); i++) {
+      uint64_t foff = sl->getElementOffset(i);
+      if (!serialize_const_to_bytes(dl, cs->getOperand(i), buf,
+                                    offset + static_cast<size_t>(foff), depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
 
 struct SpvEmitter {
   uint32_t next_id = 1;
@@ -840,6 +953,60 @@ struct SpvEmitter {
     return var_id;
   }
 
+  uint32_t make_const_lut_var(ElemKind elem,
+                              const std::vector<uint8_t> &bytes,
+                              uint32_t *out_ptr_elem_ty) {
+    uint32_t esz = elem_size_bytes(elem);
+    uint32_t count = static_cast<uint32_t>((bytes.size() + esz - 1u) / esz);
+    if (count == 0 || count > 16384u) {
+      fail("constant LUT array size invalid or exceeds limit");
+      return 0;
+    }
+    uint32_t ety = get_elem_spv_type(elem);
+    if (!ety) return 0;
+    uint32_t arr_ty = get_array(ety, count);
+    if (!arr_ty) return 0;
+
+    auto read_le = [&](size_t off, uint32_t n) -> uint32_t {
+      uint32_t v = 0;
+      for (uint32_t b = 0; b < n; b++) {
+        if (off + b < bytes.size()) {
+          v |= static_cast<uint32_t>(bytes[off + b]) << (b * 8u);
+        }
+      }
+      return v;
+    };
+
+    uint32_t init_id = alloc_id();
+    std::vector<uint32_t> comp_args;
+    comp_args.reserve(2u + count);
+    comp_args.push_back(arr_ty);
+    comp_args.push_back(init_id);
+    for (uint32_t i = 0; i < count; i++) {
+      uint32_t raw = read_le(static_cast<size_t>(i) * esz, esz);
+      uint32_t cid = 0;
+      switch (elem) {
+      case ElemKind::F32: cid = get_const_fp_bits(32, raw); break;
+      case ElemKind::F16: cid = get_const_fp_bits(16, raw); break;
+      case ElemKind::U32: cid = get_const_u32(raw); break;
+      case ElemKind::U16: cid = get_const_int(16, raw); break;
+      case ElemKind::U8: cid = get_const_int(8, raw); break;
+      }
+      if (!cid) return 0;
+      comp_args.push_back(cid);
+    }
+    emit_op_vec(types_consts_vars, spv::OpConstantComposite, comp_args);
+    if (!error.empty()) return 0;
+
+    uint32_t ptr_arr = get_ptr(spv::StorageClassPrivate, arr_ty);
+    uint32_t var_id = alloc_id();
+    emit_op(types_consts_vars, spv::OpVariable,
+            {ptr_arr, var_id, static_cast<uint32_t>(spv::StorageClassPrivate), init_id});
+    interface_vars.push_back(var_id);
+    *out_ptr_elem_ty = get_ptr(spv::StorageClassPrivate, ety);
+    return error.empty() ? var_id : 0u;
+  }
+
   uint32_t get_ptr_pc_var() {
     if (pc_var_id) return pc_var_id;
     uint32_t u32 = get_int(32);
@@ -941,6 +1108,8 @@ struct Compiler {
   BufferBinding buffers[kMaxBufferSlots];
   std::vector<MemArrayInfo> wg_arrays;
   std::vector<MemArrayInfo> fn_arrays;
+  std::vector<MemArrayInfo> const_lut_arrays;
+  std::vector<std::vector<uint8_t>> const_lut_data;
   struct PtrAllocaInfo {
     PtrKind kind0 = PtrKind::Invalid;
     uint32_t base0 = 0;
@@ -954,6 +1123,7 @@ struct Compiler {
            std::make_pair(static_cast<uint8_t>(k1), b1);
   }
   llvm::SmallDenseMap<const llvm::GlobalVariable *, uint32_t, 8> wg_gv_map;
+  llvm::SmallDenseMap<const llvm::GlobalVariable *, uint32_t, 8> const_lut_gv_map;
   llvm::SmallDenseMap<const llvm::Argument *, uint32_t, 8> wg_arg_map;
   llvm::SmallDenseMap<const llvm::AllocaInst *, uint32_t, 8> alloca_map;
   llvm::SmallDenseMap<uint32_t, PtrAllocaInfo, 8> ptr_alloca_roots;
@@ -991,6 +1161,7 @@ struct Compiler {
   uint32_t buf_sub_off_ids[16] = {0};
   uint32_t wg_bytes_used = 0;
   uint32_t alloca_bytes_used = 0;
+  uint32_t const_lut_bytes_used = 0;
 
   struct MatAllocaInfo {
     const llvm::AllocaInst *ai = nullptr;
@@ -1286,6 +1457,9 @@ struct Compiler {
       if (auto it = wg_gv_map.find(gv); it != wg_gv_map.end()) {
         return finish(TraceRes::Resolved, PtrKind::Workgroup, it->second);
       }
+      if (auto it = const_lut_gv_map.find(gv); it != const_lut_gv_map.end()) {
+        return finish(TraceRes::Resolved, PtrKind::ConstLut, it->second);
+      }
       return finish(TraceRes::Failed, PtrKind::Invalid, 0);
     }
     if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(v)) {
@@ -1464,6 +1638,10 @@ struct Compiler {
           add_root(PtrKind::Workgroup, it->second);
           continue;
         }
+        if (auto it = const_lut_gv_map.find(gv); it != const_lut_gv_map.end()) {
+          add_root(PtrKind::ConstLut, it->second);
+          continue;
+        }
         return false;
       }
       if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(cur)) {
@@ -1633,23 +1811,11 @@ struct Compiler {
       }
     }
 
-    /* 2. Register static workgroup (addrspace 3) GlobalVariables referenced by fn. */
+    /* 2. Register static workgroup (addrspace 3) and read-only constant LUT (addrspace 2) globals. */
     for (llvm::GlobalVariable &gv : mod.globals()) {
       if (fc_map.count(&gv)) continue;
       if (gv.getAddressSpace() == 3) {
-        bool used = false;
-        for (const llvm::User *u : gv.users()) {
-          if (auto *inst = llvm::dyn_cast<llvm::Instruction>(u)) {
-            if (inst->getFunction() == &fn) {
-              used = true;
-              break;
-            }
-          } else {
-            used = true;
-            break;
-          }
-        }
-        if (!used) continue;
+        if (!is_gv_used_in_fn(gv, fn)) continue;
         uint64_t sz = 0;
         if (!try_type_alloc_bytes(dl, gv.getValueType(), sz) || sz == 0 || sz > max_wg ||
             sz > max_wg - wg_bytes_used) {
@@ -1662,6 +1828,26 @@ struct Compiler {
         wg_arrays.push_back(info);
         wg_gv_map[&gv] = idx;
         wg_bytes_used += static_cast<uint32_t>(sz);
+      } else if ((gv.getAddressSpace() == 2 || gv.getAddressSpace() == 0) &&
+                 gv.isConstant() && gv.hasInitializer()) {
+        if (!is_gv_used_in_fn(gv, fn)) continue;
+        uint64_t sz = 0;
+        if (!try_type_alloc_bytes(dl, gv.getValueType(), sz) || sz == 0 ||
+            sz > kMaxConstLutBytes || sz > kMaxConstLutTotalBytes - const_lut_bytes_used) {
+          return spv.fail("constant LUT global invalid or exceeds size limit");
+        }
+        std::vector<uint8_t> bytes(static_cast<size_t>(sz), 0u);
+        if (!serialize_const_to_bytes(dl, gv.getInitializer(), bytes, 0, 0)) {
+          return spv.fail("unsupported constant LUT initializer: " + gv.getName().str());
+        }
+        uint32_t idx = static_cast<uint32_t>(const_lut_arrays.size());
+        MemArrayInfo info;
+        info.total_bytes = static_cast<uint32_t>(sz);
+        info.storage = spv::StorageClassPrivate;
+        const_lut_arrays.push_back(info);
+        const_lut_data.push_back(std::move(bytes));
+        const_lut_gv_map[&gv] = idx;
+        const_lut_bytes_used += static_cast<uint32_t>(sz);
       }
     }
 
@@ -1812,7 +1998,8 @@ struct Compiler {
       llvm::SmallDenseSet<uint32_t, 8> poisoned;
       std::vector<std::pair<PtrKind, uint32_t>> sv_roots;
       auto is_mem_root = [](PtrKind k) {
-        return k == PtrKind::Buffer || k == PtrKind::Workgroup || k == PtrKind::Function;
+        return k == PtrKind::Buffer || k == PtrKind::Workgroup || k == PtrKind::Function ||
+               k == PtrKind::ConstLut;
       };
       bool changed = true;
       while (changed) {
@@ -1919,6 +2106,7 @@ struct Compiler {
     /* 4. Pre-scan all memory ops to select optimal race-free backing element types and readonly masks. */
     std::vector<BufferBinding> wg_stats(wg_arrays.size());
     std::vector<BufferBinding> fn_stats(fn_arrays.size());
+    std::vector<BufferBinding> lut_stats(const_lut_arrays.size());
     std::vector<std::pair<PtrKind, uint32_t>> roots;
     auto record_ptr_access = [&](const llvm::Value *ptr, llvm::Type *acc_ty, bool is_store,
                                  bool is_atomic) {
@@ -1940,6 +2128,8 @@ struct Compiler {
           record_access_type(wg_stats[rb.second], acc_ty, is_store, is_atomic);
         } else if (rb.first == PtrKind::Function && rb.second < fn_stats.size()) {
           record_access_type(fn_stats[rb.second], acc_ty, is_store, is_atomic);
+        } else if (rb.first == PtrKind::ConstLut && rb.second < lut_stats.size()) {
+          record_access_type(lut_stats[rb.second], acc_ty, is_store, is_atomic);
         }
       }
     };
@@ -2054,6 +2244,12 @@ struct Compiler {
           spv::StorageClassFunction, fn_arrays[i].elem, fn_arrays[i].total_bytes,
           &fn_arrays[i].ptr_elem_ty);
       if (!fn_arrays[i].var_id) return false;
+    }
+    for (size_t i = 0; i < const_lut_arrays.size(); i++) {
+      const_lut_arrays[i].elem = pick_elem(lut_stats[i], false);
+      const_lut_arrays[i].var_id = spv.make_const_lut_var(
+          const_lut_arrays[i].elem, const_lut_data[i], &const_lut_arrays[i].ptr_elem_ty);
+      if (!const_lut_arrays[i].var_id) return false;
     }
     return true;
   }
@@ -2600,6 +2796,8 @@ struct Compiler {
       hi32 = spv.get_const_u32(0x40000000u | p.base_id);
     } else if (p.kind == PtrKind::Function) {
       hi32 = spv.get_const_u32(0x20000000u | p.base_id);
+    } else if (p.kind == PtrKind::ConstLut) {
+      hi32 = spv.get_const_u32(0x10000000u | p.base_id);
     }
     uint32_t is_null = get_ptr_is_null(src_v);
     if (is_null != spv.get_const_bool(false)) {
@@ -2863,6 +3061,11 @@ struct Compiler {
         ptr_map[v] = p;
         return p;
       }
+      if (auto lit = const_lut_gv_map.find(gv); lit != const_lut_gv_map.end()) {
+        PtrInfo p{PtrKind::ConstLut, lit->second, spv.get_const_u32(0), 0, 0};
+        ptr_map[v] = p;
+        return p;
+      }
       spv.fail("unsupported global variable pointer: " + gv->getName().str());
       return {};
     }
@@ -3097,7 +3300,8 @@ struct Compiler {
                llvm::isa<llvm::ConstantPointerNull>(x);
       };
       auto is_mem_kind = [](PtrKind k) {
-        return k == PtrKind::Buffer || k == PtrKind::Workgroup || k == PtrKind::Function;
+        return k == PtrKind::Buffer || k == PtrKind::Workgroup || k == PtrKind::Function ||
+               k == PtrKind::ConstLut;
       };
       bool tn = is_nullish(sel->getTrueValue());
       bool fn_null = is_nullish(sel->getFalseValue());
@@ -3275,6 +3479,17 @@ struct Compiler {
       var_id = f.var_id;
       ptr_elem_ty = f.ptr_elem_ty;
       elem = f.elem;
+      is_ssbo = false;
+      return true;
+    }
+    if (ptr.kind == PtrKind::ConstLut) {
+      if (ptr.base_id >= const_lut_arrays.size() || !const_lut_arrays[ptr.base_id].var_id) {
+        return spv.fail("invalid constant LUT reference");
+      }
+      const MemArrayInfo &c = const_lut_arrays[ptr.base_id];
+      var_id = c.var_id;
+      ptr_elem_ty = c.ptr_elem_ty;
+      elem = c.elem;
       is_ssbo = false;
       return true;
     }
@@ -4067,9 +4282,11 @@ struct Compiler {
   }
 
   bool is_ptr_readonly(const PtrInfo &p) const {
+    if (p.kind == PtrKind::ConstLut) return true;
     if (p.kind == PtrKind::Buffer && (p.base_id >= kMaxBufferSlots || buffers[p.base_id].readonly)) {
       return true;
     }
+    if (p.is_dual() && p.alt_kind == PtrKind::ConstLut) return true;
     if (p.is_dual() && p.alt_kind == PtrKind::Buffer &&
         (p.alt_base_id >= kMaxBufferSlots || buffers[p.alt_base_id].readonly)) {
       return true;
