@@ -366,7 +366,7 @@ pub struct AirGlobal {
     pub is_const: bool,
     pub section: String,
     pub init_val: Option<ValueId>,
-    pub(crate) strtab_range: Option<(usize, usize)>,
+    pub strtab_range: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -382,7 +382,7 @@ pub struct AirFunction {
     /// Function-local values (starts after module_value_count + args).
     pub local_values: Vec<AirValue>,
     pub arg_value_base: ValueId,
-    pub(crate) strtab_range: Option<(usize, usize)>,
+    pub strtab_range: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone)]

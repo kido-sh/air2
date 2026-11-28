@@ -1,0 +1,21 @@
+[package]
+name = "air2-naga"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust Apple AIR to Naga IR and WebGPU WGSL backend"
+
+[features]
+default = []
+spv = ["naga/spv-out"]
+
+[dependencies]
+air2-core = { path = "../air2-core" }
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-out"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-out", "spv-out"] }
+wgpu = "30.0.2"
+pollster = "1.0"

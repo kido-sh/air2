@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/air2-core",
+    "crates/air2-naga",
 ]
 
 [workspace.package]
