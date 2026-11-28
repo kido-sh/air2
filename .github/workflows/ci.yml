@@ -21,13 +21,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install LLVM and SPIR-V validation tools
+      - name: Install LLVM, Vulkan lavapipe, and SPIR-V validation tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-dev cmake spirv-tools
+          sudo apt-get install -y llvm-dev cmake spirv-tools mesa-vulkan-drivers
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Workspace tests (with spirv-val)
+      - name: Workspace tests (with spirv-val and lavapipe WebGPU)
+        env:
+          AIR2_REQUIRE_WEBGPU: "1"
         run: cargo test --workspace -- --nocapture
       - name: Standalone C99 ABI test via Makefile
         run: make capi-test

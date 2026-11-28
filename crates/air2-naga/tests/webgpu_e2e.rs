@@ -98,7 +98,7 @@ struct WgpuHarness {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WgpuHarness {
-    fn new() -> Self {
+    fn try_new() -> Option<Self> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -113,14 +113,23 @@ impl WgpuHarness {
                 force_fallback_adapter: true,
                 ..Default::default()
             }))
-        })
-        .expect("failed to obtain WebGPU adapter");
+        });
+        let adapter = match adapter {
+            Ok(a) => a,
+            Err(e) => {
+                if std::env::var("AIR2_REQUIRE_WEBGPU").as_deref() == Ok("1") {
+                    panic!("AIR2_REQUIRE_WEBGPU=1 set but failed to obtain WebGPU adapter: {e}");
+                }
+                eprintln!("[air2-naga] skipping WebGPU execution test: no adapter available ({e})");
+                return None;
+            }
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("air2-naga-test"),
             ..Default::default()
         }))
         .expect("failed to create WebGPU device");
-        Self { device, queue }
+        Some(Self { device, queue })
     }
 
     fn run_compute(
@@ -309,7 +318,9 @@ fn real_metallib_lists_all_six_kernels_and_emits_wgsl_and_spirv() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn real_webgpu_execution_all_six_apple_metallib_kernels() {
-    let gpu = WgpuHarness::new();
+    let Some(gpu) = WgpuHarness::try_new() else {
+        return;
+    };
 
     // 1. vec_add (1024 floats)
     {
