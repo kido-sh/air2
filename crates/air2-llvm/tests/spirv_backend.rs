@@ -1,0 +1,450 @@
+// Copyright (c) 2026 The air2 authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use air2_core::{
+    CompilerContext, TargetCaps, TargetProfile, INPUT_METALLIB, TARGET_SPIRV,
+};
+use air2_llvm::{compile_bitcode_to_spirv, compile_metallib_to_spirv, SpirvBackend};
+
+const REAL_METALLIB: &[u8] = include_bytes!("../../air2-naga/tests/fixtures/real_apple_kernels.metallib");
+
+// SPIR-V 1.6 constants for structural inspection.
+const SPV_MAGIC: u32 = 0x0723_0203;
+const OP_CAPABILITY: u16 = 17;
+const OP_EXTENSION: u16 = 10;
+const OP_MEMORY_MODEL: u16 = 14;
+const OP_DECORATE: u16 = 71;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_PHI: u16 = 245;
+const OP_TYPE_COOP_MATRIX_KHR: u16 = 4456;
+const OP_COOP_MATRIX_LOAD_KHR: u16 = 4457;
+const OP_COOP_MATRIX_STORE_KHR: u16 = 4458;
+const OP_COOP_MATRIX_MUL_ADD_KHR: u16 = 4459;
+
+const CAP_INT64: u32 = 11;
+const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
+const CAP_COOP_MATRIX_KHR: u32 = 6022;
+const DEC_SPEC_ID: u32 = 1;
+const MEMORY_MODEL_GLSL450: u32 = 1;
+const MEMORY_MODEL_VULKAN: u32 = 3;
+
+struct SpvInspection {
+    capabilities: Vec<u32>,
+    extensions: Vec<String>,
+    memory_model: (u32, u32),
+    spec_ids: Vec<u32>,
+    opcodes: Vec<u16>,
+}
+
+fn inspect_spirv(words: &[u32]) -> SpvInspection {
+    assert!(words.len() >= 5, "SPIR-V binary too short");
+    assert_eq!(words[0], SPV_MAGIC, "invalid SPIR-V magic");
+    let bound = words[3];
+    assert!(bound > 1, "invalid SPIR-V ID bound");
+
+    let mut caps = Vec::new();
+    let mut exts = Vec::new();
+    let mut mem_model = (0u32, 0u32);
+    let mut spec_ids = Vec::new();
+    let mut opcodes = Vec::new();
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let header = words[i];
+        let wc = (header >> 16) as usize;
+        let op = (header & 0xFFFF) as u16;
+        assert!(wc >= 1, "SPIR-V instruction with zero word count at {i}");
+        assert!(
+            i + wc <= words.len(),
+            "SPIR-V instruction overflows binary at {i} (wc={wc}, len={})",
+            words.len()
+        );
+        let ops = &words[i + 1..i + wc];
+        opcodes.push(op);
+
+        match op {
+            OP_CAPABILITY if !ops.is_empty() => caps.push(ops[0]),
+            OP_EXTENSION => {
+                let mut bytes = Vec::new();
+                for &w in ops {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+                    bytes.truncate(nul);
+                }
+                exts.push(String::from_utf8(bytes).expect("valid UTF-8 extension name"));
+            }
+            OP_MEMORY_MODEL if ops.len() >= 2 => {
+                mem_model = (ops[0], ops[1]);
+            }
+            OP_DECORATE if ops.len() >= 3 && ops[1] == DEC_SPEC_ID => {
+                spec_ids.push(ops[2]);
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    // If spirv-val is installed locally, run full Vulkan 1.3 spec validation too.
+    if let Ok(mut child) = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        use std::io::Write;
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&bytes).expect("write spirv to spirv-val");
+        }
+        let out = child.wait_with_output().expect("wait spirv-val");
+        assert!(
+            out.status.success(),
+            "spirv-val rejected SPIR-V:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    SpvInspection {
+        capabilities: caps,
+        extensions: exts,
+        memory_model: mem_model,
+        spec_ids,
+        opcodes,
+    }
+}
+
+fn find_llvm_as() -> Option<PathBuf> {
+    if let Ok(cfg) = std::env::var("AIR2_LLVM_CONFIG").or_else(|_| std::env::var("LLVM_CONFIG")) {
+        if let Some(dir) = PathBuf::from(cfg).parent() {
+            let p = dir.join("llvm-as");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for path in [
+        "/opt/homebrew/opt/llvm/bin/llvm-as",
+        "/usr/local/opt/llvm/bin/llvm-as",
+    ] {
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for cand in ["llvm-as-23", "llvm-as-22", "llvm-as-21", "llvm-as-20", "llvm-as"] {
+        if Command::new(cand).arg("--version").output().is_ok() {
+            return Some(PathBuf::from(cand));
+        }
+    }
+    None
+}
+
+fn assemble_ir_to_bitcode(ir: &str) -> Vec<u8> {
+    use std::io::Write;
+    let llvm_as = find_llvm_as().expect("llvm-as required for IR assembly tests");
+    let mut child = Command::new(llvm_as)
+        .args(["-o", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn llvm-as");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ir.as_bytes())
+        .expect("write IR to llvm-as");
+    let out = child.wait_with_output().expect("wait llvm-as");
+    assert!(
+        out.status.success(),
+        "llvm-as failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn real_apple_metallib_compiles_under_all_profiles_with_configurable_spec_ids() {
+    let kernels = [
+        "vec_add",
+        "saxpy_fc",
+        "matmul_tiled",
+        "mandelbrot",
+        "math_intrinsics",
+        "half_scale_add",
+    ];
+
+    for (profile, expected_base) in [
+        (TargetProfile::VulkanGeneric, 65536u32),
+        (TargetProfile::HikariG18, 1000u32),
+        (TargetProfile::MaliPanvk, 65536u32),
+        (TargetProfile::BroadcomV3d, 65536u32),
+    ] {
+        let caps = TargetCaps::from_profile(profile);
+        for name in kernels {
+            let compiled = compile_metallib_to_spirv(REAL_METALLIB, name, &caps)
+                .unwrap_or_else(|e| panic!("failed {name} on {}: {e}", profile.as_str()));
+            let info = inspect_spirv(&compiled.words);
+            assert!(
+                info.spec_ids.contains(&expected_base)
+                    && info.spec_ids.contains(&(expected_base + 1))
+                    && info.spec_ids.contains(&(expected_base + 2)),
+                "missing expected LocalSizeId SpecIds [{expected_base}..={}] for {name} on {}: got {:?}",
+                expected_base + 2,
+                profile.as_str(),
+                info.spec_ids
+            );
+            assert_eq!(info.memory_model, (0, MEMORY_MODEL_GLSL450));
+            assert!(info.extensions.is_empty());
+            if profile == TargetProfile::BroadcomV3d {
+                assert!(
+                    !info.capabilities.contains(&CAP_INT64),
+                    "BroadcomV3d leaked CapabilityInt64 for {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn function_constant_spec_id_collision_is_checked_dynamically_against_base() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i32:32:32-f32:32:32"
+@fc1000 = external addrspace(2) constant float
+
+define void @fc_at_1000(ptr addrspace(1) %out, i32 %gid) {
+entry:
+  %v = load float, ptr addrspace(2) @fc1000, align 4
+  %p = getelementptr inbounds float, ptr addrspace(1) %out, i32 %gid
+  store float %v, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.function_constants = !{!10}
+!0 = !{ptr @fc_at_1000, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.thread_position_in_grid"}
+!10 = !{ptr addrspace(2) @fc1000, !"air.location_index", i32 1000}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+
+    // Base 65536 (VulkanGeneric): FC SpecId 1000 does NOT collide and must succeed.
+    let vk_caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let ok = compile_bitcode_to_spirv(&bc, "fc_at_1000", &vk_caps).expect("base 65536 allows FC 1000");
+    let info = inspect_spirv(&ok.words);
+    assert!(info.spec_ids.contains(&1000));
+    assert!(info.spec_ids.contains(&65536));
+
+    // Base 1000 (HikariG18): FC SpecId 1000 collides with LocalSizeId [1000..=1002] and must fail cleanly.
+    let g18_caps = TargetCaps::from_profile(TargetProfile::HikariG18);
+    let err = compile_bitcode_to_spirv(&bc, "fc_at_1000", &g18_caps)
+        .expect_err("base 1000 must reject colliding FC SpecId 1000");
+    assert!(
+        err.to_string().contains("location_index"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn coop_matrix_fp16_8x8_on_vs_off_with_loop_accumulator() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+declare <2 x half> @air.simdgroup_matrix_8x8_create.v2f16(half)
+declare <2 x half> @air.simdgroup_matrix_8x8_load.v2f16.p1(ptr addrspace(1), i64, i1)
+declare <2 x half> @air.simdgroup_matrix_8x8_multiply_accumulate.v2f16(<2 x half>, <2 x half>, <2 x half>)
+declare void @air.simdgroup_matrix_8x8_store.v2f16.p1(<2 x half>, ptr addrspace(1), i64, i1)
+
+define void @gemm_fp16_8x8(ptr addrspace(1) readonly %a,
+                           ptr addrspace(1) readonly %b,
+                           ptr addrspace(1) writeonly %d,
+                           ptr addrspace(2) readonly %k_ptr) {
+entry:
+  %k_tiles = load i32, ptr addrspace(2) %k_ptr, align 4
+  %acc0 = call <2 x half> @air.simdgroup_matrix_8x8_create.v2f16(half 0xH0000)
+  br label %loop
+
+loop:
+  %k = phi i32 [ 0, %entry ], [ %k_next, %loop ]
+  %acc = phi <2 x half> [ %acc0, %entry ], [ %acc_next, %loop ]
+  %off = mul i32 %k, 8
+  %off64 = zext i32 %off to i64
+  %pa = getelementptr inbounds half, ptr addrspace(1) %a, i64 %off64
+  %row_off = mul i32 %off, 8
+  %row64 = zext i32 %row_off to i64
+  %pb = getelementptr inbounds half, ptr addrspace(1) %b, i64 %row64
+  %ma = call <2 x half> @air.simdgroup_matrix_8x8_load.v2f16.p1(ptr addrspace(1) %pa, i64 64, i1 false)
+  %mb = call <2 x half> @air.simdgroup_matrix_8x8_load.v2f16.p1(ptr addrspace(1) %pb, i64 8, i1 false)
+  %acc_next = call <2 x half> @air.simdgroup_matrix_8x8_multiply_accumulate.v2f16(<2 x half> %ma, <2 x half> %mb, <2 x half> %acc)
+  %k_next = add i32 %k, 1
+  %cont = icmp ult i32 %k_next, %k_tiles
+  br i1 %cont, label %loop, label %done
+
+done:
+  call void @air.simdgroup_matrix_8x8_store.v2f16.p1(<2 x half> %acc_next, ptr addrspace(1) %d, i64 8, i1 false)
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @gemm_fp16_8x8, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+
+    // 1. Capability ON (HikariG18 + coop_matrix_fp16_8x8)
+    let mut caps_on = TargetCaps::from_profile(TargetProfile::HikariG18);
+    caps_on.has_coop_matrix_fp16_8x8 = true;
+    let spv_on = compile_bitcode_to_spirv(&bc, "gemm_fp16_8x8", &caps_on)
+        .expect("coop-matrix FP16 compile");
+    assert_eq!(spv_on.binding_mask, 0b1111);
+    assert_eq!(spv_on.readonly_mask, 0b1011);
+
+    let info_on = inspect_spirv(&spv_on.words);
+    assert!(info_on.extensions.iter().any(|e| e == "SPV_KHR_cooperative_matrix"));
+    assert!(info_on.capabilities.contains(&CAP_COOP_MATRIX_KHR));
+    assert!(info_on.capabilities.contains(&CAP_VULKAN_MEMORY_MODEL));
+    assert_eq!(info_on.memory_model, (0, MEMORY_MODEL_VULKAN));
+    assert!(info_on.spec_ids.contains(&1000));
+    assert_eq!(
+        info_on.opcodes.iter().filter(|&&o| o == OP_TYPE_COOP_MATRIX_KHR).count(),
+        3,
+        "expected MatrixA, MatrixB, and MatrixAccumulator types"
+    );
+    assert_eq!(
+        info_on.opcodes.iter().filter(|&&o| o == OP_COOP_MATRIX_LOAD_KHR).count(),
+        2
+    );
+    assert_eq!(
+        info_on.opcodes.iter().filter(|&&o| o == OP_COOP_MATRIX_MUL_ADD_KHR).count(),
+        1
+    );
+    assert_eq!(
+        info_on.opcodes.iter().filter(|&&o| o == OP_COOP_MATRIX_STORE_KHR).count(),
+        1
+    );
+    assert!(info_on.opcodes.contains(&OP_COMPOSITE_CONSTRUCT));
+    assert!(info_on.opcodes.contains(&OP_PHI));
+
+    // 2. Capability OFF (VulkanGeneric and BroadcomV3d 16-lane) -> subgroup fallback
+    for prof in [TargetProfile::VulkanGeneric, TargetProfile::BroadcomV3d] {
+        let caps_off = TargetCaps::from_profile(prof);
+        let spv_off = compile_bitcode_to_spirv(&bc, "gemm_fp16_8x8", &caps_off)
+            .unwrap_or_else(|e| panic!("fallback failed on {}: {e}", prof.as_str()));
+        let info_off = inspect_spirv(&spv_off.words);
+        assert!(info_off.extensions.is_empty());
+        assert!(!info_off.capabilities.contains(&CAP_COOP_MATRIX_KHR));
+        assert_eq!(info_off.memory_model, (0, MEMORY_MODEL_GLSL450));
+        assert!(!info_off.opcodes.contains(&OP_COOP_MATRIX_MUL_ADD_KHR));
+    }
+}
+
+#[test]
+fn coop_matrix_fp32_8x8_and_graceful_fallback_on_extractelement() {
+    let ir_fp32 = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i32:32:32-i64:64:64-f32:32:32"
+
+declare <2 x float> @air.simdgroup_matrix_8x8_load.v2f32.p1(ptr addrspace(1), i64, i1)
+declare <2 x float> @air.simdgroup_matrix_8x8_multiply.v2f32(<2 x float>, <2 x float>)
+declare void @air.simdgroup_matrix_8x8_store.v2f32.p1(<2 x float>, ptr addrspace(1), i64, i1)
+
+define void @gemm_fp32_8x8(ptr addrspace(1) readonly %a,
+                           ptr addrspace(1) readonly %b,
+                           ptr addrspace(1) writeonly %d) {
+entry:
+  %ma = call <2 x float> @air.simdgroup_matrix_8x8_load.v2f32.p1(ptr addrspace(1) %a, i64 8, i1 false)
+  %mb = call <2 x float> @air.simdgroup_matrix_8x8_load.v2f32.p1(ptr addrspace(1) %b, i64 8, i1 true)
+  %md = call <2 x float> @air.simdgroup_matrix_8x8_multiply.v2f32(<2 x float> %ma, <2 x float> %mb)
+  call void @air.simdgroup_matrix_8x8_store.v2f32.p1(<2 x float> %md, ptr addrspace(1) %d, i64 8, i1 false)
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @gemm_fp32_8x8, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1}
+"#;
+    let bc = assemble_ir_to_bitcode(ir_fp32);
+    let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps.has_coop_matrix_fp32_8x8 = true;
+    let spv = compile_bitcode_to_spirv(&bc, "gemm_fp32_8x8", &caps).expect("coop FP32 compile");
+    let info = inspect_spirv(&spv.words);
+    assert!(info.capabilities.contains(&CAP_COOP_MATRIX_KHR));
+    assert!(info.opcodes.contains(&OP_COOP_MATRIX_MUL_ADD_KHR));
+
+    // Incompatible extractelement use must gracefully fall back instead of emitting invalid SPIR-V.
+    let ir_fallback = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i32:32:32-i64:64:64-f32:32:32"
+
+declare <2 x float> @air.simdgroup_matrix_8x8_load.v2f32.p1(ptr addrspace(1), i64, i1)
+declare <2 x float> @air.simdgroup_matrix_8x8_multiply.v2f32(<2 x float>, <2 x float>)
+
+define void @gemm_extract_fallback(ptr addrspace(1) readonly %a,
+                                   ptr addrspace(1) readonly %b,
+                                   ptr addrspace(1) writeonly %out,
+                                   i32 %gid) {
+entry:
+  %ma = call <2 x float> @air.simdgroup_matrix_8x8_load.v2f32.p1(ptr addrspace(1) %a, i64 8, i1 false)
+  %mb = call <2 x float> @air.simdgroup_matrix_8x8_load.v2f32.p1(ptr addrspace(1) %b, i64 8, i1 false)
+  %md = call <2 x float> @air.simdgroup_matrix_8x8_multiply.v2f32(<2 x float> %ma, <2 x float> %mb)
+  %e0 = extractelement <2 x float> %md, i32 0
+  %p = getelementptr inbounds float, ptr addrspace(1) %out, i32 %gid
+  store float %e0, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @gemm_extract_fallback, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.thread_position_in_grid"}
+"#;
+    let bc_fb = assemble_ir_to_bitcode(ir_fallback);
+    let spv_fb = compile_bitcode_to_spirv(&bc_fb, "gemm_extract_fallback", &caps)
+        .expect("graceful fallback must succeed");
+    let info_fb = inspect_spirv(&spv_fb.words);
+    assert!(!info_fb.capabilities.contains(&CAP_COOP_MATRIX_KHR));
+    assert_eq!(info_fb.memory_model, (0, MEMORY_MODEL_GLSL450));
+}
+
+#[test]
+fn context_spirv_backend_compiles_real_metallib() {
+    let ctx = CompilerContext::new();
+    ctx.register_backend(Arc::new(SpirvBackend)).unwrap();
+    let caps = TargetCaps::from_profile(TargetProfile::HikariG18);
+    let out = ctx
+        .compile(REAL_METALLIB, INPUT_METALLIB, TARGET_SPIRV, "matmul_tiled", &caps)
+        .expect("context SPIR-V compile");
+    assert_eq!(out.target_format, TARGET_SPIRV);
+    assert_eq!(out.bytes.len() % 4, 0);
+    let words: Vec<u32> = out
+        .bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let info = inspect_spirv(&words);
+    assert!(info.spec_ids.contains(&1000));
+}
