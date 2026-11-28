@@ -17,8 +17,12 @@ const SPV_MAGIC: u32 = 0x0723_0203;
 const OP_CAPABILITY: u16 = 17;
 const OP_EXTENSION: u16 = 10;
 const OP_MEMORY_MODEL: u16 = 14;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_CONSTANT_COMPOSITE: u16 = 44;
+const OP_VARIABLE: u16 = 59;
 const OP_DECORATE: u16 = 71;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_ATOMIC_IADD: u16 = 234;
 const OP_PHI: u16 = 245;
 const OP_TYPE_COOP_MATRIX_KHR: u16 = 4456;
 const OP_COOP_MATRIX_LOAD_KHR: u16 = 4457;
@@ -31,6 +35,7 @@ const CAP_COOP_MATRIX_KHR: u32 = 6022;
 const DEC_SPEC_ID: u32 = 1;
 const MEMORY_MODEL_GLSL450: u32 = 1;
 const MEMORY_MODEL_VULKAN: u32 = 3;
+const STORAGE_CLASS_PRIVATE: u32 = 6;
 
 struct SpvInspection {
     capabilities: Vec<u32>,
@@ -38,6 +43,7 @@ struct SpvInspection {
     memory_model: (u32, u32),
     spec_ids: Vec<u32>,
     opcodes: Vec<u16>,
+    private_init_vars: usize,
 }
 
 fn inspect_spirv(words: &[u32]) -> SpvInspection {
@@ -51,6 +57,7 @@ fn inspect_spirv(words: &[u32]) -> SpvInspection {
     let mut mem_model = (0u32, 0u32);
     let mut spec_ids = Vec::new();
     let mut opcodes = Vec::new();
+    let mut private_init_vars = 0usize;
 
     let mut i = 5usize;
     while i < words.len() {
@@ -80,6 +87,16 @@ fn inspect_spirv(words: &[u32]) -> SpvInspection {
             }
             OP_MEMORY_MODEL if ops.len() >= 2 => {
                 mem_model = (ops[0], ops[1]);
+            }
+            OP_TYPE_VECTOR if ops.len() >= 3 => {
+                assert!(
+                    (2..=4).contains(&ops[2]),
+                    "illegal SPIR-V vector width {} emitted",
+                    ops[2]
+                );
+            }
+            OP_VARIABLE if ops.len() == 4 && ops[2] == STORAGE_CLASS_PRIVATE => {
+                private_init_vars += 1;
             }
             OP_DECORATE if ops.len() >= 3 && ops[1] == DEC_SPEC_ID => {
                 spec_ids.push(ops[2]);
@@ -119,6 +136,7 @@ fn inspect_spirv(words: &[u32]) -> SpvInspection {
         memory_model: mem_model,
         spec_ids,
         opcodes,
+        private_init_vars,
     }
 }
 
@@ -449,4 +467,342 @@ fn context_spirv_backend_compiles_real_metallib() {
         .collect();
     let info = inspect_spirv(&words);
     assert!(info.spec_ids.contains(&1000));
+}
+
+#[test]
+fn metal4_simdgroup_matrix_mixed_fp16_fp32_and_alloca_tile_array() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+%"struct.metal::simdgroup_matrix.2" = type { <64 x float> }
+
+declare <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float)
+declare <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p1f16(ptr addrspace(1), <2 x i64>, <2 x i64>, <2 x i64>)
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half>, <64 x half>, <64 x float>)
+declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addrspace(1), <2 x i64>, <2 x i64>, <2 x i64>)
+
+define void @m4_mixed_gemm(ptr addrspace(1) readonly %a,
+                           ptr addrspace(1) readonly %b,
+                           ptr addrspace(1) writeonly %d,
+                           ptr addrspace(2) readonly %params) {
+entry:
+  %acc = alloca [2 x %"struct.metal::simdgroup_matrix.2"], align 256
+  %stride32 = load i32, ptr addrspace(2) %params, align 4
+  %stride64 = zext i32 %stride32 to i64
+  %z0 = call <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float 0.000000e+00)
+  br label %init_loop
+
+init_loop:
+  %i = phi i32 [ 0, %entry ], [ %i_next, %init_loop ]
+  %i64 = zext i32 %i to i64
+  %slot = getelementptr inbounds [2 x %"struct.metal::simdgroup_matrix.2"], ptr %acc, i64 0, i64 %i64, i32 0
+  store <64 x float> %z0, ptr %slot, align 256
+  %i_next = add i32 %i, 1
+  %init_cont = icmp ult i32 %i_next, 2
+  br i1 %init_cont, label %init_loop, label %mma_loop
+
+mma_loop:
+  %t = phi i32 [ 0, %init_loop ], [ %t_next, %mma_loop ]
+  %t64 = zext i32 %t to i64
+  %mslot = getelementptr inbounds [2 x %"struct.metal::simdgroup_matrix.2"], ptr %acc, i64 0, i64 %t64, i32 0
+  %cur = load <64 x float>, ptr %mslot, align 256
+  %a_strides = insertelement <2 x i64> <i64 1, i64 poison>, i64 %stride64, i64 1
+  %b_strides = insertelement <2 x i64> <i64 poison, i64 1>, i64 %stride64, i64 0
+  %ma = call <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p1f16(ptr addrspace(1) %a, <2 x i64> <i64 8, i64 8>, <2 x i64> %a_strides, <2 x i64> zeroinitializer)
+  %mb = call <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p1f16(ptr addrspace(1) %b, <2 x i64> <i64 8, i64 8>, <2 x i64> %b_strides, <2 x i64> zeroinitializer)
+  %next = call <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %ma, <64 x half> %mb, <64 x float> %cur)
+  store <64 x float> %next, ptr %mslot, align 256
+  %t_next = add i32 %t, 1
+  %mma_cont = icmp ult i32 %t_next, 2
+  br i1 %mma_cont, label %mma_loop, label %store_done
+
+store_done:
+  %p0 = getelementptr inbounds [2 x %"struct.metal::simdgroup_matrix.2"], ptr %acc, i64 0, i64 0, i32 0
+  %r0 = load <64 x float>, ptr %p0, align 256
+  call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %r0, ptr addrspace(1) %d, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer)
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @m4_mixed_gemm, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+
+    // 1. HikariG18 + coop_matrix_fp16_8x8 ON -> real SPV_KHR_cooperative_matrix (f16*f16+f32->f32)
+    let mut caps_on = TargetCaps::from_profile(TargetProfile::HikariG18);
+    caps_on.has_coop_matrix_fp16_8x8 = true;
+    let spv_on = compile_bitcode_to_spirv(&bc, "m4_mixed_gemm", &caps_on)
+        .expect("Metal 4 mixed coop-matrix compile");
+    let info_on = inspect_spirv(&spv_on.words);
+    assert!(info_on.extensions.iter().any(|e| e == "SPV_KHR_cooperative_matrix"));
+    assert!(info_on.capabilities.contains(&CAP_COOP_MATRIX_KHR));
+    assert!(info_on.capabilities.contains(&CAP_VULKAN_MEMORY_MODEL));
+    assert_eq!(info_on.memory_model, (0, MEMORY_MODEL_VULKAN));
+    assert_eq!(
+        info_on.opcodes.iter().filter(|&&o| o == OP_TYPE_COOP_MATRIX_KHR).count(),
+        3
+    );
+    assert_eq!(
+        info_on.opcodes.iter().filter(|&&o| o == OP_COOP_MATRIX_LOAD_KHR).count(),
+        2
+    );
+    assert_eq!(
+        info_on.opcodes.iter().filter(|&&o| o == OP_COOP_MATRIX_MUL_ADD_KHR).count(),
+        1
+    );
+    assert_eq!(
+        info_on.opcodes.iter().filter(|&&o| o == OP_COOP_MATRIX_STORE_KHR).count(),
+        1
+    );
+    assert!(info_on.opcodes.contains(&OP_COMPOSITE_CONSTRUCT));
+
+    // 2. VulkanGeneric + BroadcomV3d (coop OFF) -> 32-lane fallback with zero >4-lane vectors / zero Int64
+    for prof in [TargetProfile::VulkanGeneric, TargetProfile::BroadcomV3d] {
+        let caps_off = TargetCaps::from_profile(prof);
+        let spv_off = compile_bitcode_to_spirv(&bc, "m4_mixed_gemm", &caps_off)
+            .unwrap_or_else(|e| panic!("Metal 4 fallback failed on {}: {e}", prof.as_str()));
+        let info_off = inspect_spirv(&spv_off.words);
+        assert!(info_off.extensions.is_empty());
+        assert!(!info_off.capabilities.contains(&CAP_COOP_MATRIX_KHR));
+        assert_eq!(info_off.memory_model, (0, MEMORY_MODEL_GLSL450));
+        if prof == TargetProfile::BroadcomV3d {
+            assert!(!info_off.capabilities.contains(&CAP_INT64));
+        }
+    }
+}
+
+#[test]
+fn metal4_simdgroup_matrix_thread_element_ops_fall_back_cleanly() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+declare <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float)
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f32.v64f32(<64 x half>, <64 x float>, <64 x float>)
+
+define void @m4_mv_mma(ptr addrspace(1) readonly %a,
+                       ptr addrspace(1) readonly %b,
+                       ptr addrspace(1) writeonly %out,
+                       i32 %gid) {
+entry:
+  %p2 = getelementptr inbounds <2 x half>, ptr addrspace(1) %a, i32 %gid
+  %ah = load <2 x half>, ptr addrspace(1) %p2, align 4
+  %pb0 = getelementptr inbounds float, ptr addrspace(1) %b, i32 %gid
+  %bv = load float, ptr addrspace(1) %pb0, align 4
+  %ma = shufflevector <2 x half> %ah, <2 x half> poison, <64 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
+  %mb0 = insertelement <64 x float> undef, float %bv, i64 0
+  %mb1 = insertelement <64 x float> %mb0, float %bv, i64 1
+  %acc = call <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float 0.000000e+00)
+  %res = call <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f32.v64f32(<64 x half> %ma, <64 x float> %mb1, <64 x float> %acc)
+  %e0 = extractelement <64 x float> %res, i64 0
+  %e1 = extractelement <64 x float> %res, i64 1
+  %sum = fadd float %e0, %e1
+  %po = getelementptr inbounds float, ptr addrspace(1) %out, i32 %gid
+  store float %sum, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @m4_mv_mma, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.thread_position_in_grid"}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+    let mut caps = TargetCaps::from_profile(TargetProfile::HikariG18);
+    caps.has_coop_matrix_fp16_8x8 = true;
+    let spv = compile_bitcode_to_spirv(&bc, "m4_mv_mma", &caps).expect("m4_mv_mma compile");
+    let info = inspect_spirv(&spv.words);
+    assert!(!info.capabilities.contains(&CAP_COOP_MATRIX_KHR));
+    assert_eq!(info.memory_model, (0, MEMORY_MODEL_GLSL450));
+}
+
+#[test]
+fn sroa_dual_root_pointer_alloca_and_pointer_phi() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i32:32:32-i64:64:64-f32:32:32"
+
+define void @dual_ptr_alloca_phi(ptr addrspace(1) readonly %buf0,
+                                 ptr addrspace(1) readonly %buf1,
+                                 ptr addrspace(1) writeonly %out,
+                                 ptr addrspace(2) readonly %cfg,
+                                 i32 %gid) {
+entry:
+  %pm = alloca [2 x ptr addrspace(1)], align 8
+  %st = alloca { float, float }, align 4
+  %s0 = getelementptr inbounds { float, float }, ptr %st, i64 0, i32 0
+  %s1 = getelementptr inbounds { float, float }, ptr %st, i64 0, i32 1
+  store float 1.000000e+00, ptr %s0, align 4
+  store float 2.000000e+00, ptr %s1, align 4
+  %p0 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %pm, i64 0, i64 0
+  %p1 = getelementptr inbounds [2 x ptr addrspace(1)], ptr %pm, i64 0, i64 1
+  store ptr addrspace(1) %buf0, ptr %p0, align 8
+  store ptr addrspace(1) %buf1, ptr %p1, align 8
+  %flag = load i32, ptr addrspace(2) %cfg, align 4
+  %cond = icmp ne i32 %flag, 0
+  br i1 %cond, label %then_bb, label %else_bb
+
+then_bb:
+  %idx_t = and i32 %gid, 1
+  %idx_t64 = zext i32 %idx_t to i64
+  %slot_t = getelementptr inbounds [2 x ptr addrspace(1)], ptr %pm, i64 0, i64 %idx_t64
+  %lp_t = load ptr addrspace(1), ptr %slot_t, align 8
+  %adv_t = getelementptr inbounds float, ptr addrspace(1) %lp_t, i64 4
+  store ptr addrspace(1) %adv_t, ptr %slot_t, align 8
+  br label %merge_bb
+
+else_bb:
+  %lp_e = load ptr addrspace(1), ptr %p1, align 8
+  br label %merge_bb
+
+merge_bb:
+  %merged_ptr = phi ptr addrspace(1) [ %adv_t, %then_bb ], [ %lp_e, %else_bb ]
+  %val = load float, ptr addrspace(1) %merged_ptr, align 4
+  %a = load float, ptr %s0, align 4
+  %b = load float, ptr %s1, align 4
+  %acc = fadd float %val, %a
+  %res = fadd float %acc, %b
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i32 %gid
+  store float %res, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @dual_ptr_alloca_phi, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2}
+!7 = !{i32 4, !"air.thread_position_in_grid"}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+    for prof in [TargetProfile::VulkanGeneric, TargetProfile::HikariG18, TargetProfile::BroadcomV3d] {
+        let caps = TargetCaps::from_profile(prof);
+        let spv = compile_bitcode_to_spirv(&bc, "dual_ptr_alloca_phi", &caps)
+            .unwrap_or_else(|e| panic!("dual_ptr_alloca_phi failed on {}: {e}", prof.as_str()));
+        assert_eq!(spv.binding_mask, 0b1111);
+        assert_eq!(spv.readonly_mask, 0b1011);
+        let info = inspect_spirv(&spv.words);
+        assert!(info.opcodes.contains(&OP_PHI));
+        if prof == TargetProfile::BroadcomV3d {
+            assert!(!info.capabilities.contains(&CAP_INT64));
+        }
+    }
+}
+
+#[test]
+fn addrspace2_constant_lut_globals_lower_to_private_arrays() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i32:32:32-i64:64:64-f32:32:32"
+
+@lut_f32 = internal unnamed_addr addrspace(2) constant [4 x float] [float 0.0, float 1.5, float -2.5, float 4.0], align 4
+@lut_i64 = internal unnamed_addr addrspace(2) constant [2 x i64] [i64 578721382704613384, i64 3110627432037296939], align 8
+
+define void @lut_lookup(ptr addrspace(1) writeonly %out, i32 %gid) {
+entry:
+  %i0 = and i32 %gid, 3
+  %i0_64 = zext i32 %i0 to i64
+  %pf = getelementptr inbounds [4 x float], ptr addrspace(2) @lut_f32, i64 0, i64 %i0_64
+  %vf = load float, ptr addrspace(2) %pf, align 4
+  %i1 = and i32 %gid, 1
+  %i1_64 = zext i32 %i1 to i64
+  %pq = getelementptr inbounds [2 x i64], ptr addrspace(2) @lut_i64, i64 0, i64 %i1_64
+  %b_idx = and i32 %gid, 7
+  %b_64 = zext i32 %b_idx to i64
+  %pb = getelementptr inbounds i8, ptr addrspace(2) %pq, i64 %b_64
+  %vb = load i8, ptr addrspace(2) %pb, align 1
+  %vb_f = uitofp i8 %vb to float
+  %sum = fadd float %vf, %vb_f
+  %dst = getelementptr inbounds float, ptr addrspace(1) %out, i32 %gid
+  store float %sum, ptr addrspace(1) %dst, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @lut_lookup, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.thread_position_in_grid"}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+    for prof in [TargetProfile::VulkanGeneric, TargetProfile::HikariG18, TargetProfile::BroadcomV3d] {
+        let caps = TargetCaps::from_profile(prof);
+        let spv = compile_bitcode_to_spirv(&bc, "lut_lookup", &caps)
+            .unwrap_or_else(|e| panic!("lut_lookup failed on {}: {e}", prof.as_str()));
+        let info = inspect_spirv(&spv.words);
+        assert_eq!(info.private_init_vars, 2, "expected 2 initialized Private LUT arrays");
+        assert!(info.opcodes.contains(&OP_CONSTANT_COMPOSITE));
+        if prof == TargetProfile::BroadcomV3d {
+            assert!(!info.capabilities.contains(&CAP_INT64));
+        }
+    }
+}
+
+#[test]
+fn long_tail_bool_convert_usub_sat_wide_vec_atomic_and_aligned_ptr() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+declare i1 @air.convert.u.i1.f.f32(float)
+declare i32 @llvm.usub.sat.i32(i32, i32)
+declare i32 @air.atomic.global.add.s.i32(ptr addrspace(1), i32, i32, i32, i32, i1)
+
+define void @long_tail_ops(ptr addrspace(1) readonly %src_h,
+                           ptr addrspace(1) writeonly %dst_h,
+                           ptr addrspace(1) readonly %raw,
+                           ptr addrspace(1) %counter,
+                           i32 %gid) {
+entry:
+  %g64 = zext i32 %gid to i64
+  %ps = getelementptr inbounds <8 x half>, ptr addrspace(1) %src_h, i64 %g64
+  %v8 = load <8 x half>, ptr addrspace(1) %ps, align 16
+  %pd = getelementptr inbounds <8 x half>, ptr addrspace(1) %dst_h, i64 %g64
+  store <8 x half> %v8, ptr addrspace(1) %pd, align 16
+  %bp = getelementptr inbounds i8, ptr addrspace(1) %raw, i64 %g64
+  %pi = ptrtoint ptr addrspace(1) %bp to i64
+  %aligned_i = and i64 %pi, -4
+  %aligned_p = inttoptr i64 %aligned_i to ptr addrspace(1)
+  %w = load i32, ptr addrspace(1) %aligned_p, align 4
+  %sat = call i32 @llvm.usub.sat.i32(i32 %w, i32 7)
+  %f = uitofp i32 %sat to float
+  %nz = call i1 @air.convert.u.i1.f.f32(float %f)
+  %inc = select i1 %nz, i32 1, i32 0
+  %old = call i32 @air.atomic.global.add.s.i32(ptr addrspace(1) %counter, i32 %inc, i32 0, i32 2, i32 0, i1 true)
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @long_tail_ops, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!7 = !{i32 4, !"air.thread_position_in_grid"}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+    for prof in [TargetProfile::VulkanGeneric, TargetProfile::BroadcomV3d] {
+        let caps = TargetCaps::from_profile(prof);
+        let spv = compile_bitcode_to_spirv(&bc, "long_tail_ops", &caps)
+            .unwrap_or_else(|e| panic!("long_tail_ops failed on {}: {e}", prof.as_str()));
+        assert_eq!(spv.binding_mask, 0b1111);
+        assert_eq!(spv.readonly_mask, 0b0101, "slot 1 (store) and slot 3 (atomic) must be writable");
+        let info = inspect_spirv(&spv.words);
+        assert!(info.opcodes.contains(&OP_ATOMIC_IADD));
+        if prof == TargetProfile::BroadcomV3d {
+            assert!(!info.capabilities.contains(&CAP_INT64));
+        }
+    }
 }
