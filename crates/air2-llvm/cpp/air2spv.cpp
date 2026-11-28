@@ -28,6 +28,7 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Transforms/Scalar/SROA.h>
 #include <llvm/Transforms/Scalar/StructurizeCFG.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
@@ -940,10 +941,22 @@ struct Compiler {
   BufferBinding buffers[kMaxBufferSlots];
   std::vector<MemArrayInfo> wg_arrays;
   std::vector<MemArrayInfo> fn_arrays;
+  struct PtrAllocaInfo {
+    PtrKind kind0 = PtrKind::Invalid;
+    uint32_t base0 = 0;
+    PtrKind kind1 = PtrKind::Invalid;
+    uint32_t base1 = 0;
+    bool has_null = false;
+    bool is_dual() const { return kind1 != PtrKind::Invalid; }
+  };
+  static bool root_less(PtrKind k0, uint32_t b0, PtrKind k1, uint32_t b1) {
+    return std::make_pair(static_cast<uint8_t>(k0), b0) <
+           std::make_pair(static_cast<uint8_t>(k1), b1);
+  }
   llvm::SmallDenseMap<const llvm::GlobalVariable *, uint32_t, 8> wg_gv_map;
   llvm::SmallDenseMap<const llvm::Argument *, uint32_t, 8> wg_arg_map;
   llvm::SmallDenseMap<const llvm::AllocaInst *, uint32_t, 8> alloca_map;
-  llvm::SmallDenseMap<uint32_t, std::pair<PtrKind, uint32_t>, 8> ptr_alloca_roots;
+  llvm::SmallDenseMap<uint32_t, PtrAllocaInfo, 8> ptr_alloca_roots;
   llvm::SmallDenseMap<const llvm::GlobalVariable *, FuncConstInfo, 16> fc_map;
   llvm::SmallDenseMap<const llvm::Value *, uint32_t, 16> air_bool_fc_vals;
   uint32_t builtin_vars[12] = {0};
@@ -1208,26 +1221,40 @@ struct Compiler {
                                uint32_t &out_base,
                                TraceCache &cache,
                                int depth,
-                               size_t &steps) const {
+                               size_t &steps,
+                               bool &saw_cycle_out) const {
     if (!v || depth > 256 || ++steps > 4096) return TraceRes::Failed;
     if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
       return TraceRes::Failed;
     }
     if (auto it = cache.find(v); it != cache.end()) {
-      if (it->second.state == TraceState::Visiting) return TraceRes::Cycle;
+      if (it->second.state == TraceState::Visiting) {
+        saw_cycle_out = true;
+        return TraceRes::Cycle;
+      }
       if (it->second.state == TraceState::Failed) return TraceRes::Failed;
       out_kind = it->second.kind;
       out_base = it->second.base;
       return TraceRes::Resolved;
     }
 
+    bool local_cycle = false;
     auto finish = [&](TraceRes r, PtrKind k, uint32_t b) -> TraceRes {
+      if (local_cycle) saw_cycle_out = true;
       if (r == TraceRes::Resolved) {
-        cache[v] = TraceEntry{TraceState::Resolved, k, b};
         out_kind = k;
         out_base = b;
+        if (local_cycle && depth > 0) {
+          cache.erase(v);
+        } else {
+          cache[v] = TraceEntry{TraceState::Resolved, k, b};
+        }
       } else if (r == TraceRes::Failed) {
-        cache[v] = TraceEntry{TraceState::Failed, PtrKind::Invalid, 0};
+        if (local_cycle && depth > 0) {
+          cache.erase(v);
+        } else {
+          cache[v] = TraceEntry{TraceState::Failed, PtrKind::Invalid, 0};
+        }
       } else {
         cache.erase(v);
       }
@@ -1272,31 +1299,30 @@ struct Compiler {
     if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
       PtrKind k = PtrKind::Invalid;
       uint32_t b = 0;
-      TraceRes r = trace_ptr_root_impl(gep->getPointerOperand(), k, b, cache, depth + 1, steps);
+      TraceRes r = trace_ptr_root_impl(gep->getPointerOperand(), k, b, cache, depth + 1, steps, local_cycle);
       return finish(r, k, b);
     }
     if (auto *bc = llvm::dyn_cast<llvm::BitCastOperator>(v)) {
       PtrKind k = PtrKind::Invalid;
       uint32_t b = 0;
-      TraceRes r = trace_ptr_root_impl(bc->getOperand(0), k, b, cache, depth + 1, steps);
+      TraceRes r = trace_ptr_root_impl(bc->getOperand(0), k, b, cache, depth + 1, steps, local_cycle);
       return finish(r, k, b);
     }
     if (auto *asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(v)) {
       PtrKind k = PtrKind::Invalid;
       uint32_t b = 0;
-      TraceRes r = trace_ptr_root_impl(asc->getOperand(0), k, b, cache, depth + 1, steps);
+      TraceRes r = trace_ptr_root_impl(asc->getOperand(0), k, b, cache, depth + 1, steps, local_cycle);
       return finish(r, k, b);
     }
     if (auto *fi = llvm::dyn_cast<llvm::FreezeInst>(v)) {
       PtrKind k = PtrKind::Invalid;
       uint32_t b = 0;
-      TraceRes r = trace_ptr_root_impl(fi->getOperand(0), k, b, cache, depth + 1, steps);
+      TraceRes r = trace_ptr_root_impl(fi->getOperand(0), k, b, cache, depth + 1, steps, local_cycle);
       return finish(r, k, b);
     }
     if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v)) {
       PtrKind found_k = PtrKind::Invalid;
       uint32_t found_b = 0;
-      bool saw_cycle = false;
       for (unsigned i = 0; i < phi->getNumIncomingValues(); i++) {
         llvm::Value *inc = phi->getIncomingValue(i);
         if (llvm::isa<llvm::UndefValue>(inc) || llvm::isa<llvm::PoisonValue>(inc) ||
@@ -1305,10 +1331,10 @@ struct Compiler {
         }
         PtrKind k = PtrKind::Invalid;
         uint32_t b = 0;
-        TraceRes r = trace_ptr_root_impl(inc, k, b, cache, depth + 1, steps);
+        TraceRes r = trace_ptr_root_impl(inc, k, b, cache, depth + 1, steps, local_cycle);
         if (r == TraceRes::Failed) return finish(TraceRes::Failed, PtrKind::Invalid, 0);
         if (r == TraceRes::Cycle) {
-          saw_cycle = true;
+          local_cycle = true;
           continue;
         }
         if (r == TraceRes::Resolved) {
@@ -1321,26 +1347,20 @@ struct Compiler {
         }
       }
       if (found_k != PtrKind::Invalid) {
-        if (saw_cycle && depth > 0) {
-          cache.erase(v);
-          out_kind = found_k;
-          out_base = found_b;
-          return TraceRes::Resolved;
-        }
         return finish(TraceRes::Resolved, found_k, found_b);
       }
-      if (saw_cycle) return finish(TraceRes::Cycle, PtrKind::Invalid, 0);
+      if (local_cycle) return finish(TraceRes::Cycle, PtrKind::Invalid, 0);
       return finish(TraceRes::Failed, PtrKind::Invalid, 0);
     }
     if (auto *li = llvm::dyn_cast<llvm::LoadInst>(v)) {
       if (li->getType()->isPointerTy()) {
         PtrKind pk = PtrKind::Invalid;
         uint32_t pb = 0;
-        TraceRes r = trace_ptr_root_impl(li->getPointerOperand(), pk, pb, cache, depth + 1, steps);
+        TraceRes r = trace_ptr_root_impl(li->getPointerOperand(), pk, pb, cache, depth + 1, steps, local_cycle);
         if (r == TraceRes::Resolved && pk == PtrKind::Function) {
           auto it = ptr_alloca_roots.find(pb);
-          if (it != ptr_alloca_roots.end()) {
-            return finish(TraceRes::Resolved, it->second.first, it->second.second);
+          if (it != ptr_alloca_roots.end() && !it->second.is_dual()) {
+            return finish(TraceRes::Resolved, it->second.kind0, it->second.base0);
           }
         }
       }
@@ -1358,27 +1378,21 @@ struct Compiler {
       if (tn && fn_null) return finish(TraceRes::Failed, PtrKind::Invalid, 0);
       PtrKind k1 = PtrKind::Invalid, k2 = PtrKind::Invalid;
       uint32_t b1 = 0, b2 = 0;
-      TraceRes r1 = tn ? TraceRes::Cycle : trace_ptr_root_impl(tv, k1, b1, cache, depth + 1, steps);
+      TraceRes r1 = tn ? TraceRes::Cycle : trace_ptr_root_impl(tv, k1, b1, cache, depth + 1, steps, local_cycle);
       if (!tn && r1 == TraceRes::Failed) return finish(TraceRes::Failed, PtrKind::Invalid, 0);
-      TraceRes r2 = fn_null ? TraceRes::Cycle : trace_ptr_root_impl(fv, k2, b2, cache, depth + 1, steps);
+      TraceRes r2 = fn_null ? TraceRes::Cycle : trace_ptr_root_impl(fv, k2, b2, cache, depth + 1, steps, local_cycle);
       if (!fn_null && r2 == TraceRes::Failed) return finish(TraceRes::Failed, PtrKind::Invalid, 0);
       if (!tn && !fn_null && r1 == TraceRes::Resolved && r2 == TraceRes::Resolved) {
         if (k1 == k2 && b1 == b2) return finish(TraceRes::Resolved, k1, b1);
         return finish(TraceRes::Failed, PtrKind::Invalid, 0);
       }
       if (!tn && r1 == TraceRes::Resolved) {
-        if (fn_null) return finish(TraceRes::Resolved, k1, b1);
-        cache.erase(v);
-        out_kind = k1;
-        out_base = b1;
-        return TraceRes::Resolved;
+        if (!fn_null) local_cycle = true;
+        return finish(TraceRes::Resolved, k1, b1);
       }
       if (!fn_null && r2 == TraceRes::Resolved) {
-        if (tn) return finish(TraceRes::Resolved, k2, b2);
-        cache.erase(v);
-        out_kind = k2;
-        out_base = b2;
-        return TraceRes::Resolved;
+        if (!tn) local_cycle = true;
+        return finish(TraceRes::Resolved, k2, b2);
       }
       return finish(TraceRes::Cycle, PtrKind::Invalid, 0);
     }
@@ -1390,20 +1404,27 @@ struct Compiler {
                       uint32_t &out_base,
                       TraceCache &cache) const {
     size_t steps = 0;
-    return trace_ptr_root_impl(v, out_kind, out_base, cache, 0, steps) == TraceRes::Resolved;
+    bool saw_cycle = false;
+    return trace_ptr_root_impl(v, out_kind, out_base, cache, 0, steps, saw_cycle) == TraceRes::Resolved;
   }
 
-  /* Collect all memory roots reachable from a pointer expression, including two-root selects. */
+  /* Collect all memory roots reachable from a pointer expression, including two-root selects/allocas. */
   bool collect_ptr_roots(const llvm::Value *v,
-                         std::vector<std::pair<PtrKind, uint32_t>> &out) const {
+                         std::vector<std::pair<PtrKind, uint32_t>> &out,
+                         const llvm::SmallDenseSet<uint32_t, 8> *poisoned_ptr_allocas = nullptr,
+                         bool *out_saw_null = nullptr) const {
     out.clear();
+    if (out_saw_null) *out_saw_null = false;
     llvm::SmallPtrSet<const llvm::Value *, 16> visited;
     llvm::SmallVector<const llvm::Value *, 16> work;
     work.push_back(v);
     size_t steps = 0;
-    auto is_nullish = [](const llvm::Value *x) {
-      return llvm::isa<llvm::ConstantPointerNull>(x) || llvm::isa<llvm::UndefValue>(x) ||
-             llvm::isa<llvm::PoisonValue>(x);
+    auto is_nullish = [&](const llvm::Value *x) {
+      if (llvm::isa<llvm::ConstantPointerNull>(x)) {
+        if (out_saw_null) *out_saw_null = true;
+        return true;
+      }
+      return llvm::isa<llvm::UndefValue>(x) || llvm::isa<llvm::PoisonValue>(x);
     };
     auto add_root = [&](PtrKind k, uint32_t b) {
       for (const auto &e : out) {
@@ -1489,9 +1510,18 @@ struct Compiler {
           uint32_t pb = 0;
           if (trace_ptr_root(li->getPointerOperand(), pk, pb, tmp_cache) &&
               pk == PtrKind::Function) {
+            if (poisoned_ptr_allocas && poisoned_ptr_allocas->count(pb)) {
+              return false;
+            }
             auto it = ptr_alloca_roots.find(pb);
             if (it != ptr_alloca_roots.end()) {
-              add_root(it->second.first, it->second.second);
+              add_root(it->second.kind0, it->second.base0);
+              if (it->second.is_dual()) add_root(it->second.kind1, it->second.base1);
+              if (it->second.has_null && out_saw_null) *out_saw_null = true;
+              continue;
+            }
+            if (poisoned_ptr_allocas != nullptr) {
+              /* During Step 3b fixed-point discovery, tolerate not-yet-seeded self/peer reads. */
               continue;
             }
           }
@@ -1500,7 +1530,7 @@ struct Compiler {
       }
       return false;
     }
-    return !out.empty();
+    return poisoned_ptr_allocas != nullptr ? true : !out.empty();
   }
 
   void record_access_type_impl(BufferBinding &bb, llvm::Type *ty, bool is_store, bool is_atomic,
@@ -1777,10 +1807,13 @@ struct Compiler {
       }
     }
 
-    /* 3b. Identify single-root pointer allocas (e.g. alloca [N x ptr addrspace(1/3)]). */
+    /* 3b. Identify single- or dual-root pointer allocas (e.g. alloca [N x ptr addrspace(1/3)]). */
     if (!fn_arrays.empty()) {
-      llvm::SmallDenseMap<uint32_t, std::pair<PtrKind, uint32_t>, 8> cand;
       llvm::SmallDenseSet<uint32_t, 8> poisoned;
+      std::vector<std::pair<PtrKind, uint32_t>> sv_roots;
+      auto is_mem_root = [](PtrKind k) {
+        return k == PtrKind::Buffer || k == PtrKind::Workgroup || k == PtrKind::Function;
+      };
       bool changed = true;
       while (changed) {
         changed = false;
@@ -1798,7 +1831,6 @@ struct Compiler {
                   if (trace_ptr_root(ci->getArgOperand(0), dst_k, dst_b, pt_cache) &&
                       dst_k == PtrKind::Function && !poisoned.count(dst_b)) {
                     poisoned.insert(dst_b);
-                    cand.erase(dst_b);
                     ptr_alloca_roots.erase(dst_b);
                     changed = true;
                   }
@@ -1812,34 +1844,71 @@ struct Compiler {
             uint32_t dst_b = 0;
             if (!trace_ptr_root(si->getPointerOperand(), dst_k, dst_b, pt_cache)) continue;
             if (dst_k != PtrKind::Function || poisoned.count(dst_b)) continue;
-            llvm::Value *sv = si->getValueOperand();
-            if (llvm::isa<llvm::ConstantPointerNull>(sv) || llvm::isa<llvm::UndefValue>(sv) ||
-                llvm::isa<llvm::PoisonValue>(sv)) {
-              continue;
-            }
-            PtrKind val_k = PtrKind::Invalid;
-            uint32_t val_b = 0;
-            if (!trace_ptr_root(sv, val_k, val_b, pt_cache)) {
+            if (dst_b >= fn_arrays.size() || fn_arrays[dst_b].total_bytes < 8u) {
               poisoned.insert(dst_b);
-              cand.erase(dst_b);
               ptr_alloca_roots.erase(dst_b);
-              continue;
-            }
-            if (val_k != PtrKind::Buffer && val_k != PtrKind::Workgroup && val_k != PtrKind::Function) {
-              poisoned.insert(dst_b);
-              cand.erase(dst_b);
-              ptr_alloca_roots.erase(dst_b);
-              continue;
-            }
-            auto it = cand.find(dst_b);
-            if (it == cand.end()) {
-              cand[dst_b] = {val_k, val_b};
-              ptr_alloca_roots[dst_b] = {val_k, val_b};
               changed = true;
-            } else if (it->second.first != val_k || it->second.second != val_b) {
+              continue;
+            }
+            llvm::Value *sv = si->getValueOperand();
+            bool saw_null = false;
+            if (!collect_ptr_roots(sv, sv_roots, &poisoned, &saw_null)) {
               poisoned.insert(dst_b);
-              cand.erase(dst_b);
               ptr_alloca_roots.erase(dst_b);
+              changed = true;
+              continue;
+            }
+            bool bad_root = false;
+            for (const auto &r : sv_roots) {
+              if (!is_mem_root(r.first)) {
+                bad_root = true;
+                break;
+              }
+            }
+            if (bad_root || sv_roots.size() > 2u) {
+              poisoned.insert(dst_b);
+              ptr_alloca_roots.erase(dst_b);
+              changed = true;
+              continue;
+            }
+            if (sv_roots.empty() && !saw_null) continue;
+            auto it = ptr_alloca_roots.find(dst_b);
+            PtrAllocaInfo cur_info = (it != ptr_alloca_roots.end()) ? it->second : PtrAllocaInfo{};
+            PtrAllocaInfo next_info = cur_info;
+            if (saw_null) next_info.has_null = true;
+            bool overflow = false;
+            for (const auto &r : sv_roots) {
+              if (next_info.kind0 == PtrKind::Invalid) {
+                next_info.kind0 = r.first;
+                next_info.base0 = r.second;
+              } else if (next_info.kind0 == r.first && next_info.base0 == r.second) {
+                continue;
+              } else if (next_info.kind1 == PtrKind::Invalid) {
+                next_info.kind1 = r.first;
+                next_info.base1 = r.second;
+                if (root_less(next_info.kind1, next_info.base1, next_info.kind0, next_info.base0)) {
+                  std::swap(next_info.kind0, next_info.kind1);
+                  std::swap(next_info.base0, next_info.base1);
+                }
+              } else if (next_info.kind1 == r.first && next_info.base1 == r.second) {
+                continue;
+              } else {
+                overflow = true;
+                break;
+              }
+            }
+            if (overflow) {
+              poisoned.insert(dst_b);
+              ptr_alloca_roots.erase(dst_b);
+              changed = true;
+              continue;
+            }
+            if (next_info.kind0 != PtrKind::Invalid &&
+                (it == ptr_alloca_roots.end() ||
+                 cur_info.kind0 != next_info.kind0 || cur_info.base0 != next_info.base0 ||
+                 cur_info.kind1 != next_info.kind1 || cur_info.base1 != next_info.base1 ||
+                 cur_info.has_null != next_info.has_null)) {
+              ptr_alloca_roots[dst_b] = next_info;
               changed = true;
             }
           }
@@ -2985,12 +3054,35 @@ struct Compiler {
     if (auto *li = llvm::dyn_cast<llvm::LoadInst>(v)) {
       if (li->getType()->isPointerTy()) {
         PtrInfo slot_ptr = resolve_ptr(li->getPointerOperand(), depth + 1);
-        if (slot_ptr.kind == PtrKind::Function) {
+        if (slot_ptr.kind == PtrKind::Function && !slot_ptr.is_dual()) {
           auto rit = ptr_alloca_roots.find(slot_ptr.base_id);
           if (rit != ptr_alloca_roots.end()) {
-            uint32_t off = emit_mem_load_ptr(slot_ptr, llvm::Type::getInt32Ty(mod.getContext()));
+            const PtrAllocaInfo &pai = rit->second;
+            llvm::Type *i32_ty = llvm::Type::getInt32Ty(mod.getContext());
+            uint32_t off = emit_mem_load_ptr(slot_ptr, i32_ty);
             if (!off) return {};
-            PtrInfo res{rit->second.first, rit->second.second, off, 0, 0};
+            PtrInfo res{};
+            if (pai.is_dual() || pai.has_null) {
+              uint32_t tag = emit_mem_load_ptr(shift_ptr_bytes(slot_ptr, 4u), i32_ty);
+              if (!tag) return {};
+              if (pai.has_null && cacheable) {
+                uint32_t is_null = spv.alloc_id();
+                spv.emit_op(cur_body, spv::OpIEqual,
+                            {spv.get_bool(), is_null, tag, spv.get_const_u32(2u)});
+                ptr_null_map[v] = is_null;
+              }
+              if (pai.is_dual()) {
+                uint32_t is_primary = spv.alloc_id();
+                spv.emit_op(cur_body, spv::OpIEqual,
+                            {spv.get_bool(), is_primary, tag, spv.get_const_u32(0u)});
+                res = PtrInfo{pai.kind0, pai.base0, off, 0, 0,
+                              is_primary, pai.kind1, pai.base1, off};
+              } else {
+                res = PtrInfo{pai.kind0, pai.base0, off, 0, 0};
+              }
+            } else {
+              res = PtrInfo{pai.kind0, pai.base0, off, 0, 0};
+            }
             if (cacheable) ptr_map[v] = res;
             return res;
           }
@@ -3016,17 +3108,17 @@ struct Compiler {
       PtrInfo t = tn ? PtrInfo{} : resolve_ptr(sel->getTrueValue(), depth + 1);
       PtrInfo f = fn_null ? PtrInfo{} : resolve_ptr(sel->getFalseValue(), depth + 1);
       if (tn) {
-        if (f.kind == PtrKind::Invalid || f.is_dual()) {
-          spv.fail("nested multi-buffer pointer select not supported");
-          return {};
-        }
-        t = PtrInfo{f.kind, f.base_id, spv.get_const_u32(0), 0, 0};
+        if (f.kind == PtrKind::Invalid) return {};
+        t = f.is_dual()
+                ? PtrInfo{f.kind, f.base_id, spv.get_const_u32(0), 0, 0,
+                          spv.get_const_bool(true), f.alt_kind, f.alt_base_id, spv.get_const_u32(0)}
+                : PtrInfo{f.kind, f.base_id, spv.get_const_u32(0), 0, 0};
       } else if (fn_null) {
-        if (t.kind == PtrKind::Invalid || t.is_dual()) {
-          spv.fail("nested multi-buffer pointer select not supported");
-          return {};
-        }
-        f = PtrInfo{t.kind, t.base_id, spv.get_const_u32(0), 0, 0};
+        if (t.kind == PtrKind::Invalid) return {};
+        f = t.is_dual()
+                ? PtrInfo{t.kind, t.base_id, spv.get_const_u32(0), 0, 0,
+                          spv.get_const_bool(true), t.alt_kind, t.alt_base_id, spv.get_const_u32(0)}
+                : PtrInfo{t.kind, t.base_id, spv.get_const_u32(0), 0, 0};
       } else if (t.kind == PtrKind::Invalid || f.kind == PtrKind::Invalid) {
         return {};
       }
@@ -3042,10 +3134,7 @@ struct Compiler {
       } else if (!t.is_dual() && !f.is_dual() && is_mem_kind(t.kind) && is_mem_kind(f.kind)) {
         uint32_t toff = materialize_byte_off(t);
         uint32_t foff = materialize_byte_off(f);
-        auto root_key = [](PtrKind k, uint32_t b) {
-          return std::make_pair(static_cast<uint8_t>(k), b);
-        };
-        if (root_key(f.kind, f.base_id) < root_key(t.kind, t.base_id)) {
+        if (root_less(f.kind, f.base_id, t.kind, t.base_id)) {
           uint32_t not_c = spv.alloc_id();
           spv.emit_op(cur_body, spv::OpLogicalNot, {spv.get_bool(), not_c, cond});
           res = PtrInfo{f.kind, f.base_id, foff, 0, 0, not_c, t.kind, t.base_id, toff};
@@ -3053,8 +3142,56 @@ struct Compiler {
           res = PtrInfo{t.kind, t.base_id, toff, 0, 0, cond, f.kind, f.base_id, foff};
         }
       } else {
-        spv.fail("select between incompatible pointers not supported");
-        return {};
+        /* Merge when union of roots from t and f has exactly 2 memory roots. */
+        std::vector<std::pair<PtrKind, uint32_t>> uroots;
+        auto add_r = [&](PtrKind k, uint32_t b) {
+          if (!is_mem_kind(k)) return false;
+          for (auto &e : uroots) {
+            if (e.first == k && e.second == b) return true;
+          }
+          uroots.push_back({k, b});
+          return true;
+        };
+        bool ok_u = add_r(t.kind, t.base_id) && (!t.is_dual() || add_r(t.alt_kind, t.alt_base_id)) &&
+                    add_r(f.kind, f.base_id) && (!f.is_dual() || add_r(f.alt_kind, f.alt_base_id));
+        if (!ok_u || uroots.size() != 2u) {
+          spv.fail("select between incompatible pointers not supported");
+          return {};
+        }
+        if (root_less(uroots[1].first, uroots[1].second, uroots[0].first, uroots[0].second)) {
+          std::swap(uroots[0], uroots[1]);
+        }
+        auto extract_dual = [&](const PtrInfo &p, uint32_t &o0, uint32_t &o1, uint32_t &psel) {
+          uint32_t z = spv.get_const_u32(0);
+          if (!p.is_dual()) {
+            uint32_t off = materialize_byte_off(p);
+            if (p.kind == uroots[0].first && p.base_id == uroots[0].second) {
+              o0 = off; o1 = z; psel = spv.get_const_bool(true);
+            } else {
+              o0 = z; o1 = off; psel = spv.get_const_bool(false);
+            }
+          } else if (p.kind == uroots[0].first && p.base_id == uroots[0].second) {
+            o0 = materialize_byte_off(p.primary_arm());
+            o1 = materialize_byte_off(p.alt_arm());
+            psel = p.sel_cond_id;
+          } else {
+            o0 = materialize_byte_off(p.alt_arm());
+            o1 = materialize_byte_off(p.primary_arm());
+            psel = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpLogicalNot, {spv.get_bool(), psel, p.sel_cond_id});
+          }
+        };
+        uint32_t to0 = 0, to1 = 0, tsel = 0, fo0 = 0, fo1 = 0, fsel = 0;
+        extract_dual(t, to0, to1, tsel);
+        extract_dual(f, fo0, fo1, fsel);
+        uint32_t u32 = spv.get_int(32);
+        uint32_t bty = spv.get_bool();
+        uint32_t r0 = spv.alloc_id(), r1 = spv.alloc_id(), rsel = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSelect, {u32, r0, cond, to0, fo0});
+        spv.emit_op(cur_body, spv::OpSelect, {u32, r1, cond, to1, fo1});
+        spv.emit_op(cur_body, spv::OpSelect, {bty, rsel, cond, tsel, fsel});
+        res = PtrInfo{uroots[0].first, uroots[0].second, r0, 0, 0,
+                      rsel, uroots[1].first, uroots[1].second, r1};
       }
       if (cacheable) {
         ptr_map[v] = res;
@@ -4183,21 +4320,26 @@ struct Compiler {
 
   bool is_coop_mem_ptr_compatible(llvm::Value *ptr_v, uint32_t elem_bits) {
     std::vector<std::pair<PtrKind, uint32_t>> roots;
-    if (!collect_ptr_roots(ptr_v, roots) || roots.size() != 1u) return false;
+    if (!collect_ptr_roots(ptr_v, roots) || (roots.size() != 1u && roots.size() != 2u)) return false;
     uint32_t mat_bytes = elem_bits / 8u;
     if (mat_bytes != 2u && mat_bytes != 4u) return false;
-    ElemKind backing = ElemKind::U32;
-    if (roots[0].first == PtrKind::Buffer) {
-      if (roots[0].second >= kMaxBufferSlots) return false;
-      backing = buffers[roots[0].second].elem;
-    } else if (roots[0].first == PtrKind::Workgroup) {
-      if (roots[0].second >= wg_arrays.size()) return false;
-      backing = wg_arrays[roots[0].second].elem;
-    } else {
-      return false;
+    for (const auto &r : roots) {
+      ElemKind backing = ElemKind::U32;
+      if (r.first == PtrKind::Buffer) {
+        if (r.second >= kMaxBufferSlots) return false;
+        backing = buffers[r.second].elem;
+      } else if (r.first == PtrKind::Workgroup) {
+        if (r.second >= wg_arrays.size()) return false;
+        backing = wg_arrays[r.second].elem;
+      } else {
+        return false;
+      }
+      uint32_t pointee_bytes = elem_size_bytes(backing);
+      if (pointee_bytes == 0 || pointee_bytes > mat_bytes || (mat_bytes % pointee_bytes) != 0u) {
+        return false;
+      }
     }
-    uint32_t pointee_bytes = elem_size_bytes(backing);
-    return pointee_bytes <= mat_bytes && (mat_bytes % pointee_bytes) == 0u;
+    return true;
   }
 
   void analyze_coop_matrix(const std::vector<llvm::BasicBlock *> &order) {
@@ -4679,13 +4821,14 @@ struct Compiler {
     return spv.error.empty();
   }
 
-  uint32_t emit_coop_elem_ptr(llvm::Value *ptr_v,
-                              uint32_t elem_bytes,
-                              uint32_t metal_stride_id,
-                              llvm::Value *origin_v,
-                              bool transpose,
-                              uint32_t &out_spv_stride_id) {
-    PtrInfo p = resolve_ptr(ptr_v);
+  uint32_t emit_coop_elem_ptr_single(const PtrInfo &p,
+                                     uint32_t elem_bytes,
+                                     uint32_t metal_stride_id,
+                                     uint32_t ox,
+                                     uint32_t oy,
+                                     bool origin_zero,
+                                     bool transpose,
+                                     uint32_t &out_spv_stride_id) {
     if (p.kind != PtrKind::Buffer && p.kind != PtrKind::Workgroup) {
       spv.fail("cooperative matrix pointer must reference StorageBuffer or Workgroup memory");
       return 0;
@@ -4704,20 +4847,14 @@ struct Compiler {
     out_spv_stride_id = emit_u32_mul_const(metal_stride_id, scale);
     uint32_t elem_idx = materialize_elem_idx(p, pointee_shift);
     if (!elem_idx) return 0;
-    if (origin_v) {
-      uint32_t ox = 0, oy = 0;
-      bool is_zero = false;
-      Vec2IntLanes olanes = extract_vec2_int_lanes(origin_v);
-      if (!emit_vec2_u32_lanes(origin_v, olanes, ox, oy, is_zero)) return 0;
-      if (!is_zero) {
-        uint32_t u32 = spv.get_int(32);
-        uint32_t major = transpose ? ox : oy;
-        uint32_t minor = transpose ? oy : ox;
-        uint32_t row_off = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpIMul, {u32, row_off, major, metal_stride_id});
-        uint32_t mat_delta = emit_u32_add(row_off, minor);
-        elem_idx = emit_u32_add(elem_idx, emit_u32_mul_const(mat_delta, scale));
-      }
+    if (!origin_zero) {
+      uint32_t u32 = spv.get_int(32);
+      uint32_t major = transpose ? ox : oy;
+      uint32_t minor = transpose ? oy : ox;
+      uint32_t row_off = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpIMul, {u32, row_off, major, metal_stride_id});
+      uint32_t mat_delta = emit_u32_add(row_off, minor);
+      elem_idx = emit_u32_add(elem_idx, emit_u32_mul_const(mat_delta, scale));
     }
     return emit_elem_ptr(p, elem_idx);
   }
@@ -4911,18 +5048,65 @@ struct Compiler {
           metal_stride_id = get_index_u32(ma.stride_v);
         }
         if (!metal_stride_id) return false;
+        uint32_t ox = 0, oy = 0;
+        bool origin_zero = true;
+        if (ma.origin_v) {
+          Vec2IntLanes olanes = extract_vec2_int_lanes(ma.origin_v);
+          if (!emit_vec2_u32_lanes(ma.origin_v, olanes, ox, oy, origin_zero)) return false;
+        }
         uint32_t cmat_ty = spv.get_coop_matrix_type(cmit->second.elem_bits, cmit->second.use);
         if (!cmat_ty) return false;
-        uint32_t spv_stride_id = 0;
-        uint32_t ep = emit_coop_elem_ptr(ma.ptr_v, elem_bytes, metal_stride_id, ma.origin_v,
-                                         transpose, spv_stride_id);
-        if (!ep) return false;
         uint32_t layout_id = spv.get_const_u32(
             transpose ? static_cast<uint32_t>(spv::CooperativeMatrixLayoutColumnMajorKHR)
                       : static_cast<uint32_t>(spv::CooperativeMatrixLayoutRowMajorKHR));
-        uint32_t id = spv.alloc_id();
+        PtrInfo base_p = resolve_ptr(ma.ptr_v);
+        if (base_p.kind == PtrKind::Invalid) return false;
+        if (!base_p.is_dual()) {
+          uint32_t spv_stride_id = 0;
+          uint32_t ep = emit_coop_elem_ptr_single(base_p, elem_bytes, metal_stride_id, ox, oy,
+                                                  origin_zero, transpose, spv_stride_id);
+          if (!ep) return false;
+          uint32_t id = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpCooperativeMatrixLoadKHR,
+                      {cmat_ty, id, ep, layout_id, spv_stride_id});
+          val_map[ci] = id;
+          return spv.error.empty();
+        }
+        if (cur_bb && merges.count(cur_bb) && merges[cur_bb].is_loop) {
+          return spv.fail("two-buffer cooperative matrix load inside loop header not supported");
+        }
+        uint32_t then_lbl = spv.alloc_id();
+        uint32_t else_lbl = spv.alloc_id();
+        uint32_t merge_lbl = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSelectionMerge, {merge_lbl, 0u});
+        spv.emit_op(cur_body, spv::OpBranchConditional, {base_p.sel_cond_id, then_lbl, else_lbl});
+        spv.emit_op(cur_body, spv::OpLabel, {then_lbl});
+        cur_exit_label = then_lbl;
+        uint32_t stride0 = 0;
+        uint32_t ep0 = emit_coop_elem_ptr_single(base_p.primary_arm(), elem_bytes, metal_stride_id,
+                                                 ox, oy, origin_zero, transpose, stride0);
+        if (!ep0) return false;
+        uint32_t v_true = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpCooperativeMatrixLoadKHR,
-                    {cmat_ty, id, ep, layout_id, spv_stride_id});
+                    {cmat_ty, v_true, ep0, layout_id, stride0});
+        uint32_t then_exit = cur_exit_label;
+        spv.emit_op(cur_body, spv::OpBranch, {merge_lbl});
+        spv.emit_op(cur_body, spv::OpLabel, {else_lbl});
+        cur_exit_label = else_lbl;
+        uint32_t stride1 = 0;
+        uint32_t ep1 = emit_coop_elem_ptr_single(base_p.alt_arm(), elem_bytes, metal_stride_id,
+                                                 ox, oy, origin_zero, transpose, stride1);
+        if (!ep1) return false;
+        uint32_t v_false = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpCooperativeMatrixLoadKHR,
+                    {cmat_ty, v_false, ep1, layout_id, stride1});
+        uint32_t else_exit = cur_exit_label;
+        spv.emit_op(cur_body, spv::OpBranch, {merge_lbl});
+        spv.emit_op(cur_body, spv::OpLabel, {merge_lbl});
+        cur_exit_label = merge_lbl;
+        uint32_t id = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpPhi,
+                    {cmat_ty, id, v_true, then_exit, v_false, else_exit});
         val_map[ci] = id;
         return spv.error.empty();
       }
@@ -4998,15 +5182,57 @@ struct Compiler {
           metal_stride_id = get_index_u32(ma.stride_v);
         }
         if (!metal_stride_id) return false;
-        uint32_t spv_stride_id = 0;
-        uint32_t ep = emit_coop_elem_ptr(ma.ptr_v, elem_bytes, metal_stride_id, ma.origin_v,
-                                         transpose, spv_stride_id);
-        if (!ep) return false;
+        uint32_t ox = 0, oy = 0;
+        bool origin_zero = true;
+        if (ma.origin_v) {
+          Vec2IntLanes olanes = extract_vec2_int_lanes(ma.origin_v);
+          if (!emit_vec2_u32_lanes(ma.origin_v, olanes, ox, oy, origin_zero)) return false;
+        }
         uint32_t layout_id = spv.get_const_u32(
             transpose ? static_cast<uint32_t>(spv::CooperativeMatrixLayoutColumnMajorKHR)
                       : static_cast<uint32_t>(spv::CooperativeMatrixLayoutRowMajorKHR));
+        PtrInfo base_p = resolve_ptr(ma.ptr_v);
+        if (base_p.kind == PtrKind::Invalid) return false;
+        if (is_ptr_readonly(base_p)) {
+          return spv.fail("simdgroup_matrix_8x8_store to readonly buffer");
+        }
+        if (!base_p.is_dual()) {
+          uint32_t spv_stride_id = 0;
+          uint32_t ep = emit_coop_elem_ptr_single(base_p, elem_bytes, metal_stride_id, ox, oy,
+                                                  origin_zero, transpose, spv_stride_id);
+          if (!ep) return false;
+          spv.emit_op(cur_body, spv::OpCooperativeMatrixStoreKHR,
+                      {ep, mat_id, layout_id, spv_stride_id});
+          return spv.error.empty();
+        }
+        if (cur_bb && merges.count(cur_bb) && merges[cur_bb].is_loop) {
+          return spv.fail("two-buffer cooperative matrix store inside loop header not supported");
+        }
+        uint32_t then_lbl = spv.alloc_id();
+        uint32_t else_lbl = spv.alloc_id();
+        uint32_t merge_lbl = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSelectionMerge, {merge_lbl, 0u});
+        spv.emit_op(cur_body, spv::OpBranchConditional, {base_p.sel_cond_id, then_lbl, else_lbl});
+        spv.emit_op(cur_body, spv::OpLabel, {then_lbl});
+        cur_exit_label = then_lbl;
+        uint32_t stride0 = 0;
+        uint32_t ep0 = emit_coop_elem_ptr_single(base_p.primary_arm(), elem_bytes, metal_stride_id,
+                                                 ox, oy, origin_zero, transpose, stride0);
+        if (!ep0) return false;
         spv.emit_op(cur_body, spv::OpCooperativeMatrixStoreKHR,
-                    {ep, mat_id, layout_id, spv_stride_id});
+                    {ep0, mat_id, layout_id, stride0});
+        spv.emit_op(cur_body, spv::OpBranch, {merge_lbl});
+        spv.emit_op(cur_body, spv::OpLabel, {else_lbl});
+        cur_exit_label = else_lbl;
+        uint32_t stride1 = 0;
+        uint32_t ep1 = emit_coop_elem_ptr_single(base_p.alt_arm(), elem_bytes, metal_stride_id,
+                                                 ox, oy, origin_zero, transpose, stride1);
+        if (!ep1) return false;
+        spv.emit_op(cur_body, spv::OpCooperativeMatrixStoreKHR,
+                    {ep1, mat_id, layout_id, stride1});
+        spv.emit_op(cur_body, spv::OpBranch, {merge_lbl});
+        spv.emit_op(cur_body, spv::OpLabel, {merge_lbl});
+        cur_exit_label = merge_lbl;
         return spv.error.empty();
       }
 
@@ -6130,23 +6356,72 @@ struct Compiler {
       }
       if (si->getValueOperand()->getType()->isPointerTy()) {
         if (ptr.is_dual() || ptr.kind != PtrKind::Function || !ptr_alloca_roots.count(ptr.base_id)) {
-          return spv.fail("pointer store only supported to single-root function alloca");
+          return spv.fail("pointer store only supported to tracked function alloca");
         }
+        const PtrAllocaInfo &pai = ptr_alloca_roots[ptr.base_id];
         llvm::Value *sv = si->getValueOperand();
+        uint32_t u32 = spv.get_int(32);
         uint32_t off = 0;
-        if (llvm::isa<llvm::ConstantPointerNull>(sv) || llvm::isa<llvm::UndefValue>(sv) ||
-            llvm::isa<llvm::PoisonValue>(sv)) {
-          off = spv.get_const_u32(0);
+        uint32_t tag = spv.get_const_u32(0u);
+        if (llvm::isa<llvm::ConstantPointerNull>(sv)) {
+          off = spv.get_const_u32(0u);
+          tag = spv.get_const_u32(pai.has_null ? 2u : 0u);
+        } else if (llvm::isa<llvm::UndefValue>(sv) || llvm::isa<llvm::PoisonValue>(sv)) {
+          off = spv.get_const_u32(0u);
+          tag = spv.get_const_u32(0u);
         } else {
           PtrInfo vp = resolve_ptr(sv);
-          if (vp.kind == PtrKind::Invalid || vp.is_dual()) return spv.fail("dual-root pointer cannot be stored to alloca");
-          auto root = ptr_alloca_roots[ptr.base_id];
-          if (vp.kind != root.first || vp.base_id != root.second) {
-            return spv.fail("pointer store root mismatch in function alloca");
+          if (vp.kind == PtrKind::Invalid) return false;
+          if (!vp.is_dual()) {
+            if (vp.kind == pai.kind0 && vp.base_id == pai.base0) {
+              tag = spv.get_const_u32(0u);
+            } else if (pai.is_dual() && vp.kind == pai.kind1 && vp.base_id == pai.base1) {
+              tag = spv.get_const_u32(1u);
+            } else {
+              return spv.fail("pointer store root mismatch in function alloca");
+            }
+            off = materialize_byte_off(vp);
+          } else {
+            if (!pai.is_dual()) {
+              return spv.fail("dual-root pointer stored to single-root function alloca");
+            }
+            uint32_t o0 = materialize_byte_off(vp.primary_arm());
+            uint32_t o1 = materialize_byte_off(vp.alt_arm());
+            uint32_t sel_p = vp.sel_cond_id;
+            if (vp.kind == pai.kind0 && vp.base_id == pai.base0 &&
+                vp.alt_kind == pai.kind1 && vp.alt_base_id == pai.base1) {
+              off = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpSelect, {u32, off, sel_p, o0, o1});
+              tag = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpSelect,
+                          {u32, tag, sel_p, spv.get_const_u32(0u), spv.get_const_u32(1u)});
+            } else if (vp.kind == pai.kind1 && vp.base_id == pai.base1 &&
+                       vp.alt_kind == pai.kind0 && vp.alt_base_id == pai.base0) {
+              off = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpSelect, {u32, off, sel_p, o0, o1});
+              tag = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpSelect,
+                          {u32, tag, sel_p, spv.get_const_u32(1u), spv.get_const_u32(0u)});
+            } else {
+              return spv.fail("dual-root pointer store root mismatch in function alloca");
+            }
           }
-          off = materialize_byte_off(vp);
+          if (pai.has_null) {
+            uint32_t is_null = get_ptr_is_null(sv);
+            if (is_null != spv.get_const_bool(false)) {
+              uint32_t ntag = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpSelect,
+                          {u32, ntag, is_null, spv.get_const_u32(2u), tag});
+              tag = ntag;
+            }
+          }
         }
-        return emit_mem_store_ptr(ptr, llvm::Type::getInt32Ty(mod.getContext()), off);
+        llvm::Type *i32_ty = llvm::Type::getInt32Ty(mod.getContext());
+        if (!emit_mem_store_ptr(ptr, i32_ty, off)) return false;
+        if (pai.is_dual() || pai.has_null) {
+          if (!emit_mem_store_ptr(shift_ptr_bytes(ptr, 4u), i32_ty, tag)) return false;
+        }
+        return true;
       }
       if (!spv.hw_caps.has_int64 && si->getValueOperand()->getType()->isIntegerTy(64)) {
         if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(si->getValueOperand())) {
@@ -7194,6 +7469,10 @@ struct Compiler {
                   need_header_split = true;
                   break;
                 }
+              } else if (cn.starts_with("air.simdgroup_matrix_8x8_load") && ci->arg_size() >= 2) {
+                hptr = ci->getArgOperand(0);
+              } else if (cn.starts_with("air.simdgroup_matrix_8x8_store") && ci->arg_size() >= 3) {
+                hptr = ci->getArgOperand(1);
               }
             }
           }
@@ -7379,31 +7658,26 @@ struct Compiler {
     if (!order[0]->phis().empty()) {
       return spv.fail("PHI node in entry block is not valid in SPIR-V");
     }
-    TraceCache phi_trace_cache;
+    std::vector<std::pair<PtrKind, uint32_t>> phi_roots;
     for (llvm::BasicBlock *bb : order) {
       for (llvm::PHINode &phi : bb->phis()) {
         if (phi.getType()->isPointerTy()) {
-          PtrKind pk = PtrKind::Invalid;
-          uint32_t base = 0;
           PtrInfo info{};
           uint32_t off_id = spv.alloc_id();
-          if (trace_ptr_root(&phi, pk, base, phi_trace_cache)) {
-            info = PtrInfo{pk, base, off_id, 0, 0};
+          if (!collect_ptr_roots(&phi, phi_roots) || phi_roots.empty() || phi_roots.size() > 2u) {
+            return spv.fail("pointer PHI merges incompatible memory objects");
+          }
+          if (phi_roots.size() == 1u) {
+            info = PtrInfo{phi_roots[0].first, phi_roots[0].second, off_id, 0, 0};
           } else {
-            std::vector<std::pair<PtrKind, uint32_t>> roots;
-            if (!collect_ptr_roots(&phi, roots) || roots.size() != 2) {
-              return spv.fail("pointer PHI merges incompatible memory objects");
-            }
-            auto root_key = [](const std::pair<PtrKind, uint32_t> &r) {
-              return std::make_pair(static_cast<uint8_t>(r.first), r.second);
-            };
-            if (root_key(roots[1]) < root_key(roots[0])) {
-              std::swap(roots[0], roots[1]);
+            if (root_less(phi_roots[1].first, phi_roots[1].second,
+                          phi_roots[0].first, phi_roots[0].second)) {
+              std::swap(phi_roots[0], phi_roots[1]);
             }
             uint32_t alt_off_id = spv.alloc_id();
             uint32_t sel_id = spv.alloc_id();
-            info = PtrInfo{roots[0].first, roots[0].second, off_id, 0, 0,
-                           sel_id, roots[1].first, roots[1].second, alt_off_id};
+            info = PtrInfo{phi_roots[0].first, phi_roots[0].second, off_id, 0, 0,
+                           sel_id, phi_roots[1].first, phi_roots[1].second, alt_off_id};
           }
           ptr_phi_info[&phi] = info;
           ptr_map[&phi] = info;
@@ -7620,7 +7894,10 @@ struct Compiler {
             } else {
               cur_body.clear();
               PtrInfo p = resolve_ptr(inc);
-              if (p.kind == PtrKind::Invalid || p.is_dual()) return false;
+              if (p.kind == PtrKind::Invalid) return false;
+              if (p.is_dual()) {
+                return spv.fail("dual-root incoming value in single-root pointer PHI");
+              }
               inc_id = materialize_byte_off(p);
               if (!cur_body.empty()) {
                 return spv.fail("non-materialized constant GEP in pointer PHI");
@@ -8237,7 +8514,10 @@ bool prepare_llvm_function(llvm::Module &mod,
 #if LLVM_VERSION_MAJOR < 22
   if (rets.size() > 1) FPM.addPass(llvm::UnifyFunctionExitNodesPass());
 #endif
-  if (has_alloca) FPM.addPass(llvm::PromotePass());
+  if (has_alloca) {
+    FPM.addPass(llvm::SROAPass(llvm::SROAOptions::PreserveCFG));
+    FPM.addPass(llvm::PromotePass());
+  }
   if (fn.size() > 1) FPM.addPass(llvm::LoopSimplifyPass());
   FPM.run(fn, FAM);
 
