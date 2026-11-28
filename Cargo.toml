@@ -5,6 +5,7 @@ members = [
     "crates/air2-naga",
     "crates/air2-llvm",
     "crates/air2-capi",
+    "crates/air2-cli",
 ]
 
 [workspace.package]

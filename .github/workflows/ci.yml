@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  wasm32:
+    name: Pure-Rust wasm32 check (zero LLVM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Check air2-core and air2-naga for wasm32-unknown-unknown
+        run: cargo check -p air2-core -p air2-naga --target wasm32-unknown-unknown
+
+  linux:
+    name: Linux build, clippy, tests, C ABI, and CMake
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install LLVM and SPIR-V validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-dev cmake spirv-tools
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests (with spirv-val)
+        run: cargo test --workspace -- --nocapture
+      - name: Standalone C99 ABI test via Makefile
+        run: make capi-test
+      - name: CMake wrapper integration test
+        run: |
+          cmake -S . -B build-cmake -DAIR2_BUILD_TESTS=ON
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure
+
+  macos:
+    name: macOS build, clippy, tests, and C ABI
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Homebrew LLVM
+        run: brew install llvm
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace -- --nocapture
+      - name: Standalone C99 ABI test via Makefile
+        run: make capi-test

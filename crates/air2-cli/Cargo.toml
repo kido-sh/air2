@@ -1,0 +1,21 @@
+[package]
+name = "air2-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Command-line compiler, inspector, archive extractor, and benchmark tool for Apple AIR"
+
+[[bin]]
+name = "air2"
+path = "src/main.rs"
+
+[features]
+default = ["llvm"]
+llvm = ["dep:air2-llvm"]
+
+[dependencies]
+air2-core = { path = "../air2-core" }
+air2-naga = { path = "../air2-naga" }
+air2-llvm = { path = "../air2-llvm", optional = true }
