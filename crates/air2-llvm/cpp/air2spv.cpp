@@ -1178,6 +1178,7 @@ struct Compiler {
   };
   std::vector<MatAllocaInfo> mat_allocas;
   llvm::SmallDenseMap<const llvm::AllocaInst *, uint32_t, 8> mat_alloca_map;
+  llvm::SmallDenseMap<const llvm::Value *, std::vector<uint32_t>, 8> wide_vec_chunks;
   llvm::SmallPtrSet<const llvm::Instruction *, 16> skipped_m4_mat_vec2_insts;
 
   struct CoopMatInfo {
@@ -1386,6 +1387,38 @@ struct Compiler {
     return true;
   }
 
+  static bool is_wide_bulk_vec_type(llvm::Type *ty) {
+    auto *vt = llvm::dyn_cast_or_null<llvm::FixedVectorType>(ty);
+    if (!vt) return false;
+    uint32_t n = vt->getNumElements();
+    if (n <= 4u || n > 16u || (n % 4u) != 0u) return false;
+    llvm::Type *et = vt->getElementType();
+    return et->isHalfTy() || et->isFloatTy() || et->isBFloatTy() ||
+           et->isIntegerTy(8) || et->isIntegerTy(16) || et->isIntegerTy(32);
+  }
+
+  static bool match_aligned_inttoptr(const llvm::Value *v,
+                                     llvm::Value *&out_base,
+                                     uint32_t &out_mask) {
+    auto *op = llvm::dyn_cast_or_null<llvm::Operator>(v);
+    if (!op || op->getOpcode() != llvm::Instruction::IntToPtr) return false;
+    auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(op->getOperand(0));
+    if (!bo || bo->getOpcode() != llvm::Instruction::And) return false;
+    for (unsigned side = 0; side < 2u; side++) {
+      auto *ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(side));
+      auto *p2i = llvm::dyn_cast<llvm::Operator>(bo->getOperand(1u - side));
+      if (!ci || !p2i || p2i->getOpcode() != llvm::Instruction::PtrToInt) continue;
+      int64_t sv = 0;
+      if (!try_get_s64(ci, sv)) continue;
+      if (sv == -2 || sv == -4 || sv == -8 || sv == -16) {
+        out_base = p2i->getOperand(0);
+        out_mask = static_cast<uint32_t>(sv);
+        return true;
+      }
+    }
+    return false;
+  }
+
   /* Trace pointer provenance to a root using 3-state memoization + step cap (O(V) on DAGs). */
   TraceRes trace_ptr_root_impl(const llvm::Value *v,
                                PtrKind &out_kind,
@@ -1493,6 +1526,16 @@ struct Compiler {
       uint32_t b = 0;
       TraceRes r = trace_ptr_root_impl(fi->getOperand(0), k, b, cache, depth + 1, steps, local_cycle);
       return finish(r, k, b);
+    }
+    {
+      llvm::Value *aligned_base = nullptr;
+      uint32_t align_mask = 0;
+      if (match_aligned_inttoptr(v, aligned_base, align_mask)) {
+        PtrKind k = PtrKind::Invalid;
+        uint32_t b = 0;
+        TraceRes r = trace_ptr_root_impl(aligned_base, k, b, cache, depth + 1, steps, local_cycle);
+        return finish(r, k, b);
+      }
     }
     if (auto *phi = llvm::dyn_cast<llvm::PHINode>(v)) {
       PtrKind found_k = PtrKind::Invalid;
@@ -1669,6 +1712,14 @@ struct Compiler {
       if (auto *fi = llvm::dyn_cast<llvm::FreezeInst>(cur)) {
         work.push_back(fi->getOperand(0));
         continue;
+      }
+      {
+        llvm::Value *aligned_base = nullptr;
+        uint32_t align_mask = 0;
+        if (match_aligned_inttoptr(cur, aligned_base, align_mask)) {
+          work.push_back(aligned_base);
+          continue;
+        }
       }
       if (auto *phi = llvm::dyn_cast<llvm::PHINode>(cur)) {
         for (unsigned i = 0; i < phi->getNumIncomingValues(); i++) {
@@ -2163,6 +2214,8 @@ struct Compiler {
             llvm::Type *mty = byte_gran ? i8_ty : i32_ty;
             record_ptr_access(ci->getArgOperand(0), mty, true, false);
             record_ptr_access(ci->getArgOperand(1), mty, false, false);
+          } else if (cname.starts_with("air.atomic.") && ci->arg_size() >= 2) {
+            record_ptr_access(ci->getArgOperand(0), ci->getType(), true, true);
           } else if (cname.starts_with("air.simdgroup_matrix_8x8_load") && ci->arg_size() >= 2) {
             if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(ci->getType())) {
               record_ptr_access(ci->getArgOperand(0), vt->getElementType(), false, false);
@@ -2731,6 +2784,10 @@ struct Compiler {
               break;
             } else if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(usr)) {
               if (tr->getType()->getIntegerBitWidth() > 32) { keep = false; break; }
+            } else if (llvm::isa<llvm::IntToPtrInst>(usr)) {
+              llvm::Value *ab = nullptr;
+              uint32_t am = 0;
+              if (!match_aligned_inttoptr(usr, ab, am)) { keep = false; break; }
             } else if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(usr)) {
               if (spv.hw_caps.has_int64) { keep = false; break; }
               if (ptr_hi_tainted.count(ic->getOperand(0)) ||
@@ -3099,6 +3156,33 @@ struct Compiler {
       if (cacheable && p.kind != PtrKind::Invalid) ptr_map[v] = p;
       return p;
     }
+    {
+      llvm::Value *aligned_base = nullptr;
+      uint32_t align_mask = 0;
+      if (match_aligned_inttoptr(v, aligned_base, align_mask)) {
+        PtrInfo base = resolve_ptr(aligned_base, depth + 1);
+        if (base.kind == PtrKind::Invalid) return {};
+        uint32_t u32 = spv.get_int(32);
+        uint32_t m = spv.get_const_u32(align_mask);
+        PtrInfo res{};
+        if (!base.is_dual()) {
+          uint32_t off = materialize_byte_off(base);
+          uint32_t masked = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, masked, off, m});
+          res = PtrInfo{base.kind, base.base_id, masked, 0, 0};
+        } else {
+          uint32_t o0 = materialize_byte_off(base.primary_arm());
+          uint32_t o1 = materialize_byte_off(base.alt_arm());
+          uint32_t m0 = spv.alloc_id(), m1 = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, m0, o0, m});
+          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, m1, o1, m});
+          res = PtrInfo{base.kind, base.base_id, m0, 0, 0,
+                        base.sel_cond_id, base.alt_kind, base.alt_base_id, m1};
+        }
+        if (cacheable) ptr_map[v] = res;
+        return res;
+      }
+    }
     if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v)) {
       PtrInfo base = resolve_ptr(gep->getPointerOperand(), depth + 1);
       if (base.kind == PtrKind::Invalid) return {};
@@ -3431,6 +3515,13 @@ struct Compiler {
     }
     if (auto *fi = llvm::dyn_cast<llvm::FreezeInst>(v)) {
       return get_ptr_is_null(fi->getOperand(0), depth + 1);
+    }
+    {
+      llvm::Value *aligned_base = nullptr;
+      uint32_t align_mask = 0;
+      if (match_aligned_inttoptr(v, aligned_base, align_mask)) {
+        return get_ptr_is_null(aligned_base, depth + 1);
+      }
     }
     return spv.get_const_bool(false);
   }
@@ -5957,6 +6048,81 @@ struct Compiler {
       val_map[ci] = id;
       return spv.error.empty();
     }
+    if (stem == "usub.sat" || stem.starts_with("usub.sat.") ||
+        stem == "uadd.sat" || stem.starts_with("uadd.sat.")) {
+      if (ci->arg_size() < 2) return spv.fail("missing saturating arithmetic args");
+      if (!is_nonbool_int(rty) || ci->getArgOperand(0)->getType() != rty ||
+          ci->getArgOperand(1)->getType() != rty) {
+        return spv.fail("saturating arithmetic requires matching integer operands");
+      }
+      uint32_t a = get_val(ci->getArgOperand(0));
+      uint32_t b = get_val(ci->getArgOperand(1));
+      if (!a || !b) return false;
+      uint32_t lanes = vec_lanes(rty);
+      uint32_t bw = rty->getScalarType()->getIntegerBitWidth();
+      uint32_t bty = lanes > 1u ? spv.get_vec(spv.get_bool(), lanes) : spv.get_bool();
+      uint32_t id = spv.alloc_id();
+      if (stem.starts_with("usub.sat")) {
+        uint32_t gt = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpUGreaterThan, {bty, gt, a, b});
+        uint32_t diff = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpISub, {spv_rty, diff, a, b});
+        uint32_t zero = splat_const_int(bw, 0u, lanes);
+        spv.emit_op(cur_body, spv::OpSelect, {spv_rty, id, gt, diff, zero});
+      } else {
+        uint32_t sum = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIAdd, {spv_rty, sum, a, b});
+        uint32_t ovf = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpULessThan, {bty, ovf, sum, a});
+        uint32_t maxv = splat_const_int(bw, ~0ULL, lanes);
+        spv.emit_op(cur_body, spv::OpSelect, {spv_rty, id, ovf, maxv, sum});
+      }
+      val_map[ci] = id;
+      return spv.error.empty();
+    }
+
+    /* Apple AIR atomic intrinsics: air.atomic.{global,local}.{add,sub,min,max,and,or,xor,xchg}.* */
+    if (name.starts_with("air.atomic.")) {
+      if (ci->arg_size() < 2) return spv.fail("missing air.atomic arguments");
+      if (!rty->isIntegerTy(32) || !ci->getArgOperand(1)->getType()->isIntegerTy(32)) {
+        return spv.fail("air.atomic currently supports i32");
+      }
+      PtrInfo ptr = resolve_ptr(ci->getArgOperand(0));
+      if (ptr.is_dual() || (ptr.kind != PtrKind::Buffer && ptr.kind != PtrKind::Workgroup)) {
+        return spv.fail("air.atomic requires single-root buffer or workgroup memory");
+      }
+      if (is_ptr_readonly(ptr)) {
+        return spv.fail("air.atomic on readonly buffer binding");
+      }
+      llvm::StringRef rest = name.drop_front(11);
+      if (rest.starts_with("global.")) rest = rest.drop_front(7);
+      else if (rest.starts_with("local.")) rest = rest.drop_front(6);
+      spv::Op aop = spv::OpNop;
+      if (rest.starts_with("add.")) aop = spv::OpAtomicIAdd;
+      else if (rest.starts_with("sub.")) aop = spv::OpAtomicISub;
+      else if (rest.starts_with("and.")) aop = spv::OpAtomicAnd;
+      else if (rest.starts_with("or.")) aop = spv::OpAtomicOr;
+      else if (rest.starts_with("xor.")) aop = spv::OpAtomicXor;
+      else if (rest.starts_with("xchg.")) aop = spv::OpAtomicExchange;
+      else if (rest.starts_with("min.s.")) aop = spv::OpAtomicSMin;
+      else if (rest.starts_with("min.u.")) aop = spv::OpAtomicUMin;
+      else if (rest.starts_with("max.s.")) aop = spv::OpAtomicSMax;
+      else if (rest.starts_with("max.u.")) aop = spv::OpAtomicUMax;
+      else return spv.fail("unsupported air.atomic intrinsic: " + name.str());
+      uint32_t ep = emit_elem_ptr(ptr, materialize_elem_idx(ptr, 2));
+      if (!ep) return false;
+      uint32_t val = get_val(ci->getArgOperand(1));
+      if (!val) return false;
+      if (ptr.kind != PtrKind::Workgroup) spv.uses_device_scope = true;
+      uint32_t scope = spv.get_const_u32(
+          ptr.kind == PtrKind::Workgroup ? static_cast<uint32_t>(spv::ScopeWorkgroup)
+                                         : static_cast<uint32_t>(spv::ScopeDevice));
+      uint32_t sem = spv.get_const_u32(0u);
+      uint32_t id = spv.alloc_id();
+      spv.emit_op(cur_body, aop, {spv.get_int(32), id, ep, scope, sem, val});
+      val_map[ci] = id;
+      return spv.error.empty();
+    }
 
     /* Subgroup (SIMD-group) intrinsics gated against hardware supportedOperations. */
     uint32_t max_wg_budget = spv.hw_caps.max_workgroup_memory
@@ -6331,8 +6497,9 @@ struct Compiler {
       llvm::Value *src_v = ci->getArgOperand(0);
       llvm::Type *sty = src_v->getType();
       bool src_is_bool = sty->getScalarType()->isIntegerTy(1);
+      bool dst_is_bool = rty->getScalarType()->isIntegerTy(1);
       bool src_ok = sty->isFPOrFPVectorTy() || is_nonbool_int(sty) || src_is_bool;
-      bool dst_ok = rty->isFPOrFPVectorTy() || is_nonbool_int(rty);
+      bool dst_ok = rty->isFPOrFPVectorTy() || is_nonbool_int(rty) || dst_is_bool;
       if (!src_ok || !dst_ok || vec_lanes(sty) != vec_lanes(rty)) {
         return spv.fail("unsupported air.convert operand or result type");
       }
@@ -6341,6 +6508,46 @@ struct Compiler {
       if (sty == rty) {
         val_map[ci] = src_id;
         return true;
+      }
+      if (dst_is_bool) {
+        uint32_t lanes = vec_lanes(sty);
+        llvm::Type *s_scalar = sty->getScalarType();
+        if (sty->isFPOrFPVectorTy()) {
+          uint32_t cmp_src = src_id;
+          uint32_t c_zero = 0;
+          if (s_scalar->isBFloatTy()) {
+            cmp_src = emit_bf16_to_f32(src_id, sty);
+            if (!cmp_src) return false;
+            c_zero = spv.get_const_f32(0.0f);
+          } else if (s_scalar->isHalfTy()) {
+            c_zero = spv.get_const_fp_bits(16, 0x0000u);
+          } else if (s_scalar->isFloatTy()) {
+            c_zero = spv.get_const_f32(0.0f);
+          } else {
+            return spv.fail("unsupported air.convert float-to-bool source type");
+          }
+          if (!c_zero) return false;
+          if (lanes > 1u) {
+            uint32_t fty = s_scalar->isHalfTy() ? spv.get_float(16) : spv.get_float(32);
+            uint32_t vty = spv.get_vec(fty, lanes);
+            uint32_t vz = spv.alloc_id();
+            std::vector<uint32_t> z_ops = {vty, vz};
+            for (uint32_t l = 0; l < lanes; l++) z_ops.push_back(c_zero);
+            spv.emit_op_vec(spv.types_consts_vars, spv::OpConstantComposite, z_ops);
+            c_zero = vz;
+          }
+          uint32_t id = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpFUnordNotEqual, {spv_rty, id, cmp_src, c_zero});
+          val_map[ci] = id;
+          return spv.error.empty();
+        }
+        uint32_t bw = s_scalar->getIntegerBitWidth();
+        uint32_t c_zero = splat_const_int(bw, 0u, lanes);
+        if (!c_zero) return false;
+        uint32_t id = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpINotEqual, {spv_rty, id, src_id, c_zero});
+        val_map[ci] = id;
+        return spv.error.empty();
       }
       if (src_is_bool) {
         bool is_signed = name.contains(".s.");
@@ -6540,6 +6747,26 @@ struct Compiler {
         val_map[li] = res;
         return spv.error.empty();
       }
+      if (is_wide_bulk_vec_type(li->getType())) {
+        auto *vt = llvm::cast<llvm::FixedVectorType>(li->getType());
+        uint32_t nchunks = vt->getNumElements() / 4u;
+        llvm::Type *chunk_ty = llvm::FixedVectorType::get(vt->getElementType(), 4u);
+        uint64_t chunk_bytes = 0;
+        if (!try_type_alloc_bytes(dl, chunk_ty, chunk_bytes) || chunk_bytes == 0 ||
+            chunk_bytes > UINT32_MAX) {
+          return spv.fail("invalid wide vector load chunk size");
+        }
+        std::vector<uint32_t> chunks;
+        chunks.reserve(nchunks);
+        for (uint32_t c = 0; c < nchunks; c++) {
+          PtrInfo cp = c == 0 ? ptr : shift_ptr_bytes(ptr, c * static_cast<uint32_t>(chunk_bytes));
+          uint32_t cv = emit_mem_load_ptr(cp, chunk_ty);
+          if (!cv) return false;
+          chunks.push_back(cv);
+        }
+        wide_vec_chunks[li] = std::move(chunks);
+        return spv.error.empty();
+      }
       uint32_t v = emit_mem_load_ptr(ptr, li->getType());
       if (!v) return false;
       val_map[li] = v;
@@ -6639,6 +6866,38 @@ struct Compiler {
           if (!emit_mem_store_ptr(shift_ptr_bytes(ptr, 4u), i32_ty, tag)) return false;
         }
         return true;
+      }
+      if (is_wide_bulk_vec_type(si->getValueOperand()->getType())) {
+        llvm::Value *sv = si->getValueOperand();
+        auto *vt = llvm::cast<llvm::FixedVectorType>(sv->getType());
+        uint32_t nchunks = vt->getNumElements() / 4u;
+        llvm::Type *chunk_ty = llvm::FixedVectorType::get(vt->getElementType(), 4u);
+        uint64_t chunk_bytes = 0;
+        if (!try_type_alloc_bytes(dl, chunk_ty, chunk_bytes) || chunk_bytes == 0 ||
+            chunk_bytes > UINT32_MAX) {
+          return spv.fail("invalid wide vector store chunk size");
+        }
+        auto wit = wide_vec_chunks.find(sv);
+        if (wit != wide_vec_chunks.end() && wit->second.size() == nchunks) {
+          for (uint32_t c = 0; c < nchunks; c++) {
+            PtrInfo cp = c == 0 ? ptr : shift_ptr_bytes(ptr, c * static_cast<uint32_t>(chunk_bytes));
+            if (!emit_mem_store_ptr(cp, chunk_ty, wit->second[c])) return false;
+          }
+          return spv.error.empty();
+        }
+        if (llvm::isa<llvm::ConstantAggregateZero>(sv) || llvm::isa<llvm::UndefValue>(sv) ||
+            llvm::isa<llvm::PoisonValue>(sv)) {
+          uint32_t cty_spv = spv.map_llvm_type(chunk_ty);
+          if (!cty_spv) return false;
+          uint32_t cv = llvm::isa<llvm::ConstantAggregateZero>(sv) ? spv.get_null(cty_spv)
+                                                                   : spv.get_undef(cty_spv);
+          for (uint32_t c = 0; c < nchunks; c++) {
+            PtrInfo cp = c == 0 ? ptr : shift_ptr_bytes(ptr, c * static_cast<uint32_t>(chunk_bytes));
+            if (!emit_mem_store_ptr(cp, chunk_ty, cv)) return false;
+          }
+          return spv.error.empty();
+        }
+        return spv.fail("unsupported wide vector store operand");
       }
       if (!spv.hw_caps.has_int64 && si->getValueOperand()->getType()->isIntegerTy(64)) {
         if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(si->getValueOperand())) {
@@ -8607,7 +8866,7 @@ bool is_cfg_cleanly_structured(llvm::Function &fn,
       if (L && (s0 == l_exit || s0 == l_latch) && s1 != l_exit && s1 != l_latch) M = s1;
       else if (L && (s1 == l_exit || s1 == l_latch) && s0 != l_exit && s0 != l_latch) M = s0;
     }
-    if (!M) return false;
+    if (!M || !DT.dominates(bbp, M)) return false;
 
     seen.clear();
     q.clear();
