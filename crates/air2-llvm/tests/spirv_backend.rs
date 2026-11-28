@@ -442,8 +442,10 @@ fn context_spirv_backend_compiles_real_metallib() {
     assert_eq!(out.bytes.len() % 4, 0);
     let words: Vec<u32> = out
         .bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     let info = inspect_spirv(&words);
     assert!(info.spec_ids.contains(&1000));
