@@ -1,0 +1,807 @@
+// Copyright (c) 2026 The air2 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! CFG analysis (dominators, post-dominators, natural loops) and structured
+//! control-flow tree construction with a safe state-machine fallback for
+//! irreducible or complex multi-exit CFGs.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::air_ir::{AirFunction, AirInst, BlockId, ValueId};
+use crate::error::AirError;
+
+const MAX_STRUCTURIZE_DEPTH: usize = 48;
+
+#[derive(Debug, Clone)]
+pub struct LoopInfo {
+    pub header: BlockId,
+    pub body: BTreeSet<BlockId>,
+    pub latches: Vec<BlockId>,
+    pub exits: BTreeSet<BlockId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CfgInfo {
+    pub num_blocks: usize,
+    pub succs: Vec<Vec<BlockId>>,
+    pub preds: Vec<Vec<BlockId>>,
+    pub reachable: Vec<bool>,
+    pub rpo: Vec<BlockId>,
+    pub rpo_idx: Vec<usize>,
+    pub idom: Vec<Option<BlockId>>,
+    pub ipdom: Vec<Option<BlockId>>,
+    pub loops: BTreeMap<BlockId, LoopInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StructuredNode {
+    BasicBlock(BlockId),
+    PhiEdge {
+        from: BlockId,
+        to: BlockId,
+    },
+    If {
+        cond_val: ValueId,
+        then_body: Vec<StructuredNode>,
+        else_body: Vec<StructuredNode>,
+    },
+    Switch {
+        cond_val: ValueId,
+        cases: Vec<(Vec<u64>, Vec<StructuredNode>)>,
+        default_body: Vec<StructuredNode>,
+    },
+    Loop {
+        header: BlockId,
+        body: Vec<StructuredNode>,
+    },
+    Break,
+    Continue,
+    Return,
+    /// Universal fallback for irreducible CFGs or complex multi-exit loops.
+    StateMachine {
+        entry: BlockId,
+        blocks: Vec<BlockId>,
+    },
+}
+
+impl CfgInfo {
+    pub fn analyze(func: &AirFunction) -> Result<Self, AirError> {
+        let n = func.blocks.len();
+        if n == 0 {
+            return Err(AirError::Lower("function has no basic blocks".to_string()));
+        }
+
+        let mut succs = vec![Vec::new(); n];
+        let mut preds = vec![Vec::new(); n];
+
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if let Some(term) = bb.insts.last() {
+                let mut add_edge = |dst: BlockId| -> Result<(), AirError> {
+                    if dst >= n {
+                        return Err(AirError::Lower(format!(
+                            "branch target block {dst} out of range ({n})"
+                        )));
+                    }
+                    if !succs[bi].contains(&dst) {
+                        succs[bi].push(dst);
+                    }
+                    if !preds[dst].contains(&bi) {
+                        preds[dst].push(bi);
+                    }
+                    Ok(())
+                };
+                match term {
+                    AirInst::Br { dest } => add_edge(*dest)?,
+                    AirInst::CondBr {
+                        true_dest,
+                        false_dest,
+                        ..
+                    } => {
+                        add_edge(*true_dest)?;
+                        add_edge(*false_dest)?;
+                    }
+                    AirInst::Switch {
+                        default_dest,
+                        cases,
+                        ..
+                    } => {
+                        add_edge(*default_dest)?;
+                        for &(_, dst) in cases {
+                            add_edge(dst)?;
+                        }
+                    }
+                    AirInst::Ret { .. } | AirInst::Unreachable => {}
+                    _ => {}
+                }
+            }
+        }
+
+        // Iterative DFS to compute reachability and RPO from block 0.
+        let mut visited = vec![false; n];
+        let mut postorder = Vec::with_capacity(n);
+        let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
+        visited[0] = true;
+        while let Some((u, next_idx)) = stack.last_mut() {
+            let u_val = *u;
+            if *next_idx < succs[u_val].len() {
+                let v = succs[u_val][*next_idx];
+                *next_idx += 1;
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push((v, 0));
+                }
+            } else {
+                postorder.push(u_val);
+                stack.pop();
+            }
+        }
+        postorder.reverse();
+        let rpo = postorder;
+        let mut rpo_idx = vec![usize::MAX; n];
+        for (idx, &b) in rpo.iter().enumerate() {
+            rpo_idx[b] = idx;
+        }
+        let reachable = visited;
+
+        // Filter preds to only reachable predecessors for dominator computation.
+        let mut reach_preds = vec![Vec::new(); n];
+        for &b in &rpo {
+            for &p in &preds[b] {
+                if reachable[p] {
+                    reach_preds[b].push(p);
+                }
+            }
+        }
+
+        let idom = compute_idom(n, 0, &rpo, &rpo_idx, &reach_preds);
+        let ipdom = compute_ipdom(n, &rpo, &succs, &reach_preds, &reachable);
+
+        // Identify natural loops via back-edges (u -> h where h dominates u).
+        let mut loops: BTreeMap<BlockId, LoopInfo> = BTreeMap::new();
+        for &u in &rpo {
+            for &h in &succs[u] {
+                if dominates_vec(&idom, h, u) {
+                    let entry = loops.entry(h).or_insert_with(|| {
+                        let mut body = BTreeSet::new();
+                        body.insert(h);
+                        LoopInfo {
+                            header: h,
+                            body,
+                            latches: Vec::new(),
+                            exits: BTreeSet::new(),
+                        }
+                    });
+                    if !entry.latches.contains(&u) {
+                        entry.latches.push(u);
+                    }
+                    let mut work = VecDeque::new();
+                    if entry.body.insert(u) {
+                        work.push_back(u);
+                    }
+                    while let Some(curr) = work.pop_front() {
+                        if curr == h {
+                            continue;
+                        }
+                        for &p in &reach_preds[curr] {
+                            if entry.body.insert(p) {
+                                work.push_back(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute loop exits.
+        for linfo in loops.values_mut() {
+            for &b in &linfo.body {
+                for &s in &succs[b] {
+                    if !linfo.body.contains(&s) {
+                        linfo.exits.insert(s);
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            num_blocks: n,
+            succs,
+            preds: reach_preds,
+            reachable,
+            rpo,
+            rpo_idx,
+            idom,
+            ipdom,
+            loops,
+        })
+    }
+
+    pub fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+        dominates_vec(&self.idom, a, b)
+    }
+
+    /// Structurize the function CFG into Naga-compatible structured statements,
+    /// falling back to a state machine if the CFG is irreducible or exceeds
+    /// structured nesting / duplication limits.
+    pub fn structurize(&self, func: &AirFunction) -> Vec<StructuredNode> {
+        // Check reducibility first: every DFS back-edge must target a dominator.
+        if !self.is_reducible() {
+            return vec![StructuredNode::StateMachine {
+                entry: 0,
+                blocks: self.rpo.clone(),
+            }];
+        }
+
+        let budget = (self.rpo.len() * 4).max(256);
+        let mut emitted_count = 0usize;
+        match self.structurize_region(func, 0, None, None, false, 0, &mut emitted_count, budget) {
+            Ok(nodes) => nodes,
+            Err(()) => vec![StructuredNode::StateMachine {
+                entry: 0,
+                blocks: self.rpo.clone(),
+            }],
+        }
+    }
+
+    fn is_reducible(&self) -> bool {
+        let n = self.num_blocks;
+        // 0 = unvisited, 1 = on-stack, 2 = finished
+        let mut color = vec![0u8; n];
+        let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
+        color[0] = 1;
+        while let Some((u, next_idx)) = stack.last_mut() {
+            let u_val = *u;
+            if *next_idx < self.succs[u_val].len() {
+                let v = self.succs[u_val][*next_idx];
+                *next_idx += 1;
+                match color[v] {
+                    0 => {
+                        color[v] = 1;
+                        stack.push((v, 0));
+                    }
+                    1 => {
+                        // Back-edge in DFS tree: reducible iff v dominates u_val.
+                        if !self.dominates(v, u_val) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                color[u_val] = 2;
+                stack.pop();
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn structurize_region(
+        &self,
+        func: &AirFunction,
+        start: BlockId,
+        stop: Option<BlockId>,
+        loop_ctx: Option<LoopCtx<'_>>,
+        in_switch: bool,
+        depth: usize,
+        emitted_count: &mut usize,
+        budget: usize,
+    ) -> Result<Vec<StructuredNode>, ()> {
+        if depth > MAX_STRUCTURIZE_DEPTH {
+            return Err(());
+        }
+        let mut out = Vec::new();
+        let mut cur = Some(start);
+        let mut iter_guard = 0usize;
+        let max_iters = self.num_blocks + 8;
+
+        while let Some(b) = cur {
+            if Some(b) == stop {
+                break;
+            }
+            iter_guard += 1;
+            if iter_guard > max_iters {
+                return Err(());
+            }
+            *emitted_count += 1;
+            if *emitted_count > budget {
+                return Err(());
+            }
+
+            // Check if `b` is a natural loop header that we haven't entered yet.
+            let entering_new_loop =
+                self.loops.contains_key(&b) && loop_ctx.map(|c| c.header) != Some(b);
+            if entering_new_loop {
+                let linfo = &self.loops[&b];
+                // Ensure the entire loop body stays inside any enclosing loop.
+                if let Some(outer) = loop_ctx {
+                    if !linfo.body.is_subset(outer.body) {
+                        return Err(());
+                    }
+                }
+
+                // Partition exits into trivial return blocks vs real continuation exits.
+                let mut non_ret_exits: Vec<BlockId> = Vec::new();
+                for &ex in &linfo.exits {
+                    if !is_trivial_return_block(func, ex) {
+                        non_ret_exits.push(ex);
+                    }
+                }
+                let primary_exit = if linfo.exits.len() <= 1 {
+                    linfo.exits.iter().next().copied()
+                } else if non_ret_exits.len() == 1 {
+                    Some(non_ret_exits[0])
+                } else {
+                    // Multi-exit loop: fall back to state machine cleanly.
+                    return Err(());
+                };
+
+                let inner_ctx = LoopCtx {
+                    header: b,
+                    exit: primary_exit,
+                    body: &linfo.body,
+                };
+                // Entering a new inner loop resets `in_switch` because `break` now targets this loop.
+                let body = self.structurize_region(
+                    func,
+                    b,
+                    primary_exit,
+                    Some(inner_ctx),
+                    false,
+                    depth + 1,
+                    emitted_count,
+                    budget,
+                )?;
+                out.push(StructuredNode::Loop { header: b, body });
+
+                // Continue after the loop at `primary_exit` if it stays inside our outer region.
+                if let Some(ex) = primary_exit {
+                    if Some(ex) == stop {
+                        break;
+                    }
+                    if let Some(outer) = loop_ctx {
+                        if ex == outer.header {
+                            out.push(StructuredNode::Continue);
+                            break;
+                        }
+                        if Some(ex) == outer.exit {
+                            if in_switch {
+                                return Err(());
+                            }
+                            out.push(StructuredNode::Break);
+                            break;
+                        }
+                        if !outer.body.contains(&ex) {
+                            return Err(());
+                        }
+                    }
+                    cur = Some(ex);
+                } else {
+                    // Infinite / return-only loop: nothing follows.
+                    break;
+                }
+                continue;
+            }
+
+            // Emit basic block `b`.
+            out.push(StructuredNode::BasicBlock(b));
+
+            let term = match func.blocks[b].insts.last() {
+                Some(t) => t,
+                None => {
+                    out.push(StructuredNode::Return);
+                    break;
+                }
+            };
+
+            match term {
+                AirInst::Ret { .. } | AirInst::Unreachable => {
+                    out.push(StructuredNode::Return);
+                    break;
+                }
+                AirInst::Br { dest } => {
+                    let dst = *dest;
+                    out.push(StructuredNode::PhiEdge { from: b, to: dst });
+                    if let Some(ctx) = loop_ctx {
+                        if dst == ctx.header {
+                            out.push(StructuredNode::Continue);
+                            break;
+                        }
+                        if Some(dst) == ctx.exit {
+                            if in_switch {
+                                return Err(());
+                            }
+                            out.push(StructuredNode::Break);
+                            break;
+                        }
+                        if !ctx.body.contains(&dst) {
+                            if is_trivial_return_block(func, dst) {
+                                out.push(StructuredNode::BasicBlock(dst));
+                                out.push(StructuredNode::Return);
+                                break;
+                            }
+                            return Err(());
+                        }
+                    }
+                    if Some(dst) == stop {
+                        break;
+                    }
+                    cur = Some(dst);
+                }
+                AirInst::CondBr {
+                    cond,
+                    true_dest,
+                    false_dest,
+                } => {
+                    let merge = self.valid_merge(b, stop, loop_ctx);
+                    let arm_stop = merge.or(stop);
+                    let then_body = self.lower_branch_edge(
+                        func,
+                        b,
+                        *true_dest,
+                        arm_stop,
+                        loop_ctx,
+                        in_switch,
+                        depth + 1,
+                        emitted_count,
+                        budget,
+                    )?;
+                    let else_body = self.lower_branch_edge(
+                        func,
+                        b,
+                        *false_dest,
+                        arm_stop,
+                        loop_ctx,
+                        in_switch,
+                        depth + 1,
+                        emitted_count,
+                        budget,
+                    )?;
+                    out.push(StructuredNode::If {
+                        cond_val: *cond,
+                        then_body,
+                        else_body,
+                    });
+                    if let Some(m) = merge {
+                        cur = Some(m);
+                    } else {
+                        break;
+                    }
+                }
+                AirInst::Switch {
+                    cond,
+                    default_dest,
+                    cases,
+                } => {
+                    let merge = self.valid_merge(b, stop, loop_ctx);
+                    let arm_stop = merge.or(stop);
+                    // Group distinct case values by destination block.
+                    let mut target_vals: BTreeMap<BlockId, Vec<u64>> = BTreeMap::new();
+                    let mut seen_vals: BTreeSet<u64> = BTreeSet::new();
+                    for &(val, dst) in cases {
+                        if seen_vals.insert(val) {
+                            target_vals.entry(dst).or_default().push(val);
+                        }
+                    }
+                    let mut out_cases = Vec::new();
+                    for (dst, vals) in target_vals {
+                        if dst == *default_dest {
+                            continue;
+                        }
+                        let body = self.lower_branch_edge(
+                            func,
+                            b,
+                            dst,
+                            arm_stop,
+                            loop_ctx,
+                            true,
+                            depth + 1,
+                            emitted_count,
+                            budget,
+                        )?;
+                        out_cases.push((vals, body));
+                    }
+                    let default_body = self.lower_branch_edge(
+                        func,
+                        b,
+                        *default_dest,
+                        arm_stop,
+                        loop_ctx,
+                        true,
+                        depth + 1,
+                        emitted_count,
+                        budget,
+                    )?;
+                    out.push(StructuredNode::Switch {
+                        cond_val: *cond,
+                        cases: out_cases,
+                        default_body,
+                    });
+                    if let Some(m) = merge {
+                        cur = Some(m);
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    out.push(StructuredNode::Return);
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_branch_edge(
+        &self,
+        func: &AirFunction,
+        from: BlockId,
+        target: BlockId,
+        arm_stop: Option<BlockId>,
+        loop_ctx: Option<LoopCtx<'_>>,
+        in_switch: bool,
+        depth: usize,
+        emitted_count: &mut usize,
+        budget: usize,
+    ) -> Result<Vec<StructuredNode>, ()> {
+        let mut arm = vec![StructuredNode::PhiEdge { from, to: target }];
+        if let Some(ctx) = loop_ctx {
+            if target == ctx.header {
+                arm.push(StructuredNode::Continue);
+                return Ok(arm);
+            }
+            if Some(target) == ctx.exit {
+                // Inside a `switch`, `break` would exit the switch instead of the loop!
+                if in_switch {
+                    return Err(());
+                }
+                arm.push(StructuredNode::Break);
+                return Ok(arm);
+            }
+            if !ctx.body.contains(&target) {
+                if is_trivial_return_block(func, target) {
+                    arm.push(StructuredNode::BasicBlock(target));
+                    arm.push(StructuredNode::Return);
+                    return Ok(arm);
+                }
+                return Err(());
+            }
+        }
+        if Some(target) == arm_stop {
+            return Ok(arm);
+        }
+        let sub = self.structurize_region(
+            func,
+            target,
+            arm_stop,
+            loop_ctx,
+            in_switch,
+            depth,
+            emitted_count,
+            budget,
+        )?;
+        arm.extend(sub);
+        Ok(arm)
+    }
+
+    fn valid_merge(
+        &self,
+        branch_block: BlockId,
+        stop: Option<BlockId>,
+        loop_ctx: Option<LoopCtx<'_>>,
+    ) -> Option<BlockId> {
+        let m = self.ipdom[branch_block]?;
+        if m == branch_block || Some(m) == stop {
+            return None;
+        }
+        if let Some(ctx) = loop_ctx {
+            if m == ctx.header || Some(m) == ctx.exit || !ctx.body.contains(&m) {
+                return None;
+            }
+        }
+        // Only merge at `m` if `m` is NOT past `stop` (when `stop` is set, verify
+        // `m` is reachable from `branch_block` without traversing `stop`).
+        if let Some(s) = stop {
+            if !self.reachable_without(branch_block, m, s) {
+                return None;
+            }
+        }
+        Some(m)
+    }
+
+    fn reachable_without(&self, src: BlockId, target: BlockId, forbidden: BlockId) -> bool {
+        if src == forbidden {
+            return false;
+        }
+        let mut seen = vec![false; self.num_blocks];
+        let mut q = VecDeque::new();
+        seen[src] = true;
+        q.push_back(src);
+        while let Some(u) = q.pop_front() {
+            for &v in &self.succs[u] {
+                if v == target {
+                    return true;
+                }
+                if v != forbidden && !seen[v] {
+                    seen[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LoopCtx<'a> {
+    header: BlockId,
+    exit: Option<BlockId>,
+    body: &'a BTreeSet<BlockId>,
+}
+
+fn is_trivial_return_block(func: &AirFunction, b: BlockId) -> bool {
+    let bb = &func.blocks[b];
+    if bb.insts.is_empty() {
+        return true;
+    }
+    matches!(
+        bb.insts.as_slice(),
+        [AirInst::Ret { .. }] | [AirInst::Unreachable]
+    )
+}
+
+fn dominates_vec(idom: &[Option<BlockId>], a: BlockId, mut b: BlockId) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut steps = 0usize;
+    while let Some(p) = idom[b] {
+        if p == a {
+            return true;
+        }
+        if p == b {
+            break;
+        }
+        b = p;
+        steps += 1;
+        if steps > idom.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Cooper-Harvey-Kennedy iterative dominator algorithm.
+fn compute_idom(
+    n: usize,
+    entry: BlockId,
+    rpo: &[BlockId],
+    rpo_idx: &[usize],
+    preds: &[Vec<BlockId>],
+) -> Vec<Option<BlockId>> {
+    let mut idom: Vec<Option<BlockId>> = vec![None; n];
+    idom[entry] = Some(entry);
+
+    let intersect = |mut b1: BlockId, mut b2: BlockId, idom: &[Option<BlockId>]| -> BlockId {
+        let mut guard = 0usize;
+        while b1 != b2 {
+            while rpo_idx[b1] > rpo_idx[b2] {
+                b1 = idom[b1].unwrap_or(entry);
+                guard += 1;
+                if guard > n * 2 {
+                    return entry;
+                }
+            }
+            while rpo_idx[b2] > rpo_idx[b1] {
+                b2 = idom[b2].unwrap_or(entry);
+                guard += 1;
+                if guard > n * 2 {
+                    return entry;
+                }
+            }
+        }
+        b1
+    };
+
+    let mut changed = true;
+    let mut passes = 0usize;
+    while changed && passes < n + 4 {
+        changed = false;
+        passes += 1;
+        for &b in rpo {
+            if b == entry {
+                continue;
+            }
+            let mut new_idom: Option<BlockId> = None;
+            for &p in &preds[b] {
+                if idom[p].is_some() {
+                    new_idom = match new_idom {
+                        None => Some(p),
+                        Some(cur) => Some(intersect(p, cur, &idom)),
+                    };
+                }
+            }
+            if new_idom != idom[b] {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    idom
+}
+
+/// Post-dominator computation on the reverse CFG using a virtual exit node `n`.
+fn compute_ipdom(
+    n: usize,
+    rpo: &[BlockId],
+    succs: &[Vec<BlockId>],
+    preds: &[Vec<BlockId>],
+    reachable: &[bool],
+) -> Vec<Option<BlockId>> {
+    let vexit = n;
+    let total = n + 1;
+    let mut rev_succs = vec![Vec::new(); total];
+    let mut rev_preds = vec![Vec::new(); total];
+
+    for &b in rpo {
+        if succs[b].is_empty() {
+            rev_succs[vexit].push(b);
+            rev_preds[b].push(vexit);
+        } else {
+            for &s in &succs[b] {
+                if reachable[s] {
+                    rev_succs[s].push(b);
+                    rev_preds[b].push(s);
+                }
+            }
+        }
+    }
+
+    // Iterative DFS on reverse graph from `vexit` to build reverse RPO.
+    let mut vis = vec![false; total];
+    let mut po = Vec::with_capacity(total);
+    let mut stack = vec![(vexit, 0usize)];
+    vis[vexit] = true;
+    while let Some((u, idx)) = stack.last_mut() {
+        let u_val = *u;
+        if *idx < rev_succs[u_val].len() {
+            let v = rev_succs[u_val][*idx];
+            *idx += 1;
+            if !vis[v] {
+                vis[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            po.push(u_val);
+            stack.pop();
+        }
+    }
+    po.reverse();
+    let mut rrpo_idx = vec![usize::MAX; total];
+    for (i, &b) in po.iter().enumerate() {
+        rrpo_idx[b] = i;
+    }
+
+    // Filter reverse predecessors to those reachable from `vexit`.
+    let mut filt_rev_preds = vec![Vec::new(); total];
+    for &b in &po {
+        for &p in &rev_preds[b] {
+            if vis[p] {
+                filt_rev_preds[b].push(p);
+            }
+        }
+    }
+    let _ = preds; // unused after rev graph built
+
+    let raw = compute_idom(total, vexit, &po, &rrpo_idx, &filt_rev_preds);
+    let mut out = vec![None; n];
+    for i in 0..n {
+        if let Some(p) = raw[i] {
+            if p < n {
+                out[i] = Some(p);
+            }
+        }
+    }
+    out
+}

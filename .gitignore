@@ -1,0 +1,12 @@
+/target
+/build
+/build-*
+Cargo.lock
+*.o
+*.a
+*.so
+*.dylib
+*.spv
+*.wgsl
+*.air
+.DS_Store
