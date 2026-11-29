@@ -92,7 +92,7 @@ pub fn to_wgsl(lowered: &LoweredKernel) -> Result<String, AirError> {
         && !wgsl.starts_with("enable subgroups;")
         && !wgsl.contains("\nenable subgroups;")
     {
-        wgsl = format!("enable subgroups;\n{wgsl}");
+        wgsl = format!("enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n{wgsl}");
     }
     Ok(wgsl)
 }

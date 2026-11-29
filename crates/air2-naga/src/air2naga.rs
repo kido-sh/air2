@@ -819,11 +819,11 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn build_module(&mut self) -> Result<(), AirError> {
-        // 1. Pre-scan pointer origins to detect which buffers / workgroup vars are written or atomic.
-        let (written_roots, atomic_roots) = self.prescan_memory_usage();
+        // 1. Pre-scan pointer origins to detect which buffers / workgroup vars are accessed, written, or atomic.
+        let (accessed_roots, written_roots, atomic_roots) = self.prescan_memory_usage();
 
         // 2. Declare storage buffers, dynamic threadgroup buffers, and entry-point builtin args.
-        self.setup_kernel_args(&written_roots, &atomic_roots)?;
+        self.setup_kernel_args(&accessed_roots, &written_roots, &atomic_roots)?;
 
         // 3. Declare module globals (workgroup shared memory, function constants, constant LUTs).
         self.setup_module_globals(&atomic_roots)?;
@@ -866,7 +866,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Pre-scan which root pointer ValueIds (args / globals) receive stores or atomics.
-    fn prescan_memory_usage(&self) -> (BTreeSet<ValueId>, BTreeSet<ValueId>) {
+    fn prescan_memory_usage(&self) -> (BTreeSet<ValueId>, BTreeSet<ValueId>, BTreeSet<ValueId>) {
         // Build simple pointer provenance parent map (GEP / BitCast / AddrSpaceCast / PHI).
         let mut parent: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
         for bb in &self.func.blocks {
@@ -987,11 +987,17 @@ impl<'a> LowerCtx<'a> {
             roots
         };
 
+        let mut accessed = BTreeSet::new();
         let mut written = BTreeSet::new();
         let mut atomic = BTreeSet::new();
         for bb in &self.func.blocks {
             for inst in &bb.insts {
                 match inst {
+                    AirInst::Load { ptr, .. } => {
+                        for r in find_roots(*ptr) {
+                            accessed.insert(r);
+                        }
+                    }
                     AirInst::Store { ptr, val, .. } => {
                         let subword = self
                             .air
@@ -1000,6 +1006,7 @@ impl<'a> LowerCtx<'a> {
                             .map(|v| self.type_has_subword_stores(v.ty, 0))
                             .unwrap_or(false);
                         for r in find_roots(*ptr) {
+                            accessed.insert(r);
                             written.insert(r);
                             if subword {
                                 atomic.insert(r);
@@ -1008,11 +1015,17 @@ impl<'a> LowerCtx<'a> {
                     }
                     AirInst::AtomicRmw { ptr, .. } => {
                         for r in find_roots(*ptr) {
+                            accessed.insert(r);
                             written.insert(r);
                             atomic.insert(r);
                         }
                     }
                     AirInst::Call { callee, args, .. } => {
+                        for &a in args {
+                            for r in find_roots(a) {
+                                accessed.insert(r);
+                            }
+                        }
                         if let Some(cname) = self.callee_name(*callee) {
                             if (cname.starts_with("llvm.memset")
                                 || cname.starts_with("llvm.memcpy")
@@ -1027,11 +1040,20 @@ impl<'a> LowerCtx<'a> {
                             }
                         }
                     }
+                    AirInst::Cast {
+                        op: CastOp::PtrToInt,
+                        operand,
+                        ..
+                    } => {
+                        for r in find_roots(*operand) {
+                            accessed.insert(r);
+                        }
+                    }
                     _ => {}
                 }
             }
         }
-        (written, atomic)
+        (accessed, written, atomic)
     }
 
     fn type_has_subword_stores(&self, ty_id: TypeId, depth: u32) -> bool {
@@ -1081,6 +1103,7 @@ impl<'a> LowerCtx<'a> {
 
     fn setup_kernel_args(
         &mut self,
+        accessed_roots: &BTreeSet<ValueId>,
         written_roots: &BTreeSet<ValueId>,
         atomic_roots: &BTreeSet<ValueId>,
     ) -> Result<(), AirError> {
@@ -1177,6 +1200,19 @@ impl<'a> LowerCtx<'a> {
                             "duplicate buffer binding slot {}",
                             meta.slot
                         )));
+                    }
+                    // Omit unreferenced Metal buffer arguments so shaders with dead scalar or
+                    // optional buffer parameters stay within WebGPU maxStorageBuffersPerShaderStage.
+                    if !accessed_roots.contains(&arg_val_id) {
+                        self.ptr_bases.insert(arg_val_id, PtrBase::DisabledFc);
+                        self.ptr_info.insert(
+                            arg_val_id,
+                            PtrInfo {
+                                base: PtrBase::DisabledFc,
+                                offset: ByteOffset::Const(0),
+                            },
+                        );
+                        continue;
                     }
                     let is_atomic = atomic_roots.contains(&arg_val_id);
                     let is_written = written_roots.contains(&arg_val_id);
@@ -4603,16 +4639,34 @@ impl<'a> LowerCtx<'a> {
                     "workgroup barrier inside irreducible control flow is unsupported".to_string(),
                 ));
             }
+            let has_workgroup_mem = self.has_simdgroup_matrix
+                || self
+                    .module
+                    .global_variables
+                    .iter()
+                    .any(|(_, gv)| gv.space == naga::AddressSpace::WorkGroup);
             let barrier = match args.first().and_then(|&a| self.const_u32(a)) {
                 Some(flags) => {
-                    let mut b = naga::Barrier::WORK_GROUP;
+                    let mut b = naga::Barrier::empty();
                     if (flags & 1) != 0 {
                         b |= naga::Barrier::STORAGE;
                     }
+                    if has_workgroup_mem && (flags == 0 || (flags & 2) != 0) {
+                        b |= naga::Barrier::WORK_GROUP;
+                    }
                     b
                 }
-                None => naga::Barrier::WORK_GROUP | naga::Barrier::STORAGE,
+                None => {
+                    if has_workgroup_mem {
+                        naga::Barrier::WORK_GROUP | naga::Barrier::STORAGE
+                    } else {
+                        naga::Barrier::STORAGE
+                    }
+                }
             };
+            if barrier.is_empty() {
+                return Ok(());
+            }
             out.push(
                 naga::Statement::ControlBarrier(barrier),
                 naga::Span::UNDEFINED,
