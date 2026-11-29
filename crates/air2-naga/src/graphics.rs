@@ -704,7 +704,8 @@ impl<'a> LowerCtx<'a> {
                     });
                 }
                 ShaderArgKind::VertexInput(vi) => {
-                    let is_signed = is_signed_metal_type_name(&vi.arg_type_name);
+                    let is_bool = self.is_air_bool_scalar_or_vec(param_ty);
+                    let is_signed = !is_bool && is_signed_metal_type_name(&vi.arg_type_name);
                     let (naga_ty, components, scalar) =
                         self.lower_stage_io_type(param_ty, is_signed)?;
                     let arg_idx = self.naga_fn.arguments.len() as u32;
@@ -727,7 +728,9 @@ impl<'a> LowerCtx<'a> {
                     let expr = self.add_pre_emit(naga::Expression::FunctionArgument(arg_idx));
                     self.arg_values.insert(arg_val_id, expr);
                     self.scope_stack[0].insert(arg_val_id, expr);
-                    if is_signed {
+                    if is_bool {
+                        self.bool_stage_in_args.insert(arg_val_id);
+                    } else if is_signed {
                         self.signed_stage_in_args.insert(arg_val_id);
                     }
                     self.graphics.vertex_inputs.push(VertexInputInfo {
@@ -743,8 +746,9 @@ impl<'a> LowerCtx<'a> {
                     frag_var_cursor += 1;
 
                     let is_int_ty = self.is_air_int_scalar_or_vec(param_ty);
-                    let is_signed = is_signed_metal_type_name(&vm.arg_type_name);
-                    let eff_interp = if is_int_ty {
+                    let is_bool = self.is_air_bool_scalar_or_vec(param_ty);
+                    let is_signed = !is_bool && is_signed_metal_type_name(&vm.arg_type_name);
+                    let eff_interp = if is_int_ty || is_bool {
                         InterpolationMode::Flat
                     } else {
                         vm.interpolation
@@ -792,7 +796,9 @@ impl<'a> LowerCtx<'a> {
                     let expr = self.add_pre_emit(naga::Expression::FunctionArgument(arg_idx));
                     self.arg_values.insert(arg_val_id, expr);
                     self.scope_stack[0].insert(arg_val_id, expr);
-                    if is_signed {
+                    if is_bool {
+                        self.bool_stage_in_args.insert(arg_val_id);
+                    } else if is_signed {
                         self.signed_stage_in_args.insert(arg_val_id);
                     }
                 }
@@ -1045,7 +1051,8 @@ impl<'a> LowerCtx<'a> {
                     arg_type_name,
                     arg_name,
                 } => {
-                    let is_signed = is_signed_metal_type_name(arg_type_name);
+                    let is_bool = self.is_air_bool_scalar_or_vec(fty);
+                    let is_signed = !is_bool && is_signed_metal_type_name(arg_type_name);
                     let (ty, _, _) = self.lower_stage_io_type(fty, is_signed)?;
                     let blend_src = if *dual_source_index > 0 {
                         self.used_capabilities |= naga::valid::Capabilities::DUAL_SOURCE_BLENDING;
@@ -1077,7 +1084,7 @@ impl<'a> LowerCtx<'a> {
                             air_field_idx: om.field_index,
                             air_field_ty: fty,
                             is_signed_int: is_signed,
-                            is_bool_to_u32: false,
+                            is_bool_to_u32: is_bool,
                         },
                     });
                 }
@@ -1305,12 +1312,13 @@ impl<'a> LowerCtx<'a> {
          -> Result<naga::Handle<naga::Expression>, AirError> {
             let mut v = expr;
             if f.is_bool_to_u32 {
+                let cond = ctx.coerce_to_bool_like(v, out);
                 let one = ctx.splat_u32_like(f.air_field_ty, 1, out)?;
                 let zero = ctx.splat_u32_like(f.air_field_ty, 0, out)?;
                 v = ctx.emit_expr(
                     out,
                     naga::Expression::Select {
-                        condition: v,
+                        condition: cond,
                         accept: one,
                         reject: zero,
                     },
