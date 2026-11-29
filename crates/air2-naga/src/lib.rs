@@ -8,21 +8,29 @@
 //! C/C++ dependencies.
 
 pub mod air2naga;
+pub mod graphics;
 
 pub use air2_core::{
     extract_metallib_subset, extract_metallib_subset_with_spec, unwrap_bitcode_slice, AirError,
-    Backend, CompiledOutput, FunctionConstantValue, MetallibArchive, MetallibFunc,
-    SubgroupMatrixTier, SubsetReport, SubsetSpec, TargetCaps, INPUT_AIR_BITCODE, INPUT_METALLIB,
-    METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX, TARGET_WGSL,
+    Backend, CompiledOutput, FunctionConstantValue, InterpolationMode, MetallibArchive,
+    MetallibFunc, SamplingMode, ShaderStageKind, SubgroupMatrixTier, SubsetReport, SubsetSpec,
+    TargetCaps, TextureAccess, TextureDim, TextureSampleKind, INPUT_AIR_BITCODE, INPUT_METALLIB,
+    METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX, TARGET_SPIRV, TARGET_WGSL,
 };
-pub use air2naga::{lower_kernel, BufferBindingInfo, CompileOptions, LoweredKernel};
+pub use air2naga::{lower_kernel, lower_shader, BufferBindingInfo, CompileOptions, LoweredKernel};
+pub use graphics::{
+    ColorOutputInfo, GraphicsReflection, SamplerBindingInfo, TextureBindingInfo, VaryingInfo,
+    VertexInputInfo, SAMPLER_BINDING_BASE, TEXTURE_BINDING_BASE,
+};
 
-/// Compiled WGSL compute shader plus buffer binding and workgroup metadata.
+/// Compiled WGSL compute, vertex, or fragment shader plus full binding and stage I/O metadata.
 #[derive(Debug, Clone)]
 pub struct CompiledWgsl {
     pub entry_point: String,
+    pub stage: ShaderStageKind,
     pub workgroup_size: [u32; 3],
     pub bindings: Vec<BufferBindingInfo>,
+    pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
     pub uses_subgroups: bool,
     pub uses_subgroup_matrix: bool,
@@ -51,6 +59,73 @@ impl CompiledWgsl {
             }
         }
         mask
+    }
+
+    /// Bitmask of referenced Metal texture slots (`0..16`).
+    pub fn texture_mask(&self) -> u32 {
+        self.graphics.texture_mask()
+    }
+
+    /// Bitmask of referenced Metal sampler slots (`0..16`).
+    pub fn sampler_mask(&self) -> u32 {
+        self.graphics.sampler_mask()
+    }
+}
+
+/// Compiled Vulkan 1.3 SPIR-V shader plus full binding and stage I/O reflection metadata.
+#[cfg(any(feature = "spv", test))]
+#[derive(Debug, Clone)]
+pub struct CompiledSpirv {
+    pub entry_point: String,
+    pub stage: ShaderStageKind,
+    pub workgroup_size: [u32; 3],
+    pub bindings: Vec<BufferBindingInfo>,
+    pub graphics: GraphicsReflection,
+    pub function_constants: Vec<u32>,
+    pub words: Vec<u32>,
+}
+
+#[cfg(any(feature = "spv", test))]
+impl CompiledSpirv {
+    /// Encode SPIR-V 32-bit words as little-endian bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.words.len() * 4);
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    /// Compute bitmask of referenced Metal buffer binding slots (`0..31`).
+    pub fn binding_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for b in &self.bindings {
+            if b.binding < 31 {
+                mask |= 1u32 << b.binding;
+            }
+        }
+        mask
+    }
+
+    /// Compute bitmask of read-only buffer binding slots (`0..31`).
+    pub fn readonly_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for b in &self.bindings {
+            if b.read_only && b.binding < 31 {
+                mask |= 1u32 << b.binding;
+            }
+        }
+        mask
+    }
+
+    /// Bitmask of referenced Metal texture slots (`0..16`).
+    pub fn texture_mask(&self) -> u32 {
+        self.graphics.texture_mask()
+    }
+
+    /// Bitmask of referenced Metal sampler slots (`0..16`).
+    pub fn sampler_mask(&self) -> u32 {
+        self.graphics.sampler_mask()
     }
 }
 
@@ -148,8 +223,11 @@ fn restore_numeric_entry_point_name(wgsl: &str, expected: &str) -> String {
 }
 
 fn extract_wgsl_entry_point(wgsl: &str) -> Option<String> {
-    let comp_pos = wgsl.find("@compute")?;
-    let after = &wgsl[comp_pos..];
+    let stage_pos = ["@compute", "@vertex", "@fragment"]
+        .into_iter()
+        .filter_map(|attr| wgsl.find(attr))
+        .min()?;
+    let after = &wgsl[stage_pos..];
     let fn_pos = after.find("\nfn ")?;
     let name_start = &after[fn_pos + 4..];
     let lp = name_start.find('(')?;
@@ -369,40 +447,59 @@ fn rewrite_coop_mem_line(
     cur
 }
 
-/// Emit validated SPIR-V words from a lowered Naga kernel (available with feature `spv`).
+/// Emit validated Vulkan 1.3 SPIR-V words from a lowered Naga compute, vertex, or fragment shader
+/// (available with feature `spv`).
+///
+/// `WriterFlags::ADJUST_COORDINATE_SPACE` is intentionally disabled so Metal / WebGPU Y-up `[0, 1]`
+/// NDC coordinates remain untouched and Vulkan render passes handle Y-up via negative viewport height.
 #[cfg(any(feature = "spv", test))]
 pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
+    let naga_stage = graphics::to_naga_stage(lowered.stage);
     let constants = naga::back::PipelineConstants::default();
     let (module, info) = naga::back::pipeline_constants::process_overrides(
         &lowered.module,
         &lowered.module_info,
-        Some((naga::ShaderStage::Compute, &lowered.entry_point)),
+        Some((naga_stage, &lowered.entry_point)),
         &constants,
     )
     .map_err(|e| AirError::Backend(format!("spirv override processing failed: {e}")))?;
 
-    let spv_opts = naga::back::spv::Options {
-        lang_version: (1, 3),
+    let mut spv_opts = naga::back::spv::Options {
+        lang_version: (1, 5),
         ..Default::default()
     };
+    spv_opts
+        .flags
+        .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
+
     let pipe_opts = naga::back::spv::PipelineOptions {
-        shader_stage: naga::ShaderStage::Compute,
+        shader_stage: naga_stage,
         entry_point: lowered.entry_point.clone(),
     };
     naga::back::spv::write_vec(&module, &info, &spv_opts, Some(&pipe_opts))
         .map_err(|e| AirError::Backend(format!("spirv emit failed: {e}")))
 }
 
-/// Decode raw LLVM AIR bitcode (or `0x0B17C0DE` wrapper) and lower a named compute
-/// kernel into a validated `LoweredKernel`.
+/// Decode raw LLVM AIR bitcode (or `0x0B17C0DE` wrapper) and lower a named compute,
+/// vertex, or fragment shader into a validated `LoweredKernel`.
 pub fn compile_air_bitcode(
     bitcode: &[u8],
     kernel_name: &str,
     options: &CompileOptions,
 ) -> Result<LoweredKernel, AirError> {
+    compile_air_bitcode_with_stage(bitcode, kernel_name, None, options)
+}
+
+/// Decode raw LLVM AIR bitcode and lower a named shader with an optional stage hint.
+pub fn compile_air_bitcode_with_stage(
+    bitcode: &[u8],
+    shader_name: &str,
+    stage_hint: Option<ShaderStageKind>,
+    options: &CompileOptions,
+) -> Result<LoweredKernel, AirError> {
     let raw = air2_core::metallib::unwrap_bitcode_slice(bitcode)?;
     let air = air2_core::bitcode::parse_bitcode(raw)?;
-    lower_kernel(&air, kernel_name, options)
+    lower_shader(&air, shader_name, stage_hint, options)
 }
 
 /// Compile raw Apple AIR bitcode directly to validated WebGPU WGSL.
@@ -412,12 +509,18 @@ pub fn compile_bitcode_kernel_to_wgsl(
     options: &CompileOptions,
 ) -> Result<CompiledWgsl, AirError> {
     let lowered = compile_air_bitcode(bitcode, kernel_name, options)?;
+    lowered_to_compiled_wgsl(lowered)
+}
+
+fn lowered_to_compiled_wgsl(lowered: LoweredKernel) -> Result<CompiledWgsl, AirError> {
     let wgsl = to_wgsl(&lowered)?;
     let entry_point = extract_wgsl_entry_point(&wgsl).unwrap_or(lowered.entry_point);
     Ok(CompiledWgsl {
         entry_point,
+        stage: lowered.stage,
         workgroup_size: lowered.workgroup_size,
         bindings: lowered.bindings,
+        graphics: lowered.graphics,
         function_constants: lowered.function_constants,
         uses_subgroups: lowered.uses_subgroups,
         uses_subgroup_matrix: lowered.uses_subgroup_matrix,
@@ -427,26 +530,44 @@ pub fn compile_bitcode_kernel_to_wgsl(
 }
 
 /// Parse an Apple `.metallib` container (or raw AIR bitcode), locate the named
-/// compute kernel, lower via `air2naga`, and validate with `naga::valid::Validator`.
+/// shader (compute, vertex, or fragment), lower via `air2naga`, and validate with `naga::valid::Validator`.
 pub fn compile_metallib_kernel_to_naga(
     data: &[u8],
     kernel_name: &str,
     options: &CompileOptions,
 ) -> Result<LoweredKernel, AirError> {
+    compile_metallib_shader_to_naga(data, kernel_name, None, options)
+}
+
+/// Parse an Apple `.metallib` container (or raw AIR bitcode) and lower a named shader
+/// with an optional stage filter (`Compute`, `Vertex`, or `Fragment`).
+pub fn compile_metallib_shader_to_naga(
+    data: &[u8],
+    shader_name: &str,
+    stage_hint: Option<ShaderStageKind>,
+    options: &CompileOptions,
+) -> Result<LoweredKernel, AirError> {
     if let Ok(raw) = air2_core::metallib::unwrap_bitcode_slice(data) {
-        return compile_air_bitcode(raw, kernel_name, options);
+        return compile_air_bitcode_with_stage(raw, shader_name, stage_hint, options);
     }
     let archive = MetallibArchive::parse(data)?;
-    if let Some(mf) = archive
-        .functions
-        .iter()
-        .find(|f| f.name == kernel_name && f.fn_type == METALLIB_FN_COMPUTE)
-        .or_else(|| archive.functions.iter().find(|f| f.name == kernel_name))
-    {
-        return compile_air_bitcode(mf.bitcode, kernel_name, options);
+    let found = if let Some(stage) = stage_hint {
+        let ftype = stage.to_fn_type();
+        archive.find_by_type(shader_name, ftype)
+    } else {
+        archive
+            .functions
+            .iter()
+            .copied()
+            .find(|f| f.name == shader_name && f.fn_type == METALLIB_FN_COMPUTE)
+            .or_else(|| archive.find_function(shader_name))
+    };
+    if let Some(mf) = found {
+        let hint = stage_hint.or_else(|| ShaderStageKind::from_fn_type(mf.fn_type));
+        return compile_air_bitcode_with_stage(mf.bitcode, shader_name, hint, options);
     }
     Err(AirError::Metallib(format!(
-        "compute kernel '{kernel_name}' not found in metallib"
+        "shader '{shader_name}' not found in metallib"
     )))
 }
 
@@ -457,18 +578,112 @@ pub fn compile_metallib_kernel_to_wgsl(
     options: &CompileOptions,
 ) -> Result<CompiledWgsl, AirError> {
     let lowered = compile_metallib_kernel_to_naga(data, kernel_name, options)?;
-    let wgsl = to_wgsl(&lowered)?;
-    let entry_point = extract_wgsl_entry_point(&wgsl).unwrap_or(lowered.entry_point);
-    Ok(CompiledWgsl {
-        entry_point,
+    lowered_to_compiled_wgsl(lowered)
+}
+
+/// End-to-end convenience entry point for any stage (Vertex, Fragment, Compute) to WGSL.
+pub fn compile_metallib_shader_to_wgsl(
+    data: &[u8],
+    shader_name: &str,
+    stage_hint: Option<ShaderStageKind>,
+    options: &CompileOptions,
+) -> Result<CompiledWgsl, AirError> {
+    let lowered = compile_metallib_shader_to_naga(data, shader_name, stage_hint, options)?;
+    lowered_to_compiled_wgsl(lowered)
+}
+
+/// Compile raw Apple AIR bitcode directly to validated Vulkan 1.3 SPIR-V via `air2-naga`.
+#[cfg(any(feature = "spv", test))]
+pub fn compile_bitcode_shader_to_spirv(
+    bitcode: &[u8],
+    shader_name: &str,
+    stage_hint: Option<ShaderStageKind>,
+    options: &CompileOptions,
+) -> Result<CompiledSpirv, AirError> {
+    let mut spv_opts = options.clone();
+    spv_opts.allow_non_wgsl_builtins = true;
+    let lowered = compile_air_bitcode_with_stage(bitcode, shader_name, stage_hint, &spv_opts)?;
+    lowered_to_compiled_spirv(lowered)
+}
+
+/// Compile an Apple `.metallib` (or raw AIR bitcode) shader directly to validated Vulkan 1.3 SPIR-V.
+#[cfg(any(feature = "spv", test))]
+pub fn compile_metallib_shader_to_spirv(
+    data: &[u8],
+    shader_name: &str,
+    stage_hint: Option<ShaderStageKind>,
+    options: &CompileOptions,
+) -> Result<CompiledSpirv, AirError> {
+    let mut spv_opts = options.clone();
+    spv_opts.allow_non_wgsl_builtins = true;
+    let lowered = compile_metallib_shader_to_naga(data, shader_name, stage_hint, &spv_opts)?;
+    lowered_to_compiled_spirv(lowered)
+}
+
+#[cfg(any(feature = "spv", test))]
+fn lowered_to_compiled_spirv(lowered: LoweredKernel) -> Result<CompiledSpirv, AirError> {
+    let words = to_spirv(&lowered)?;
+    Ok(CompiledSpirv {
+        entry_point: lowered.entry_point,
+        stage: lowered.stage,
         workgroup_size: lowered.workgroup_size,
         bindings: lowered.bindings,
+        graphics: lowered.graphics,
         function_constants: lowered.function_constants,
-        uses_subgroups: lowered.uses_subgroups,
-        uses_subgroup_matrix: lowered.uses_subgroup_matrix,
-        matrix_tier: lowered.matrix_tier,
-        wgsl,
+        words,
     })
+}
+
+/// Hub-and-spoke [`Backend`] implementation emitting validated Vulkan 1.3 SPIR-V via `air2-naga`.
+#[cfg(any(feature = "spv", test))]
+#[derive(Debug, Clone, Default)]
+pub struct NagaSpirvBackend {
+    pub default_options: CompileOptions,
+}
+
+#[cfg(any(feature = "spv", test))]
+impl Backend for NagaSpirvBackend {
+    fn name(&self) -> &str {
+        "air2-naga-spirv"
+    }
+
+    fn target_format(&self) -> u32 {
+        TARGET_SPIRV
+    }
+
+    fn compile_air(
+        &self,
+        air: &[u8],
+        input_format: u32,
+        kernel_name: &str,
+        caps: &TargetCaps,
+    ) -> Result<CompiledOutput, AirError> {
+        let mut opts = self.default_options.clone();
+        if caps.max_workgroup_memory > 0 {
+            opts.dynamic_threadgroup_bytes = opts
+                .dynamic_threadgroup_bytes
+                .min(caps.max_workgroup_memory);
+        }
+        let compiled = match input_format {
+            INPUT_AIR_BITCODE => compile_bitcode_shader_to_spirv(air, kernel_name, None, &opts)?,
+            INPUT_METALLIB => compile_metallib_shader_to_spirv(air, kernel_name, None, &opts)?,
+            other => {
+                return Err(AirError::InvalidInput(format!(
+                    "air2-naga-spirv backend expects AIR or metallib input, got 0x{other:x}"
+                )));
+            }
+        };
+        let binding_mask = compiled.binding_mask();
+        let readonly_mask = compiled.readonly_mask();
+        Ok(CompiledOutput {
+            bytes: compiled.to_bytes(),
+            target_format: TARGET_SPIRV,
+            binding_mask,
+            readonly_mask,
+            workgroup_size: compiled.workgroup_size,
+            entry_point: compiled.entry_point,
+        })
+    }
 }
 
 /// Hub-and-spoke [`Backend`] implementation emitting validated WebGPU WGSL via `air2-naga`.

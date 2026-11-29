@@ -305,13 +305,17 @@ fn real_metallib_lists_all_six_kernels_and_emits_wgsl_and_spirv() {
             &naga::back::PipelineConstants::default(),
         )
         .unwrap_or_else(|e| panic!("process_overrides failed for {name}: {e}"));
+        let mut spv_opts = naga::back::spv::Options {
+            lang_version: (1, 5),
+            ..Default::default()
+        };
+        spv_opts
+            .flags
+            .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
         let spv = naga::back::spv::write_vec(
             &spv_mod,
             &spv_info,
-            &naga::back::spv::Options {
-                lang_version: (1, 3),
-                ..Default::default()
-            },
+            &spv_opts,
             Some(&naga::back::spv::PipelineOptions {
                 shader_stage: naga::ShaderStage::Compute,
                 entry_point: lowered.entry_point.clone(),

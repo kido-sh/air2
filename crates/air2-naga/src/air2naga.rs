@@ -18,6 +18,12 @@ use air2_core::air_ir::{
 use air2_core::caps::SubgroupMatrixTier;
 use air2_core::cfg::{CfgInfo, StructuredNode};
 use air2_core::error::AirError;
+use air2_core::graphics_ir::{
+    parse_air_entry, ShaderArgKind, ShaderEntryMeta, ShaderStageKind, TextureDim,
+    TextureSampleKind,
+};
+
+use crate::graphics::{to_naga_stage, GraphicsReflection, StageReturnPlan};
 
 const MAX_WORKGROUP_BYTES: u32 = 32 * 1024;
 const MAX_ALLOCA_BYTES: u32 = 16 * 1024;
@@ -46,8 +52,17 @@ pub struct CompileOptions {
     pub emit_overrides_for_unspecified: bool,
     /// Size in bytes allocated for dynamic `[[threadgroup(N)]]` kernel pointer parameters.
     pub dynamic_threadgroup_bytes: u32,
-    /// Bind group index for buffer bindings (`@group(bind_group) @binding(slot)`).
+    /// Bind group index for Compute and Vertex bindings (`@group(bind_group)`).
     pub bind_group: u32,
+    /// Bind group index for Fragment bindings (`@group(fragment_bind_group)`, default `1`).
+    pub fragment_bind_group: u32,
+    /// Optional explicit inter-stage varying location overrides keyed by Metal varying tag or name.
+    pub varying_locations: BTreeMap<String, u32>,
+    /// Optional per-Metal-texture-slot storage format overrides for `write` / `read_write` textures.
+    pub storage_texture_formats: BTreeMap<u32, naga::StorageFormat>,
+    /// Allow SPIR-V-only builtins (`BaseVertex`, `BaseInstance`, `PointSize`, `PointCoord`).
+    /// Disabled by default for WebGPU WGSL compatibility; enabled for SPIR-V targets.
+    pub allow_non_wgsl_builtins: bool,
     /// Adaptive lowering tier for Apple `simdgroup_matrix_8x8` intrinsics.
     /// `Auto` defaults to Tier 1 (`Subgroups`) when compiling without explicit `TargetCaps`.
     pub matrix_tier: SubgroupMatrixTier,
@@ -66,6 +81,10 @@ impl Default for CompileOptions {
             emit_overrides_for_unspecified: false,
             dynamic_threadgroup_bytes: 16 * 1024,
             bind_group: 0,
+            fragment_bind_group: 1,
+            varying_locations: BTreeMap::new(),
+            storage_texture_formats: BTreeMap::new(),
+            allow_non_wgsl_builtins: false,
             matrix_tier: SubgroupMatrixTier::Auto,
             grid_size: None,
         }
@@ -91,12 +110,14 @@ pub struct BufferBindingInfo {
     pub atomic: bool,
 }
 
-/// Result of lowering a compute kernel from Apple AIR into validated Naga IR.
+/// Result of lowering a compute, vertex, or fragment shader from Apple AIR into validated Naga IR.
 #[derive(Debug, Clone)]
 pub struct LoweredKernel {
     pub entry_point: String,
+    pub stage: ShaderStageKind,
     pub workgroup_size: [u32; 3],
     pub bindings: Vec<BufferBindingInfo>,
+    pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
     pub uses_subgroups: bool,
     pub uses_subgroup_matrix: bool,
@@ -105,26 +126,38 @@ pub struct LoweredKernel {
     pub module_info: naga::valid::ModuleInfo,
 }
 
-/// Lower a single Apple AIR compute kernel to a validated `naga::Module`.
+/// Lower a single Apple AIR compute, vertex, or fragment shader to a validated `naga::Module`.
 pub fn lower_kernel(
     air: &AirModule,
     kernel_name: &str,
     options: &CompileOptions,
 ) -> Result<LoweredKernel, AirError> {
-    if options.workgroup_size[0] == 0
-        || options.workgroup_size[1] == 0
-        || options.workgroup_size[2] == 0
+    lower_shader(air, kernel_name, None, options)
+}
+
+/// Lower a named Apple AIR entry point (compute, vertex, or fragment) with an optional stage hint.
+pub fn lower_shader(
+    air: &AirModule,
+    shader_name: &str,
+    stage_hint: Option<ShaderStageKind>,
+    options: &CompileOptions,
+) -> Result<LoweredKernel, AirError> {
+    let entry_meta = parse_air_entry(air, shader_name, stage_hint)?;
+    if entry_meta.stage == ShaderStageKind::Compute
+        && (options.workgroup_size[0] == 0
+            || options.workgroup_size[1] == 0
+            || options.workgroup_size[2] == 0)
     {
         return Err(AirError::Lower(
             "workgroup_size components must be non-zero".to_string(),
         ));
     }
 
-    let (fn_idx, arg_meta) = air.find_kernel(kernel_name)?;
-    let raw_func = &air.functions[fn_idx];
+    let raw_func = &air.functions[entry_meta.fn_idx];
     if raw_func.is_proto || raw_func.blocks.is_empty() {
         return Err(AirError::Lower(format!(
-            "kernel '{kernel_name}' has no body"
+            "{} shader '{shader_name}' has no body",
+            entry_meta.stage.as_str()
         )));
     }
 
@@ -134,7 +167,7 @@ pub fn lower_kernel(
     air2_core::cfg::simplify_correlated_branches(&mut func);
     let fc_map = air.parse_function_constants()?;
 
-    let mut ctx = LowerCtx::new(air, &func, &arg_meta, &fc_map, options)?;
+    let mut ctx = LowerCtx::new(air, &func, &entry_meta, &fc_map, options)?;
     ctx.build_module()?;
 
     // Validate the constructed Naga IR.
@@ -153,8 +186,13 @@ pub fn lower_kernel(
         .used_capabilities
         .contains(naga::valid::Capabilities::SUBGROUP)
     {
+        let sg_stages = match entry_meta.stage {
+            ShaderStageKind::Compute => naga::valid::ShaderStages::COMPUTE,
+            ShaderStageKind::Fragment => naga::valid::ShaderStages::FRAGMENT,
+            ShaderStageKind::Vertex => naga::valid::ShaderStages::VERTEX,
+        };
         validator
-            .subgroup_stages(naga::valid::ShaderStages::COMPUTE)
+            .subgroup_stages(sg_stages)
             .subgroup_operations(naga::valid::SubgroupOperationSet::all());
     }
     let module_info = validator
@@ -168,12 +206,18 @@ pub fn lower_kernel(
         .used_capabilities
         .contains(naga::valid::Capabilities::COOPERATIVE_MATRIX);
     let matrix_tier = options.effective_matrix_tier();
-    let workgroup_size = ctx.emitted_workgroup_size();
+    let workgroup_size = if entry_meta.stage == ShaderStageKind::Compute {
+        ctx.emitted_workgroup_size()
+    } else {
+        [0, 0, 0]
+    };
 
     Ok(LoweredKernel {
         entry_point: ctx.entry_point_name,
+        stage: entry_meta.stage,
         workgroup_size,
         bindings: ctx.binding_infos,
+        graphics: ctx.graphics,
         function_constants: ctx.used_fc_ids.into_iter().collect(),
         uses_subgroups,
         uses_subgroup_matrix,
@@ -555,7 +599,7 @@ fn remap_inst(
 
 /// Backing storage classification for a pointer value in `air2naga`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PtrBase {
+pub(crate) enum PtrBase {
     Storage {
         global: naga::Handle<naga::GlobalVariable>,
         atomic: bool,
@@ -571,6 +615,17 @@ enum PtrBase {
     Local {
         local: naga::Handle<naga::LocalVariable>,
     },
+    Texture {
+        global: naga::Handle<naga::GlobalVariable>,
+        dim: TextureDim,
+        sample_kind: TextureSampleKind,
+        is_storage: bool,
+        storage_format: Option<naga::StorageFormat>,
+    },
+    Sampler {
+        global: naga::Handle<naga::GlobalVariable>,
+        comparison: bool,
+    },
     FuncConst(u32),
     /// Buffer argument disabled by a `[[function_constant(P)]]` predicate evaluating to false.
     /// Speculatively hoisted loads return zero and stores are no-ops.
@@ -579,7 +634,7 @@ enum PtrBase {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ByteOffset {
+pub(crate) enum ByteOffset {
     Const(u32),
     /// Byte offset equal to `word_idx * 4` (guaranteed 4-byte aligned, avoids `* 4 >> 2`).
     WordDynamic(naga::Handle<naga::Expression>),
@@ -587,9 +642,9 @@ enum ByteOffset {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PtrInfo {
-    base: PtrBase,
-    offset: ByteOffset,
+pub(crate) struct PtrInfo {
+    pub(crate) base: PtrBase,
+    pub(crate) offset: ByteOffset,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -598,36 +653,39 @@ struct PtrPhiVar {
     offset_var: naga::Handle<naga::LocalVariable>,
 }
 
-struct LowerCtx<'a> {
-    air: &'a AirModule,
-    func: &'a AirFunction,
-    arg_meta: &'a [KernelArgMeta],
-    fc_map: &'a BTreeMap<ValueId, FuncConstMeta>,
-    options: &'a CompileOptions,
+pub(crate) struct LowerCtx<'a> {
+    pub(crate) air: &'a AirModule,
+    pub(crate) func: &'a AirFunction,
+    pub(crate) entry_meta: &'a ShaderEntryMeta,
+    pub(crate) fc_map: &'a BTreeMap<ValueId, FuncConstMeta>,
+    pub(crate) options: &'a CompileOptions,
 
-    module: naga::Module,
-    naga_fn: naga::Function,
-    entry_point_name: String,
-    used_capabilities: naga::valid::Capabilities,
-    binding_infos: Vec<BufferBindingInfo>,
-    used_fc_ids: BTreeSet<u32>,
+    pub(crate) module: naga::Module,
+    pub(crate) naga_fn: naga::Function,
+    pub(crate) entry_point_name: String,
+    pub(crate) used_capabilities: naga::valid::Capabilities,
+    pub(crate) binding_infos: Vec<BufferBindingInfo>,
+    pub(crate) graphics: GraphicsReflection,
+    pub(crate) stage_return_plan: Option<StageReturnPlan>,
+    pub(crate) signed_stage_in_args: BTreeSet<ValueId>,
+    pub(crate) used_fc_ids: BTreeSet<u32>,
 
     // Cached common Naga types.
-    ty_u32: naga::Handle<naga::Type>,
-    ty_f32: naga::Handle<naga::Type>,
-    ty_bool: naga::Handle<naga::Type>,
-    ty_vec3_u32: naga::Handle<naga::Type>,
-    ty_vec2_f32: naga::Handle<naga::Type>,
-    ty_arr_u32_dyn: naga::Handle<naga::Type>,
-    ty_arr_atomic_u32_dyn: naga::Handle<naga::Type>,
+    pub(crate) ty_u32: naga::Handle<naga::Type>,
+    pub(crate) ty_f32: naga::Handle<naga::Type>,
+    pub(crate) ty_bool: naga::Handle<naga::Type>,
+    pub(crate) ty_vec3_u32: naga::Handle<naga::Type>,
+    pub(crate) ty_vec2_f32: naga::Handle<naga::Type>,
+    pub(crate) ty_arr_u32_dyn: naga::Handle<naga::Type>,
+    pub(crate) ty_arr_atomic_u32_dyn: naga::Handle<naga::Type>,
 
     // Type lowering cache (AirType TypeId -> Naga Type Handle for non-pointer value types).
     type_cache: HashMap<TypeId, naga::Handle<naga::Type>>,
     naga_size_cache: HashMap<naga::Handle<naga::Type>, (u32, u32)>,
 
     // Pointer provenance for globals, args, allocas, GEPs, bitcasts, and pointer-typed allocas.
-    ptr_bases: HashMap<ValueId, PtrBase>,
-    ptr_info: HashMap<ValueId, PtrInfo>,
+    pub(crate) ptr_bases: HashMap<ValueId, PtrBase>,
+    pub(crate) ptr_info: HashMap<ValueId, PtrInfo>,
     ptr_phi_vars: HashMap<ValueId, PtrPhiVar>,
     /// Keyed by `(local_var, const_byte_offset)` (None = dynamic offset slot).
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
@@ -636,8 +694,8 @@ struct LowerCtx<'a> {
     fc_overrides: HashMap<u32, naga::Handle<naga::Override>>,
 
     // Entry point builtin argument handles.
-    builtin_args: HashMap<AirBuiltin, naga::Handle<naga::Expression>>,
-    arg_values: HashMap<ValueId, naga::Handle<naga::Expression>>,
+    pub(crate) builtin_args: HashMap<AirBuiltin, naga::Handle<naga::Expression>>,
+    pub(crate) arg_values: HashMap<ValueId, naga::Handle<naga::Expression>>,
 
     // Runtime helper local for materializing non-finite float bitcasts (WebGPU spec compliance).
     nonfinite_tmp_var: Option<naga::Handle<naga::LocalVariable>>,
@@ -647,7 +705,7 @@ struct LowerCtx<'a> {
     /// PHI nodes indexed by target block `to`.
     block_phis: HashMap<BlockId, Vec<PhiBlockEntry>>,
     /// Lexical expression scope stack (for zero-overhead uniform SSA preservation!).
-    scope_stack: Vec<HashMap<ValueId, naga::Handle<naga::Expression>>>,
+    pub(crate) scope_stack: Vec<HashMap<ValueId, naga::Handle<naga::Expression>>>,
     /// Pointer offset expressions cached per lexical scope.
     ptr_scope_stack: Vec<HashMap<ValueId, PtrInfo>>,
 
@@ -689,7 +747,7 @@ impl<'a> LowerCtx<'a> {
     fn new(
         air: &'a AirModule,
         func: &'a AirFunction,
-        arg_meta: &'a [KernelArgMeta],
+        entry_meta: &'a ShaderEntryMeta,
         fc_map: &'a BTreeMap<ValueId, FuncConstMeta>,
         options: &'a CompileOptions,
     ) -> Result<Self, AirError> {
@@ -772,10 +830,10 @@ impl<'a> LowerCtx<'a> {
             has_barriers = true;
         }
         let has_subgroup_builtins = !baseline
-            && arg_meta.iter().any(|m| {
+            && entry_meta.args.iter().any(|a| {
                 matches!(
-                    m.builtin,
-                    Some(
+                    a,
+                    ShaderArgKind::Builtin(
                         AirBuiltin::SubgroupLocalInvocationId
                             | AirBuiltin::SubgroupSize
                             | AirBuiltin::SubgroupId
@@ -785,8 +843,9 @@ impl<'a> LowerCtx<'a> {
             });
         let will_use_subgroups = !baseline
             && (has_subgroup_calls || has_subgroup_builtins || has_simdgroup_matrix);
-        let flatten_workgroup_1d =
-            (options.workgroup_size[1] > 1 || options.workgroup_size[2] > 1) && will_use_subgroups;
+        let flatten_workgroup_1d = entry_meta.stage == ShaderStageKind::Compute
+            && (options.workgroup_size[1] > 1 || options.workgroup_size[2] > 1)
+            && will_use_subgroups;
 
         let ep_name = sanitize_ident(&func.name);
         let naga_fn = naga::Function {
@@ -797,7 +856,7 @@ impl<'a> LowerCtx<'a> {
         Ok(Self {
             air,
             func,
-            arg_meta,
+            entry_meta,
             fc_map,
             options,
             module,
@@ -805,6 +864,9 @@ impl<'a> LowerCtx<'a> {
             entry_point_name: ep_name,
             used_capabilities: naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
             binding_infos: Vec::new(),
+            graphics: GraphicsReflection::default(),
+            stage_return_plan: None,
+            signed_stage_in_args: BTreeSet::new(),
             used_fc_ids: BTreeSet::new(),
             ty_u32,
             ty_f32,
@@ -860,11 +922,15 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn build_module(&mut self) -> Result<(), AirError> {
-        // 1. Pre-scan pointer origins to detect which buffers / workgroup vars are accessed, written, or atomic.
+        // 1. Pre-scan pointer origins to detect which buffers / workgroup vars / textures / samplers are used.
         let (accessed_roots, written_roots, atomic_roots) = self.prescan_memory_usage();
+        let gscan = self.prescan_graphics_resources();
 
-        // 2. Declare storage buffers, dynamic threadgroup buffers, and entry-point builtin args.
-        self.setup_kernel_args(&accessed_roots, &written_roots, &atomic_roots)?;
+        // 2. Declare storage buffers, dynamic threadgroup buffers, textures, samplers, stage inputs, and builtins.
+        self.setup_shader_args(&accessed_roots, &written_roots, &atomic_roots, &gscan)?;
+
+        // 2b. Declare stage outputs (VertexOutput / FragmentOutput / direct return).
+        self.setup_stage_outputs()?;
 
         // 3. Declare module globals (workgroup shared memory, function constants, constant LUTs).
         self.setup_module_globals(&atomic_roots)?;
@@ -882,35 +948,37 @@ impl<'a> LowerCtx<'a> {
         // all blocks including StateMachine switch cases and block-0 loops!
         let mut body = naga::Block::new();
         self.emit_entry_arg_adapters(&mut body)?;
-        if let Some(grid) = self.options.grid_size {
-            if !self.has_barriers && !self.will_use_subgroups {
-                let gid = self.ensure_naga_builtin_arg(AirBuiltin::GlobalInvocationId)?;
-                let gconst = self.make_vec3_u32_const("grid_size_val", grid);
-                let cmp = self.emit_expr(
-                    &mut body,
-                    naga::Expression::Binary {
-                        op: naga::BinaryOperator::GreaterEqual,
-                        left: gid,
-                        right: gconst,
-                    },
-                );
-                let oob = self.emit_expr(
-                    &mut body,
-                    naga::Expression::Relational {
-                        fun: naga::RelationalFunction::Any,
-                        argument: cmp,
-                    },
-                );
-                let mut ret_blk = naga::Block::new();
-                ret_blk.push(naga::Statement::Return { value: None }, naga::Span::UNDEFINED);
-                body.push(
-                    naga::Statement::If {
-                        condition: oob,
-                        accept: ret_blk,
-                        reject: naga::Block::new(),
-                    },
-                    naga::Span::UNDEFINED,
-                );
+        if self.entry_meta.stage == ShaderStageKind::Compute {
+            if let Some(grid) = self.options.grid_size {
+                if !self.has_barriers && !self.will_use_subgroups {
+                    let gid = self.ensure_naga_builtin_arg(AirBuiltin::GlobalInvocationId)?;
+                    let gconst = self.make_vec3_u32_const("grid_size_val", grid);
+                    let cmp = self.emit_expr(
+                        &mut body,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::GreaterEqual,
+                            left: gid,
+                            right: gconst,
+                        },
+                    );
+                    let oob = self.emit_expr(
+                        &mut body,
+                        naga::Expression::Relational {
+                            fun: naga::RelationalFunction::Any,
+                            argument: cmp,
+                        },
+                    );
+                    let mut ret_blk = naga::Block::new();
+                    ret_blk.push(naga::Statement::Return { value: None }, naga::Span::UNDEFINED);
+                    body.push(
+                        naga::Statement::If {
+                            condition: oob,
+                            accept: ret_blk,
+                            reject: naga::Block::new(),
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
             }
         }
         self.emit_nodes(&tree, &mut body)?;
@@ -924,9 +992,17 @@ impl<'a> LowerCtx<'a> {
         // 7. Attach entry point to Naga module.
         let ep = naga::EntryPoint {
             name: self.entry_point_name.clone(),
-            stage: naga::ShaderStage::Compute,
-            early_depth_test: None,
-            workgroup_size: self.emitted_workgroup_size(),
+            stage: to_naga_stage(self.entry_meta.stage),
+            early_depth_test: if self.entry_meta.early_fragment_tests {
+                Some(naga::EarlyDepthTest::Force)
+            } else {
+                None
+            },
+            workgroup_size: if self.entry_meta.stage == ShaderStageKind::Compute {
+                self.emitted_workgroup_size()
+            } else {
+                [0, 0, 0]
+            },
             workgroup_size_overrides: None,
             function: std::mem::take(&mut self.naga_fn),
             mesh_info: None,
@@ -1155,7 +1231,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn is_fc_predicate_statically_false(&self, pred_gv: ValueId) -> bool {
+    pub(crate) fn is_fc_predicate_statically_false(&self, pred_gv: ValueId) -> bool {
         let Some(fc) = self.fc_map.get(&pred_gv) else {
             return false;
         };
@@ -1173,179 +1249,166 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn setup_kernel_args(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn setup_single_buffer_arg(
         &mut self,
+        arg_val_id: ValueId,
+        meta: &KernelArgMeta,
+        bind_group: u32,
         accessed_roots: &BTreeSet<ValueId>,
         written_roots: &BTreeSet<ValueId>,
         atomic_roots: &BTreeSet<ValueId>,
+        used_slots: &mut BTreeSet<u32>,
+        dyn_wg_counter: &mut u32,
     ) -> Result<(), AirError> {
-        let mut used_slots: BTreeSet<u32> = BTreeSet::new();
-        let mut dyn_wg_counter = 0u32;
-
-        for (i, meta) in self.arg_meta.iter().enumerate() {
-            let arg_val_id = self.func.arg_value_base + i;
-            let param_ty = self.func.param_tys[i];
-
-            if meta.is_buffer {
-                if let Some(pred_gv) = meta.fc_predicate_global {
-                    if let Some(fc) = self.fc_map.get(&pred_gv) {
-                        self.used_fc_ids.insert(fc.spec_id);
-                    }
-                    if self.is_fc_predicate_statically_false(pred_gv) {
-                        self.ptr_bases.insert(arg_val_id, PtrBase::DisabledFc);
-                        self.ptr_info.insert(
-                            arg_val_id,
-                            PtrInfo {
-                                base: PtrBase::DisabledFc,
-                                offset: ByteOffset::Const(0),
-                            },
-                        );
-                        continue;
-                    }
-                }
-                if meta.addr_space == 3 {
-                    // Dynamic threadgroup shared memory pointer parameter.
-                    let bytes = self
-                        .options
-                        .dynamic_threadgroup_bytes
-                        .clamp(4, MAX_WORKGROUP_BYTES);
-                    self.total_workgroup_bytes = self
-                        .total_workgroup_bytes
-                        .checked_add(bytes)
-                        .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
-                    if self.total_workgroup_bytes > MAX_WORKGROUP_BYTES {
-                        return Err(AirError::Lower(format!(
-                            "total workgroup memory {} exceeds {MAX_WORKGROUP_BYTES} bytes",
-                            self.total_workgroup_bytes
-                        )));
-                    }
-                    let words = bytes.div_ceil(4).max(1);
-                    let is_atomic = atomic_roots.contains(&arg_val_id);
-                    let elem_ty = if is_atomic {
-                        add_type(
-                            &mut self.module,
-                            naga::TypeInner::Atomic(naga::Scalar::U32),
-                            None,
-                        )
-                    } else {
-                        self.ty_u32
-                    };
-                    let arr_ty = add_type(
-                        &mut self.module,
-                        naga::TypeInner::Array {
-                            base: elem_ty,
-                            size: naga::ArraySize::Constant(
-                                NonZeroU32::new(words).expect("non-zero"),
-                            ),
-                            stride: 4,
-                        },
-                        None,
-                    );
-                    let gv = self.module.global_variables.append(
-                        naga::GlobalVariable {
-                            name: Some(format!("tg_dyn_{dyn_wg_counter}")),
-                            space: naga::AddressSpace::WorkGroup,
-                            binding: None,
-                            ty: arr_ty,
-                            init: None,
-                            memory_decorations: naga::MemoryDecorations::empty(),
-                        },
-                        naga::Span::UNDEFINED,
-                    );
-                    dyn_wg_counter += 1;
-                    let base = PtrBase::Workgroup {
-                        global: gv,
-                        atomic: is_atomic,
-                    };
-                    self.ptr_bases.insert(arg_val_id, base);
-                    self.ptr_info.insert(
-                        arg_val_id,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(0),
-                        },
-                    );
-                } else {
-                    // Storage buffer (addrspace 1 = device, addrspace 2 = constant).
-                    if !used_slots.insert(meta.slot) {
-                        return Err(AirError::Lower(format!(
-                            "duplicate buffer binding slot {}",
-                            meta.slot
-                        )));
-                    }
-                    // Omit unreferenced Metal buffer arguments so shaders with dead scalar or
-                    // optional buffer parameters stay within WebGPU maxStorageBuffersPerShaderStage.
-                    if !accessed_roots.contains(&arg_val_id) {
-                        self.ptr_bases.insert(arg_val_id, PtrBase::DisabledFc);
-                        self.ptr_info.insert(
-                            arg_val_id,
-                            PtrInfo {
-                                base: PtrBase::DisabledFc,
-                                offset: ByteOffset::Const(0),
-                            },
-                        );
-                        continue;
-                    }
-                    let is_atomic = atomic_roots.contains(&arg_val_id);
-                    let is_written = written_roots.contains(&arg_val_id);
-                    // Read-only storage buffers (`var<storage, read>`) are uniform in WGSL!
-                    let read_only =
-                        !is_atomic && !is_written && (meta.addr_space == 2 || !meta.is_writable);
-                    let access = if read_only {
-                        naga::StorageAccess::LOAD
-                    } else {
-                        naga::StorageAccess::LOAD | naga::StorageAccess::STORE
-                    };
-                    let arr_ty = if is_atomic {
-                        self.ty_arr_atomic_u32_dyn
-                    } else {
-                        self.ty_arr_u32_dyn
-                    };
-                    let gv = self.module.global_variables.append(
-                        naga::GlobalVariable {
-                            name: Some(format!("buf_{}", meta.slot)),
-                            space: naga::AddressSpace::Storage { access },
-                            binding: Some(naga::ResourceBinding {
-                                group: self.options.bind_group,
-                                binding: meta.slot,
-                            }),
-                            ty: arr_ty,
-                            init: None,
-                            memory_decorations: naga::MemoryDecorations::empty(),
-                        },
-                        naga::Span::UNDEFINED,
-                    );
-                    self.binding_infos.push(BufferBindingInfo {
-                        group: self.options.bind_group,
-                        binding: meta.slot,
-                        read_only,
-                        atomic: is_atomic,
-                    });
-                    let base = PtrBase::Storage {
-                        global: gv,
-                        atomic: is_atomic,
-                        read_only,
-                    };
-                    self.ptr_bases.insert(arg_val_id, base);
-                    self.ptr_info.insert(
-                        arg_val_id,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(0),
-                        },
-                    );
-                }
-            } else if let Some(builtin) = meta.builtin {
-                let expr = self.get_or_add_builtin(builtin, param_ty)?;
-                self.arg_values.insert(arg_val_id, expr);
-                self.scope_stack[0].insert(arg_val_id, expr);
-            } else {
-                // Non-buffer, non-builtin arg (e.g., scalar passed directly): default to zero.
-                let nty = self.lower_value_type(param_ty)?;
-                let z = self.add_pre_emit(naga::Expression::ZeroValue(nty));
-                self.arg_values.insert(arg_val_id, z);
-                self.scope_stack[0].insert(arg_val_id, z);
+        if let Some(pred_gv) = meta.fc_predicate_global {
+            if let Some(fc) = self.fc_map.get(&pred_gv) {
+                self.used_fc_ids.insert(fc.spec_id);
             }
+            if self.is_fc_predicate_statically_false(pred_gv) {
+                self.ptr_bases.insert(arg_val_id, PtrBase::DisabledFc);
+                self.ptr_info.insert(
+                    arg_val_id,
+                    PtrInfo {
+                        base: PtrBase::DisabledFc,
+                        offset: ByteOffset::Const(0),
+                    },
+                );
+                return Ok(());
+            }
+        }
+        if meta.addr_space == 3 {
+            // Dynamic threadgroup shared memory pointer parameter.
+            let bytes = self
+                .options
+                .dynamic_threadgroup_bytes
+                .clamp(4, MAX_WORKGROUP_BYTES);
+            self.total_workgroup_bytes = self
+                .total_workgroup_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
+            if self.total_workgroup_bytes > MAX_WORKGROUP_BYTES {
+                return Err(AirError::Lower(format!(
+                    "total workgroup memory {} exceeds {MAX_WORKGROUP_BYTES} bytes",
+                    self.total_workgroup_bytes
+                )));
+            }
+            let words = bytes.div_ceil(4).max(1);
+            let is_atomic = atomic_roots.contains(&arg_val_id);
+            let elem_ty = if is_atomic {
+                add_type(
+                    &mut self.module,
+                    naga::TypeInner::Atomic(naga::Scalar::U32),
+                    None,
+                )
+            } else {
+                self.ty_u32
+            };
+            let arr_ty = add_type(
+                &mut self.module,
+                naga::TypeInner::Array {
+                    base: elem_ty,
+                    size: naga::ArraySize::Constant(
+                        NonZeroU32::new(words).expect("non-zero"),
+                    ),
+                    stride: 4,
+                },
+                None,
+            );
+            let gv = self.module.global_variables.append(
+                naga::GlobalVariable {
+                    name: Some(format!("tg_dyn_{}", *dyn_wg_counter)),
+                    space: naga::AddressSpace::WorkGroup,
+                    binding: None,
+                    ty: arr_ty,
+                    init: None,
+                    memory_decorations: naga::MemoryDecorations::empty(),
+                },
+                naga::Span::UNDEFINED,
+            );
+            *dyn_wg_counter += 1;
+            let base = PtrBase::Workgroup {
+                global: gv,
+                atomic: is_atomic,
+            };
+            self.ptr_bases.insert(arg_val_id, base);
+            self.ptr_info.insert(
+                arg_val_id,
+                PtrInfo {
+                    base,
+                    offset: ByteOffset::Const(0),
+                },
+            );
+        } else {
+            // Storage buffer (addrspace 1 = device, addrspace 2 = constant).
+            if !used_slots.insert(meta.slot) {
+                return Err(AirError::Lower(format!(
+                    "duplicate buffer binding slot {}",
+                    meta.slot
+                )));
+            }
+            // Omit unreferenced Metal buffer arguments so shaders with dead scalar or
+            // optional buffer parameters stay within WebGPU maxStorageBuffersPerShaderStage.
+            if !accessed_roots.contains(&arg_val_id) {
+                self.ptr_bases.insert(arg_val_id, PtrBase::DisabledFc);
+                self.ptr_info.insert(
+                    arg_val_id,
+                    PtrInfo {
+                        base: PtrBase::DisabledFc,
+                        offset: ByteOffset::Const(0),
+                    },
+                );
+                return Ok(());
+            }
+            let is_atomic = atomic_roots.contains(&arg_val_id);
+            let is_written = written_roots.contains(&arg_val_id);
+            // Read-only storage buffers (`var<storage, read>`) are uniform in WGSL,
+            // and WebGPU forbids read-write storage buffers in vertex shaders.
+            let read_only = self.entry_meta.stage == ShaderStageKind::Vertex
+                || (!is_atomic && !is_written && (meta.addr_space == 2 || !meta.is_writable));
+            let access = if read_only {
+                naga::StorageAccess::LOAD
+            } else {
+                naga::StorageAccess::LOAD | naga::StorageAccess::STORE
+            };
+            let arr_ty = if is_atomic && !read_only {
+                self.ty_arr_atomic_u32_dyn
+            } else {
+                self.ty_arr_u32_dyn
+            };
+            let gv = self.module.global_variables.append(
+                naga::GlobalVariable {
+                    name: Some(format!("buf_{}", meta.slot)),
+                    space: naga::AddressSpace::Storage { access },
+                    binding: Some(naga::ResourceBinding {
+                        group: bind_group,
+                        binding: meta.slot,
+                    }),
+                    ty: arr_ty,
+                    init: None,
+                    memory_decorations: naga::MemoryDecorations::empty(),
+                },
+                naga::Span::UNDEFINED,
+            );
+            self.binding_infos.push(BufferBindingInfo {
+                group: bind_group,
+                binding: meta.slot,
+                read_only,
+                atomic: is_atomic && !read_only,
+            });
+            let base = PtrBase::Storage {
+                global: gv,
+                atomic: is_atomic && !read_only,
+                read_only,
+            };
+            self.ptr_bases.insert(arg_val_id, base);
+            self.ptr_info.insert(
+                arg_val_id,
+                PtrInfo {
+                    base,
+                    offset: ByteOffset::Const(0),
+                },
+            );
         }
         Ok(())
     }
@@ -1381,7 +1444,7 @@ impl<'a> LowerCtx<'a> {
         self.add_pre_emit(naga::Expression::Constant(c))
     }
 
-    fn get_or_add_builtin(
+    pub(crate) fn get_or_add_builtin(
         &mut self,
         builtin: AirBuiltin,
         param_ty: TypeId,
@@ -1445,6 +1508,9 @@ impl<'a> LowerCtx<'a> {
         if let Some(&h) = self.builtin_args.get(&builtin) {
             return Ok(h);
         }
+        if let Some(expr) = self.ensure_graphics_builtin_arg(builtin)? {
+            return Ok(expr);
+        }
         let (nb, ty, name) = match builtin {
             AirBuiltin::GlobalInvocationId => (
                 naga::BuiltIn::GlobalInvocationId,
@@ -1487,12 +1553,7 @@ impl<'a> LowerCtx<'a> {
                 self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
                 (naga::BuiltIn::NumSubgroups, self.ty_u32, "num_sgs")
             }
-            AirBuiltin::WorkgroupSize
-            | AirBuiltin::GridSize
-            | AirBuiltin::QuadgroupLocalInvocationId
-            | AirBuiltin::QuadgroupSize
-            | AirBuiltin::QuadgroupId
-            | AirBuiltin::NumQuadgroups => {
+            _ => {
                 return Err(AirError::Lower("internal builtin dispatch error".to_string()));
             }
         };
@@ -2314,7 +2375,7 @@ impl<'a> LowerCtx<'a> {
             StructuredNode::PhiEdge { .. }
             | StructuredNode::Break
             | StructuredNode::Continue
-            | StructuredNode::Return => false,
+            | StructuredNode::Return(_) => false,
         }
     }
 
@@ -2325,7 +2386,7 @@ impl<'a> LowerCtx<'a> {
 
     fn node_contains_outer_jump(node: &StructuredNode, inside_nested_loop: bool) -> bool {
         match node {
-            StructuredNode::Return => true,
+            StructuredNode::Return(_) => true,
             StructuredNode::Break | StructuredNode::Continue => !inside_nested_loop,
             StructuredNode::If {
                 then_body,
@@ -2396,7 +2457,7 @@ impl<'a> LowerCtx<'a> {
                 StructuredNode::PhiEdge { .. }
                 | StructuredNode::Break
                 | StructuredNode::Continue
-                | StructuredNode::Return => {}
+                | StructuredNode::Return(_) => {}
             }
         }
     }
@@ -2413,8 +2474,8 @@ impl<'a> LowerCtx<'a> {
         };
         match val.kind {
             AirValueKind::Const(_) | AirValueKind::Global(_) | AirValueKind::Function(_) => true,
-            AirValueKind::Arg(arg_idx) => match self.arg_meta.get(arg_idx).and_then(|m| m.builtin) {
-                Some(
+            AirValueKind::Arg(arg_idx) => match self.entry_meta.args.get(arg_idx) {
+                Some(ShaderArgKind::Builtin(
                     AirBuiltin::WorkgroupId
                     | AirBuiltin::NumWorkgroups
                     | AirBuiltin::WorkgroupSize
@@ -2422,17 +2483,36 @@ impl<'a> LowerCtx<'a> {
                     | AirBuiltin::SubgroupSize
                     | AirBuiltin::NumSubgroups
                     | AirBuiltin::QuadgroupSize
-                    | AirBuiltin::NumQuadgroups,
+                    | AirBuiltin::NumQuadgroups
+                    | AirBuiltin::BaseVertex
+                    | AirBuiltin::BaseInstance,
+                ))
+                | Some(
+                    ShaderArgKind::Buffer(_)
+                    | ShaderArgKind::Texture(_)
+                    | ShaderArgKind::Sampler(_)
+                    | ShaderArgKind::Unused,
                 )
                 | None => true,
                 Some(
-                    AirBuiltin::LocalInvocationId
-                    | AirBuiltin::LocalInvocationIndex
-                    | AirBuiltin::GlobalInvocationId
-                    | AirBuiltin::SubgroupLocalInvocationId
-                    | AirBuiltin::SubgroupId
-                    | AirBuiltin::QuadgroupLocalInvocationId
-                    | AirBuiltin::QuadgroupId,
+                    ShaderArgKind::VertexInput(_)
+                    | ShaderArgKind::FragmentInput(_)
+                    | ShaderArgKind::RenderTargetInput { .. }
+                    | ShaderArgKind::Builtin(
+                        AirBuiltin::LocalInvocationId
+                        | AirBuiltin::LocalInvocationIndex
+                        | AirBuiltin::GlobalInvocationId
+                        | AirBuiltin::SubgroupLocalInvocationId
+                        | AirBuiltin::SubgroupId
+                        | AirBuiltin::QuadgroupLocalInvocationId
+                        | AirBuiltin::QuadgroupId
+                        | AirBuiltin::VertexId
+                        | AirBuiltin::InstanceId
+                        | AirBuiltin::Position
+                        | AirBuiltin::FrontFacing
+                        | AirBuiltin::SampleId
+                        | AirBuiltin::PointCoord,
+                    ),
                 ) => false,
             },
             AirValueKind::Inst => {
@@ -2543,7 +2623,7 @@ impl<'a> LowerCtx<'a> {
             | StructuredNode::Switch { .. }
             | StructuredNode::Loop { .. }
             | StructuredNode::StateMachine { .. } => true,
-            StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return => false,
+            StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return(_) => false,
         }
     }
 
@@ -2746,7 +2826,12 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                 }
-                StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return => {}
+                StructuredNode::Return(Some(v)) => {
+                    if def_block.contains_key(v) && !is_in_scope(*v, scopes) {
+                        self.cross_block_vals.insert(*v);
+                    }
+                }
+                StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return(None) => {}
             }
         }
     }
@@ -3038,11 +3123,8 @@ impl<'a> LowerCtx<'a> {
                 StructuredNode::Continue => {
                     out.push(naga::Statement::Continue, naga::Span::UNDEFINED);
                 }
-                StructuredNode::Return => {
-                    out.push(
-                        naga::Statement::Return { value: None },
-                        naga::Span::UNDEFINED,
-                    );
+                StructuredNode::Return(ret_val) => {
+                    self.emit_stage_return(*ret_val, out)?;
                 }
                 StructuredNode::StateMachine { entry, blocks } => {
                     self.emit_state_machine(*entry, blocks, out)?;
@@ -3285,11 +3367,8 @@ impl<'a> LowerCtx<'a> {
                 StructuredNode::Continue => {
                     out.push(naga::Statement::Continue, naga::Span::UNDEFINED);
                 }
-                StructuredNode::Return => {
-                    out.push(
-                        naga::Statement::Return { value: None },
-                        naga::Span::UNDEFINED,
-                    );
+                StructuredNode::Return(ret_val) => {
+                    self.emit_stage_return(*ret_val, out)?;
                 }
                 StructuredNode::StateMachine { entry, blocks } => {
                     self.emit_state_machine(*entry, blocks, out)?;
@@ -3324,9 +3403,20 @@ impl<'a> LowerCtx<'a> {
             },
             naga::Span::UNDEFINED,
         );
+        let ret_var = self.stage_return_plan.as_ref().map(|plan| {
+            self.naga_fn.local_variables.append(
+                naga::LocalVariable {
+                    name: Some("_air_ret".to_string()),
+                    ty: plan.ret_ty,
+                    init: None,
+                },
+                naga::Span::UNDEFINED,
+            )
+        });
 
         let pc_ptr = self.add_pre_emit(naga::Expression::LocalVariable(pc_var));
         let done_ptr = self.add_pre_emit(naga::Expression::LocalVariable(done_var));
+        let ret_ptr = ret_var.map(|rv| self.add_pre_emit(naga::Expression::LocalVariable(rv)));
         let init_pc = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
             entry as u32,
         )));
@@ -3486,6 +3576,26 @@ impl<'a> LowerCtx<'a> {
                         naga::Span::UNDEFINED,
                     );
                 }
+                Some(AirInst::Ret { val }) => {
+                    if let (Some(rp), Some(plan)) = (ret_ptr, self.stage_return_plan.clone()) {
+                        let packed = self.pack_stage_return_value(&plan, *val, &mut cblk)?;
+                        cblk.push(
+                            naga::Statement::Store {
+                                pointer: rp,
+                                value: packed,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                    }
+                    let t = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(true)));
+                    cblk.push(
+                        naga::Statement::Store {
+                            pointer: done_ptr,
+                            value: t,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
                 _ => {
                     let t = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(true)));
                     cblk.push(
@@ -3552,6 +3662,13 @@ impl<'a> LowerCtx<'a> {
             },
             naga::Span::UNDEFINED,
         );
+        if let Some(rp) = ret_ptr {
+            let rv = self.emit_expr(out, naga::Expression::Load { pointer: rp });
+            out.push(
+                naga::Statement::Return { value: Some(rv) },
+                naga::Span::UNDEFINED,
+            );
+        }
         self.in_state_machine = prev_sm;
         Ok(())
     }
@@ -3672,11 +3789,20 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn emit_entry_arg_adapters(&mut self, out: &mut naga::Block) -> Result<(), AirError> {
-        for (i, meta) in self.arg_meta.iter().enumerate() {
-            let Some(builtin) = meta.builtin else {
+        let args_meta = self.entry_meta.args.clone();
+        for (i, arg_kind) in args_meta.iter().enumerate() {
+            let arg_val_id = self.func.arg_value_base + i;
+            if self.signed_stage_in_args.contains(&arg_val_id) {
+                if let Some(&raw_expr) = self.arg_values.get(&arg_val_id) {
+                    let u_expr = self.bitcast_kind(raw_expr, naga::ScalarKind::Uint, out);
+                    self.arg_values.insert(arg_val_id, u_expr);
+                    self.scope_stack[0].insert(arg_val_id, u_expr);
+                }
+                continue;
+            }
+            let ShaderArgKind::Builtin(builtin) = arg_kind else {
                 continue;
             };
-            let arg_val_id = self.func.arg_value_base + i;
             let param_ty = self.func.param_tys[i];
             let Some(&raw_expr) = self.arg_values.get(&arg_val_id) else {
                 continue;
@@ -3769,17 +3895,14 @@ impl<'a> LowerCtx<'a> {
                 _ => {}
             }
 
-            let base_is_vec3 = !matches!(
+            let base_is_vec3 = matches!(
                 builtin,
-                AirBuiltin::LocalInvocationIndex
-                    | AirBuiltin::SubgroupLocalInvocationId
-                    | AirBuiltin::SubgroupSize
-                    | AirBuiltin::SubgroupId
-                    | AirBuiltin::NumSubgroups
-                    | AirBuiltin::QuadgroupLocalInvocationId
-                    | AirBuiltin::QuadgroupSize
-                    | AirBuiltin::QuadgroupId
-                    | AirBuiltin::NumQuadgroups
+                AirBuiltin::GlobalInvocationId
+                    | AirBuiltin::LocalInvocationId
+                    | AirBuiltin::WorkgroupId
+                    | AirBuiltin::WorkgroupSize
+                    | AirBuiltin::NumWorkgroups
+                    | AirBuiltin::GridSize
             );
             if base_is_vec3 {
                 match self.air.get_type(param_ty)? {
@@ -5436,6 +5559,9 @@ impl<'a> LowerCtx<'a> {
             || name == "llvm.assume"
             || name == "air.assume"
         {
+            return Ok(());
+        }
+        if self.try_emit_graphics_call(&name, result, ret_ty, args, out)? {
             return Ok(());
         }
         if name.starts_with("llvm.expect.") {
@@ -10114,7 +10240,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn eval_ptr(&mut self, val_id: ValueId, out: &mut naga::Block) -> Result<PtrInfo, AirError> {
+    pub(crate) fn eval_ptr(&mut self, val_id: ValueId, out: &mut naga::Block) -> Result<PtrInfo, AirError> {
         self.eval_ptr_inner(val_id, out, 0)
     }
 
@@ -10693,7 +10819,11 @@ impl<'a> LowerCtx<'a> {
                 self.add_pre_emit(naga::Expression::GlobalVariable(global))
             }
             PtrBase::Local { local } => self.add_pre_emit(naga::Expression::LocalVariable(local)),
-            PtrBase::FuncConst(_) | PtrBase::DisabledFc | PtrBase::Null => {
+            PtrBase::Texture { .. }
+            | PtrBase::Sampler { .. }
+            | PtrBase::FuncConst(_)
+            | PtrBase::DisabledFc
+            | PtrBase::Null => {
                 return Err(AirError::Lower(
                     "invalid memory access through null/non-buffer pointer".to_string(),
                 ));
@@ -11274,7 +11404,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn eval_value(
+    pub(crate) fn eval_value(
         &mut self,
         val_id: ValueId,
         out: &mut naga::Block,
@@ -11314,6 +11444,34 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn splat_const_scalar(
+        &mut self,
+        vec_ty_id: TypeId,
+        scalar: naga::Handle<naga::Expression>,
+        len: u32,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        if let Ok(vs) = to_vec_size(len) {
+            Ok(self.emit_expr(
+                out,
+                naga::Expression::Splat {
+                    size: vs,
+                    value: scalar,
+                },
+            ))
+        } else {
+            let nty = self.lower_value_type(vec_ty_id)?;
+            let comps = vec![scalar; len as usize];
+            Ok(self.emit_expr(
+                out,
+                naga::Expression::Compose {
+                    ty: nty,
+                    components: comps,
+                },
+            ))
+        }
+    }
+
     fn eval_const_inner(
         &mut self,
         c: &AirConst,
@@ -11336,30 +11494,65 @@ impl<'a> LowerCtx<'a> {
                 let nty = self.lower_value_type(ty_id)?;
                 Ok(self.add_pre_emit(naga::Expression::ZeroValue(nty)))
             }
-            AirConst::Int(n) => match self.air.get_type(ty_id)? {
-                AirType::Int(1) => Ok(self.add_pre_emit(naga::Expression::Literal(
-                    naga::Literal::Bool((*n & 1) != 0),
-                ))),
-                AirType::Int(bits) if *bits > 1 && *bits < 32 => {
-                    let mask = (1u64 << *bits) - 1;
-                    Ok(self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
-                        (*n & mask) as u32,
-                    ))))
+            AirConst::Int(n) => {
+                let (scalar_ty, vec_len) = match self.air.get_type(ty_id)? {
+                    AirType::Vector { elem, len } => (*elem, Some(*len)),
+                    _ => (ty_id, None),
+                };
+                let scalar = match self.air.get_type(scalar_ty)? {
+                    AirType::Int(1) => self.add_pre_emit(naga::Expression::Literal(
+                        naga::Literal::Bool((*n & 1) != 0),
+                    )),
+                    AirType::Int(bits) if *bits > 1 && *bits < 32 => {
+                        let mask = (1u64 << *bits) - 1;
+                        self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                            (*n & mask) as u32,
+                        )))
+                    }
+                    _ => self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        *n as u32,
+                    ))),
+                };
+                if let Some(len) = vec_len {
+                    self.splat_const_scalar(ty_id, scalar, len, out)
+                } else {
+                    Ok(scalar)
                 }
-                _ => Ok(self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
-                    *n as u32,
-                )))),
-            },
+            }
             AirConst::Float16(bits) => {
                 let f = f16_bits_to_f32(*bits);
-                Ok(self.emit_f32_lit(f, out))
+                let scalar = self.emit_f32_lit(f, out);
+                if let AirType::Vector { len, .. } = self.air.get_type(ty_id)?.clone() {
+                    self.splat_const_scalar(ty_id, scalar, len, out)
+                } else {
+                    Ok(scalar)
+                }
             }
             AirConst::BFloat16(bits) => {
                 let f = f32::from_bits((*bits as u32) << 16);
-                Ok(self.emit_f32_lit(f, out))
+                let scalar = self.emit_f32_lit(f, out);
+                if let AirType::Vector { len, .. } = self.air.get_type(ty_id)?.clone() {
+                    self.splat_const_scalar(ty_id, scalar, len, out)
+                } else {
+                    Ok(scalar)
+                }
             }
-            AirConst::Float32(f) => Ok(self.emit_f32_lit(*f, out)),
-            AirConst::Float64(f) => Ok(self.emit_f32_lit(*f as f32, out)),
+            AirConst::Float32(f) => {
+                let scalar = self.emit_f32_lit(*f, out);
+                if let AirType::Vector { len, .. } = self.air.get_type(ty_id)?.clone() {
+                    self.splat_const_scalar(ty_id, scalar, len, out)
+                } else {
+                    Ok(scalar)
+                }
+            }
+            AirConst::Float64(f) => {
+                let scalar = self.emit_f32_lit(*f as f32, out);
+                if let AirType::Vector { len, .. } = self.air.get_type(ty_id)?.clone() {
+                    self.splat_const_scalar(ty_id, scalar, len, out)
+                } else {
+                    Ok(scalar)
+                }
+            }
             AirConst::Data(items) => {
                 let (elem_ty, raw_count) = match self.air.get_type(ty_id)? {
                     AirType::Vector { elem, len } => (*elem, *len as usize),
@@ -11713,7 +11906,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn lower_value_type(&mut self, ty_id: TypeId) -> Result<naga::Handle<naga::Type>, AirError> {
+    pub(crate) fn lower_value_type(&mut self, ty_id: TypeId) -> Result<naga::Handle<naga::Type>, AirError> {
         let mut visiting = BTreeSet::new();
         self.lower_value_type_inner(ty_id, 0, &mut visiting)
     }
@@ -11882,7 +12075,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn naga_type_size_align(&mut self, ty: naga::Handle<naga::Type>) -> (u32, u32) {
+    pub(crate) fn naga_type_size_align(&mut self, ty: naga::Handle<naga::Type>) -> (u32, u32) {
         if let Some(&cached) = self.naga_size_cache.get(&ty) {
             return cached;
         }
@@ -12048,7 +12241,7 @@ impl<'a> LowerCtx<'a> {
         )
     }
 
-    fn splat_u32_like(
+    pub(crate) fn splat_u32_like(
         &mut self,
         ty_id: TypeId,
         val: u32,
@@ -12145,7 +12338,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn bitcast_kind(
+    pub(crate) fn bitcast_kind(
         &mut self,
         expr: naga::Handle<naga::Expression>,
         kind: naga::ScalarKind,
@@ -12185,7 +12378,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn const_u32(&self, val_id: ValueId) -> Option<u32> {
+    pub(crate) fn const_u32(&self, val_id: ValueId) -> Option<u32> {
         let v = self.air.resolve_value(self.func, val_id).ok()?;
         match v.kind {
             AirValueKind::Const(AirConst::Int(n)) => Some(n as u32),
@@ -12244,7 +12437,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn callee_name(&self, val_id: ValueId) -> Option<&str> {
+    pub(crate) fn callee_name(&self, val_id: ValueId) -> Option<&str> {
         let v = self.air.resolve_value(self.func, val_id).ok()?;
         match v.kind {
             AirValueKind::Function(idx) => Some(self.air.functions[idx].name.as_str()),
@@ -12256,7 +12449,7 @@ impl<'a> LowerCtx<'a> {
     // Expression arena & lexical scope management
     // -----------------------------------------------------------------------
 
-    fn add_pre_emit(&mut self, expr: naga::Expression) -> naga::Handle<naga::Expression> {
+    pub(crate) fn add_pre_emit(&mut self, expr: naga::Expression) -> naga::Handle<naga::Expression> {
         self.naga_fn
             .expressions
             .append(expr, naga::Span::UNDEFINED)
@@ -12286,7 +12479,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn emit_expr(
+    pub(crate) fn emit_expr(
         &mut self,
         out: &mut naga::Block,
         expr: naga::Expression,
@@ -12524,7 +12717,7 @@ impl<'a> LowerCtx<'a> {
         h
     }
 
-    fn bind_val(
+    pub(crate) fn bind_val(
         &mut self,
         vid: ValueId,
         expr: naga::Handle<naga::Expression>,
@@ -12547,7 +12740,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn bind_ptr(&mut self, vid: ValueId, pinfo: PtrInfo, out: &mut naga::Block) {
+    pub(crate) fn bind_ptr(&mut self, vid: ValueId, pinfo: PtrInfo, out: &mut naga::Block) {
         if let Some(top) = self.ptr_scope_stack.last_mut() {
             top.insert(vid, pinfo);
         }
@@ -12575,7 +12768,7 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
-fn add_type(
+pub(crate) fn add_type(
     module: &mut naga::Module,
     inner: naga::TypeInner,
     name: Option<String>,
@@ -12585,7 +12778,7 @@ fn add_type(
         .insert(naga::Type { name, inner }, naga::Span::UNDEFINED)
 }
 
-fn to_vec_size(len: u32) -> Result<naga::VectorSize, AirError> {
+pub(crate) fn to_vec_size(len: u32) -> Result<naga::VectorSize, AirError> {
     match len {
         2 => Ok(naga::VectorSize::Bi),
         3 => Ok(naga::VectorSize::Tri),
@@ -12594,7 +12787,7 @@ fn to_vec_size(len: u32) -> Result<naga::VectorSize, AirError> {
     }
 }
 
-fn sanitize_ident(name: &str) -> String {
+pub(crate) fn sanitize_ident(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 2);
     for (i, ch) in name.chars().enumerate() {
         let valid = ch.is_ascii_alphanumeric() || ch == '_';
@@ -12637,7 +12830,7 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-fn for_each_inst_operand(inst: &AirInst, f: &mut impl FnMut(ValueId)) {
+pub(crate) fn for_each_inst_operand(inst: &AirInst, f: &mut impl FnMut(ValueId)) {
     match inst {
         AirInst::BinOp { lhs, rhs, .. } | AirInst::Cmp { lhs, rhs, .. } => {
             f(*lhs);

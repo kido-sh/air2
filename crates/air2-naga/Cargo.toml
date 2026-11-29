@@ -16,6 +16,6 @@ air2-core = { path = "../air2-core" }
 naga = { version = "30.0.2", default-features = false, features = ["wgsl-out"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-naga = { version = "30.0.2", default-features = false, features = ["wgsl-out", "spv-out"] }
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-out", "spv-out", "spv-in"] }
 wgpu = "30.0.2"
 pollster = "1.0"
