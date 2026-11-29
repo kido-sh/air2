@@ -51,6 +51,11 @@ pub struct CompileOptions {
     /// Adaptive lowering tier for Apple `simdgroup_matrix_8x8` intrinsics.
     /// `Auto` defaults to Tier 1 (`Subgroups`) when compiling without explicit `TargetCaps`.
     pub matrix_tier: SubgroupMatrixTier,
+    /// Optional exact Metal `dispatchThreads` grid dimensions `[gx, gy, gz]` for
+    /// non-uniform threadgroup dispatches where `threads[d] % workgroup_size[d] != 0`.
+    /// When set, `[[threads_per_grid]]` evaluates to this exact constant vector and
+    /// out-of-bounds threads return early at kernel entry (when safe for uniformity).
+    pub grid_size: Option<[u32; 3]>,
 }
 
 impl Default for CompileOptions {
@@ -62,6 +67,7 @@ impl Default for CompileOptions {
             dynamic_threadgroup_bytes: 16 * 1024,
             bind_group: 0,
             matrix_tier: SubgroupMatrixTier::Auto,
+            grid_size: None,
         }
     }
 }
@@ -652,6 +658,10 @@ struct LowerCtx<'a> {
 
     /// True if the kernel references any `air.simdgroup_matrix_8x8_*` intrinsic.
     has_simdgroup_matrix: bool,
+    /// True if the kernel invokes any barrier intrinsic.
+    has_barriers: bool,
+    /// True if the kernel uses subgroup operations or builtins.
+    will_use_subgroups: bool,
     /// True when a 2D/3D workgroup is flattened to 1D `@workgroup_size(wx*wy*wz, 1, 1)`
     /// so `@builtin(subgroup_id)` / `@builtin(subgroup_invocation_id)` remain spec-valid
     /// while preserving exact logical `local_id`, `global_id`, and `workgroup_size`.
@@ -717,6 +727,7 @@ impl<'a> LowerCtx<'a> {
         let tier = options.effective_matrix_tier();
         let mut has_simdgroup_matrix = false;
         let mut has_subgroup_calls = false;
+        let mut has_barriers = false;
         for bb in &func.blocks {
             for inst in &bb.insts {
                 if let AirInst::Call { callee, .. } = inst {
@@ -730,6 +741,11 @@ impl<'a> LowerCtx<'a> {
                             has_simdgroup_matrix = true;
                         } else if cname.starts_with("air.simd_") || cname.starts_with("air.quad_") {
                             has_subgroup_calls = true;
+                        } else if cname == "air.wg.barrier"
+                            || cname.starts_with("air.wg.barrier.")
+                            || cname.starts_with("air.simdgroup.barrier")
+                        {
+                            has_barriers = true;
                         }
                     }
                 }
@@ -795,6 +811,8 @@ impl<'a> LowerCtx<'a> {
             cross_block_vals: BTreeSet::new(),
             in_state_machine: false,
             has_simdgroup_matrix,
+            has_barriers,
+            will_use_subgroups,
             flatten_workgroup_1d,
             mma_scratch_var: None,
             sgm_stage_var: None,
@@ -841,6 +859,37 @@ impl<'a> LowerCtx<'a> {
         // all blocks including StateMachine switch cases and block-0 loops!
         let mut body = naga::Block::new();
         self.emit_entry_arg_adapters(&mut body)?;
+        if let Some(grid) = self.options.grid_size {
+            if !self.has_barriers && !self.will_use_subgroups {
+                let gid = self.ensure_naga_builtin_arg(AirBuiltin::GlobalInvocationId)?;
+                let gconst = self.make_vec3_u32_const("grid_size_val", grid);
+                let cmp = self.emit_expr(
+                    &mut body,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::GreaterEqual,
+                        left: gid,
+                        right: gconst,
+                    },
+                );
+                let oob = self.emit_expr(
+                    &mut body,
+                    naga::Expression::Relational {
+                        fun: naga::RelationalFunction::Any,
+                        argument: cmp,
+                    },
+                );
+                let mut ret_blk = naga::Block::new();
+                ret_blk.push(naga::Statement::Return { value: None }, naga::Span::UNDEFINED);
+                body.push(
+                    naga::Statement::If {
+                        condition: oob,
+                        accept: ret_blk,
+                        reject: naga::Block::new(),
+                    },
+                    naga::Span::UNDEFINED,
+                );
+            }
+        }
         self.emit_nodes(&tree, &mut body)?;
         if self.naga_fn.expressions.len() > MAX_NAGA_EXPRS {
             return Err(AirError::Lower(
@@ -1278,6 +1327,37 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    fn make_vec3_u32_const(&mut self, name: &str, v: [u32; 3]) -> naga::Handle<naga::Expression> {
+        let gx = self.module.global_expressions.append(
+            naga::Expression::Literal(naga::Literal::U32(v[0])),
+            naga::Span::UNDEFINED,
+        );
+        let gy = self.module.global_expressions.append(
+            naga::Expression::Literal(naga::Literal::U32(v[1])),
+            naga::Span::UNDEFINED,
+        );
+        let gz = self.module.global_expressions.append(
+            naga::Expression::Literal(naga::Literal::U32(v[2])),
+            naga::Span::UNDEFINED,
+        );
+        let gvec = self.module.global_expressions.append(
+            naga::Expression::Compose {
+                ty: self.ty_vec3_u32,
+                components: vec![gx, gy, gz],
+            },
+            naga::Span::UNDEFINED,
+        );
+        let c = self.module.constants.append(
+            naga::Constant {
+                name: Some(name.to_string()),
+                ty: self.ty_vec3_u32,
+                init: gvec,
+            },
+            naga::Span::UNDEFINED,
+        );
+        self.add_pre_emit(naga::Expression::Constant(c))
+    }
+
     fn get_or_add_builtin(
         &mut self,
         builtin: AirBuiltin,
@@ -1290,39 +1370,16 @@ impl<'a> LowerCtx<'a> {
         let base_expr = match builtin {
             AirBuiltin::WorkgroupSize => {
                 // WGSL does not have `@builtin(workgroup_size)`; synthesize from compile options!
-                let gx = self.module.global_expressions.append(
-                    naga::Expression::Literal(naga::Literal::U32(self.options.workgroup_size[0])),
-                    naga::Span::UNDEFINED,
-                );
-                let gy = self.module.global_expressions.append(
-                    naga::Expression::Literal(naga::Literal::U32(self.options.workgroup_size[1])),
-                    naga::Span::UNDEFINED,
-                );
-                let gz = self.module.global_expressions.append(
-                    naga::Expression::Literal(naga::Literal::U32(self.options.workgroup_size[2])),
-                    naga::Span::UNDEFINED,
-                );
-                let gvec = self.module.global_expressions.append(
-                    naga::Expression::Compose {
-                        ty: self.ty_vec3_u32,
-                        components: vec![gx, gy, gz],
-                    },
-                    naga::Span::UNDEFINED,
-                );
-                let c = self.module.constants.append(
-                    naga::Constant {
-                        name: Some("workgroup_size_val".to_string()),
-                        ty: self.ty_vec3_u32,
-                        init: gvec,
-                    },
-                    naga::Span::UNDEFINED,
-                );
-                self.add_pre_emit(naga::Expression::Constant(c))
+                self.make_vec3_u32_const("workgroup_size_val", self.options.workgroup_size)
             }
             AirBuiltin::GridSize => {
-                // Synthesize `num_workgroups * workgroup_size` via `@builtin(num_workgroups)` later;
-                // store the `@builtin(num_workgroups)` handle here and scale at entry.
-                self.ensure_naga_builtin_arg(AirBuiltin::NumWorkgroups)?
+                if let Some(grid) = self.options.grid_size {
+                    self.make_vec3_u32_const("grid_size_val", grid)
+                } else {
+                    // Synthesize `num_workgroups * workgroup_size` via `@builtin(num_workgroups)` later;
+                    // store the `@builtin(num_workgroups)` handle here and scale at entry.
+                    self.ensure_naga_builtin_arg(AirBuiltin::NumWorkgroups)?
+                }
             }
             AirBuiltin::LocalInvocationId if self.flatten_workgroup_1d => {
                 self.ensure_naga_builtin_arg(AirBuiltin::LocalInvocationIndex)?
@@ -2845,15 +2902,17 @@ impl<'a> LowerCtx<'a> {
                     );
                 }
                 AirBuiltin::GridSize => {
-                    let wg = self.get_or_add_builtin(AirBuiltin::WorkgroupSize, param_ty)?;
-                    expr = self.emit_expr(
-                        out,
-                        naga::Expression::Binary {
-                            op: naga::BinaryOperator::Multiply,
-                            left: raw_expr,
-                            right: wg,
-                        },
-                    );
+                    if self.options.grid_size.is_none() {
+                        let wg = self.get_or_add_builtin(AirBuiltin::WorkgroupSize, param_ty)?;
+                        expr = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::Multiply,
+                                left: raw_expr,
+                                right: wg,
+                            },
+                        );
+                    }
                 }
                 AirBuiltin::QuadgroupLocalInvocationId => {
                     let c3 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(3)));
