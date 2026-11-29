@@ -5486,6 +5486,197 @@ impl<'a> LowerCtx<'a> {
         } else {
             None
         };
+        if base == "pow"
+            && matches!(
+                self.air.get_type(ret_ty),
+                Ok(AirType::Float | AirType::Half | AirType::BFloat)
+            )
+        {
+            // WGSL pow(x, y) is undefined / NaN for x < 0 (implemented as exp2(y * log2(x))),
+            // whereas Metal pow(x, y) supports negative bases with integer exponents and 0^0 = 1.
+            let x = a0;
+            let y = a1.unwrap();
+            let zero = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
+            let one = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(1.0)));
+            let half = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.5)));
+            let two = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(2.0)));
+            let abs_x = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Abs,
+                    arg: x,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let raw_pow = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Pow,
+                    arg: abs_x,
+                    arg1: Some(y),
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let y_is_zero = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: y,
+                    right: zero,
+                },
+            );
+            let x_is_zero = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: abs_x,
+                    right: zero,
+                },
+            );
+            let y_gt_zero = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Greater,
+                    left: y,
+                    right: zero,
+                },
+            );
+            let zero_pos = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: x_is_zero,
+                    right: y_gt_zero,
+                },
+            );
+            let mag0 = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: zero_pos,
+                    accept: zero,
+                    reject: raw_pow,
+                },
+            );
+            let mag = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: y_is_zero,
+                    accept: one,
+                    reject: mag0,
+                },
+            );
+            let is_neg_x = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Less,
+                    left: x,
+                    right: zero,
+                },
+            );
+            let trunc_y = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Trunc,
+                    arg: y,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let is_int_y = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: y,
+                    right: trunc_y,
+                },
+            );
+            let y_half = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: y,
+                    right: half,
+                },
+            );
+            let floor_half = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Floor,
+                    arg: y_half,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let even_y = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: floor_half,
+                    right: two,
+                },
+            );
+            let is_odd_y = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::NotEqual,
+                    left: even_y,
+                    right: y,
+                },
+            );
+            let neg_odd = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: is_neg_x,
+                    right: is_odd_y,
+                },
+            );
+            let neg_mag = self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::Negate,
+                    expr: mag,
+                },
+            );
+            let signed = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: neg_odd,
+                    accept: neg_mag,
+                    reject: mag,
+                },
+            );
+            let not_int_y = self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::LogicalNot,
+                    expr: is_int_y,
+                },
+            );
+            let neg_frac = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: is_neg_x,
+                    right: not_int_y,
+                },
+            );
+            let nan_val = self.emit_f32_lit(f32::NAN, out);
+            let res = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: neg_frac,
+                    accept: nan_val,
+                    reject: signed,
+                },
+            );
+            return Ok(Some(res));
+        }
         let res = self.emit_expr(
             out,
             naga::Expression::Math {
