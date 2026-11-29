@@ -16,12 +16,15 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod msl;
+
 use air2_core::{
     detect_air_entry_stage, extract_native_binary, unwrap_bitcode_slice, AirError, AirPayload,
     ArchiveError, Backend, CompiledOutput, CompilerContext, Frontend, GpuArch, MetallibArchive,
     ShaderStageKind, TargetCaps, TargetProfile, G18_LOCAL_SIZE_ID, INPUT_AIR_BITCODE,
-    INPUT_METALLIB, LOCAL_SIZE_ID_BASE, MAX_FC_SPEC_ID, PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT,
-    PTR_TAG_TG, SAMP_BIND_BASE, TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
+    INPUT_METALLIB, INPUT_MSL_SOURCE, LOCAL_SIZE_ID_BASE, MAX_FC_SPEC_ID, PTR_TAG_BYTES,
+    PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG, SAMP_BIND_BASE, TARGET_GLSL, TARGET_SPIRV, TARGET_WGSL,
+    TEX_BIND_BASE,
 };
 #[cfg(any(feature = "llvm", test))]
 use air2_core::METALLIB_FN_COMPUTE;
@@ -82,6 +85,15 @@ pub struct Air2TargetCaps {
     pub has_coop_matrix_fp32_8x8: bool,
     pub _pad: [u8; 3],
     pub reserved: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Air2MslMacro {
+    pub key: *const c_char,
+    pub key_len: usize,
+    pub val: *const c_char,
+    pub val_len: usize,
 }
 
 #[repr(C)]
@@ -776,6 +788,122 @@ pub unsafe extern "C" fn air2_metallib_inspect(
 }
 
 /// # Safety
+/// All non-null pointers must be valid for their declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn air2_msl_inspect(
+    src: *const c_char,
+    src_len: usize,
+    include_graphics: bool,
+    out: *mut Air2MetallibIndex,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> Air2Status {
+    if !out.is_null() {
+        // SAFETY: zero output on entry for clean error state.
+        unsafe {
+            *out = Air2MetallibIndex {
+                funcs: ptr::null_mut(),
+                count: 0,
+            };
+        }
+    }
+    guard_ffi(err_buf, err_cap, || {
+        if out.is_null() {
+            return Err(AirError::InvalidInput("output index pointer is null".to_string()));
+        }
+        let data = slice_from_raw(src.cast::<u8>(), src_len, "msl_source")?;
+        let funcs = msl::inspect_msl(data, include_graphics)?;
+        let mut entries = Vec::with_capacity(funcs.len());
+        for f in funcs {
+            let c_name = CString::new(f.name)
+                .map_err(|_| AirError::InvalidInput("function name contains NUL".to_string()))?;
+            entries.push(Air2MetallibFunc {
+                name: c_name.into_raw(),
+                fn_type: f.fn_type,
+                _pad: [0; 7],
+                bitcode_len: 0,
+            });
+        }
+        let boxed = entries.into_boxed_slice();
+        let count = boxed.len();
+        let ptr = if count == 0 {
+            ptr::null_mut()
+        } else {
+            Box::into_raw(boxed) as *mut Air2MetallibFunc
+        };
+        // SAFETY: `out` is validated non-null.
+        unsafe {
+            *out = Air2MetallibIndex { funcs: ptr, count };
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// All non-null pointers must be valid for their declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn air2_compile_msl(
+    src: *const c_char,
+    src_len: usize,
+    macros: *const Air2MslMacro,
+    num_macros: usize,
+    kernel_name: *const c_char,
+    target_format: u32,
+    caps: *const Air2TargetCaps,
+    out: *mut Air2CompileResult,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> Air2Status {
+    zero_result(out);
+    guard_ffi(err_buf, err_cap, || {
+        let data = slice_from_raw(src.cast::<u8>(), src_len, "msl_source")?;
+        let name = parse_c_str(kernel_name, "kernel_name")?;
+        let (tc, _) = parse_caps(caps, TargetProfile::VulkanGeneric)?;
+
+        let mut rust_macros = Vec::with_capacity(num_macros);
+        if num_macros > 0 {
+            if macros.is_null() {
+                return Err(AirError::InvalidInput(
+                    "macros pointer is null with non-zero num_macros".to_string(),
+                ));
+            }
+            // SAFETY: caller guarantees `macros` is valid for `num_macros` entries.
+            let slice = unsafe { std::slice::from_raw_parts(macros, num_macros) };
+            for m in slice {
+                if m.key.is_null() || m.key_len == 0 {
+                    return Err(AirError::InvalidInput("MSL macro key is empty".to_string()));
+                }
+                // SAFETY: caller guarantees `key` is valid for `key_len` bytes.
+                let key = unsafe { std::slice::from_raw_parts(m.key.cast::<u8>(), m.key_len) };
+                let val = if m.val_len == 0 {
+                    &[][..]
+                } else {
+                    if m.val.is_null() {
+                        return Err(AirError::InvalidInput(
+                            "MSL macro value pointer is null with non-zero val_len".to_string(),
+                        ));
+                    }
+                    // SAFETY: caller guarantees `val` is valid for `val_len` bytes.
+                    unsafe { std::slice::from_raw_parts(m.val.cast::<u8>(), m.val_len) }
+                };
+                rust_macros.push(msl::MslMacro { key, val });
+            }
+        }
+
+        let (res, ginfo) = match target_format {
+            TARGET_GLSL => msl::compile_msl_to_glsl(data, &rust_macros, name, &tc)?,
+            TARGET_SPIRV => msl::compile_msl_to_spirv(data, &rust_macros, name, &tc)?,
+            other => {
+                return Err(AirError::Unsupported(format!(
+                    "built-in MSL frontend supports AIR2_TARGET_GLSL and AIR2_TARGET_SPIRV (got target 0x{other:x})"
+                )));
+            }
+        };
+        write_compile_output_with_info(out, res, Some(ginfo))
+    })
+}
+
+/// # Safety
 /// `idx` must be null or point to an index populated by `air2_metallib_inspect`.
 #[no_mangle]
 pub unsafe extern "C" fn air2_index_free(idx: *mut Air2MetallibIndex) {
@@ -1176,6 +1304,21 @@ pub unsafe extern "C" fn air2_context_compile(
             }
         }
 
+        // Built-in MSL source frontend (when no custom AIR-emitting MSL frontend is registered).
+        if input_format == INPUT_MSL_SOURCE && !ctx_ref.has_frontend(INPUT_MSL_SOURCE) {
+            if target_format == TARGET_GLSL {
+                let (res, ginfo) = msl::compile_msl_to_glsl(data, &[], name, &tc)?;
+                return write_compile_output_with_info(out, res, Some(ginfo));
+            }
+            if target_format == TARGET_SPIRV {
+                let (res, ginfo) = msl::compile_msl_to_spirv(data, &[], name, &tc)?;
+                return write_compile_output_with_info(out, res, Some(ginfo));
+            }
+            return Err(AirError::Unsupported(format!(
+                "built-in MSL frontend supports AIR2_TARGET_GLSL and AIR2_TARGET_SPIRV (got target 0x{target_format:x})"
+            )));
+        }
+
         // SAFETY: `ctx` is validated non-null and internally synchronized via RwLock.
         let compiled = unsafe {
             (*ctx)
@@ -1385,6 +1528,139 @@ mod tests {
         assert!(mrt_info.writes_depth);
         unsafe { air2_result_free(&mut mrt_spv) };
 
+        unsafe { air2_context_destroy(ctx) };
+    }
+
+    #[test]
+    fn capi_builtin_msl_frontend_works_for_16k_32k_and_context() {
+        const MSL_SRC: &[u8] = br#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void tg_copy(
+    device float4 *out [[buffer(0)]],
+    threadgroup float4 *smem [[threadgroup(0)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  smem[tid] = float4(float(tid)) * SCALE_M;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  out[tid] = smem[tid];
+}
+"#;
+        let mut err = [0 as c_char; 512];
+        let mut idx = Air2MetallibIndex {
+            funcs: ptr::null_mut(),
+            count: 0,
+        };
+        assert_eq!(
+            unsafe {
+                air2_msl_inspect(
+                    MSL_SRC.as_ptr().cast::<c_char>(),
+                    MSL_SRC.len(),
+                    false,
+                    &mut idx,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        assert_eq!(idx.count, 1);
+        let funcs = unsafe { std::slice::from_raw_parts(idx.funcs, idx.count) };
+        assert_eq!(funcs[0].fn_type, METALLIB_FN_COMPUTE);
+        let name0 = unsafe { CStr::from_ptr(funcs[0].name) }.to_str().unwrap();
+        assert_eq!(name0, "tg_copy");
+        unsafe { air2_index_free(&mut idx) };
+
+        // Broadcom V3D (16 KiB) + macro via air2_compile_msl -> GLSL
+        let mut v3d_caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_caps_init_preset(v3d_caps.as_mut_ptr(), TargetProfile::BroadcomV3d as u32)
+            },
+            Air2Status::Ok
+        );
+        let v3d_caps = unsafe { v3d_caps.assume_init() };
+        let key = b"SCALE_M";
+        let val = b"2.0f";
+        let m = Air2MslMacro {
+            key: key.as_ptr().cast::<c_char>(),
+            key_len: key.len(),
+            val: val.as_ptr().cast::<c_char>(),
+            val_len: val.len(),
+        };
+        let cname = CString::new("tg_copy").unwrap();
+        let mut res_v3d = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_msl(
+                    MSL_SRC.as_ptr().cast::<c_char>(),
+                    MSL_SRC.len(),
+                    &m,
+                    1,
+                    cname.as_ptr(),
+                    TARGET_GLSL,
+                    &v3d_caps,
+                    res_v3d.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_v3d = unsafe { res_v3d.assume_init() };
+        let glsl_v3d = std::str::from_utf8(unsafe {
+            std::slice::from_raw_parts(res_v3d.data, res_v3d.data_len)
+        })
+        .unwrap();
+        assert_eq!(res_v3d.target_format, TARGET_GLSL);
+        assert!(glsl_v3d.contains("shared vec4 _kmtl_tg0[1024];"));
+        assert!(glsl_v3d.contains("#define SCALE_M 2.0f"));
+        assert!(glsl_v3d.contains("local_size_x_id = 65536"));
+        unsafe { air2_result_free(&mut res_v3d) };
+
+        // 32 KiB / SpecId 1000 profile via air2_context_compile(INPUT_MSL_SOURCE, TARGET_GLSL)
+        let mut g18_caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_caps_init_preset(g18_caps.as_mut_ptr(), TargetProfile::HikariG18 as u32)
+            },
+            Air2Status::Ok
+        );
+        let g18_caps = unsafe { g18_caps.assume_init() };
+        let ctx = air2_context_create();
+        assert!(!ctx.is_null());
+        let mut res_g18 = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_context_compile(
+                    ctx,
+                    MSL_SRC.as_ptr(),
+                    MSL_SRC.len(),
+                    INPUT_MSL_SOURCE,
+                    TARGET_GLSL,
+                    cname.as_ptr(),
+                    &g18_caps,
+                    res_g18.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_g18 = unsafe { res_g18.assume_init() };
+        let glsl_g18 = std::str::from_utf8(unsafe {
+            std::slice::from_raw_parts(res_g18.data, res_g18.data_len)
+        })
+        .unwrap();
+        assert!(glsl_g18.contains("shared vec4 _kmtl_tg0[2048];"));
+        assert!(glsl_g18.contains("local_size_x_id = 1000, local_size_y_id = 1001, local_size_z_id = 1002"));
+        let mut ginfo = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res_g18, ginfo.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let ginfo = unsafe { ginfo.assume_init() };
+        assert_eq!(ginfo.fn_type, METALLIB_FN_COMPUTE);
+        unsafe { air2_result_free(&mut res_g18) };
         unsafe { air2_context_destroy(ctx) };
     }
 }

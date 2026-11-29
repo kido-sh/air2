@@ -47,5 +47,5 @@ pub use metallib::{
 pub use pipeline::{
     AirPayload, Backend, CompiledOutput, CompilerContext, Frontend, INPUT_AIR_BITCODE,
     INPUT_CUDA_PTX, INPUT_CUSTOM_BASE, INPUT_METALLIB, INPUT_MSL_SOURCE, INPUT_ROCM_BC,
-    TARGET_CUSTOM_BASE, TARGET_SPIRV, TARGET_WGSL,
+    TARGET_CUSTOM_BASE, TARGET_GLSL, TARGET_SPIRV, TARGET_WGSL,
 };

@@ -29,7 +29,8 @@ typedef char chk_ls_base[(AIR2_LOCAL_SIZE_ID_BASE == 65536u &&
 typedef char chk_ptr_tags[(AIR2_PTR_TAG_BYTES == 0x80000000u &&
                            AIR2_PTR_TAG_TG == 0x40000000u &&
                            AIR2_PTR_TAG_FN == 0x20000000u &&
-                           AIR2_PTR_TAG_LUT == 0x10000000u)
+                           AIR2_PTR_TAG_LUT == 0x10000000u &&
+                           AIR2_TARGET_GLSL == 3u)
                               ? 1
                               : -1];
 
@@ -327,16 +328,64 @@ int main(int argc, char **argv) {
   /* 6. Tier-0 MTLBinaryArchive Mach-O extraction tests */
   test_tier0_archive_extraction();
 
-  /* 7. Hub-and-spoke air2_context_t + pluggable air2_frontend_t tests */
+  /* 7. Hub-and-spoke air2_context_t + built-in MSL frontend + pluggable air2_frontend_t tests */
   air2_context_t *ctx = air2_context_create();
   assert(ctx != NULL);
 
   /* Unregistered foreign format -> AIR2_ERR_NO_FRONTEND */
-  const uint8_t fake_src[] = "kernel void vec_add() {}";
+  const uint8_t fake_src[] = ".version 8.0\n.entry vec_add() {}";
   air2_compile_result_t ctx_res;
-  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, AIR2_INPUT_MSL_SOURCE,
+  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, AIR2_INPUT_CUDA_PTX,
                               AIR2_TARGET_SPIRV, "vec_add", &vk_caps, &ctx_res, err,
                               sizeof(err)) == AIR2_ERR_NO_FRONTEND);
+
+  /* Built-in MSL frontend: inspect + dynamic 16 KiB (V3D) vs 32 KiB (G18, SpecId 1000) GLSL */
+  const char msl_src[] =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "kernel void tg_copy(device float4 *out [[buffer(0)]],\n"
+      "                    threadgroup float4 *smem [[threadgroup(0)]],\n"
+      "                    uint tid [[thread_index_in_threadgroup]]) {\n"
+      "  smem[tid] = float4(float(tid)) * SCALE_C;\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  out[tid] = smem[tid];\n"
+      "}\n";
+  air2_metallib_index_t msl_idx;
+  assert(air2_msl_inspect(msl_src, sizeof(msl_src) - 1, false, &msl_idx, err, sizeof(err)) ==
+         AIR2_OK);
+  assert(msl_idx.count == 1 && strcmp(msl_idx.funcs[0].name, "tg_copy") == 0 &&
+         msl_idx.funcs[0].fn_type == AIR2_FN_COMPUTE);
+  air2_index_free(&msl_idx);
+
+  air2_target_caps_t v3d_caps;
+  assert(air2_caps_init_preset(&v3d_caps, AIR2_PROFILE_BROADCOM_V3D) == AIR2_OK);
+  air2_msl_macro_t msl_macro = {"SCALE_C", 7, "3.0f", 4};
+  air2_compile_result_t msl_v3d;
+  assert(air2_compile_msl(msl_src, sizeof(msl_src) - 1, &msl_macro, 1, "tg_copy", AIR2_TARGET_GLSL,
+                          &v3d_caps, &msl_v3d, err, sizeof(err)) == AIR2_OK);
+  assert(msl_v3d.target_format == AIR2_TARGET_GLSL && msl_v3d.binding_mask == 1u);
+  char *v3d_text = (char *)malloc(msl_v3d.data_len + 1u);
+  assert(v3d_text != NULL);
+  memcpy(v3d_text, msl_v3d.data, msl_v3d.data_len);
+  v3d_text[msl_v3d.data_len] = '\0';
+  assert(strstr(v3d_text, "shared vec4 _kmtl_tg0[1024];") != NULL);
+  assert(strstr(v3d_text, "local_size_x_id = 65536") != NULL);
+  assert(strstr(v3d_text, "#define SCALE_C 3.0f") != NULL);
+  free(v3d_text);
+  air2_result_free(&msl_v3d);
+
+  /* Context compile AIR2_INPUT_MSL_SOURCE -> AIR2_TARGET_GLSL under 32 KiB / SpecId 1000 profile */
+  assert(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
+                              AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_GLSL, "tg_copy", &g18_caps,
+                              &ctx_res, err, sizeof(err)) == AIR2_OK);
+  char *g18_text = (char *)malloc(ctx_res.data_len + 1u);
+  assert(g18_text != NULL);
+  memcpy(g18_text, ctx_res.data, ctx_res.data_len);
+  g18_text[ctx_res.data_len] = '\0';
+  assert(strstr(g18_text, "shared vec4 _kmtl_tg0[2048];") != NULL);
+  assert(strstr(g18_text, "local_size_x_id = 1000, local_size_y_id = 1001, local_size_z_id = 1002") != NULL);
+  free(g18_text);
+  air2_result_free(&ctx_res);
 
   /* Register mock custom frontend -> compile to BOTH SPIR-V AND WGSL, verify free_air called */
   mock_frontend_ctx_t mctx = {mlib, mlib_len, 0, 0};
@@ -370,6 +419,17 @@ int main(int argc, char **argv) {
   assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
                               "does_not_exist", &vk_caps, &ctx_res, err, sizeof(err)) != AIR2_OK);
   assert(mctx.lower_calls == 3 && mctx.free_calls == 3);
+
+  /* Custom frontend override on AIR2_INPUT_MSL_SOURCE takes priority over built-in MSL frontend */
+  fe.input_format = AIR2_INPUT_MSL_SOURCE;
+  fe.name = "custom-msl-air-override";
+  assert(air2_context_register_frontend(ctx, &fe) == AIR2_OK);
+  assert(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
+                              AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_WGSL, "vec_add", &webgpu_caps,
+                              &ctx_res, err, sizeof(err)) == AIR2_OK);
+  assert(ctx_res.target_format == AIR2_TARGET_WGSL && ctx_res.data_len > 32);
+  air2_result_free(&ctx_res);
+  assert(mctx.lower_calls == 4 && mctx.free_calls == 4);
 
   air2_context_destroy(ctx);
   free(mlib);

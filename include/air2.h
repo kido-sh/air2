@@ -39,6 +39,7 @@ extern "C" {
 /* Built-in and custom hub-and-spoke target format IDs. */
 #define AIR2_TARGET_SPIRV       1u
 #define AIR2_TARGET_WGSL        2u
+#define AIR2_TARGET_GLSL        3u
 #define AIR2_TARGET_CUSTOM_BASE 0x10000u
 
 /* Metal library function types. */
@@ -212,6 +213,13 @@ uint32_t air2_abi_version(void);
 /* Initialize a versioned air2_target_caps_t struct from a preset profile. */
 air2_status_t air2_caps_init_preset(air2_target_caps_t *caps, air2_profile_t profile);
 
+typedef struct air2_msl_macro {
+  const char *key;
+  size_t key_len;
+  const char *val;
+  size_t val_len;
+} air2_msl_macro_t;
+
 /* Inspect all functions inside a .metallib (MTLB or Mach-O FAT) archive. */
 air2_status_t air2_metallib_inspect(const uint8_t *mlib,
                                     size_t mlib_len,
@@ -219,9 +227,27 @@ air2_status_t air2_metallib_inspect(const uint8_t *mlib,
                                     char *err_buf,
                                     size_t err_cap);
 
+/* Inspect shader entry points in MSL source (compute, and optionally vertex/fragment). */
+air2_status_t air2_msl_inspect(const char *src,
+                               size_t src_len,
+                               bool include_graphics,
+                               air2_metallib_index_t *out,
+                               char *err_buf,
+                               size_t err_cap);
+
 void air2_index_free(air2_metallib_index_t *idx);
 
 /* Stateless convenience compilation entrypoints. */
+air2_status_t air2_compile_msl(const char *src,
+                               size_t src_len,
+                               const air2_msl_macro_t *macros,
+                               size_t num_macros,
+                               const char *kernel_name,
+                               uint32_t target_format,
+                               const air2_target_caps_t *caps,
+                               air2_compile_result_t *out,
+                               char *err_buf,
+                               size_t err_cap);
 air2_status_t air2_compile_metallib_spirv(const uint8_t *mlib,
                                           size_t mlib_len,
                                           const char *kernel_name,

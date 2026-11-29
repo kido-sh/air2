@@ -34,6 +34,7 @@ pub const DEFAULT_LOCAL_SIZE_SPEC_ID_BASE: u32 = LOCAL_SIZE_ID_BASE;
 pub const HIKARI_G18_LOCAL_SIZE_SPEC_ID_BASE: u32 = G18_LOCAL_SIZE_ID;
 
 const VK_DEF_WG_MEM: u32 = 32 * 1024;
+const V3D_WG_MEM: u32 = 16 * 1024;
 const WEBGPU_MIN_WG_MEM: u32 = 16 * 1024;
 const DEF_SUBGROUP_SIZE: u32 = 32;
 const HALF_SUBGROUP_SIZE: u32 = 16;
@@ -292,7 +293,7 @@ impl TargetCaps {
                 has_int64: false,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
-                max_workgroup_memory: VK_DEF_WG_MEM,
+                max_workgroup_memory: V3D_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
                 ssbo_offset_align: ARM_SSBO_ALIGN,

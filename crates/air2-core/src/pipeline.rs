@@ -31,6 +31,8 @@ pub const INPUT_CUSTOM_BASE: u32 = 0x10000;
 pub const TARGET_SPIRV: u32 = 1;
 /// Built-in target format ID: Validated WebGPU WGSL UTF-8 source bytes.
 pub const TARGET_WGSL: u32 = 2;
+/// Built-in target format ID: Vulkan 1.3 GLSL 450 UTF-8 source bytes.
+pub const TARGET_GLSL: u32 = 3;
 /// First target format ID reserved for caller-defined external backends.
 pub const TARGET_CUSTOM_BASE: u32 = 0x10000;
 
