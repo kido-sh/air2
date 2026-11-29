@@ -10,9 +10,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use air2_core::{
-    extract_metallib_subset_with_spec, extract_native_binary, fn_type_name, unwrap_bitcode_slice,
-    FunctionConstantValue, GpuArch, MetallibArchive, SubgroupMatrixTier, SubsetSpec, TargetCaps,
-    TargetProfile, METALLIB_FN_COMPUTE,
+    detect_air_entry_stage, extract_metallib_subset_with_spec, extract_native_binary, fn_type_name,
+    unwrap_bitcode_slice, FunctionConstantValue, GpuArch, MetallibArchive, ShaderStageKind,
+    SubgroupMatrixTier, SubsetSpec, TargetCaps, TargetProfile, METALLIB_FN_COMPUTE,
 };
 use air2_naga::CompileOptions;
 
@@ -26,7 +26,7 @@ fn print_usage() {
          \x20 air2 extract-archive <file> [--arch <any|g13|g14|g15|g16|g17|g18>] -o <out>\n\
          \x20 air2 bench <file.metallib> [--iterations N] [--target <parse|wgsl|spirv|all>] [--profile <name>]\n\n\
          COMPILE OPTIONS:\n\
-         \x20 --kernel <name>                  Compute kernel entry point name (required)\n\
+         \x20 --kernel, --function <name>      Shader entry point name (compute, vertex, or fragment; required)\n\
          \x20 --target <spirv|wgsl>            Target shader format (default: spirv)\n\
          \x20 --profile <name>                 Preset: vulkan, hikari-g18, mali, v3d, webgpu\n\
          \x20 --spec-id-base <N>               Override LocalSizeId SpecId base (default: profile value)\n\
@@ -147,11 +147,27 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         );
     }
     println!(
-        "total={} compute={}",
+        "total={} compute={} vertex={} fragment={}",
         archive.functions.len(),
-        archive.compute_names().len()
+        archive.compute_names().len(),
+        archive.vertex_names().len(),
+        archive.fragment_names().len()
     );
     Ok(())
+}
+
+fn detect_cli_shader_stage(data: &[u8], is_raw_bc: bool, name: &str) -> Option<ShaderStageKind> {
+    if is_raw_bc {
+        let raw = unwrap_bitcode_slice(data).ok()?;
+        let air = air2_core::bitcode::parse_bitcode(raw).ok()?;
+        detect_air_entry_stage(&air, name)
+    } else {
+        let archive = MetallibArchive::parse(data).ok()?;
+        let mf = archive
+            .find_compute(name)
+            .or_else(|| archive.find_function(name))?;
+        ShaderStageKind::from_fn_type(mf.fn_type)
+    }
 }
 
 fn cmd_compile(args: &[String]) -> Result<(), String> {
@@ -176,7 +192,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--kernel" | "-k" => {
+            "--kernel" | "--function" | "-k" => {
                 i += 1;
                 kernel_name = Some(
                     args.get(i)
@@ -290,9 +306,47 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     caps.validate().map_err(|e| e.to_string())?;
 
     let is_raw_bc = unwrap_bitcode_slice(&data).is_ok();
+    let detected_stage = detect_cli_shader_stage(&data, is_raw_bc, &kname);
 
     match target.as_str() {
         "spirv" | "spv" => {
+            let out_p = output_path.ok_or_else(|| {
+                "binary SPIR-V output requires -o <output.spv>".to_string()
+            })?;
+            let route_to_naga = matches!(
+                detected_stage,
+                Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
+            );
+            if route_to_naga {
+                let opts = CompileOptions {
+                    function_constants,
+                    ..Default::default()
+                };
+                let compiled = if is_raw_bc {
+                    air2_naga::compile_bitcode_shader_to_spirv(&data, &kname, detected_stage, &opts)
+                } else {
+                    air2_naga::compile_metallib_shader_to_spirv(&data, &kname, detected_stage, &opts)
+                }
+                .map_err(|e| e.to_string())?;
+                let bytes = compiled.to_bytes();
+                fs::write(&out_p, &bytes)
+                    .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
+                println!(
+                    "compiled '{}' [{}] -> {} ({} bytes, {} words, group={}, bindings=0x{:x}, textures=0x{:x}, samplers=0x{:x}, colors=0x{:x})",
+                    kname,
+                    compiled.stage.as_str(),
+                    out_p.display(),
+                    bytes.len(),
+                    compiled.words.len(),
+                    compiled.graphics.bind_group,
+                    compiled.binding_mask(),
+                    compiled.texture_mask(),
+                    compiled.sampler_mask(),
+                    compiled.graphics.color_output_mask()
+                );
+                return Ok(());
+            }
+
             #[cfg(feature = "llvm")]
             {
                 let compiled = if is_raw_bc {
@@ -302,9 +356,6 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                 }
                 .map_err(|e| e.to_string())?;
                 let bytes = compiled.to_bytes();
-                let out_p = output_path.ok_or_else(|| {
-                    "binary SPIR-V output requires -o <output.spv>".to_string()
-                })?;
                 fs::write(&out_p, &bytes)
                     .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
                 println!(
@@ -321,8 +372,33 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             #[cfg(not(feature = "llvm"))]
             {
-                let _ = is_raw_bc;
-                Err("air2 was built without the llvm SPIR-V backend feature".to_string())
+                let opts = CompileOptions {
+                    workgroup_size: workgroup,
+                    function_constants,
+                    ..Default::default()
+                };
+                let compiled = if is_raw_bc {
+                    air2_naga::compile_bitcode_shader_to_spirv(&data, &kname, detected_stage, &opts)
+                } else {
+                    air2_naga::compile_metallib_shader_to_spirv(&data, &kname, detected_stage, &opts)
+                }
+                .map_err(|e| e.to_string())?;
+                let bytes = compiled.to_bytes();
+                fs::write(&out_p, &bytes)
+                    .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
+                println!(
+                    "compiled '{}' [{}] -> {} ({} bytes, {} words, group={}, bindings=0x{:x}, textures=0x{:x}, samplers=0x{:x})",
+                    kname,
+                    compiled.stage.as_str(),
+                    out_p.display(),
+                    bytes.len(),
+                    compiled.words.len(),
+                    compiled.graphics.bind_group,
+                    compiled.binding_mask(),
+                    compiled.texture_mask(),
+                    compiled.sampler_mask()
+                );
+                Ok(())
             }
         }
         "wgsl" => {
@@ -341,21 +417,25 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             let compiled = if is_raw_bc {
                 air2_naga::compile_bitcode_kernel_to_wgsl(&data, &kname, &opts)
             } else {
-                air2_naga::compile_metallib_kernel_to_wgsl(&data, &kname, &opts)
+                air2_naga::compile_metallib_shader_to_wgsl(&data, &kname, detected_stage, &opts)
             }
             .map_err(|e| e.to_string())?;
             if let Some(out_p) = output_path {
                 fs::write(&out_p, compiled.wgsl.as_bytes())
                     .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
                 println!(
-                    "compiled '{}' -> {} ({} bytes WGSL, tier={}, subgroups={}, bindings=0x{:x}, readonly=0x{:x})",
+                    "compiled '{}' [{}] -> {} ({} bytes WGSL, tier={}, subgroups={}, group={}, bindings=0x{:x}, readonly=0x{:x}, textures=0x{:x}, samplers=0x{:x})",
                     kname,
+                    compiled.stage.as_str(),
                     out_p.display(),
                     compiled.wgsl.len(),
                     compiled.matrix_tier.as_str(),
                     compiled.uses_subgroups,
+                    compiled.graphics.bind_group,
                     compiled.binding_mask(),
-                    compiled.readonly_mask()
+                    compiled.readonly_mask(),
+                    compiled.texture_mask(),
+                    compiled.sampler_mask()
                 );
             } else {
                 print!("{}", compiled.wgsl);
@@ -622,7 +702,7 @@ fn cmd_subset(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            "--kernel" | "-k" => {
+            "--kernel" | "--function" | "-k" => {
                 i += 1;
                 spec.exact_names.push(
                     args.get(i)

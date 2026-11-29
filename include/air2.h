@@ -46,6 +46,10 @@ extern "C" {
 #define AIR2_FN_FRAGMENT 1u
 #define AIR2_FN_COMPUTE  2u
 
+/* Stage G3 deterministic binding bases inside each stage's bind group / descriptor set. */
+#define AIR2_TEXTURE_BINDING_BASE 32u
+#define AIR2_SAMPLER_BINDING_BASE 48u
+
 typedef enum air2_status {
   AIR2_OK = 0,
   AIR2_ERR_INVALID_ARG = 1,
@@ -124,6 +128,27 @@ typedef struct air2_compile_result {
   uint32_t workgroup_size[3];
   char *entry_point;
 } air2_compile_result_t;
+
+/*
+ * Append-only graphics and texture/sampler reflection metadata associated with a
+ * live air2_compile_result_t (queried before calling air2_result_free).
+ */
+typedef struct air2_graphics_info {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  uint8_t fn_type;            /* AIR2_FN_VERTEX / AIR2_FN_FRAGMENT / AIR2_FN_COMPUTE */
+  uint8_t _pad[3];
+  uint32_t bind_group;        /* 0 for compute/vertex, 1 for fragment */
+  uint32_t texture_mask;      /* bit i => Metal [[texture(i)]] at binding 32 + i */
+  uint32_t sampler_mask;      /* bit i => Metal [[sampler(i)]] at binding 48 + i */
+  uint32_t vertex_input_mask; /* bit i => Metal [[attribute(i)]] at @location(i) */
+  uint32_t color_output_mask; /* bit i => Metal [[color(i)]] at @location(i) */
+  uint32_t varying_count;     /* number of inter-stage varyings */
+  bool writes_depth;          /* fragment writes [[depth(...)]] */
+  bool early_fragment_tests;
+  uint8_t _pad2[2];
+  uint32_t reserved[8];
+} air2_graphics_info_t;
 
 typedef struct air2_native_binary {
   uint8_t *code;
@@ -217,6 +242,13 @@ air2_status_t air2_compile_bitcode_wgsl(const uint8_t *bc,
                                         size_t err_cap);
 
 void air2_result_free(air2_compile_result_t *res);
+
+/*
+ * Query stage, texture/sampler, vertex input, varying, and color output reflection
+ * metadata for a live air2_compile_result_t (prior to air2_result_free).
+ */
+air2_status_t air2_result_get_graphics_info(const air2_compile_result_t *res,
+                                            air2_graphics_info_t *out);
 
 /* Tier-0 MTLBinaryArchive / Mach-O 64 __TEXT,__text native binary extractor. */
 air2_status_t air2_archive_extract_native(const uint8_t *archive,

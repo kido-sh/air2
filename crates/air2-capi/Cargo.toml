@@ -17,5 +17,5 @@ llvm = ["dep:air2-llvm"]
 
 [dependencies]
 air2-core = { path = "../air2-core" }
-air2-naga = { path = "../air2-naga" }
+air2-naga = { path = "../air2-naga", features = ["spv"] }
 air2-llvm = { path = "../air2-llvm", optional = true }

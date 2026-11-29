@@ -9,18 +9,22 @@
 //! 3. Strict allocator ownership via `air2_result_free`, `air2_index_free`,
 //!    `air2_binary_free`, and `air2_context_destroy`.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use air2_core::{
-    extract_native_binary, AirError, AirPayload, ArchiveError, CompiledOutput, CompilerContext,
-    Frontend, GpuArch, MetallibArchive, TargetCaps, TargetProfile, INPUT_AIR_BITCODE,
-    INPUT_METALLIB, TARGET_SPIRV, TARGET_WGSL,
+    detect_air_entry_stage, extract_native_binary, unwrap_bitcode_slice, AirError, AirPayload,
+    ArchiveError, Backend, CompiledOutput, CompilerContext, Frontend, GpuArch, MetallibArchive,
+    ShaderStageKind, TargetCaps, TargetProfile, INPUT_AIR_BITCODE, INPUT_METALLIB, TARGET_SPIRV,
+    TARGET_WGSL,
 };
-use air2_naga::{CompileOptions, WgslBackend};
+#[cfg(any(feature = "llvm", test))]
+use air2_core::METALLIB_FN_COMPUTE;
+use air2_naga::{CompileOptions, GraphicsReflection, WgslBackend};
 
 pub const AIR2_ABI_VERSION: u32 = 1;
 
@@ -89,6 +93,69 @@ pub struct Air2CompileResult {
     pub readonly_mask: u32,
     pub workgroup_size: [u32; 3],
     pub entry_point: *mut c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Air2GraphicsInfo {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub fn_type: u8,
+    pub _pad: [u8; 3],
+    pub bind_group: u32,
+    pub texture_mask: u32,
+    pub sampler_mask: u32,
+    pub vertex_input_mask: u32,
+    pub color_output_mask: u32,
+    pub varying_count: u32,
+    pub writes_depth: bool,
+    pub early_fragment_tests: bool,
+    pub _pad2: [u8; 2],
+    pub reserved: [u32; 8],
+}
+
+fn graphics_info_table() -> &'static Mutex<HashMap<usize, Air2GraphicsInfo>> {
+    static TABLE: OnceLock<Mutex<HashMap<usize, Air2GraphicsInfo>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn graphics_info_from_reflection(g: &GraphicsReflection) -> Air2GraphicsInfo {
+    Air2GraphicsInfo {
+        struct_size: std::mem::size_of::<Air2GraphicsInfo>() as u32,
+        abi_version: AIR2_ABI_VERSION,
+        fn_type: g.stage.to_fn_type(),
+        _pad: [0; 3],
+        bind_group: g.bind_group,
+        texture_mask: g.texture_mask(),
+        sampler_mask: g.sampler_mask(),
+        vertex_input_mask: g.vertex_input_mask(),
+        color_output_mask: g.color_output_mask(),
+        varying_count: g.varyings.len() as u32,
+        writes_depth: g.writes_depth,
+        early_fragment_tests: g.early_fragment_tests,
+        _pad2: [0; 2],
+        reserved: [0; 8],
+    }
+}
+
+#[cfg(feature = "llvm")]
+fn default_compute_graphics_info() -> Air2GraphicsInfo {
+    Air2GraphicsInfo {
+        struct_size: std::mem::size_of::<Air2GraphicsInfo>() as u32,
+        abi_version: AIR2_ABI_VERSION,
+        fn_type: METALLIB_FN_COMPUTE,
+        _pad: [0; 3],
+        bind_group: 0,
+        texture_mask: 0,
+        sampler_mask: 0,
+        vertex_input_mask: 0,
+        color_output_mask: 0,
+        varying_count: 0,
+        writes_depth: false,
+        early_fragment_tests: false,
+        _pad2: [0; 2],
+        reserved: [0; 8],
+    }
 }
 
 #[repr(C)]
@@ -370,12 +437,27 @@ fn vec_to_raw_owned(mut data: Vec<u8>) -> (*mut u8, usize) {
 }
 
 fn write_compile_output(out: *mut Air2CompileResult, compiled: CompiledOutput) -> Result<(), AirError> {
+    write_compile_output_with_info(out, compiled, None)
+}
+
+fn write_compile_output_with_info(
+    out: *mut Air2CompileResult,
+    compiled: CompiledOutput,
+    info: Option<Air2GraphicsInfo>,
+) -> Result<(), AirError> {
     if out.is_null() {
         return Err(AirError::InvalidInput("output pointer is null".to_string()));
     }
     let entry_c = CString::new(compiled.entry_point)
         .unwrap_or_else(|_| CString::new("main").expect("literal without NUL"));
     let (ptr, len) = vec_to_raw_owned(compiled.bytes);
+    if let Some(ginfo) = info {
+        if !ptr.is_null() {
+            if let Ok(mut tbl) = graphics_info_table().lock() {
+                tbl.insert(ptr as usize, ginfo);
+            }
+        }
+    }
     // SAFETY: caller guarantees `out` is a valid writable `Air2CompileResult`.
     unsafe {
         *out = Air2CompileResult {
@@ -389,6 +471,20 @@ fn write_compile_output(out: *mut Air2CompileResult, compiled: CompiledOutput) -
         };
     }
     Ok(())
+}
+
+fn detect_shader_stage(input: &[u8], is_metallib: bool, name: &str) -> Option<ShaderStageKind> {
+    if is_metallib {
+        let archive = MetallibArchive::parse(input).ok()?;
+        let mf = archive
+            .find_compute(name)
+            .or_else(|| archive.find_function(name))?;
+        ShaderStageKind::from_fn_type(mf.fn_type)
+    } else {
+        let raw = unwrap_bitcode_slice(input).ok()?;
+        let air = air2_core::bitcode::parse_bitcode(raw).ok()?;
+        detect_air_entry_stage(&air, name)
+    }
 }
 
 fn guard_ffi<F>(err_buf: *mut c_char, err_cap: usize, f: F) -> Air2Status
@@ -413,7 +509,41 @@ fn compile_spirv_impl(
     is_metallib: bool,
     kernel_name: &str,
     caps: &TargetCaps,
-) -> Result<CompiledOutput, AirError> {
+) -> Result<(CompiledOutput, Air2GraphicsInfo), AirError> {
+    let stage = detect_shader_stage(input, is_metallib, kernel_name);
+    let route_to_naga = matches!(
+        stage,
+        Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
+    );
+
+    if route_to_naga {
+        let mut opts = CompileOptions::default();
+        if caps.max_workgroup_memory > 0 {
+            opts.dynamic_threadgroup_bytes = opts
+                .dynamic_threadgroup_bytes
+                .min(caps.max_workgroup_memory);
+        }
+        let compiled = if is_metallib {
+            air2_naga::compile_metallib_shader_to_spirv(input, kernel_name, stage, &opts)?
+        } else {
+            air2_naga::compile_bitcode_shader_to_spirv(input, kernel_name, stage, &opts)?
+        };
+        let binding_mask = compiled.binding_mask();
+        let readonly_mask = compiled.readonly_mask();
+        let ginfo = graphics_info_from_reflection(&compiled.graphics);
+        return Ok((
+            CompiledOutput {
+                bytes: compiled.to_bytes(),
+                target_format: TARGET_SPIRV,
+                binding_mask,
+                readonly_mask,
+                workgroup_size: compiled.workgroup_size,
+                entry_point: compiled.entry_point,
+            },
+            ginfo,
+        ));
+    }
+
     #[cfg(feature = "llvm")]
     {
         let compiled = if is_metallib {
@@ -421,21 +551,77 @@ fn compile_spirv_impl(
         } else {
             air2_llvm::compile_bitcode_to_spirv(input, kernel_name, caps)?
         };
-        Ok(CompiledOutput {
-            bytes: compiled.to_bytes(),
-            target_format: TARGET_SPIRV,
-            binding_mask: compiled.binding_mask,
-            readonly_mask: compiled.readonly_mask,
-            workgroup_size: [0, 0, 0],
-            entry_point: "main".to_string(),
-        })
+        Ok((
+            CompiledOutput {
+                bytes: compiled.to_bytes(),
+                target_format: TARGET_SPIRV,
+                binding_mask: compiled.binding_mask,
+                readonly_mask: compiled.readonly_mask,
+                workgroup_size: [0, 0, 0],
+                entry_point: "main".to_string(),
+            },
+            default_compute_graphics_info(),
+        ))
     }
     #[cfg(not(feature = "llvm"))]
     {
-        let _ = (input, is_metallib, kernel_name, caps);
-        Err(AirError::Unsupported(
-            "air2 was built without the llvm SPIR-V backend feature".to_string(),
+        let mut opts = CompileOptions::default();
+        if caps.max_workgroup_memory > 0 {
+            opts.dynamic_threadgroup_bytes = opts
+                .dynamic_threadgroup_bytes
+                .min(caps.max_workgroup_memory);
+        }
+        let compiled = if is_metallib {
+            air2_naga::compile_metallib_shader_to_spirv(input, kernel_name, stage, &opts)?
+        } else {
+            air2_naga::compile_bitcode_shader_to_spirv(input, kernel_name, stage, &opts)?
+        };
+        let binding_mask = compiled.binding_mask();
+        let readonly_mask = compiled.readonly_mask();
+        let ginfo = graphics_info_from_reflection(&compiled.graphics);
+        Ok((
+            CompiledOutput {
+                bytes: compiled.to_bytes(),
+                target_format: TARGET_SPIRV,
+                binding_mask,
+                readonly_mask,
+                workgroup_size: compiled.workgroup_size,
+                entry_point: compiled.entry_point,
+            },
+            ginfo,
         ))
+    }
+}
+
+struct HybridSpirvBackend;
+
+impl Backend for HybridSpirvBackend {
+    fn name(&self) -> &str {
+        "air2-hybrid-spirv"
+    }
+
+    fn target_format(&self) -> u32 {
+        TARGET_SPIRV
+    }
+
+    fn compile_air(
+        &self,
+        air: &[u8],
+        input_format: u32,
+        kernel_name: &str,
+        caps: &TargetCaps,
+    ) -> Result<CompiledOutput, AirError> {
+        let is_metallib = match input_format {
+            INPUT_METALLIB => true,
+            INPUT_AIR_BITCODE => false,
+            other => {
+                return Err(AirError::InvalidInput(format!(
+                    "air2 SPIR-V backend expects AIR or metallib input, got 0x{other:x}"
+                )));
+            }
+        };
+        let (out, _) = compile_spirv_impl(air, is_metallib, kernel_name, caps)?;
+        Ok(out)
     }
 }
 
@@ -445,7 +631,7 @@ fn compile_wgsl_impl(
     kernel_name: &str,
     caps: &TargetCaps,
     wg: [u32; 3],
-) -> Result<CompiledOutput, AirError> {
+) -> Result<(CompiledOutput, Air2GraphicsInfo), AirError> {
     let mut opts = CompileOptions {
         workgroup_size: wg,
         ..Default::default()
@@ -462,14 +648,18 @@ fn compile_wgsl_impl(
     };
     let binding_mask = compiled.binding_mask();
     let readonly_mask = compiled.readonly_mask();
-    Ok(CompiledOutput {
-        bytes: compiled.wgsl.into_bytes(),
-        target_format: TARGET_WGSL,
-        binding_mask,
-        readonly_mask,
-        workgroup_size: compiled.workgroup_size,
-        entry_point: compiled.entry_point,
-    })
+    let ginfo = graphics_info_from_reflection(&compiled.graphics);
+    Ok((
+        CompiledOutput {
+            bytes: compiled.wgsl.into_bytes(),
+            target_format: TARGET_WGSL,
+            binding_mask,
+            readonly_mask,
+            workgroup_size: compiled.workgroup_size,
+            entry_point: compiled.entry_point,
+        },
+        ginfo,
+    ))
 }
 
 #[no_mangle]
@@ -612,8 +802,8 @@ pub unsafe extern "C" fn air2_compile_metallib_spirv(
         let data = slice_from_raw(mlib, mlib_len, "metallib")?;
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, _) = parse_caps(caps, TargetProfile::VulkanGeneric)?;
-        let res = compile_spirv_impl(data, true, name, &tc)?;
-        write_compile_output(out, res)
+        let (res, ginfo) = compile_spirv_impl(data, true, name, &tc)?;
+        write_compile_output_with_info(out, res, Some(ginfo))
     })
 }
 
@@ -634,8 +824,8 @@ pub unsafe extern "C" fn air2_compile_bitcode_spirv(
         let data = slice_from_raw(bc, bc_len, "bitcode")?;
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, _) = parse_caps(caps, TargetProfile::VulkanGeneric)?;
-        let res = compile_spirv_impl(data, false, name, &tc)?;
-        write_compile_output(out, res)
+        let (res, ginfo) = compile_spirv_impl(data, false, name, &tc)?;
+        write_compile_output_with_info(out, res, Some(ginfo))
     })
 }
 
@@ -656,8 +846,8 @@ pub unsafe extern "C" fn air2_compile_metallib_wgsl(
         let data = slice_from_raw(mlib, mlib_len, "metallib")?;
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, wg) = parse_caps(caps, TargetProfile::WebGpu)?;
-        let res = compile_wgsl_impl(data, true, name, &tc, wg)?;
-        write_compile_output(out, res)
+        let (res, ginfo) = compile_wgsl_impl(data, true, name, &tc, wg)?;
+        write_compile_output_with_info(out, res, Some(ginfo))
     })
 }
 
@@ -678,8 +868,8 @@ pub unsafe extern "C" fn air2_compile_bitcode_wgsl(
         let data = slice_from_raw(bc, bc_len, "bitcode")?;
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, wg) = parse_caps(caps, TargetProfile::WebGpu)?;
-        let res = compile_wgsl_impl(data, false, name, &tc, wg)?;
-        write_compile_output(out, res)
+        let (res, ginfo) = compile_wgsl_impl(data, false, name, &tc, wg)?;
+        write_compile_output_with_info(out, res, Some(ginfo))
     })
 }
 
@@ -708,8 +898,13 @@ pub unsafe extern "C" fn air2_result_free(res: *mut Air2CompileResult) {
         if res.is_null() {
             return;
         }
-        // SAFETY: buffers were allocated by `write_compile_output`.
+        // SAFETY: buffers were allocated by `write_compile_output_with_info`.
         unsafe {
+            if !(*res).data.is_null() {
+                if let Ok(mut tbl) = graphics_info_table().lock() {
+                    tbl.remove(&((*res).data as usize));
+                }
+            }
             if !(*res).data.is_null() && (*res).data_len > 0 {
                 let slice_ptr = ptr::slice_from_raw_parts_mut((*res).data, (*res).data_len);
                 drop(Box::from_raw(slice_ptr));
@@ -720,6 +915,56 @@ pub unsafe extern "C" fn air2_result_free(res: *mut Air2CompileResult) {
             zero_result(res);
         }
     }));
+}
+
+/// # Safety
+/// `res` must point to a live `Air2CompileResult` prior to `air2_result_free`, and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn air2_result_get_graphics_info(
+    res: *const Air2CompileResult,
+    out: *mut Air2GraphicsInfo,
+) -> Air2Status {
+    guard_ffi(ptr::null_mut(), 0, || {
+        if res.is_null() || out.is_null() {
+            return Err(AirError::InvalidInput(
+                "result or graphics info pointer is null".to_string(),
+            ));
+        }
+        // SAFETY: validated non-null pointers.
+        let r = unsafe { &*res };
+        let o = unsafe { &mut *out };
+        if o.struct_size != 0 && o.struct_size as usize != std::mem::size_of::<Air2GraphicsInfo>() {
+            return Err(AirError::InvalidInput(format!(
+                "air2_graphics_info_t struct_size mismatch: got {}, expected {}",
+                o.struct_size,
+                std::mem::size_of::<Air2GraphicsInfo>()
+            )));
+        }
+        if o.abi_version != 0 && o.abi_version != AIR2_ABI_VERSION {
+            return Err(AirError::InvalidInput(format!(
+                "air2_graphics_info_t abi_version mismatch: got {}, expected {}",
+                o.abi_version, AIR2_ABI_VERSION
+            )));
+        }
+        if r.data.is_null() {
+            return Err(AirError::Archive(ArchiveError::NotFound(
+                "compile result has no graphics info".to_string(),
+            )));
+        }
+        let found = graphics_info_table()
+            .lock()
+            .ok()
+            .and_then(|tbl| tbl.get(&(r.data as usize)).copied());
+        match found {
+            Some(info) => {
+                *o = info;
+                Ok(())
+            }
+            None => Err(AirError::Archive(ArchiveError::NotFound(
+                "graphics reflection metadata not available for this result".to_string(),
+            ))),
+        }
+    })
 }
 
 /// # Safety
@@ -800,10 +1045,7 @@ pub extern "C" fn air2_context_create() -> *mut Air2Context {
     let res = catch_unwind(AssertUnwindSafe(|| {
         let ctx = CompilerContext::new();
         let _ = ctx.register_backend(Arc::new(WgslBackend::default()));
-        #[cfg(feature = "llvm")]
-        {
-            let _ = ctx.register_backend(Arc::new(air2_llvm::SpirvBackend));
-        }
+        let _ = ctx.register_backend(Arc::new(HybridSpirvBackend));
         Box::into_raw(Box::new(Air2Context { inner: ctx }))
     }));
     res.unwrap_or(ptr::null_mut())
@@ -898,14 +1140,22 @@ pub unsafe extern "C" fn air2_context_compile(
         };
         let (tc, wg) = parse_caps(caps, default_prof)?;
 
-        // If WGSL custom workgroup size was specified in caps, honor it cleanly.
-        if target_format == TARGET_WGSL && wg != [64, 1, 1] {
-            let ctx_ref = unsafe { &(*ctx).inner };
-            if (input_format == INPUT_METALLIB || input_format == INPUT_AIR_BITCODE)
-                && !ctx_ref.has_frontend(input_format)
-            {
-                let res = compile_wgsl_impl(data, input_format == INPUT_METALLIB, name, &tc, wg)?;
-                return write_compile_output(out, res);
+        // When compiling built-in AIR/metallib without a custom frontend override,
+        // use the direct built-in paths so graphics reflection metadata and custom WGSL
+        // workgroup sizes are preserved in `air2_result_get_graphics_info`.
+        let ctx_ref = unsafe { &(*ctx).inner };
+        if (input_format == INPUT_METALLIB || input_format == INPUT_AIR_BITCODE)
+            && !ctx_ref.has_frontend(input_format)
+        {
+            if target_format == TARGET_WGSL {
+                let (res, ginfo) =
+                    compile_wgsl_impl(data, input_format == INPUT_METALLIB, name, &tc, wg)?;
+                return write_compile_output_with_info(out, res, Some(ginfo));
+            }
+            if target_format == TARGET_SPIRV {
+                let (res, ginfo) =
+                    compile_spirv_impl(data, input_format == INPUT_METALLIB, name, &tc)?;
+                return write_compile_output_with_info(out, res, Some(ginfo));
             }
         }
 
@@ -922,6 +1172,7 @@ pub unsafe extern "C" fn air2_context_compile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use air2_core::{METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX};
 
     #[test]
     fn preset_init_and_struct_size_validation_work() {
@@ -936,5 +1187,186 @@ mod tests {
         // Corrupt struct_size -> cleanly rejected.
         caps.struct_size = 4;
         assert!(parse_caps(&caps, TargetProfile::VulkanGeneric).is_err());
+    }
+
+    #[test]
+    fn capi_graphics_wgsl_spirv_and_reflection_info_work() {
+        const GFX_MLIB: &[u8] =
+            include_bytes!("../../air2-naga/tests/fixtures/real_graphics_shaders.metallib");
+
+        let mut err = [0 as c_char; 512];
+        let mut idx = Air2MetallibIndex {
+            funcs: ptr::null_mut(),
+            count: 0,
+        };
+        let st = unsafe {
+            air2_metallib_inspect(
+                GFX_MLIB.as_ptr(),
+                GFX_MLIB.len(),
+                &mut idx,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(st, Air2Status::Ok);
+        assert_eq!(idx.count, 6);
+        let funcs = unsafe { std::slice::from_raw_parts(idx.funcs, idx.count) };
+        let vertex_count = funcs
+            .iter()
+            .filter(|f| f.fn_type == METALLIB_FN_VERTEX)
+            .count();
+        let fragment_count = funcs
+            .iter()
+            .filter(|f| f.fn_type == METALLIB_FN_FRAGMENT)
+            .count();
+        let compute_count = funcs
+            .iter()
+            .filter(|f| f.fn_type == METALLIB_FN_COMPUTE)
+            .count();
+        assert_eq!(vertex_count, 2);
+        assert_eq!(fragment_count, 3);
+        assert_eq!(compute_count, 1);
+        unsafe { air2_index_free(&mut idx) };
+
+        // 1. Vertex shader -> WGSL + SPIR-V + air2_result_get_graphics_info.
+        let mut vk_caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_caps_init_preset(vk_caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32)
+            },
+            Air2Status::Ok
+        );
+        let vk_caps = unsafe { vk_caps.assume_init() };
+
+        let cname_vs = CString::new("cube_vertex").unwrap();
+        let mut vs_spv = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        let st = unsafe {
+            air2_compile_metallib_spirv(
+                GFX_MLIB.as_ptr(),
+                GFX_MLIB.len(),
+                cname_vs.as_ptr(),
+                &vk_caps,
+                vs_spv.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(st, Air2Status::Ok);
+        let mut vs_spv = unsafe { vs_spv.assume_init() };
+        assert_eq!(vs_spv.target_format, TARGET_SPIRV);
+        assert!(vs_spv.data_len >= 20 && vs_spv.data_len % 4 == 0);
+        let magic = unsafe { std::slice::from_raw_parts(vs_spv.data, 4) };
+        assert_eq!(u32::from_le_bytes(magic.try_into().unwrap()), 0x0723_0203);
+        assert_eq!(vs_spv.binding_mask, 1);
+
+        let mut ginfo = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&vs_spv, ginfo.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let ginfo = unsafe { ginfo.assume_init() };
+        assert_eq!(ginfo.struct_size as usize, std::mem::size_of::<Air2GraphicsInfo>());
+        assert_eq!(ginfo.abi_version, AIR2_ABI_VERSION);
+        assert_eq!(ginfo.fn_type, METALLIB_FN_VERTEX);
+        assert_eq!(ginfo.bind_group, 0);
+        assert_eq!(ginfo.vertex_input_mask, 0b111);
+        assert_eq!(ginfo.varying_count, 2);
+        assert_eq!(ginfo.texture_mask, 0);
+        assert_eq!(ginfo.sampler_mask, 0);
+
+        let stale_ptr = vs_spv.data;
+        unsafe { air2_result_free(&mut vs_spv) };
+        assert!(vs_spv.data.is_null());
+        // Side-table entry must be cleaned up after air2_result_free.
+        let fake_stale = Air2CompileResult {
+            data: stale_ptr,
+            data_len: 0,
+            target_format: TARGET_SPIRV,
+            binding_mask: 0,
+            readonly_mask: 0,
+            workgroup_size: [0; 3],
+            entry_point: ptr::null_mut(),
+        };
+        let mut stale_info = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&fake_stale, stale_info.as_mut_ptr()) },
+            Air2Status::ErrNotFound
+        );
+
+        // 2. Fragment shader with texture + sampler via air2_context_compile (both WGSL and SPIR-V).
+        let ctx = air2_context_create();
+        assert!(!ctx.is_null());
+        let cname_fs = CString::new("textured_quad_fragment").unwrap();
+
+        let mut fs_wgsl = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        let st = unsafe {
+            air2_context_compile(
+                ctx,
+                GFX_MLIB.as_ptr(),
+                GFX_MLIB.len(),
+                INPUT_METALLIB,
+                TARGET_WGSL,
+                cname_fs.as_ptr(),
+                ptr::null(),
+                fs_wgsl.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(st, Air2Status::Ok);
+        let mut fs_wgsl = unsafe { fs_wgsl.assume_init() };
+        let wgsl_text = std::str::from_utf8(unsafe {
+            std::slice::from_raw_parts(fs_wgsl.data, fs_wgsl.data_len)
+        })
+        .unwrap();
+        assert!(wgsl_text.contains("@fragment"));
+        assert!(wgsl_text.contains("@group(1) @binding(32)"));
+        assert!(wgsl_text.contains("@group(1) @binding(48)"));
+        let mut fs_info = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&fs_wgsl, fs_info.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let fs_info = unsafe { fs_info.assume_init() };
+        assert_eq!(fs_info.fn_type, METALLIB_FN_FRAGMENT);
+        assert_eq!(fs_info.bind_group, 1);
+        assert_eq!(fs_info.texture_mask, 1);
+        assert_eq!(fs_info.sampler_mask, 1);
+        assert_eq!(fs_info.color_output_mask, 1);
+        assert!(!fs_info.writes_depth);
+        unsafe { air2_result_free(&mut fs_wgsl) };
+
+        // 3. MRT + frag_depth shader -> SPIR-V via air2_context_compile.
+        let cname_mrt = CString::new("mrt_fragment").unwrap();
+        let mut mrt_spv = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        let st = unsafe {
+            air2_context_compile(
+                ctx,
+                GFX_MLIB.as_ptr(),
+                GFX_MLIB.len(),
+                INPUT_METALLIB,
+                TARGET_SPIRV,
+                cname_mrt.as_ptr(),
+                &vk_caps,
+                mrt_spv.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(st, Air2Status::Ok);
+        let mut mrt_spv = unsafe { mrt_spv.assume_init() };
+        let mut mrt_info = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&mrt_spv, mrt_info.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let mrt_info = unsafe { mrt_info.assume_init() };
+        assert_eq!(mrt_info.fn_type, METALLIB_FN_FRAGMENT);
+        assert_eq!(mrt_info.bind_group, 1);
+        assert_eq!(mrt_info.color_output_mask, 0b11);
+        assert!(mrt_info.writes_depth);
+        unsafe { air2_result_free(&mut mrt_spv) };
+
+        unsafe { air2_context_destroy(ctx) };
     }
 }
