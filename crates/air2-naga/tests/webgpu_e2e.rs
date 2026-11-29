@@ -603,8 +603,10 @@ fn real_webgpu_execution_all_six_apple_metallib_kernels() {
             compile_metallib_kernel_to_naga(REAL_METALLIB, "half_scale_add", &opts).unwrap();
         let wgsl = to_wgsl(&lowered).unwrap();
         assert!(
-            wgsl.contains("atomicCompareExchangeWeak"),
-            "expected race-free atomic CAS loop for concurrent f16 stores in WGSL:\n{wgsl}"
+            wgsl.contains("atomicAnd")
+                && wgsl.contains("atomicOr")
+                && !wgsl.contains("atomicCompareExchangeWeak"),
+            "expected wait-free atomicAnd+atomicOr sub-word store (Safari WebKit compatible) in WGSL:\n{wgsl}"
         );
         let res = gpu.run_compute(
             &wgsl,
@@ -627,7 +629,7 @@ fn real_webgpu_execution_all_six_apple_metallib_kernels() {
         let sample0 = f16_bits_to_f32(u16::from_le_bytes([out_raw[0], out_raw[1]]));
         let sample255 = f16_bits_to_f32(u16::from_le_bytes([out_raw[510], out_raw[511]]));
         println!(
-            "[WebGPU PASS] half_scale_add (256 concurrent f16 threads, atomic CAS): out[0]={sample0} out[255]={sample255}"
+            "[WebGPU PASS] half_scale_add (256 concurrent f16 threads, wait-free atomicAnd+atomicOr): out[0]={sample0} out[255]={sample255}"
         );
     }
 }
@@ -1678,5 +1680,918 @@ fn real_mlx_metallib_gpu_numerical_e2e() {
                 tier.as_str()
             );
         }
+    }
+}
+
+fn validate_pure_baseline_wgsl(wgsl: &str, label: &str) {
+    assert!(
+        !wgsl.contains("enable subgroups"),
+        "{label}: Baseline T2 WGSL must not emit `enable subgroups`:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("diagnostic(off, subgroup_uniformity)"),
+        "{label}: Baseline T2 WGSL must not emit subgroup_uniformity diagnostic:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("atomicCompareExchangeWeak"),
+        "{label}: WGSL must not emit atomicCompareExchangeWeak (Safari 27.2 WebKit MSL bug):\n{wgsl}"
+    );
+    let parsed = naga::front::wgsl::parse_str(wgsl)
+        .unwrap_or_else(|e| panic!("{label}: naga WGSL parse failed:\n{}", e.emit_to_string(wgsl)));
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+    );
+    validator.validate(&parsed).unwrap_or_else(|e| {
+        panic!(
+            "{label}: naga Baseline validation failed:\n{}",
+            e.emit_to_string(wgsl)
+        )
+    });
+}
+
+#[test]
+fn baseline_t2_subgroup_emulation_and_predication_e2e() {
+    use air2_core::air_ir::*;
+
+    // Build a synthetic AIR kernel exercising Baseline T2 emulation for:
+    // - air.simd_sum.f32 (uniform)
+    // - air.simd_any.i1 + non-uniform `if (any_nan) { NaN } else { air.simd_max.f32 }`
+    // - air.simd_shuffle_down.f32 inside non-uniform `if (sg_id == 0)`
+    // - air.simd_prefix_inclusive_sum.f32 & air.simd_prefix_exclusive_sum.f32
+    // - air.quad_sum.f32
+    // - concurrent sub-word i8 store (must emit atomicAnd + atomicOr, never CAS)
+    let types = vec![
+        AirType::Void,                                                  // 0
+        AirType::Int(1),                                                // 1: i1
+        AirType::Int(8),                                                // 2: i8
+        AirType::Int(32),                                               // 3: i32
+        AirType::Float,                                                 // 4: f32
+        AirType::Pointer { pointee: Some(4), addr_space: 1 },           // 5: f32* device
+        AirType::Pointer { pointee: Some(2), addr_space: 1 },           // 6: i8* device
+        AirType::Function { ret: 0, params: vec![5, 5, 6, 3, 3], vararg: false }, // 7: kernel fn
+        AirType::Function { ret: 4, params: vec![4], vararg: false },             // 8: f32(f32)
+        AirType::Function { ret: 1, params: vec![1], vararg: false },             // 9: i1(i1)
+        AirType::Function { ret: 4, params: vec![4, 3], vararg: false },          // 10: f32(f32, i32)
+    ];
+
+    // Module values: 0=kernel, 1=simd_sum, 2=simd_any, 3=simd_max, 4=simd_shuffle_down,
+    // 5=simd_prefix_inclusive_sum, 6=simd_prefix_exclusive_sum, 7=quad_sum,
+    // 8=0, 9=1, 10=64, 11=128, 12=192, 13=256, 14=320, 15=999.0f, 16=i8(1), 17=i8(0),
+    // 18=2, 19=3, 20=4.
+    let module_values = vec![
+        AirValue { ty: 7, kind: AirValueKind::Function(0) },
+        AirValue { ty: 8, kind: AirValueKind::Function(1) },
+        AirValue { ty: 9, kind: AirValueKind::Function(2) },
+        AirValue { ty: 8, kind: AirValueKind::Function(3) },
+        AirValue { ty: 10, kind: AirValueKind::Function(4) },
+        AirValue { ty: 8, kind: AirValueKind::Function(5) },
+        AirValue { ty: 8, kind: AirValueKind::Function(6) },
+        AirValue { ty: 8, kind: AirValueKind::Function(7) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(64)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(128)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(192)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(256)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(320)) },
+        AirValue { ty: 4, kind: AirValueKind::Const(AirConst::Float32(999.0)) },
+        AirValue { ty: 2, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: 2, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(3)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(4)) },
+    ];
+    let mv_len = module_values.len();
+    let arg_in = mv_len;
+    let arg_out = mv_len + 1;
+    let arg_flags = mv_len + 2;
+    let arg_lid = mv_len + 3;
+    let arg_sgid = mv_len + 4;
+
+    let mut local_values = Vec::new();
+    for (i, &ty) in [5usize, 5, 6, 3, 3].iter().enumerate() {
+        local_values.push(AirValue {
+            ty,
+            kind: AirValueKind::Arg(i),
+        });
+    }
+    let mut add_lv = |ty: usize| -> usize {
+        let id = mv_len + local_values.len();
+        local_values.push(AirValue {
+            ty,
+            kind: AirValueKind::Inst,
+        });
+        id
+    };
+
+    let v_pin = add_lv(5);
+    let v_x = add_lv(4);
+    let v_sum = add_lv(4);
+    let v_pout0 = add_lv(5);
+    let v_is_nan = add_lv(1);
+    let v_any_nan = add_lv(1);
+    let v_max = add_lv(4);
+    let v_max_phi = add_lv(4);
+    let v_idx1 = add_lv(3);
+    let v_pout1 = add_lv(5);
+    let v_is_sg0 = add_lv(1);
+    let v_shuf = add_lv(4);
+    let v_shuf_phi = add_lv(4);
+    let v_idx2 = add_lv(3);
+    let v_pout2 = add_lv(5);
+    let v_inc = add_lv(4);
+    let v_idx3 = add_lv(3);
+    let v_pout3 = add_lv(5);
+    let v_exc = add_lv(4);
+    let v_idx4 = add_lv(3);
+    let v_pout4 = add_lv(5);
+    let v_qsum = add_lv(4);
+    let v_idx5 = add_lv(3);
+    let v_pout5 = add_lv(5);
+    let v_pflag = add_lv(6);
+    let v_fbyte = add_lv(2);
+
+    // bb0: load x, simd_sum -> out[0..64], simd_any(isnan) -> br bb1/bb2
+    let bb0 = AirBasicBlock {
+        insts: vec![
+            AirInst::Gep {
+                result: v_pin,
+                ty: 5,
+                source_elem_ty: Some(4),
+                base: arg_in,
+                indices: vec![arg_lid],
+            },
+            AirInst::Load {
+                result: v_x,
+                ty: 4,
+                ptr: v_pin,
+                align: 4,
+            },
+            AirInst::Call {
+                result: Some(v_sum),
+                ty: 4,
+                callee: 1,
+                args: vec![v_x],
+            },
+            AirInst::Gep {
+                result: v_pout0,
+                ty: 5,
+                source_elem_ty: Some(4),
+                base: arg_out,
+                indices: vec![arg_lid],
+            },
+            AirInst::Store {
+                ptr: v_pout0,
+                val: v_sum,
+                align: 4,
+            },
+            AirInst::Cmp {
+                result: v_is_nan,
+                ty: 1,
+                pred: CmpPred::FUno,
+                lhs: v_x,
+                rhs: v_x,
+            },
+            AirInst::Call {
+                result: Some(v_any_nan),
+                ty: 1,
+                callee: 2,
+                args: vec![v_is_nan],
+            },
+            AirInst::CondBr {
+                cond: v_any_nan,
+                true_dest: 1,
+                false_dest: 2,
+            },
+        ],
+    };
+    // bb1 (any_nan == true): branch with sentinel 999.0
+    let bb1 = AirBasicBlock {
+        insts: vec![AirInst::Br { dest: 3 }],
+    };
+    // bb2 (any_nan == false): simd_max(x) inside non-uniform else branch
+    let bb2 = AirBasicBlock {
+        insts: vec![
+            AirInst::Call {
+                result: Some(v_max),
+                ty: 4,
+                callee: 3,
+                args: vec![v_x],
+            },
+            AirInst::Br { dest: 3 },
+        ],
+    };
+    // bb3: store max -> out[64..128], then non-uniform if (sg_id == 0) { shuffle_down(x, 1) }
+    let bb3 = AirBasicBlock {
+        insts: vec![
+            AirInst::Phi {
+                result: v_max_phi,
+                ty: 4,
+                incoming: vec![(15, 1), (v_max, 2)],
+            },
+            AirInst::BinOp {
+                result: v_idx1,
+                ty: 3,
+                op: BinOp::Add,
+                lhs: arg_lid,
+                rhs: 10,
+            },
+            AirInst::Gep {
+                result: v_pout1,
+                ty: 5,
+                source_elem_ty: Some(4),
+                base: arg_out,
+                indices: vec![v_idx1],
+            },
+            AirInst::Store {
+                ptr: v_pout1,
+                val: v_max_phi,
+                align: 4,
+            },
+            AirInst::Cmp {
+                result: v_is_sg0,
+                ty: 1,
+                pred: CmpPred::IEq,
+                lhs: arg_sgid,
+                rhs: 8,
+            },
+            AirInst::CondBr {
+                cond: v_is_sg0,
+                true_dest: 4,
+                false_dest: 5,
+            },
+        ],
+    };
+    // bb4 (sg_id == 0): simd_shuffle_down(x, 1)
+    let bb4 = AirBasicBlock {
+        insts: vec![
+            AirInst::Call {
+                result: Some(v_shuf),
+                ty: 4,
+                callee: 4,
+                args: vec![v_x, 9],
+            },
+            AirInst::Br { dest: 5 },
+        ],
+    };
+    // bb5: store shuffle_down, prefix_inclusive_sum, prefix_exclusive_sum, quad_sum, and subword byte flag
+    let bb5 = AirBasicBlock {
+        insts: vec![
+            AirInst::Phi {
+                result: v_shuf_phi,
+                ty: 4,
+                incoming: vec![(v_shuf, 4), (15, 3)],
+            },
+            AirInst::BinOp {
+                result: v_idx2,
+                ty: 3,
+                op: BinOp::Add,
+                lhs: arg_lid,
+                rhs: 11,
+            },
+            AirInst::Gep {
+                result: v_pout2,
+                ty: 5,
+                source_elem_ty: Some(4),
+                base: arg_out,
+                indices: vec![v_idx2],
+            },
+            AirInst::Store {
+                ptr: v_pout2,
+                val: v_shuf_phi,
+                align: 4,
+            },
+            AirInst::Call {
+                result: Some(v_inc),
+                ty: 4,
+                callee: 5,
+                args: vec![v_x],
+            },
+            AirInst::BinOp {
+                result: v_idx3,
+                ty: 3,
+                op: BinOp::Add,
+                lhs: arg_lid,
+                rhs: 12,
+            },
+            AirInst::Gep {
+                result: v_pout3,
+                ty: 5,
+                source_elem_ty: Some(4),
+                base: arg_out,
+                indices: vec![v_idx3],
+            },
+            AirInst::Store {
+                ptr: v_pout3,
+                val: v_inc,
+                align: 4,
+            },
+            AirInst::Call {
+                result: Some(v_exc),
+                ty: 4,
+                callee: 6,
+                args: vec![v_x],
+            },
+            AirInst::BinOp {
+                result: v_idx4,
+                ty: 3,
+                op: BinOp::Add,
+                lhs: arg_lid,
+                rhs: 13,
+            },
+            AirInst::Gep {
+                result: v_pout4,
+                ty: 5,
+                source_elem_ty: Some(4),
+                base: arg_out,
+                indices: vec![v_idx4],
+            },
+            AirInst::Store {
+                ptr: v_pout4,
+                val: v_exc,
+                align: 4,
+            },
+            AirInst::Call {
+                result: Some(v_qsum),
+                ty: 4,
+                callee: 7,
+                args: vec![v_x],
+            },
+            AirInst::BinOp {
+                result: v_idx5,
+                ty: 3,
+                op: BinOp::Add,
+                lhs: arg_lid,
+                rhs: 14,
+            },
+            AirInst::Gep {
+                result: v_pout5,
+                ty: 5,
+                source_elem_ty: Some(4),
+                base: arg_out,
+                indices: vec![v_idx5],
+            },
+            AirInst::Store {
+                ptr: v_pout5,
+                val: v_qsum,
+                align: 4,
+            },
+            AirInst::Gep {
+                result: v_pflag,
+                ty: 6,
+                source_elem_ty: Some(2),
+                base: arg_flags,
+                indices: vec![arg_lid],
+            },
+            AirInst::Select {
+                result: v_fbyte,
+                ty: 2,
+                cond: v_is_sg0,
+                true_val: 16,
+                false_val: 17,
+            },
+            AirInst::Store {
+                ptr: v_pflag,
+                val: v_fbyte,
+                align: 1,
+            },
+            AirInst::Ret { val: None },
+        ],
+    };
+
+    let make_proto = |name: &str, vid: usize, func_ty: usize, ret_ty: usize, params: Vec<usize>| {
+        AirFunction {
+            name: name.to_string(),
+            value_id: vid,
+            func_ty,
+            ret_ty,
+            param_tys: params,
+            is_proto: true,
+            section: String::new(),
+            blocks: Vec::new(),
+            local_values: Vec::new(),
+            arg_value_base: mv_len,
+            strtab_range: None,
+        }
+    };
+
+    let functions = vec![
+        AirFunction {
+            name: "baseline_sg_emul_test".to_string(),
+            value_id: 0,
+            func_ty: 7,
+            ret_ty: 0,
+            param_tys: vec![5, 5, 6, 3, 3],
+            is_proto: false,
+            section: String::new(),
+            blocks: vec![bb0, bb1, bb2, bb3, bb4, bb5],
+            local_values,
+            arg_value_base: mv_len,
+            strtab_range: None,
+        },
+        make_proto("air.simd_sum.f32", 1, 8, 4, vec![4]),
+        make_proto("air.simd_any.i1", 2, 9, 1, vec![1]),
+        make_proto("air.simd_max.f32", 3, 8, 4, vec![4]),
+        make_proto("air.simd_shuffle_down.f32", 4, 10, 4, vec![4, 3]),
+        make_proto("air.simd_prefix_inclusive_sum.f32", 5, 8, 4, vec![4]),
+        make_proto("air.simd_prefix_exclusive_sum.f32", 6, 8, 4, vec![4]),
+        make_proto("air.quad_sum.f32", 7, 8, 4, vec![4]),
+    ];
+
+    let mut metadata: Vec<AirMd> = Vec::new();
+    let mut add_md = |m: AirMd| -> MdId {
+        let id = metadata.len();
+        metadata.push(m);
+        id
+    };
+    let s_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let s_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let s_rd = add_md(AirMd::String("air.read".to_string()));
+    let s_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let s_as = add_md(AirMd::String("air.address_space".to_string()));
+    let s_lid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let s_sg = add_md(AirMd::String("air.simdgroup_index_in_threadgroup".to_string()));
+    let v0 = add_md(AirMd::Value { ty: 3, val: 8 });  // 0
+    let v1 = add_md(AirMd::Value { ty: 3, val: 9 });  // 1
+    let v2 = add_md(AirMd::Value { ty: 3, val: 18 }); // 2
+    let v3 = add_md(AirMd::Value { ty: 3, val: 19 }); // 3
+    let v4 = add_md(AirMd::Value { ty: 3, val: 20 }); // 4
+    let v_fn = add_md(AirMd::Value { ty: 7, val: 0 });
+    let empty_node = add_md(AirMd::Node(vec![]));
+    let md_a0 = add_md(AirMd::Node(vec![
+        Some(v0), Some(s_buf), Some(s_loc), Some(v0), Some(s_rd), Some(s_as), Some(v1),
+    ]));
+    let md_a1 = add_md(AirMd::Node(vec![
+        Some(v1), Some(s_buf), Some(s_loc), Some(v1), Some(s_rw), Some(s_as), Some(v1),
+    ]));
+    let md_a2 = add_md(AirMd::Node(vec![
+        Some(v2), Some(s_buf), Some(s_loc), Some(v2), Some(s_rw), Some(s_as), Some(v1),
+    ]));
+    let md_a3 = add_md(AirMd::Node(vec![Some(v3), Some(s_lid)]));
+    let md_a4 = add_md(AirMd::Node(vec![Some(v4), Some(s_sg)]));
+    let args_list = add_md(AirMd::Node(vec![
+        Some(md_a0), Some(md_a1), Some(md_a2), Some(md_a3), Some(md_a4),
+    ]));
+    let kernel_md = add_md(AirMd::Node(vec![Some(v_fn), Some(empty_node), Some(args_list)]));
+    let mut named_metadata = BTreeMap::new();
+    named_metadata.insert("air.kernel".to_string(), vec![kernel_md]);
+
+    let air = AirModule {
+        types,
+        globals: Vec::new(),
+        functions,
+        module_values,
+        metadata,
+        named_metadata,
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx14.0.0".to_string(),
+        data_layout: String::new(),
+    };
+
+    let opts = CompileOptions {
+        workgroup_size: [64, 1, 1],
+        matrix_tier: SubgroupMatrixTier::Baseline,
+        ..Default::default()
+    };
+    let lowered = air2_naga::lower_kernel(&air, "baseline_sg_emul_test", &opts)
+        .expect("Baseline T2 subgroup emulation lowering failed");
+    assert!(!lowered.uses_subgroups, "Baseline T2 must have uses_subgroups=false");
+    let wgsl = to_wgsl(&lowered).expect("Baseline T2 WGSL emit failed");
+    validate_pure_baseline_wgsl(&wgsl, "baseline_sg_emul_test");
+    assert!(wgsl.contains("_air2_sg_emul"), "expected _air2_sg_emul scratchpad");
+    assert!(
+        wgsl.contains("atomicAnd") && wgsl.contains("atomicOr"),
+        "expected atomicAnd+atomicOr for sub-word i8 store"
+    );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = WgpuHarness::try_new_with_subgroups(false) {
+        // Subgroup 0 (lanes 0..31): finite values 1.0..=32.0
+        // Subgroup 1 (lanes 32..63): contains a NaN at lane 40, testing divergent subgroupAny branch!
+        let mut inp = vec![0.0f32; 64];
+        for i in 0..32 {
+            inp[i] = (i + 1) as f32;
+        }
+        for i in 32..64 {
+            inp[i] = (i - 31) as f32 * 0.5;
+        }
+        inp[40] = f32::NAN;
+
+        let out_init = vec![0.0f32; 384];
+        let flags_init = vec![0u8; 64];
+        let res = gpu.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &f32_slice_to_bytes(&inp), false),
+                (1, &f32_slice_to_bytes(&out_init), true),
+                (2, &flags_init, true),
+            ],
+            [1, 1, 1],
+        );
+        let out = bytes_to_f32_vec(&res[&1]);
+        let flags = &res[&2];
+
+        // 1. simd_sum for sg0: 1+2+...+32 = 528.0
+        for lane in 0..32 {
+            assert!((out[lane] - 528.0).abs() < 1e-4, "sg0 simd_sum lane {lane}: {}", out[lane]);
+        }
+        // 2. simd_max (sg0 = 32.0 via else branch) vs sentinel 999.0 (sg1 = any_nan true!)
+        for lane in 0..32 {
+            assert_eq!(out[64 + lane], 32.0, "sg0 simd_max lane {lane}");
+        }
+        for lane in 32..64 {
+            assert_eq!(out[64 + lane], 999.0, "sg1 any_nan sentinel lane {lane}");
+        }
+        // 3. simd_shuffle_down(x, 1) inside if (sg_id == 0)
+        for lane in 0..31 {
+            assert_eq!(out[128 + lane], inp[lane + 1], "sg0 shuffle_down lane {lane}");
+        }
+        for lane in 32..64 {
+            assert_eq!(out[128 + lane], 999.0, "sg1 shuffle_down phi lane {lane}");
+        }
+        // 4. simd_prefix_inclusive_sum & exclusive_sum for sg0
+        let mut running = 0.0f32;
+        for lane in 0..32 {
+            assert!((out[256 + lane] - running).abs() < 1e-4, "sg0 exc_scan lane {lane}");
+            running += inp[lane];
+            assert!((out[192 + lane] - running).abs() < 1e-4, "sg0 inc_scan lane {lane}");
+        }
+        // 5. quad_sum for sg0 (quads of 4 lanes)
+        for q in 0..8 {
+            let expected: f32 = (0..4).map(|k| inp[q * 4 + k]).sum();
+            for k in 0..4 {
+                assert!((out[320 + q * 4 + k] - expected).abs() < 1e-4, "quad_sum q={q} k={k}");
+            }
+        }
+        // 6. concurrent sub-word i8 flags via atomicAnd + atomicOr
+        for i in 0..64 {
+            let expected = if i < 32 { 1u8 } else { 0u8 };
+            assert_eq!(flags[i], expected, "subword flag mismatch at lane {i}");
+        }
+        println!("[WebGPU Tier 2 PASS] baseline_sg_emul_test (all simd/quad ops + predication + atomicAnd/Or)");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn play_demo_92_kernels_baseline_t2_naga_and_gpu_e2e() {
+    let path = std::env::var("AIR2_PLAY_DEMO_METALLIB")
+        .unwrap_or_else(|_| "/tmp/emlx-wasm-build/mlx-play-demo.metallib".to_string());
+    let Ok(mlx_bytes) = std::fs::read(&path) else {
+        eprintln!("[air2-naga] skipping 92-kernel PlayDemo Baseline T2 test: {path} not found");
+        return;
+    };
+
+    // 1. Validate EVERY compute kernel in the 92-kernel PlayDemo metallib under Baseline T2
+    //    using Naga's WGSL parser + zero-capability Validator (exact wgpu-30 frontend).
+    let names = list_metallib_compute_kernels(&mlx_bytes).expect("failed to list kernels");
+    assert!(!names.is_empty());
+    let base_opts = CompileOptions {
+        workgroup_size: [64, 1, 1],
+        matrix_tier: SubgroupMatrixTier::Baseline,
+        ..Default::default()
+    };
+    for name in &names {
+        let lowered = compile_metallib_kernel_to_naga(&mlx_bytes, name, &base_opts)
+            .unwrap_or_else(|e| panic!("Baseline T2 lower failed for '{name}': {e}"));
+        assert!(
+            !lowered.uses_subgroups,
+            "Baseline T2 kernel '{name}' unexpectedly set uses_subgroups=true"
+        );
+        let wgsl = to_wgsl(&lowered).expect("to_wgsl failed");
+        validate_pure_baseline_wgsl(&wgsl, name);
+    }
+    println!(
+        "[Naga Baseline T2 PASS] {}/{} PlayDemo kernels validated (0 enable subgroups, 0 CAS)",
+        names.len(),
+        names.len()
+    );
+
+    let Some(gpu_base) = WgpuHarness::try_new_with_subgroups(false) else {
+        return;
+    };
+
+    // 2. all_reduce_sumfloat32 (Baseline T2, zero subgroup extensions)
+    {
+        let n = 500usize;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.125) - 10.0).collect();
+        let expected: f32 = inp.iter().sum();
+        let out_init = vec![0.0f32; 1];
+        let lowered =
+            compile_metallib_kernel_to_naga(&mlx_bytes, "all_reduce_sumfloat32", &base_opts)
+                .unwrap();
+        let wgsl = to_wgsl(&lowered).unwrap();
+        validate_pure_baseline_wgsl(&wgsl, "all_reduce_sumfloat32");
+        let res = gpu_base.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &f32_slice_to_bytes(&inp), false),
+                (1, &f32_slice_to_bytes(&out_init), true),
+                (2, &u32_slice_to_bytes(&[n as u32]), false),
+                (3, &u32_slice_to_bytes(&[n as u32]), false),
+            ],
+            [1, 1, 1],
+        );
+        let got = bytes_to_f32_vec(&res[&1])[0];
+        assert!(
+            (got - expected).abs() < 1e-2,
+            "all_reduce_sumfloat32 mismatch: got {got} expected {expected}"
+        );
+        println!("[WebGPU Baseline T2 PASS] all_reduce_sumfloat32: got={got} expected={expected}");
+    }
+
+    // 3. all_reduce_sumuint8 (Baseline T2)
+    {
+        let n = 300usize;
+        let inp: Vec<u8> = (0..n).map(|i| (i % 7) as u8).collect();
+        let expected: u32 = inp.iter().map(|&b| u32::from(b)).sum();
+        let out_init = vec![0u32; 1];
+        let lowered =
+            compile_metallib_kernel_to_naga(&mlx_bytes, "all_reduce_sumuint8", &base_opts).unwrap();
+        let wgsl = to_wgsl(&lowered).unwrap();
+        validate_pure_baseline_wgsl(&wgsl, "all_reduce_sumuint8");
+        let res = gpu_base.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &inp, false),
+                (1, &u32_slice_to_bytes(&out_init), true),
+                (2, &u32_slice_to_bytes(&[n as u32]), false),
+                (3, &u32_slice_to_bytes(&[n as u32]), false),
+            ],
+            [1, 1, 1],
+        );
+        let got = bytes_to_u32_vec(&res[&1])[0];
+        assert_eq!(got, expected, "all_reduce_sumuint8 mismatch");
+        println!("[WebGPU Baseline T2 PASS] all_reduce_sumuint8: got={got} expected={expected}");
+    }
+
+    // 4. row_reduce_small_1_reduce_sumfloat32 & row_reduce_small_1_reduce_maxfloat32
+    //    (non-row_size >= 32 triggers the subgroup reduction path, including NaN propagation!)
+    {
+        let rows = 4usize;
+        let non_row_size = 36usize; // >= 32 -> takes subgroup branch!
+        let row_size = 5usize; // non-multiple of 4 -> exercises loop + tail
+        let row_stride = non_row_size * row_size;
+        let mut inp = vec![0.0f32; rows * row_stride];
+        for r in 0..rows {
+            for i in 0..row_stride {
+                inp[r * row_stride + i] = (((r * 17 + i * 13) % 31) as f32 - 15.0) * 0.25;
+            }
+        }
+        let shape = [rows as u32];
+        let strides = [row_stride as u32, 0u32];
+
+        // 4a. row_reduce_small_1_reduce_sumfloat32
+        let lowered_sum = compile_metallib_kernel_to_naga(
+            &mlx_bytes,
+            "row_reduce_small_1_reduce_sumfloat32",
+            &base_opts,
+        )
+        .unwrap();
+        let wgsl_sum = to_wgsl(&lowered_sum).unwrap();
+        validate_pure_baseline_wgsl(&wgsl_sum, "row_reduce_small_1_reduce_sumfloat32");
+        let out_init = vec![0.0f32; rows];
+        let res_sum = gpu_base.run_compute(
+            &wgsl_sum,
+            &lowered_sum.entry_point,
+            &[
+                (0, &f32_slice_to_bytes(&inp), false),
+                (1, &f32_slice_to_bytes(&out_init), true),
+                (2, &u32_slice_to_bytes(&[row_size as u32]), false),
+                (3, &u32_slice_to_bytes(&[non_row_size as u32]), false),
+                (4, &u32_slice_to_bytes(&shape), false),
+                (5, &u32_slice_to_bytes(&strides), false),
+                (6, &u32_slice_to_bytes(&[1u32]), false),
+                (8, &u32_slice_to_bytes(&[row_size as u32]), false),
+            ],
+            [1, rows as u32, 1],
+        );
+        let got_sum = bytes_to_f32_vec(&res_sum[&1]);
+        for r in 0..rows {
+            let exp: f32 = inp[r * row_stride..(r + 1) * row_stride].iter().sum();
+            assert!(
+                (got_sum[r] - exp).abs() < 1e-3,
+                "row_reduce_sum row {r}: got {} expected {exp}",
+                got_sum[r]
+            );
+        }
+        println!("[WebGPU Baseline T2 PASS] row_reduce_small_1_reduce_sumfloat32 ({rows}x{row_stride})");
+
+        // 4b. row_reduce_small_1_reduce_maxfloat32 (with row 2 containing a NaN!)
+        let mut inp_max = inp.clone();
+        inp_max[2 * row_stride + 77] = f32::NAN;
+        let lowered_max = compile_metallib_kernel_to_naga(
+            &mlx_bytes,
+            "row_reduce_small_1_reduce_maxfloat32",
+            &base_opts,
+        )
+        .unwrap();
+        let wgsl_max = to_wgsl(&lowered_max).unwrap();
+        validate_pure_baseline_wgsl(&wgsl_max, "row_reduce_small_1_reduce_maxfloat32");
+        let res_max = gpu_base.run_compute(
+            &wgsl_max,
+            &lowered_max.entry_point,
+            &[
+                (0, &f32_slice_to_bytes(&inp_max), false),
+                (1, &f32_slice_to_bytes(&out_init), true),
+                (2, &u32_slice_to_bytes(&[row_size as u32]), false),
+                (3, &u32_slice_to_bytes(&[non_row_size as u32]), false),
+                (4, &u32_slice_to_bytes(&shape), false),
+                (5, &u32_slice_to_bytes(&strides), false),
+                (6, &u32_slice_to_bytes(&[1u32]), false),
+                (8, &u32_slice_to_bytes(&[row_size as u32]), false),
+            ],
+            [1, rows as u32, 1],
+        );
+        let got_max = bytes_to_f32_vec(&res_max[&1]);
+        for r in 0..rows {
+            if r == 2 {
+                assert!(got_max[r].is_nan(), "row_reduce_max row 2 expected NaN, got {}", got_max[r]);
+            } else {
+                let exp = inp_max[r * row_stride..(r + 1) * row_stride]
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                assert_eq!(got_max[r], exp, "row_reduce_max row {r}");
+            }
+        }
+        println!("[WebGPU Baseline T2 PASS] row_reduce_small_1_reduce_maxfloat32 (finite + NaN rows)");
+    }
+
+    // 5. argmax_float32 (4 rows x 137 cols, 2 subgroups -> tests predicated if(sg_id == 0)!)
+    {
+        let rows = 4usize;
+        let cols = 137usize;
+        let mut inp = vec![-100.0f32; rows * cols];
+        let expected_idx = [0u32, 37, 99, 136];
+        for r in 0..rows {
+            for c in 0..cols {
+                inp[r * cols + c] = ((c as f32) * 0.01) - 2.0;
+            }
+            inp[r * cols + expected_idx[r] as usize] = 42.5;
+        }
+        let out_init = vec![0u32; rows];
+        let lowered =
+            compile_metallib_kernel_to_naga(&mlx_bytes, "argmax_float32", &base_opts).unwrap();
+        let wgsl = to_wgsl(&lowered).unwrap();
+        validate_pure_baseline_wgsl(&wgsl, "argmax_float32");
+        let res = gpu_base.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &f32_slice_to_bytes(&inp), false),
+                (1, &u32_slice_to_bytes(&out_init), true),
+                (2, &u32_slice_to_bytes(&[rows as u32]), false),
+                (3, &u32_slice_to_bytes(&[cols as u32, 0u32]), false),
+                (4, &u32_slice_to_bytes(&[1u32, 0u32]), false),
+                (5, &u32_slice_to_bytes(&[1u32]), false),
+                (6, &u32_slice_to_bytes(&[1u32]), false),
+                (7, &u32_slice_to_bytes(&[cols as u32]), false),
+            ],
+            [1, rows as u32, 1],
+        );
+        let got = bytes_to_u32_vec(&res[&1]);
+        assert_eq!(got, expected_idx, "argmax_float32 mismatch");
+        println!("[WebGPU Baseline T2 PASS] argmax_float32 ({rows}x{cols}): exact {got:?}");
+    }
+
+    // 6. gemv_float32_bm1_bn1_sm8_sn4_tm4_tn4_nc0_axpby0 (M=19 unaligned, K=73 -> predicated!)
+    {
+        let m = 19usize;
+        let k = 73usize;
+        let mat: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let x: Vec<f32> = (0..k)
+            .map(|i| (((i * 11 + 5) % 17) as f32 - 8.0) * 0.1)
+            .collect();
+        let y_init = vec![0.0f32; m];
+        let gemv_opts = CompileOptions {
+            workgroup_size: [32, 1, 1],
+            matrix_tier: SubgroupMatrixTier::Baseline,
+            ..Default::default()
+        };
+        let lowered = compile_metallib_kernel_to_naga(
+            &mlx_bytes,
+            "gemv_float32_bm1_bn1_sm8_sn4_tm4_tn4_nc0_axpby0",
+            &gemv_opts,
+        )
+        .unwrap();
+        let wgsl = to_wgsl(&lowered).unwrap();
+        validate_pure_baseline_wgsl(&wgsl, "gemv_float32_bm1_bn1_sm8_sn4_tm4_tn4_nc0_axpby0");
+        let res = gpu_base.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &f32_slice_to_bytes(&mat), false),
+                (1, &f32_slice_to_bytes(&x), false),
+                (3, &f32_slice_to_bytes(&y_init), true),
+                (4, &u32_slice_to_bytes(&[k as u32]), false),
+                (5, &u32_slice_to_bytes(&[m as u32]), false),
+                (6, &u32_slice_to_bytes(&[k as u32]), false),
+                (11, &u32_slice_to_bytes(&[0u32, 0u32]), false),
+                (12, &u32_slice_to_bytes(&[0u32, 0u32]), false),
+            ],
+            [(m as u32).div_ceil(32), 1, 1],
+        );
+        let got = bytes_to_f32_vec(&res[&3]);
+        let mut max_err = 0.0f32;
+        for r in 0..m {
+            let mut acc = 0.0f32;
+            for c in 0..k {
+                acc = mat[r * k + c].mul_add(x[c], acc);
+            }
+            let err = (got[r] - acc).abs();
+            max_err = max_err.max(err);
+            assert!(err < 1e-4, "gemv_float32 row {r}: got {} expected {acc}", got[r]);
+        }
+        println!("[WebGPU Baseline T2 PASS] gemv_float32 ({m}x{k}, unaligned): max_err={max_err:.2e}");
+    }
+
+    // 7. gemv_t_float32_bm1_bn2_sm8_sn4_tm4_tn4_nc0_axpby0 (K=73, N=45 unaligned)
+    {
+        let k = 73usize;
+        let n = 45usize;
+        let mat: Vec<f32> = (0..k * n)
+            .map(|i| (((i * 5 + 2) % 23) as f32 - 11.0) * 0.1)
+            .collect();
+        let x: Vec<f32> = (0..k)
+            .map(|i| (((i * 13 + 1) % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let y_init = vec![0.0f32; n];
+        let lowered = compile_metallib_kernel_to_naga(
+            &mlx_bytes,
+            "gemv_t_float32_bm1_bn2_sm8_sn4_tm4_tn4_nc0_axpby0",
+            &base_opts,
+        )
+        .unwrap();
+        let wgsl = to_wgsl(&lowered).unwrap();
+        validate_pure_baseline_wgsl(&wgsl, "gemv_t_float32_bm1_bn2_sm8_sn4_tm4_tn4_nc0_axpby0");
+        let res = gpu_base.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &f32_slice_to_bytes(&mat), false),
+                (1, &f32_slice_to_bytes(&x), false),
+                (3, &f32_slice_to_bytes(&y_init), true),
+                (4, &u32_slice_to_bytes(&[k as u32]), false),
+                (5, &u32_slice_to_bytes(&[n as u32]), false),
+                (6, &u32_slice_to_bytes(&[n as u32]), false),
+                (11, &u32_slice_to_bytes(&[0u32, 0u32]), false),
+                (12, &u32_slice_to_bytes(&[0u32, 0u32]), false),
+            ],
+            [(n as u32).div_ceil(32), 1, 1],
+        );
+        let got = bytes_to_f32_vec(&res[&3]);
+        let mut max_err = 0.0f32;
+        for c in 0..n {
+            let mut acc = 0.0f32;
+            for r in 0..k {
+                acc = mat[r * n + c].mul_add(x[r], acc);
+            }
+            let err = (got[c] - acc).abs();
+            max_err = max_err.max(err);
+            assert!(err < 1e-4, "gemv_t_float32 col {c}: got {} expected {acc}", got[c]);
+        }
+        println!("[WebGPU Baseline T2 PASS] gemv_t_float32 ({k}x{n}, unaligned): max_err={max_err:.2e}");
+    }
+
+    // 8. g2_Greaterint32 (concurrent byte stores via atomicAnd + atomicOr, Safari WebKit fix)
+    {
+        let rows = 4usize;
+        let cols = 64usize;
+        let a: Vec<u32> = (0..rows * cols).map(|i| ((i as i32) - 100) as u32).collect();
+        let b: Vec<u32> = (0..rows * cols)
+            .map(|i| ((((i * 3) % 256) as i32) - 100) as u32)
+            .collect();
+        let out_init = vec![0xAAu8; rows * cols]; // pre-fill non-zero to prove atomicAnd clears old bits!
+        let strides = [cols as u32, 0u32, 1u32, 0u32];
+        let lowered =
+            compile_metallib_kernel_to_naga(&mlx_bytes, "g2_Greaterint32", &base_opts).unwrap();
+        let wgsl = to_wgsl(&lowered).unwrap();
+        validate_pure_baseline_wgsl(&wgsl, "g2_Greaterint32");
+        assert!(wgsl.contains("atomicAnd") && wgsl.contains("atomicOr"));
+        let res = gpu_base.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &u32_slice_to_bytes(&a), false),
+                (1, &u32_slice_to_bytes(&b), false),
+                (2, &out_init, true),
+                (3, &u32_slice_to_bytes(&strides), false),
+                (4, &u32_slice_to_bytes(&strides), false),
+            ],
+            [1, rows as u32, 1],
+        );
+        let got = &res[&2];
+        for i in 0..rows * cols {
+            let exp = u8::from((a[i] as i32) > (b[i] as i32));
+            assert_eq!(got[i], exp, "g2_Greaterint32 mismatch at {i}");
+        }
+        println!("[WebGPU Baseline T2 PASS] g2_Greaterint32 ({rows}x{cols} concurrent bytes): bit-exact");
     }
 }
