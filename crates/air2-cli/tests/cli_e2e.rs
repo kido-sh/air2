@@ -88,4 +88,62 @@ fn cli_inspect_compile_and_bench_work_end_to_end() {
     assert!(bench_out.contains("[parse]"));
     assert!(bench_out.contains("[wgsl]"));
     assert!(bench_out.contains("[spirv]"));
+
+    // 5. compile with --fc and --wgsl-matrix-tier
+    let tmp_fc = std::env::temp_dir().join(format!("air2_cli_fc_{}.wgsl", std::process::id()));
+    let comp_fc = Command::new(air2_bin())
+        .args(["compile"])
+        .arg(&mlib)
+        .args([
+            "--kernel",
+            "saxpy_fc",
+            "--target",
+            "wgsl",
+            "--wgsl-matrix-tier",
+            "baseline",
+            "--fc",
+            "0=true",
+            "--fc",
+            "1=3.25",
+            "-o",
+        ])
+        .arg(&tmp_fc)
+        .output()
+        .expect("run air2 compile --fc");
+    assert!(
+        comp_fc.status.success(),
+        "compile --fc failed: {}",
+        String::from_utf8_lossy(&comp_fc.stderr)
+    );
+    let fc_wgsl = fs::read_to_string(&tmp_fc).expect("read fc wgsl");
+    assert!(fc_wgsl.contains("fn saxpy_fc"));
+    assert!(!fc_wgsl.contains("enable subgroups"));
+    let _ = fs::remove_file(&tmp_fc);
+
+    // 6. subset extraction + inspect + compile round-trip
+    let tmp_sub =
+        std::env::temp_dir().join(format!("air2_cli_subset_{}.metallib", std::process::id()));
+    let sub = Command::new(air2_bin())
+        .args(["subset"])
+        .arg(&mlib)
+        .args(["--kernel", "vec_add", "--match", "saxpy*", "-o"])
+        .arg(&tmp_sub)
+        .output()
+        .expect("run air2 subset");
+    assert!(
+        sub.status.success(),
+        "subset failed: {}",
+        String::from_utf8_lossy(&sub.stderr)
+    );
+    let sub_inspect = Command::new(air2_bin())
+        .args(["inspect"])
+        .arg(&tmp_sub)
+        .output()
+        .expect("inspect subset");
+    assert!(sub_inspect.status.success());
+    let sub_out = String::from_utf8_lossy(&sub_inspect.stdout);
+    assert!(sub_out.contains("vec_add"));
+    assert!(sub_out.contains("saxpy_fc"));
+    assert!(sub_out.contains("total=2 compute=2"));
+    let _ = fs::remove_file(&tmp_sub);
 }

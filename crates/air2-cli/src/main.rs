@@ -10,8 +10,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use air2_core::{
-    extract_native_binary, fn_type_name, unwrap_bitcode_slice, GpuArch, MetallibArchive,
-    TargetCaps, TargetProfile, METALLIB_FN_COMPUTE,
+    extract_metallib_subset_with_spec, extract_native_binary, fn_type_name, unwrap_bitcode_slice,
+    FunctionConstantValue, GpuArch, MetallibArchive, SubgroupMatrixTier, SubsetSpec, TargetCaps,
+    TargetProfile, METALLIB_FN_COMPUTE,
 };
 use air2_naga::CompileOptions;
 
@@ -21,19 +22,86 @@ fn print_usage() {
          USAGE:\n\
          \x20 air2 inspect <file.metallib>\n\
          \x20 air2 compile <file> --kernel <name> --target <spirv|wgsl> [OPTIONS]\n\
+         \x20 air2 subset <in.metallib> [--kernels-file <list.txt>] [--kernel <name>...] [--match <pat>...] -o <out.metallib>\n\
          \x20 air2 extract-archive <file> [--arch <any|g13|g14|g15|g16|g17|g18>] -o <out>\n\
          \x20 air2 bench <file.metallib> [--iterations N] [--target <parse|wgsl|spirv|all>] [--profile <name>]\n\n\
          COMPILE OPTIONS:\n\
-         \x20 --kernel <name>          Compute kernel entry point name (required)\n\
-         \x20 --target <spirv|wgsl>    Target shader format (default: spirv)\n\
-         \x20 --profile <name>         Preset: vulkan, hikari-g18, mali, v3d, webgpu\n\
-         \x20 --spec-id-base <N>       Override LocalSizeId SpecId base (default: profile value)\n\
-         \x20 --coop-matrix            Enable both FP16 and FP32 8x8 SPV_KHR_cooperative_matrix\n\
-         \x20 --coop-matrix-fp16       Enable FP16 8x8 SPV_KHR_cooperative_matrix\n\
-         \x20 --coop-matrix-fp32       Enable FP32 8x8 SPV_KHR_cooperative_matrix\n\
-         \x20 --workgroup <X,Y,Z>      Static workgroup size for WGSL output (default: 64,1,1)\n\
-         \x20 -o, --output <path>      Output file path\n"
+         \x20 --kernel <name>                  Compute kernel entry point name (required)\n\
+         \x20 --target <spirv|wgsl>            Target shader format (default: spirv)\n\
+         \x20 --profile <name>                 Preset: vulkan, hikari-g18, mali, v3d, webgpu\n\
+         \x20 --spec-id-base <N>               Override LocalSizeId SpecId base (default: profile value)\n\
+         \x20 --coop-matrix                    Enable both FP16 and FP32 8x8 SPV_KHR_cooperative_matrix\n\
+         \x20 --coop-matrix-fp16               Enable FP16 8x8 SPV_KHR_cooperative_matrix\n\
+         \x20 --coop-matrix-fp32               Enable FP32 8x8 SPV_KHR_cooperative_matrix\n\
+         \x20 --wgsl-matrix-tier <tier>        WGSL simdgroup_matrix_8x8 tier: auto|subgroup-matrix|subgroups|baseline\n\
+         \x20 --fc <id>=<val>                  Bind Metal [[function_constant(id)]] (repeatable; bool/int/float)\n\
+         \x20 --workgroup <X,Y,Z>              Static workgroup size for WGSL output (default: 64,1,1)\n\
+         \x20 -o, --output <path>              Output file path\n\n\
+         SUBSET OPTIONS:\n\
+         \x20 --kernels-file <list.txt>        File with one kernel name per line (# comments allowed)\n\
+         \x20 --kernel <name>                  Include exact kernel name (repeatable)\n\
+         \x20 --match <pattern>                Include kernels matching prefix or */? wildcard (repeatable)\n\
+         \x20 --compute-only                   Restrict matches to compute kernels\n\
+         \x20 --strip-reflection               Strip optional RLST/RFLT reflection payload\n\
+         \x20 --allow-missing                  Warn instead of failing if an exact kernel name is absent\n\
+         \x20 -o, --output <path>              Output subset .metallib path (required)\n"
     );
+}
+
+fn parse_fc_binding(s: &str) -> Result<(u32, FunctionConstantValue), String> {
+    let (id_str, val_str) = s
+        .split_once('=')
+        .ok_or_else(|| format!("expected <id>=<val> for --fc, got '{s}'"))?;
+    let id = id_str
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("invalid function constant id in '{s}'"))?;
+    if id > 65535 {
+        return Err(format!("function constant id {id} exceeds 65535"));
+    }
+    let v = val_str.trim();
+    let fcv = if let Some(rest) = v.strip_prefix("bool:") {
+        match rest.to_ascii_lowercase().as_str() {
+            "true" | "1" => FunctionConstantValue::Bool(true),
+            "false" | "0" => FunctionConstantValue::Bool(false),
+            _ => return Err(format!("invalid bool function constant '{v}'")),
+        }
+    } else if let Some(rest) = v.strip_prefix("u32:") {
+        FunctionConstantValue::U32(
+            rest.parse::<u32>()
+                .map_err(|_| format!("invalid u32 function constant '{v}'"))?,
+        )
+    } else if let Some(rest) = v.strip_prefix("i32:") {
+        FunctionConstantValue::I32(
+            rest.parse::<i32>()
+                .map_err(|_| format!("invalid i32 function constant '{v}'"))?,
+        )
+    } else if let Some(rest) = v.strip_prefix("f32:") {
+        FunctionConstantValue::F32(
+            rest.parse::<f32>()
+                .map_err(|_| format!("invalid f32 function constant '{v}'"))?,
+        )
+    } else if v.eq_ignore_ascii_case("true") {
+        FunctionConstantValue::Bool(true)
+    } else if v.eq_ignore_ascii_case("false") {
+        FunctionConstantValue::Bool(false)
+    } else if v.contains('.') || v.contains('e') || v.contains('E') {
+        FunctionConstantValue::F32(
+            v.parse::<f32>()
+                .map_err(|_| format!("invalid float function constant '{v}'"))?,
+        )
+    } else if v.starts_with('-') {
+        FunctionConstantValue::I32(
+            v.parse::<i32>()
+                .map_err(|_| format!("invalid signed int function constant '{v}'"))?,
+        )
+    } else {
+        FunctionConstantValue::U32(
+            v.parse::<u32>()
+                .map_err(|_| format!("invalid uint function constant '{v}'"))?,
+        )
+    };
+    Ok((id, fcv))
 }
 
 fn parse_workgroup(s: &str) -> Result<[u32; 3], String> {
@@ -100,6 +168,8 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut spec_id_base: Option<u32> = None;
     let mut coop_fp16 = false;
     let mut coop_fp32 = false;
+    let mut wgsl_matrix_tier = SubgroupMatrixTier::Auto;
+    let mut function_constants = std::collections::BTreeMap::new();
     let mut workgroup = [64u32, 1, 1];
     let mut output_path: Option<PathBuf> = None;
 
@@ -150,6 +220,25 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             "--coop-matrix-fp32" => {
                 coop_fp32 = true;
+            }
+            "--wgsl-matrix-tier" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --wgsl-matrix-tier".to_string())?;
+                wgsl_matrix_tier = SubgroupMatrixTier::from_name(s).ok_or_else(|| {
+                    format!(
+                        "unknown --wgsl-matrix-tier '{s}' (expected auto|subgroup-matrix|subgroups|baseline)"
+                    )
+                })?;
+            }
+            "--fc" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --fc".to_string())?;
+                let (id, val) = parse_fc_binding(s)?;
+                function_constants.insert(id, val);
             }
             "--workgroup" => {
                 i += 1;
@@ -237,8 +326,16 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
         }
         "wgsl" => {
+            let eff_tier = match wgsl_matrix_tier {
+                SubgroupMatrixTier::Auto if coop_fp16 || coop_fp32 => {
+                    SubgroupMatrixTier::SubgroupMatrix
+                }
+                other => other,
+            };
             let opts = CompileOptions {
                 workgroup_size: workgroup,
+                function_constants,
+                matrix_tier: eff_tier,
                 ..Default::default()
             };
             let compiled = if is_raw_bc {
@@ -251,10 +348,12 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                 fs::write(&out_p, compiled.wgsl.as_bytes())
                     .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
                 println!(
-                    "compiled '{}' -> {} ({} bytes WGSL, bindings=0x{:x}, readonly=0x{:x})",
+                    "compiled '{}' -> {} ({} bytes WGSL, tier={}, subgroups={}, bindings=0x{:x}, readonly=0x{:x})",
                     kname,
                     out_p.display(),
                     compiled.wgsl.len(),
+                    compiled.matrix_tier.as_str(),
+                    compiled.uses_subgroups,
                     compiled.binding_mask(),
                     compiled.readonly_mask()
                 );
@@ -488,6 +587,136 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_subset(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "usage: air2 subset <in.metallib> [--kernels-file <list.txt>] [--kernel <name>...] [--match <pat>...] -o <out.metallib>"
+                .to_string(),
+        );
+    }
+
+    let mut input_path: Option<PathBuf> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut spec = SubsetSpec::default();
+    let mut allow_missing = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--kernels-file" | "-f" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --kernels-file".to_string())?;
+                let text = fs::read_to_string(p)
+                    .map_err(|e| format!("failed to read kernels file '{p}': {e}"))?;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if trimmed.contains('*') || trimmed.contains('?') {
+                        spec.patterns.push(trimmed.to_string());
+                    } else {
+                        spec.exact_names.push(trimmed.to_string());
+                    }
+                }
+            }
+            "--kernel" | "-k" => {
+                i += 1;
+                spec.exact_names.push(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --kernel".to_string())?
+                        .clone(),
+                );
+            }
+            "--match" | "-m" => {
+                i += 1;
+                spec.patterns.push(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --match".to_string())?
+                        .clone(),
+                );
+            }
+            "--compute-only" => {
+                spec.compute_only = true;
+            }
+            "--strip-reflection" => {
+                spec.strip_reflection = true;
+            }
+            "--allow-missing" => {
+                allow_missing = true;
+            }
+            "-o" | "--output" => {
+                i += 1;
+                output_path = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| "missing value for --output".to_string())?,
+                ));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}'"));
+            }
+            pos => {
+                if input_path.is_some() {
+                    return Err(format!("unexpected positional argument '{pos}'"));
+                }
+                input_path = Some(PathBuf::from(pos));
+            }
+        }
+        i += 1;
+    }
+
+    let in_path = input_path.ok_or_else(|| "missing input .metallib path".to_string())?;
+    let out_path = output_path.ok_or_else(|| "missing required -o <out.metallib>".to_string())?;
+    if spec.exact_names.is_empty() && spec.patterns.is_empty() {
+        return Err(
+            "subset requires at least one --kernels-file, --kernel, or --match selector"
+                .to_string(),
+        );
+    }
+
+    let data = fs::read(&in_path)
+        .map_err(|e| format!("failed to read '{}': {e}", in_path.display()))?;
+    let (subset_bytes, report) =
+        extract_metallib_subset_with_spec(&data, &spec).map_err(|e| e.to_string())?;
+
+    if !report.missing_exact.is_empty() {
+        if allow_missing {
+            eprintln!(
+                "warning: {} requested kernel(s) not found: {}",
+                report.missing_exact.len(),
+                report.missing_exact.join(", ")
+            );
+        } else {
+            return Err(format!(
+                "requested kernel(s) not found in '{}': {}",
+                in_path.display(),
+                report.missing_exact.join(", ")
+            ));
+        }
+    }
+
+    fs::write(&out_path, &subset_bytes)
+        .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+
+    let ratio = if report.input_bytes > 0 {
+        100.0 * (report.output_bytes as f64) / (report.input_bytes as f64)
+    } else {
+        0.0
+    };
+    println!(
+        "extracted {}/{} functions -> {} ({} bytes from {} bytes, {:.2}%)",
+        report.matched_functions.len(),
+        report.total_input_functions,
+        out_path.display(),
+        report.output_bytes,
+        report.input_bytes,
+        ratio
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -498,6 +727,7 @@ fn main() -> ExitCode {
     let res = match args[0].as_str() {
         "inspect" => cmd_inspect(&args[1..]),
         "compile" => cmd_compile(&args[1..]),
+        "subset" => cmd_subset(&args[1..]),
         "extract-archive" => cmd_extract_archive(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         other => Err(format!("unknown subcommand '{other}' (run `air2 --help`)")),
