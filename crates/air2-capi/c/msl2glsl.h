@@ -54,50 +54,60 @@ typedef struct {
   msl_stage_t stage;
 } msl_func_info_t;
 
+/* Internal C symbols are prefixed `air2_msl_*` and hidden to avoid link collisions. */
+#if defined(__GNUC__) || defined(__clang__)
+#define AIR2_MSL_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define AIR2_MSL_HIDDEN
+#endif
+
 /*
  * List shader entry points with their stage metadata.
- * Caller releases *out_funcs with msl_free().
+ * Caller releases *out_funcs with air2_msl_free().
  */
-bool msl_list_functions(const char *src,
-                        size_t src_len,
-                        bool include_graphics,
-                        msl_func_info_t **out_funcs,
-                        size_t *out_count);
+AIR2_MSL_HIDDEN bool air2_msl_list_functions(const char *src,
+                                             size_t src_len,
+                                             bool include_graphics,
+                                             msl_func_info_t **out_funcs,
+                                             size_t *out_count);
 
-/* Release buffers returned by msl_list_functions() or msl_translate_*() (glsl). */
-void msl_free(void *ptr);
+/* Release buffers returned by air2_msl_list_functions() or air2_msl_translate_*() (glsl). */
+AIR2_MSL_HIDDEN void air2_msl_free(void *ptr);
 
 /*
  * Scan MSL source for `kernel void <name>(` declarations and encode NUL-separated
  * names into out_buf (matching encodeFunctionNames in vmm/metal.m). When out_buf
  * is NULL, returns the exact byte length required for all discovered kernel names.
  */
-size_t msl_extract_kernel_names(const char *src, size_t src_len, char *out_buf, size_t out_cap);
+AIR2_MSL_HIDDEN size_t air2_msl_extract_kernel_names(const char *src,
+                                                     size_t src_len,
+                                                     char *out_buf,
+                                                     size_t out_cap);
 
 /*
  * Scan MSL source for shader entry points (`kernel`, and when include_graphics is
  * true also `vertex` and `fragment`) and encode NUL-separated names into out_buf.
  */
-size_t msl_extract_function_names(const char *src,
-                                  size_t src_len,
-                                  bool include_graphics,
-                                  char *out_buf,
-                                  size_t out_cap);
+AIR2_MSL_HIDDEN size_t air2_msl_extract_function_names(const char *src,
+                                                       size_t src_len,
+                                                       bool include_graphics,
+                                                       char *out_buf,
+                                                       size_t out_cap);
 
 /*
  * Translate a single named compute kernel from an MSL library into a GLSL 450
  * compute shader using specialization constants 65536/65537/65538 for local_size.
- * On success returns true and sets out->glsl (caller must free(out->glsl)).
+ * On success returns true and sets out->glsl (caller must air2_msl_free(out->glsl)).
  * On failure returns false and writes a diagnostic into err_buf.
  */
-bool msl_translate_kernel(const char *src,
-                          size_t src_len,
-                          const msl_macro_t *macros,
-                          size_t num_macros,
-                          const char *kernel_name,
-                          msl_translate_result_t *out,
-                          char *err_buf,
-                          size_t err_cap);
+AIR2_MSL_HIDDEN bool air2_msl_translate_kernel(const char *src,
+                                               size_t src_len,
+                                               const msl_macro_t *macros,
+                                               size_t num_macros,
+                                               const char *kernel_name,
+                                               msl_translate_result_t *out,
+                                               char *err_buf,
+                                               size_t err_cap);
 
 /*
  * Translate a single named compute, vertex, or fragment function from an MSL
@@ -106,44 +116,44 @@ bool msl_translate_kernel(const char *src,
  *   - Fragment:         set = 1, buffers 0..30, textures 32..47, samplers 48..63
  * When allow_graphics is false, vertex and fragment functions are rejected.
  */
-bool msl_translate_function(const char *src,
-                            size_t src_len,
-                            const msl_macro_t *macros,
-                            size_t num_macros,
-                            const char *fn_name,
-                            bool allow_graphics,
-                            msl_translate_result_t *out,
-                            char *err_buf,
-                            size_t err_cap);
+AIR2_MSL_HIDDEN bool air2_msl_translate_function(const char *src,
+                                                 size_t src_len,
+                                                 const msl_macro_t *macros,
+                                                 size_t num_macros,
+                                                 const char *fn_name,
+                                                 bool allow_graphics,
+                                                 msl_translate_result_t *out,
+                                                 char *err_buf,
+                                                 size_t err_cap);
 
 /*
- * Extended variant of msl_translate_function accepting the target device's
+ * Extended variant of air2_msl_translate_function accepting the target device's
  * maxComputeSharedMemorySize budget (0 defaults to MSL_DEF_TG_MEM_BYTES).
  */
-bool msl_translate_function_ex(const char *src,
-                               size_t src_len,
-                               const msl_macro_t *macros,
-                               size_t num_macros,
-                               const char *fn_name,
-                               bool allow_graphics,
-                               uint32_t max_tg_mem_bytes,
-                               msl_translate_result_t *out,
-                               char *err_buf,
-                               size_t err_cap);
+AIR2_MSL_HIDDEN bool air2_msl_translate_function_ex(const char *src,
+                                                    size_t src_len,
+                                                    const msl_macro_t *macros,
+                                                    size_t num_macros,
+                                                    const char *fn_name,
+                                                    bool allow_graphics,
+                                                    uint32_t max_tg_mem_bytes,
+                                                    msl_translate_result_t *out,
+                                                    char *err_buf,
+                                                    size_t err_cap);
 
 /*
  * Full-options variant additionally configuring the compute LocalSizeId
  * specialization constant base (0 defaults to MSL_LOCAL_SIZE_ID_X = 65536;
  * custom SpecId-1000 profiles use 1000).
  */
-bool msl_translate_function_opts(const char *src,
-                                 size_t src_len,
-                                 const msl_macro_t *macros,
-                                 size_t num_macros,
-                                 const char *fn_name,
-                                 bool allow_graphics,
-                                 uint32_t max_tg_mem_bytes,
-                                 uint32_t local_size_spec_id_base,
-                                 msl_translate_result_t *out,
-                                 char *err_buf,
-                                 size_t err_cap);
+AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
+                                                      size_t src_len,
+                                                      const msl_macro_t *macros,
+                                                      size_t num_macros,
+                                                      const char *fn_name,
+                                                      bool allow_graphics,
+                                                      uint32_t max_tg_mem_bytes,
+                                                      uint32_t local_size_spec_id_base,
+                                                      msl_translate_result_t *out,
+                                                      char *err_buf,
+                                                      size_t err_cap);

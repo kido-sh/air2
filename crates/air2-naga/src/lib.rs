@@ -9,6 +9,8 @@
 
 pub mod air2naga;
 pub mod graphics;
+#[cfg(any(feature = "spv", test))]
+pub mod spv_patch;
 
 pub use air2_core::{
     extract_metallib_subset, extract_metallib_subset_with_spec, unwrap_bitcode_slice, AirError,
@@ -483,6 +485,22 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
         .map_err(|e| AirError::Backend(format!("spirv emit failed: {e}")))
 }
 
+/// Emit validated Vulkan 1.3 SPIR-V words, rewriting compute `OpExecutionMode LocalSize`
+/// into `OpExecutionModeId LocalSizeId` with `SpecId(base..=base+2)` when
+/// `local_size_spec_id_base != 0`.
+#[cfg(any(feature = "spv", test))]
+pub fn to_spirv_with_local_size_id(
+    lowered: &LoweredKernel,
+    local_size_spec_id_base: u32,
+) -> Result<Vec<u32>, AirError> {
+    let words = to_spirv(lowered)?;
+    if lowered.stage == ShaderStageKind::Compute && local_size_spec_id_base != 0 {
+        spv_patch::patch_local_size_id(&words, local_size_spec_id_base)
+    } else {
+        Ok(words)
+    }
+}
+
 /// Decode raw LLVM AIR bitcode (or `0x0B17C0DE` wrapper) and lower a named compute,
 /// vertex, or fragment shader into a validated `LoweredKernel`.
 pub fn compile_air_bitcode(
@@ -511,7 +529,9 @@ pub fn compile_bitcode_kernel_to_wgsl(
     kernel_name: &str,
     options: &CompileOptions,
 ) -> Result<CompiledWgsl, AirError> {
-    let lowered = compile_air_bitcode(bitcode, kernel_name, options)?;
+    let mut wgsl_opts = options.clone();
+    wgsl_opts.local_size_spec_id_base = 0;
+    let lowered = compile_air_bitcode(bitcode, kernel_name, &wgsl_opts)?;
     lowered_to_compiled_wgsl(lowered)
 }
 
@@ -580,7 +600,9 @@ pub fn compile_metallib_kernel_to_wgsl(
     kernel_name: &str,
     options: &CompileOptions,
 ) -> Result<CompiledWgsl, AirError> {
-    let lowered = compile_metallib_kernel_to_naga(data, kernel_name, options)?;
+    let mut wgsl_opts = options.clone();
+    wgsl_opts.local_size_spec_id_base = 0;
+    let lowered = compile_metallib_kernel_to_naga(data, kernel_name, &wgsl_opts)?;
     lowered_to_compiled_wgsl(lowered)
 }
 
@@ -591,7 +613,9 @@ pub fn compile_metallib_shader_to_wgsl(
     stage_hint: Option<ShaderStageKind>,
     options: &CompileOptions,
 ) -> Result<CompiledWgsl, AirError> {
-    let lowered = compile_metallib_shader_to_naga(data, shader_name, stage_hint, options)?;
+    let mut wgsl_opts = options.clone();
+    wgsl_opts.local_size_spec_id_base = 0;
+    let lowered = compile_metallib_shader_to_naga(data, shader_name, stage_hint, &wgsl_opts)?;
     lowered_to_compiled_wgsl(lowered)
 }
 
@@ -606,7 +630,7 @@ pub fn compile_bitcode_shader_to_spirv(
     let mut spv_opts = options.clone();
     spv_opts.allow_non_wgsl_builtins = true;
     let lowered = compile_air_bitcode_with_stage(bitcode, shader_name, stage_hint, &spv_opts)?;
-    lowered_to_compiled_spirv(lowered)
+    lowered_to_compiled_spirv(lowered, spv_opts.local_size_spec_id_base)
 }
 
 /// Compile an Apple `.metallib` (or raw AIR bitcode) shader directly to validated Vulkan 1.3 SPIR-V.
@@ -620,16 +644,25 @@ pub fn compile_metallib_shader_to_spirv(
     let mut spv_opts = options.clone();
     spv_opts.allow_non_wgsl_builtins = true;
     let lowered = compile_metallib_shader_to_naga(data, shader_name, stage_hint, &spv_opts)?;
-    lowered_to_compiled_spirv(lowered)
+    lowered_to_compiled_spirv(lowered, spv_opts.local_size_spec_id_base)
 }
 
 #[cfg(any(feature = "spv", test))]
-fn lowered_to_compiled_spirv(lowered: LoweredKernel) -> Result<CompiledSpirv, AirError> {
-    let words = to_spirv(&lowered)?;
+fn lowered_to_compiled_spirv(
+    lowered: LoweredKernel,
+    local_size_spec_id_base: u32,
+) -> Result<CompiledSpirv, AirError> {
+    let words = to_spirv_with_local_size_id(&lowered, local_size_spec_id_base)?;
+    let workgroup_size =
+        if lowered.stage == ShaderStageKind::Compute && local_size_spec_id_base != 0 {
+            [0, 0, 0]
+        } else {
+            lowered.workgroup_size
+        };
     Ok(CompiledSpirv {
         entry_point: lowered.entry_point,
         stage: lowered.stage,
-        workgroup_size: lowered.workgroup_size,
+        workgroup_size,
         bindings: lowered.bindings,
         graphics: lowered.graphics,
         function_constants: lowered.function_constants,
@@ -666,6 +699,9 @@ impl Backend for NagaSpirvBackend {
             opts.dynamic_threadgroup_bytes = opts
                 .dynamic_threadgroup_bytes
                 .min(caps.max_workgroup_memory);
+        }
+        if opts.local_size_spec_id_base == 0 {
+            opts.local_size_spec_id_base = caps.effective_local_size_spec_id_base();
         }
         let compiled = match input_format {
             INPUT_AIR_BITCODE => compile_bitcode_shader_to_spirv(air, kernel_name, None, &opts)?,

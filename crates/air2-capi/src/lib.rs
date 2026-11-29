@@ -594,7 +594,10 @@ fn compile_spirv_impl(
     }
     #[cfg(not(feature = "llvm"))]
     {
-        let mut opts = CompileOptions::default();
+        let mut opts = CompileOptions {
+            local_size_spec_id_base: caps.effective_local_size_spec_id_base(),
+            ..Default::default()
+        };
         if caps.max_workgroup_memory > 0 {
             opts.dynamic_threadgroup_bytes = opts
                 .dynamic_threadgroup_bytes
@@ -1662,5 +1665,81 @@ kernel void tg_copy(
         assert_eq!(ginfo.fn_type, METALLIB_FN_COMPUTE);
         unsafe { air2_result_free(&mut res_g18) };
         unsafe { air2_context_destroy(ctx) };
+    }
+
+    #[test]
+    fn capi_compute_spirv_emits_local_size_id_for_g18_and_vulkan13() {
+        const KERNEL_MLIB: &[u8] =
+            include_bytes!("../../air2-naga/tests/fixtures/real_apple_kernels.metallib");
+        const OP_EXEC_MODE: u16 = 16;
+        const OP_DECORATE: u16 = 71;
+        const OP_EXEC_MODE_ID: u16 = 331;
+        const EXEC_LOCAL_SIZE: u32 = 17;
+        const EXEC_LOCAL_SIZE_ID: u32 = 38;
+        const DEC_SPEC_ID: u32 = 1;
+
+        for (profile, expected_base) in [
+            (TargetProfile::HikariG18, G18_LOCAL_SIZE_ID),
+            (TargetProfile::VulkanGeneric, LOCAL_SIZE_ID_BASE),
+        ] {
+            let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+            assert_eq!(
+                unsafe { air2_caps_init_preset(caps.as_mut_ptr(), profile as u32) },
+                Air2Status::Ok
+            );
+            let caps = unsafe { caps.assume_init() };
+            let cname = CString::new("matmul_tiled").unwrap();
+            let mut res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+            let mut err = [0 as c_char; 512];
+            assert_eq!(
+                unsafe {
+                    air2_compile_metallib_spirv(
+                        KERNEL_MLIB.as_ptr(),
+                        KERNEL_MLIB.len(),
+                        cname.as_ptr(),
+                        &caps,
+                        res.as_mut_ptr(),
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                },
+                Air2Status::Ok
+            );
+            let mut res = unsafe { res.assume_init() };
+            assert_eq!(res.target_format, TARGET_SPIRV);
+            assert_eq!(res.workgroup_size, [0, 0, 0]);
+            let bytes = unsafe { std::slice::from_raw_parts(res.data, res.data_len) };
+            assert_eq!(bytes.len() % 4, 0);
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            assert_eq!(words[0], 0x0723_0203);
+            assert!(words[1] >= 0x0001_0400);
+
+            let mut local_size_ids: Option<[u32; 3]> = None;
+            let mut has_static_local_size = false;
+            let mut spec_ids = std::collections::HashMap::<u32, u32>::new();
+            let mut pos = 5usize;
+            while pos < words.len() {
+                let wc = (words[pos] >> 16) as usize;
+                let op = (words[pos] & 0xFFFF) as u16;
+                let inst = &words[pos..pos + wc];
+                if op == OP_EXEC_MODE && wc == 6 && inst[2] == EXEC_LOCAL_SIZE {
+                    has_static_local_size = true;
+                } else if op == OP_EXEC_MODE_ID && wc == 6 && inst[2] == EXEC_LOCAL_SIZE_ID {
+                    local_size_ids = Some([inst[3], inst[4], inst[5]]);
+                } else if op == OP_DECORATE && wc == 4 && inst[2] == DEC_SPEC_ID {
+                    spec_ids.insert(inst[1], inst[3]);
+                }
+                pos += wc;
+            }
+            assert!(!has_static_local_size);
+            let [sx, sy, sz] = local_size_ids.expect("missing OpExecutionModeId LocalSizeId");
+            assert_eq!(spec_ids.get(&sx), Some(&expected_base));
+            assert_eq!(spec_ids.get(&sy), Some(&(expected_base + 1)));
+            assert_eq!(spec_ids.get(&sz), Some(&(expected_base + 2)));
+            unsafe { air2_result_free(&mut res) };
+        }
     }
 }

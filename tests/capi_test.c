@@ -231,7 +231,21 @@ static void test_tier0_archive_extraction(void) {
   assert(st == AIR2_ERR_PARSE);
 }
 
+/* Verify libair2.a exports zero unprefixed msl_* symbols by defining colliding externs here. */
+void msl_free(void *ptr);
+size_t msl_extract_kernel_names(const char *src, size_t src_len, char *out_buf, size_t out_cap);
+void msl_free(void *ptr) { (void)ptr; }
+size_t msl_extract_kernel_names(const char *src, size_t src_len, char *out_buf, size_t out_cap) {
+  (void)src;
+  (void)src_len;
+  (void)out_buf;
+  (void)out_cap;
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  msl_free(NULL);
+  assert(msl_extract_kernel_names("", 0, NULL, 0) == 0);
   const char *mlib_path =
       (argc > 1) ? argv[1] : "crates/air2-naga/tests/fixtures/real_apple_kernels.metallib";
   const char *coop_bc_path = (argc > 2) ? argv[2] : NULL;

@@ -374,11 +374,17 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             #[cfg(not(feature = "llvm"))]
             {
-                let opts = CompileOptions {
+                let mut opts = CompileOptions {
                     workgroup_size: workgroup,
                     function_constants,
+                    local_size_spec_id_base: caps.effective_local_size_spec_id_base(),
                     ..Default::default()
                 };
+                if caps.max_workgroup_memory > 0 {
+                    opts.dynamic_threadgroup_bytes = opts
+                        .dynamic_threadgroup_bytes
+                        .min(caps.max_workgroup_memory);
+                }
                 let compiled = if is_raw_bc {
                     air2_naga::compile_bitcode_shader_to_spirv(&data, &kname, detected_stage, &opts)
                 } else {

@@ -104,6 +104,12 @@ pub struct CompileOptions {
     /// When set, `[[threads_per_grid]]` evaluates to this exact constant vector and
     /// out-of-bounds threads return early at kernel entry (when safe for uniformity).
     pub grid_size: Option<[u32; 3]>,
+    /// Optional SPIR-V `OpExecutionModeId LocalSizeId` specialization constant base ID
+    /// (`base`, `base + 1`, `base + 2`). `0` keeps static `OpExecutionMode LocalSize`
+    /// (default for WGSL and backward-compatible SPIR-V callers); non-zero values
+    /// (e.g. `1000` for custom SpecId bases, `65536` for Vulkan 1.3) emit runtime-specializable
+    /// `LocalSizeId` SPIR-V for compute kernels. Ignored by WGSL output.
+    pub local_size_spec_id_base: u32,
 }
 
 impl Default for CompileOptions {
@@ -120,6 +126,7 @@ impl Default for CompileOptions {
             allow_non_wgsl_builtins: false,
             matrix_tier: SubgroupMatrixTier::Auto,
             grid_size: None,
+            local_size_spec_id_base: 0,
         }
     }
 }
@@ -907,6 +914,7 @@ impl<'a> LowerCtx<'a> {
         let will_use_subgroups = !baseline
             && (has_subgroup_calls || has_subgroup_builtins || has_simdgroup_matrix);
         let flatten_workgroup_1d = entry_meta.stage == ShaderStageKind::Compute
+            && options.local_size_spec_id_base == 0
             && (options.workgroup_size[1] > 1 || options.workgroup_size[2] > 1)
             && will_use_subgroups;
 
@@ -1904,8 +1912,12 @@ impl<'a> LowerCtx<'a> {
             .saturating_mul(self.options.workgroup_size[2]);
         let base_expr = match builtin {
             AirBuiltin::WorkgroupSize => {
-                // WGSL does not have `@builtin(workgroup_size)`; synthesize from compile options!
-                self.make_vec3_u32_const("workgroup_size_val", self.options.workgroup_size)
+                if self.options.local_size_spec_id_base != 0 {
+                    self.ensure_naga_builtin_arg(AirBuiltin::WorkgroupSize)?
+                } else {
+                    // WGSL does not have `@builtin(workgroup_size)`; synthesize from compile options!
+                    self.make_vec3_u32_const("workgroup_size_val", self.options.workgroup_size)
+                }
             }
             AirBuiltin::GridSize => {
                 if let Some(grid) = self.options.grid_size {
@@ -1930,8 +1942,12 @@ impl<'a> LowerCtx<'a> {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(4)))
             }
             AirBuiltin::NumQuadgroups => {
-                let nq = wg_total.div_ceil(4).max(1);
-                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(nq)))
+                if self.options.local_size_spec_id_base != 0 {
+                    self.ensure_naga_builtin_arg(AirBuiltin::WorkgroupSize)?
+                } else {
+                    let nq = wg_total.div_ceil(4).max(1);
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(nq)))
+                }
             }
             AirBuiltin::SubgroupLocalInvocationId | AirBuiltin::SubgroupId if baseline => {
                 self.ensure_naga_builtin_arg(AirBuiltin::LocalInvocationIndex)?
@@ -1940,8 +1956,12 @@ impl<'a> LowerCtx<'a> {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)))
             }
             AirBuiltin::NumSubgroups if baseline => {
-                let nsg = wg_total.div_ceil(32).max(1);
-                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(nsg)))
+                if self.options.local_size_spec_id_base != 0 {
+                    self.ensure_naga_builtin_arg(AirBuiltin::WorkgroupSize)?
+                } else {
+                    let nsg = wg_total.div_ceil(32).max(1);
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(nsg)))
+                }
             }
             other => self.ensure_naga_builtin_arg(other)?,
         };
@@ -1972,6 +1992,11 @@ impl<'a> LowerCtx<'a> {
                 "local_id",
             ),
             AirBuiltin::WorkgroupId => (naga::BuiltIn::WorkGroupId, self.ty_vec3_u32, "group_id"),
+            AirBuiltin::WorkgroupSize => (
+                naga::BuiltIn::WorkGroupSize,
+                self.ty_vec3_u32,
+                "workgroup_size",
+            ),
             AirBuiltin::NumWorkgroups => (
                 naga::BuiltIn::NumWorkGroups,
                 self.ty_vec3_u32,
@@ -4311,6 +4336,70 @@ impl<'a> LowerCtx<'a> {
         )
     }
 
+    fn emit_wg_group_count(
+        &mut self,
+        wg: naga::Handle<naga::Expression>,
+        round_bias: u32,
+        shift: u32,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        let wx = self.emit_expr(
+            out,
+            naga::Expression::AccessIndex {
+                base: wg,
+                index: 0,
+            },
+        );
+        let wy = self.emit_expr(
+            out,
+            naga::Expression::AccessIndex {
+                base: wg,
+                index: 1,
+            },
+        );
+        let wz = self.emit_expr(
+            out,
+            naga::Expression::AccessIndex {
+                base: wg,
+                index: 2,
+            },
+        );
+        let wxy = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::Multiply,
+                left: wx,
+                right: wy,
+            },
+        );
+        let total = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::Multiply,
+                left: wxy,
+                right: wz,
+            },
+        );
+        let bias = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(round_bias)));
+        let numer = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::Add,
+                left: total,
+                right: bias,
+            },
+        );
+        let sh = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(shift)));
+        self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::ShiftRight,
+                left: numer,
+                right: sh,
+            },
+        )
+    }
+
     fn emit_entry_arg_adapters(&mut self, out: &mut naga::Block) -> Result<(), AirError> {
         let args_meta = self.entry_meta.args.clone();
         for (i, arg_kind) in args_meta.iter().enumerate() {
@@ -4393,6 +4482,9 @@ impl<'a> LowerCtx<'a> {
                         },
                     );
                 }
+                AirBuiltin::NumQuadgroups if self.options.local_size_spec_id_base != 0 => {
+                    expr = self.emit_wg_group_count(raw_expr, 3, 2, out);
+                }
                 AirBuiltin::SubgroupLocalInvocationId if baseline => {
                     let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
                     expr = self.emit_expr(
@@ -4414,6 +4506,9 @@ impl<'a> LowerCtx<'a> {
                             right: c5,
                         },
                     );
+                }
+                AirBuiltin::NumSubgroups if baseline && self.options.local_size_spec_id_base != 0 => {
+                    expr = self.emit_wg_group_count(raw_expr, 31, 5, out);
                 }
                 _ => {}
             }

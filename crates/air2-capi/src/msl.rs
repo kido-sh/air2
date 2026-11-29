@@ -67,7 +67,7 @@ struct RawMslFuncInfo {
 }
 
 extern "C" {
-    fn msl_list_functions(
+    fn air2_msl_list_functions(
         src: *const c_char,
         src_len: usize,
         include_graphics: bool,
@@ -75,7 +75,7 @@ extern "C" {
         out_count: *mut usize,
     ) -> bool;
 
-    fn msl_translate_function_opts(
+    fn air2_msl_translate_function_opts(
         src: *const c_char,
         src_len: usize,
         macros: *const RawMslMacro,
@@ -89,7 +89,7 @@ extern "C" {
         err_cap: usize,
     ) -> bool;
 
-    fn msl_free(ptr: *mut c_void);
+    fn air2_msl_free(ptr: *mut c_void);
 }
 
 /// Discovered entry point inside an MSL source library.
@@ -134,7 +134,7 @@ pub fn inspect_msl(src: &[u8], include_graphics: bool) -> Result<Vec<MslFuncInfo
 
     // SAFETY: `src` is valid for `src.len()` bytes; output pointers are valid.
     let ok = unsafe {
-        msl_list_functions(
+        air2_msl_list_functions(
             src.as_ptr().cast::<c_char>(),
             src.len(),
             include_graphics,
@@ -150,10 +150,10 @@ pub fn inspect_msl(src: &[u8], include_graphics: bool) -> Result<Vec<MslFuncInfo
 
     let mut out = Vec::with_capacity(count);
     if !raw_ptr.is_null() && count > 0 {
-        // SAFETY: `msl_list_functions` returned `count` initialized `RawMslFuncInfo` records.
+        // SAFETY: `air2_msl_list_functions` returned `count` initialized `RawMslFuncInfo` records.
         let slice = unsafe { std::slice::from_raw_parts(raw_ptr, count) };
         for item in slice {
-            // SAFETY: `item.name` is NUL-terminated by `snprintf` in `msl_list_functions`.
+            // SAFETY: `item.name` is NUL-terminated by `snprintf` in `air2_msl_list_functions`.
             let name = unsafe { CStr::from_ptr(item.name.as_ptr()) }
                 .to_string_lossy()
                 .into_owned();
@@ -162,8 +162,8 @@ pub fn inspect_msl(src: &[u8], include_graphics: bool) -> Result<Vec<MslFuncInfo
         }
     }
     if !raw_ptr.is_null() {
-        // SAFETY: `raw_ptr` was allocated by `msl_list_functions` and freed via `msl_free`.
-        unsafe { msl_free(raw_ptr.cast::<c_void>()) };
+        // SAFETY: `raw_ptr` was allocated by `air2_msl_list_functions` and freed via `air2_msl_free`.
+        unsafe { air2_msl_free(raw_ptr.cast::<c_void>()) };
     }
     Ok(out)
 }
@@ -225,7 +225,7 @@ pub fn compile_msl_to_glsl(
 
     // SAFETY: all buffers and lengths are valid for the duration of the FFI call.
     let ok = unsafe {
-        msl_translate_function_opts(
+        air2_msl_translate_function_opts(
             src.as_ptr().cast::<c_char>(),
             src.len(),
             if raw_macros.is_empty() {
@@ -247,7 +247,7 @@ pub fn compile_msl_to_glsl(
     if !ok {
         if !raw_res.glsl.is_null() {
             // SAFETY: defensive cleanup if C populated output before erroring.
-            unsafe { msl_free(raw_res.glsl.cast::<c_void>()) };
+            unsafe { air2_msl_free(raw_res.glsl.cast::<c_void>()) };
         }
         let msg = c_buf_to_string(&err_buf);
         let detail = if msg.is_empty() {
@@ -263,8 +263,8 @@ pub fn compile_msl_to_glsl(
 
     if raw_res.glsl.is_null() || raw_res.glsl_len == 0 {
         if !raw_res.glsl.is_null() {
-            // SAFETY: allocated by `msl_translate_function_opts`.
-            unsafe { msl_free(raw_res.glsl.cast::<c_void>()) };
+            // SAFETY: allocated by `air2_msl_translate_function_opts`.
+            unsafe { air2_msl_free(raw_res.glsl.cast::<c_void>()) };
         }
         return Err(AirError::Backend(
             "msl2glsl returned empty GLSL output".to_string(),
@@ -275,7 +275,7 @@ pub fn compile_msl_to_glsl(
     let glsl_bytes =
         unsafe { std::slice::from_raw_parts(raw_res.glsl.cast::<u8>(), raw_res.glsl_len) }.to_vec();
     // SAFETY: release C-allocated GLSL buffer.
-    unsafe { msl_free(raw_res.glsl.cast::<c_void>()) };
+    unsafe { air2_msl_free(raw_res.glsl.cast::<c_void>()) };
 
     let fn_type = map_stage_to_fn_type(raw_res.stage)?;
     let bind_group = u32::from(fn_type == METALLIB_FN_FRAGMENT);
