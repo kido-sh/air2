@@ -35,6 +35,7 @@ fn find_llvm_config() -> PathBuf {
         "llvm-config-21",
         "llvm-config-20",
         "llvm-config-19",
+        "llvm-config-18",
         "llvm-config",
     ];
     for cand in candidates {

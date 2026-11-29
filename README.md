@@ -28,7 +28,7 @@ Standalone Apache-2.0 compiler and container library for Apple Metal AIR (`.meta
 ### Prerequisites
 
 - Rust 1.80+ (`wasm32-unknown-unknown` target for browser builds)
-- For native SPIR-V compilation (`air2-llvm`): LLVM 19 through 23 (`llvm-config` on `PATH`, Homebrew `/opt/homebrew/opt/llvm/bin/llvm-config`, or `AIR2_LLVM_CONFIG=/path/to/llvm-config`). Khronos unified1 SPIR-V headers are vendored in `crates/air2-llvm/cpp/include`.
+- For native SPIR-V compilation (`air2-llvm`): LLVM 18 through 23 (`llvm-config` on `PATH`, Homebrew `/opt/homebrew/opt/llvm/bin/llvm-config`, or `AIR2_LLVM_CONFIG=/path/to/llvm-config`). Khronos unified1 SPIR-V headers are vendored in `crates/air2-llvm/cpp/include`.
 
 ### Cargo
 
