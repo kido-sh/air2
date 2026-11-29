@@ -12,9 +12,11 @@ use std::time::Instant;
 use air2_core::{
     detect_air_entry_stage, extract_metallib_subset_with_spec, extract_native_binary, fn_type_name,
     unwrap_bitcode_slice, FunctionConstantValue, GpuArch, MetallibArchive, ShaderStageKind,
-    SubgroupMatrixTier, SubsetSpec, TargetCaps, TargetProfile, METALLIB_FN_COMPUTE,
+    SubgroupMatrixTier, SubsetSpec, TargetCaps, TargetProfile, MAX_FC_SPEC_ID, METALLIB_FN_COMPUTE,
 };
 use air2_naga::CompileOptions;
+
+const DEF_WG_SIZE: [u32; 3] = [64, 1, 1];
 
 fn print_usage() {
     eprintln!(
@@ -56,8 +58,8 @@ fn parse_fc_binding(s: &str) -> Result<(u32, FunctionConstantValue), String> {
         .trim()
         .parse::<u32>()
         .map_err(|_| format!("invalid function constant id in '{s}'"))?;
-    if id > 65535 {
-        return Err(format!("function constant id {id} exceeds 65535"));
+    if id > MAX_FC_SPEC_ID {
+        return Err(format!("function constant id {id} exceeds {MAX_FC_SPEC_ID}"));
     }
     let v = val_str.trim();
     let fcv = if let Some(rest) = v.strip_prefix("bool:") {
@@ -186,7 +188,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut coop_fp32 = false;
     let mut wgsl_matrix_tier = SubgroupMatrixTier::Auto;
     let mut function_constants = std::collections::BTreeMap::new();
-    let mut workgroup = [64u32, 1, 1];
+    let mut workgroup = DEF_WG_SIZE;
     let mut output_path: Option<PathBuf> = None;
 
     let mut i = 0usize;

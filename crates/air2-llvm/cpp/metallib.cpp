@@ -11,8 +11,33 @@
 namespace {
 
 constexpr size_t kMtlbHeaderSize = 88;
+constexpr size_t kMtlbOffFilesz = 16;
+constexpr size_t kMtlbOffFnOff = 24;
+constexpr size_t kMtlbOffFnSz = 32;
+constexpr size_t kMtlbOffBcOff = 72;
+constexpr size_t kMtlbOffBcSz = 80;
+constexpr uint16_t kMtlbOfftLen = 24u;
+constexpr size_t kMtlbOfftBcOff = 16;
+constexpr uint16_t kMtlbMdszLen = 8u;
+
 constexpr size_t kFatMaxArchs = 32;
+constexpr size_t kFatHdrSize = 8;
+constexpr size_t kFat32EntrySize = 20;
+constexpr size_t kFat64EntrySize = 32;
+constexpr uint32_t kFat32MagicBe = 0xCAFEBABEu;
+constexpr uint32_t kFat32MagicLe = 0xBEBAFECAu;
+constexpr uint32_t kFat64MagicBe = 0xCAFEBABFu;
+constexpr uint32_t kFat64MagicLe = 0xBFBAFECAu;
+
+constexpr uint8_t kRawBcMagic[4] = {0x42u, 0x43u, 0xC0u, 0xDEu};
 constexpr uint32_t kBitcodeWrapperMagic = 0x0B17C0DEu;
+constexpr size_t kBcWrapHdrLen = 20;
+constexpr size_t kBcWrapOffField = 8;
+constexpr size_t kBcWrapSzField = 12;
+
+constexpr unsigned char kAsciiPrintMin = 0x20u;
+constexpr unsigned char kAsciiDel = 0x7Fu;
+constexpr uint8_t kFnTypeInvalid = 0xFFu;
 
 void set_err(char *err_buf, size_t err_cap, const char *msg) {
   if (err_buf && err_cap > 0) {
@@ -43,23 +68,26 @@ uint64_t read_be64(const uint8_t *p) {
 }
 
 bool is_raw_bitcode_magic(const uint8_t *p, size_t len) {
-  return len >= 4 && p[0] == 0x42u && p[1] == 0x43u && p[2] == 0xC0u && p[3] == 0xDEu;
+  return len >= sizeof(kRawBcMagic) && std::memcmp(p, kRawBcMagic, sizeof(kRawBcMagic)) == 0;
 }
 
 bool unwrap_bitcode_slice(const uint8_t *raw,
                           size_t raw_len,
                           const uint8_t **out_bc,
                           size_t *out_len) {
-  if (!raw || raw_len < 4 || raw_len > METALLIB_MAX_BITCODE_BYTES) return false;
+  if (!raw || raw_len < sizeof(kRawBcMagic) || raw_len > METALLIB_MAX_BITCODE_BYTES) return false;
   if (is_raw_bitcode_magic(raw, raw_len)) {
     *out_bc = raw;
     *out_len = raw_len;
     return true;
   }
-  if (raw_len >= 20 && read_le32(raw) == kBitcodeWrapperMagic) {
-    uint32_t inner_off = read_le32(raw + 8);
-    uint32_t inner_sz = read_le32(raw + 12);
-    if (inner_off < 20u || inner_sz < 4u || inner_sz > METALLIB_MAX_BITCODE_BYTES) return false;
+  if (raw_len >= kBcWrapHdrLen && read_le32(raw) == kBitcodeWrapperMagic) {
+    uint32_t inner_off = read_le32(raw + kBcWrapOffField);
+    uint32_t inner_sz = read_le32(raw + kBcWrapSzField);
+    if (inner_off < kBcWrapHdrLen || inner_sz < sizeof(kRawBcMagic) ||
+        inner_sz > METALLIB_MAX_BITCODE_BYTES) {
+      return false;
+    }
     if (inner_off > raw_len || inner_sz > raw_len - inner_off) return false;
     const uint8_t *inner = raw + inner_off;
     if (!is_raw_bitcode_magic(inner, inner_sz)) return false;
@@ -81,30 +109,30 @@ bool locate_mtlb_slice(const uint8_t *data,
     *out_len = len;
     return true;
   }
-  if (len < 8) {
+  if (len < kFatHdrSize) {
     set_err(err_buf, err_cap, "metallib data truncated");
     return false;
   }
   uint32_t magic_be = read_be32(data);
-  bool is_fat32 = (magic_be == 0xCAFEBABEu || magic_be == 0xBEBAFECAu);
-  bool is_fat64 = (magic_be == 0xCAFEBABFu || magic_be == 0xBFBAFECAu);
+  bool is_fat32 = (magic_be == kFat32MagicBe || magic_be == kFat32MagicLe);
+  bool is_fat64 = (magic_be == kFat64MagicBe || magic_be == kFat64MagicLe);
   if (!is_fat32 && !is_fat64) {
     set_err(err_buf, err_cap, "invalid metallib magic (expected MTLB or Mach-O FAT)");
     return false;
   }
-  bool big_endian = (magic_be == 0xCAFEBABEu || magic_be == 0xCAFEBABFu);
+  bool big_endian = (magic_be == kFat32MagicBe || magic_be == kFat64MagicBe);
   uint32_t nfat = big_endian ? read_be32(data + 4) : read_le32(data + 4);
   if (nfat == 0 || nfat > kFatMaxArchs) {
     set_err(err_buf, err_cap, "invalid Mach-O FAT slice count in metallib");
     return false;
   }
-  size_t entry_sz = is_fat64 ? 32u : 20u;
-  if (static_cast<size_t>(nfat) > (len - 8u) / entry_sz) {
+  size_t entry_sz = is_fat64 ? kFat64EntrySize : kFat32EntrySize;
+  if (static_cast<size_t>(nfat) > (len - kFatHdrSize) / entry_sz) {
     set_err(err_buf, err_cap, "truncated Mach-O FAT table in metallib");
     return false;
   }
   for (uint32_t i = 0; i < nfat; i++) {
-    const uint8_t *e = data + 8u + static_cast<size_t>(i) * entry_sz;
+    const uint8_t *e = data + kFatHdrSize + static_cast<size_t>(i) * entry_sz;
     uint64_t off = 0;
     uint64_t sz = 0;
     if (is_fat64) {
@@ -129,7 +157,7 @@ bool valid_func_name(const char *s, size_t n) {
   if (n == 0 || n > METALLIB_MAX_NAME_LEN) return false;
   for (size_t i = 0; i < n; i++) {
     unsigned char c = static_cast<unsigned char>(s[i]);
-    if (c < 0x20u || c == 0x7Fu) return false;
+    if (c < kAsciiPrintMin || c == kAsciiDel) return false;
   }
   return true;
 }
@@ -160,16 +188,16 @@ extern "C" bool metallib_parse(const uint8_t *data,
     return false;
   }
 
-  uint64_t declared_sz = read_le64(slice + 16);
+  uint64_t declared_sz = read_le64(slice + kMtlbOffFilesz);
   if (declared_sz < kMtlbHeaderSize || declared_sz > slice_len) {
     set_err(err_buf, err_cap, "MTLB declared file size exceeds buffer");
     return false;
   }
 
-  uint64_t fn_off = read_le64(slice + 24);
-  uint64_t fn_sz = read_le64(slice + 32);
-  uint64_t bc_off = read_le64(slice + 72);
-  uint64_t bc_sz = read_le64(slice + 80);
+  uint64_t fn_off = read_le64(slice + kMtlbOffFnOff);
+  uint64_t fn_sz = read_le64(slice + kMtlbOffFnSz);
+  uint64_t bc_off = read_le64(slice + kMtlbOffBcOff);
+  uint64_t bc_sz = read_le64(slice + kMtlbOffBcSz);
 
   if (fn_off < kMtlbHeaderSize || fn_off > declared_sz || declared_sz - fn_off < 4u ||
       fn_sz > declared_sz - fn_off - 4u) {
@@ -224,7 +252,7 @@ extern "C" bool metallib_parse(const uint8_t *data,
     bool has_offt = false;
     bool has_mdsz = false;
     char name_buf[METALLIB_MAX_NAME_LEN + 1u] = {0};
-    uint8_t fn_type = 0xFFu;
+    uint8_t fn_type = kFnTypeInvalid;
     uint64_t bc_rel_off = 0;
     uint64_t mdsz = 0;
 
@@ -275,15 +303,15 @@ extern "C" bool metallib_parse(const uint8_t *data,
         fn_type = val[0];
         has_type = true;
       } else if (std::memcmp(tag, "OFFT", 4) == 0) {
-        if (tlen != 24u) {
+        if (tlen != kMtlbOfftLen) {
           std::free(funcs);
           set_err(err_buf, err_cap, "MTLB OFFT tag size invalid");
           return false;
         }
-        bc_rel_off = read_le64(val + 16);
+        bc_rel_off = read_le64(val + kMtlbOfftBcOff);
         has_offt = true;
       } else if (std::memcmp(tag, "MDSZ", 4) == 0) {
-        if (tlen != 8u) {
+        if (tlen != kMtlbMdszLen) {
           std::free(funcs);
           set_err(err_buf, err_cap, "MTLB MDSZ tag size invalid");
           return false;

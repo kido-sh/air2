@@ -4,6 +4,7 @@
  */
 #include "air2spv.h"
 #include "metallib.h"
+#include "air2.h"
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
@@ -59,7 +60,28 @@
 
 namespace {
 
+static_assert(AIR2SPV_SUBGROUP_BASIC == AIR2_SUBGROUP_BASIC, "subgroup bit mismatch");
+static_assert(AIR2SPV_SUBGROUP_VOTE == AIR2_SUBGROUP_VOTE, "subgroup bit mismatch");
+static_assert(AIR2SPV_SUBGROUP_ARITHMETIC == AIR2_SUBGROUP_ARITHMETIC, "subgroup bit mismatch");
+static_assert(AIR2SPV_SUBGROUP_BALLOT == AIR2_SUBGROUP_BALLOT, "subgroup bit mismatch");
+static_assert(AIR2SPV_SUBGROUP_SHUFFLE == AIR2_SUBGROUP_SHUFFLE, "subgroup bit mismatch");
+static_assert(AIR2SPV_SUBGROUP_SHUFFLE_RELATIVE == AIR2_SUBGROUP_SHUFFLE_RELATIVE,
+              "subgroup bit mismatch");
+static_assert(AIR2_TEX_BIND_BASE == 32u && AIR2_SAMP_BIND_BASE == 48u, "graphics bind base mismatch");
+static_assert(AIR2_LOCAL_SIZE_ID_BASE > AIR2_MAX_FC_SPEC_ID, "LocalSizeId overlaps FC range");
+
 constexpr uint32_t kSpvVersion16 = 0x00010600u;
+constexpr uint32_t kLocalSizeIdBase = AIR2_LOCAL_SIZE_ID_BASE;
+constexpr uint32_t kMaxFcSpecId = AIR2_MAX_FC_SPEC_ID;
+constexpr uint32_t kPtrTagTg = AIR2_PTR_TAG_TG;
+constexpr uint32_t kPtrTagFn = AIR2_PTR_TAG_FN;
+constexpr uint32_t kPtrTagLut = AIR2_PTR_TAG_LUT;
+constexpr uint32_t kPcBufSlots = 16u;
+constexpr uint32_t kDefWgMemBytes = 32768u;
+constexpr uint32_t kDefSubgroupSize = 32u;
+
+constexpr uint32_t kSpvMaxWordArgs = 0xFFFFu;
+constexpr uint32_t kSpvUndefLane = 0xFFFFFFFFu;
 constexpr uint32_t kMaxBufferSlots = 31u;
 constexpr size_t kMaxBlocks = 4096u;
 constexpr size_t kMaxInsts = 65536u;
@@ -76,6 +98,24 @@ constexpr int kMaxScalarOpsPerMem = 256;
 constexpr size_t kMaxSwitchCasesSingle = 256u;
 constexpr size_t kMaxSwitchCasesTotal = 1024u;
 constexpr size_t kMaxReachableHelpers = 256u;
+constexpr uint64_t kMaxAggArrayElems = 4096u;
+constexpr uint32_t kMaxLutElems = 16384u;
+constexpr int kMaxTraceDepth = 256;
+constexpr size_t kMaxTraceSteps = 4096u;
+constexpr uint64_t kMaxMemsetBytes = 1024u;
+
+constexpr uint32_t kByteSplatMul = 0x01010101u;
+constexpr uint32_t kF32AbsMask = 0x7FFFFFFFu;
+constexpr uint32_t kF32ExpMask = 0x7F800000u;
+constexpr uint32_t kF32OneBits = 0x3F800000u;
+constexpr uint32_t kF32NegOneBits = 0xBF800000u;
+constexpr uint32_t kBf16RoundBias = 0x7FFFu;
+constexpr uint32_t kBf16QnanBit = 0x0040u;
+constexpr uint32_t kBf16SignBit = 0x8000u;
+constexpr uint32_t kBf16OneBits = 0x3F80u;
+constexpr uint32_t kBf16NegOneBits = 0xBF80u;
+constexpr uint32_t kF16OneBits = 0x3C00u;
+constexpr uint32_t kF16NegOneBits = 0xBC00u;
 
 void set_err(char *err_buf, size_t err_cap, const std::string &msg) {
   if (err_buf && err_cap > 0) {
@@ -338,7 +378,7 @@ struct SpvEmitter {
 
   uint32_t glsl_ext_id = 0;
   uint32_t main_fn_id = 0;
-  uint32_t local_size_spec_id_base = 65536u;
+  uint32_t local_size_spec_id_base = kLocalSizeIdBase;
   bool uses_coop_matrix = false;
   bool uses_device_scope = false;
   uint32_t spec_lx = 0;
@@ -391,7 +431,7 @@ struct SpvEmitter {
 
   bool check_op_budget(const std::vector<uint32_t> &out, size_t nargs) {
     if (!error.empty()) return false;
-    if (nargs >= 0xFFFFu) {
+    if (nargs >= kSpvMaxWordArgs) {
       fail("SPIR-V instruction exceeds 16-bit word count limit");
       return false;
     }
@@ -589,7 +629,7 @@ struct SpvEmitter {
       emit_op(types_consts_vars, spv::OpConstant, {ty, id, static_cast<uint32_t>(val)});
     } else {
       emit_op(types_consts_vars, spv::OpConstant,
-              {ty, id, static_cast<uint32_t>(val & 0xFFFFFFFFu),
+              {ty, id, static_cast<uint32_t>(val & UINT32_MAX),
                static_cast<uint32_t>(val >> 32)});
     }
     const_int[key] = id;
@@ -615,7 +655,8 @@ struct SpvEmitter {
   }
 
   uint32_t get_const_fp_bits(uint32_t bits, uint64_t raw_bits) {
-    uint64_t mask = (bits == 16) ? 0xFFFFULL : 0xFFFFFFFFULL;
+    uint64_t mask = (bits == 16) ? static_cast<uint64_t>(UINT16_MAX)
+                                 : static_cast<uint64_t>(UINT32_MAX);
     raw_bits &= mask;
     auto key = std::make_pair(bits, raw_bits);
     auto it = const_fp.find(key);
@@ -710,7 +751,7 @@ struct SpvEmitter {
       result = get_vec(map_llvm_type(vt->getElementType(), depth + 1), n);
     } else if (auto *at = llvm::dyn_cast<llvm::ArrayType>(ty)) {
       uint64_t n = at->getNumElements();
-      if (n == 0 || n > 4096) {
+      if (n == 0 || n > kMaxAggArrayElems) {
         fail("unsupported aggregate array size");
         return 0;
       }
@@ -958,7 +999,7 @@ struct SpvEmitter {
                               uint32_t *out_ptr_elem_ty) {
     uint32_t esz = elem_size_bytes(elem);
     uint32_t count = static_cast<uint32_t>((bytes.size() + esz - 1u) / esz);
-    if (count == 0 || count > 16384u) {
+    if (count == 0 || count > kMaxLutElems) {
       fail("constant LUT array size invalid or exceeds limit");
       return 0;
     }
@@ -1158,7 +1199,7 @@ struct Compiler {
   using TraceCache = llvm::DenseMap<const llvm::Value *, TraceEntry>;
 
   std::vector<uint32_t> cur_body;
-  uint32_t buf_sub_off_ids[16] = {0};
+  uint32_t buf_sub_off_ids[kPcBufSlots] = {0};
   uint32_t wg_bytes_used = 0;
   uint32_t alloca_bytes_used = 0;
   uint32_t const_lut_bytes_used = 0;
@@ -1198,7 +1239,7 @@ struct Compiler {
     spv.main_fn_id = spv.alloc_id();
 
     /* Configurable LocalSizeId specialization constants: default 65536..65538, Hikari G18 1000..1002. */
-    uint32_t ls_base = c.local_size_spec_id_base ? c.local_size_spec_id_base : 65536u;
+    uint32_t ls_base = c.local_size_spec_id_base ? c.local_size_spec_id_base : kLocalSizeIdBase;
     spv.local_size_spec_id_base = ls_base;
     uint32_t u32 = spv.get_int(32);
     spv.spec_lx = spv.alloc_id();
@@ -1332,7 +1373,7 @@ struct Compiler {
           }
         }
         uint32_t ls_base = spv.local_size_spec_id_base;
-        if (spec_id == UINT32_MAX || spec_id > 65535u ||
+        if (spec_id == UINT32_MAX || spec_id > kMaxFcSpecId ||
             (spec_id >= ls_base && spec_id <= ls_base + 2u)) {
           return spv.fail("invalid or colliding air.function_constants location_index");
         }
@@ -1427,7 +1468,7 @@ struct Compiler {
                                int depth,
                                size_t &steps,
                                bool &saw_cycle_out) const {
-    if (!v || depth > 256 || ++steps > 4096) return TraceRes::Failed;
+    if (!v || depth > kMaxTraceDepth || ++steps > kMaxTraceSteps) return TraceRes::Failed;
     if (llvm::isa<llvm::UndefValue>(v) || llvm::isa<llvm::PoisonValue>(v)) {
       return TraceRes::Failed;
     }
@@ -1652,7 +1693,7 @@ struct Compiler {
     while (!work.empty()) {
       const llvm::Value *cur = work.back();
       work.pop_back();
-      if (!cur || ++steps > 4096) return false;
+      if (!cur || ++steps > kMaxTraceSteps) return false;
       if (is_nullish(cur)) continue;
       if (!visited.insert(cur).second) continue;
 
@@ -2499,7 +2540,7 @@ struct Compiler {
   static bool is_zero_ext_u32(const llvm::Value *v) {
     if (!v) return false;
     if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
-      return ci->getBitWidth() <= 64 && ci->getZExtValue() <= 0xFFFFFFFFULL;
+      return ci->getBitWidth() <= 64 && ci->getZExtValue() <= UINT32_MAX;
     }
     if (auto *z = llvm::dyn_cast<llvm::ZExtInst>(v)) {
       return z->getOperand(0)->getType()->isIntegerTy() &&
@@ -2508,10 +2549,10 @@ struct Compiler {
     if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
       if (bo->getOpcode() == llvm::Instruction::And) {
         if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-          return c->getBitWidth() <= 64 && c->getZExtValue() <= 0xFFFFFFFFULL;
+          return c->getBitWidth() <= 64 && c->getZExtValue() <= UINT32_MAX;
         }
         if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
-          return c->getBitWidth() <= 64 && c->getZExtValue() <= 0xFFFFFFFFULL;
+          return c->getBitWidth() <= 64 && c->getZExtValue() <= UINT32_MAX;
         }
       }
     }
@@ -2717,8 +2758,8 @@ struct Compiler {
             if (bo->getOpcode() == llvm::Instruction::And) {
               auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
               auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-              if ((c0 && c0->getBitWidth() <= 64 && c0->getZExtValue() <= 0xFFFFFFFFULL) ||
-                  (c1 && c1->getBitWidth() <= 64 && c1->getZExtValue() <= 0xFFFFFFFFULL)) {
+              if ((c0 && c0->getBitWidth() <= 64 && c0->getZExtValue() <= UINT32_MAX) ||
+                  (c1 && c1->getBitWidth() <= 64 && c1->getZExtValue() <= UINT32_MAX)) {
                 continue;
               }
             }
@@ -2823,7 +2864,7 @@ struct Compiler {
   /* Materialize a single i64 index-only instruction in-place as u32 (O(1), dominance-safe). */
   uint32_t emit_buf_pc_base_off(uint32_t slot) {
     uint32_t raw = emit_pc_load(1u, slot);
-    if (slot < 16u && buf_sub_off_ids[slot] != 0) {
+    if (slot < kPcBufSlots && buf_sub_off_ids[slot] != 0) {
       uint32_t mask = ~(spv.hw_caps.ssbo_offset_align - 1u);
       uint32_t aligned = spv.alloc_id();
       spv.emit_op(cur_body, spv::OpBitwiseAnd,
@@ -2846,15 +2887,15 @@ struct Compiler {
       return spv.fail("unsupported ptrtoint pointer operand");
     }
     off32 = materialize_byte_off(p);
-    if (p.kind == PtrKind::Buffer && p.base_id < 16u) {
+    if (p.kind == PtrKind::Buffer && p.base_id < kPcBufSlots) {
       hi32 = emit_pc_load(0u, p.base_id);
       off32 = emit_u32_add(emit_buf_pc_base_off(p.base_id), off32);
     } else if (p.kind == PtrKind::Workgroup) {
-      hi32 = spv.get_const_u32(0x40000000u | p.base_id);
+      hi32 = spv.get_const_u32(kPtrTagTg | p.base_id);
     } else if (p.kind == PtrKind::Function) {
-      hi32 = spv.get_const_u32(0x20000000u | p.base_id);
+      hi32 = spv.get_const_u32(kPtrTagFn | p.base_id);
     } else if (p.kind == PtrKind::ConstLut) {
-      hi32 = spv.get_const_u32(0x10000000u | p.base_id);
+      hi32 = spv.get_const_u32(kPtrTagLut | p.base_id);
     }
     uint32_t is_null = get_ptr_is_null(src_v);
     if (is_null != spv.get_const_bool(false)) {
@@ -2899,7 +2940,7 @@ struct Compiler {
       uint32_t r = spv.alloc_id();
       if (src->getType()->isIntegerTy(1)) {
         spv.emit_op(cur_body, spv::OpSelect,
-                    {u32, r, sv, spv.get_const_u32(0xFFFFFFFFu), spv.get_const_u32(0)});
+                    {u32, r, sv, spv.get_const_u32(UINT32_MAX), spv.get_const_u32(0)});
       } else {
         spv.emit_op(cur_body, spv::OpSConvert, {u32, r, sv});
       }
@@ -4339,21 +4380,27 @@ struct Compiler {
     uint32_t u = spv.alloc_id();
     spv.emit_op(cur_body, spv::OpBitcast, {u32_ty, u, src_id});
     uint32_t abs_u = spv.alloc_id();
-    spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32_ty, abs_u, u, splat_const_int(32, 0x7FFFFFFFu, lanes)});
+    spv.emit_op(cur_body, spv::OpBitwiseAnd,
+                {u32_ty, abs_u, u, splat_const_int(32, kF32AbsMask, lanes)});
     uint32_t is_nan = spv.alloc_id();
-    spv.emit_op(cur_body, spv::OpUGreaterThan, {bool_ty, is_nan, abs_u, splat_const_int(32, 0x7F800000u, lanes)});
+    spv.emit_op(cur_body, spv::OpUGreaterThan,
+                {bool_ty, is_nan, abs_u, splat_const_int(32, kF32ExpMask, lanes)});
     uint32_t hi16 = spv.alloc_id();
-    spv.emit_op(cur_body, spv::OpShiftRightLogical, {u32_ty, hi16, u, splat_const_int(32, 16u, lanes)});
+    spv.emit_op(cur_body, spv::OpShiftRightLogical,
+                {u32_ty, hi16, u, splat_const_int(32, 16u, lanes)});
     uint32_t lsb = spv.alloc_id();
     spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32_ty, lsb, hi16, splat_const_int(32, 1u, lanes)});
     uint32_t bias = spv.alloc_id();
-    spv.emit_op(cur_body, spv::OpIAdd, {u32_ty, bias, splat_const_int(32, 0x7FFFu, lanes), lsb});
+    spv.emit_op(cur_body, spv::OpIAdd,
+                {u32_ty, bias, splat_const_int(32, kBf16RoundBias, lanes), lsb});
     uint32_t sum = spv.alloc_id();
     spv.emit_op(cur_body, spv::OpIAdd, {u32_ty, sum, u, bias});
     uint32_t rounded = spv.alloc_id();
-    spv.emit_op(cur_body, spv::OpShiftRightLogical, {u32_ty, rounded, sum, splat_const_int(32, 16u, lanes)});
+    spv.emit_op(cur_body, spv::OpShiftRightLogical,
+                {u32_ty, rounded, sum, splat_const_int(32, 16u, lanes)});
     uint32_t nan_bf = spv.alloc_id();
-    spv.emit_op(cur_body, spv::OpBitwiseOr, {u32_ty, nan_bf, hi16, splat_const_int(32, 0x0040u, lanes)});
+    spv.emit_op(cur_body, spv::OpBitwiseOr,
+                {u32_ty, nan_bf, hi16, splat_const_int(32, kBf16QnanBit, lanes)});
     uint32_t sel = spv.alloc_id();
     spv.emit_op(cur_body, spv::OpSelect, {u32_ty, sel, is_nan, nan_bf, rounded});
     uint32_t res = spv.alloc_id();
@@ -5755,7 +5802,7 @@ struct Compiler {
       }
       auto *len_c = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(2));
       uint64_t nbytes = 0;
-      if (!len_c || !try_get_u64(len_c, nbytes) || nbytes > 1024u) {
+      if (!len_c || !try_get_u64(len_c, nbytes) || nbytes > kMaxMemsetBytes) {
         return spv.fail("llvm.memset requires constant size <= 1024");
       }
       llvm::Type *i32_ty = llvm::Type::getInt32Ty(mod.getContext());
@@ -5763,7 +5810,7 @@ struct Compiler {
       uint64_t off = 0;
       if (auto *vc = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1))) {
         uint32_t b = static_cast<uint32_t>(vc->getZExtValue() & 0xFFu);
-        uint32_t w32 = b * 0x01010101u;
+        uint32_t w32 = b * kByteSplatMul;
         uint32_t c32 = spv.get_const_u32(w32);
         while (off + 4u <= nbytes) {
           if (!emit_mem_store_ptr(shift_ptr_bytes(dst, static_cast<uint32_t>(off)), i32_ty, c32)) {
@@ -6520,7 +6567,7 @@ struct Compiler {
             if (!cmp_src) return false;
             c_zero = spv.get_const_f32(0.0f);
           } else if (s_scalar->isHalfTy()) {
-            c_zero = spv.get_const_fp_bits(16, 0x0000u);
+            c_zero = spv.get_const_fp_bits(16, 0u);
           } else if (s_scalar->isFloatTy()) {
             c_zero = spv.get_const_f32(0.0f);
           } else {
@@ -6557,11 +6604,11 @@ struct Compiler {
           c_zero = spv.get_const_f32(0.0f);
           c_one = spv.get_const_f32(is_signed ? -1.0f : 1.0f);
         } else if (r_scalar->isHalfTy()) {
-          c_zero = spv.get_const_fp_bits(16, 0x0000u);
-          c_one = spv.get_const_fp_bits(16, is_signed ? 0xBC00u : 0x3C00u);
+          c_zero = spv.get_const_fp_bits(16, 0u);
+          c_one = spv.get_const_fp_bits(16, is_signed ? kF16NegOneBits : kF16OneBits);
         } else if (r_scalar->isBFloatTy()) {
-          c_zero = spv.get_const_int(16, 0x0000u);
-          c_one = spv.get_const_int(16, is_signed ? 0xBF80u : 0x3F80u);
+          c_zero = spv.get_const_int(16, 0u);
+          c_one = spv.get_const_int(16, is_signed ? kBf16NegOneBits : kBf16OneBits);
         } else if (auto *it = llvm::dyn_cast<llvm::IntegerType>(r_scalar)) {
           uint32_t bw = it->getBitWidth();
           c_zero = spv.get_const_int(bw, 0);
@@ -7066,9 +7113,9 @@ struct Compiler {
         bool is_ident_v1 = (src_eff == out_lanes);
         for (uint32_t k = 0; k < out_lanes; k++) {
           int m = sv->getMaskValue(static_cast<int>(k));
-          uint32_t mapped = 0xFFFFFFFFu;
+          uint32_t mapped = kSpvUndefLane;
           if (m < 0) {
-            mapped = 0xFFFFFFFFu;
+            mapped = kSpvUndefLane;
           } else if (static_cast<uint32_t>(m) < src_eff) {
             mapped = static_cast<uint32_t>(m);
           } else if (static_cast<uint32_t>(m) >= src_n &&
@@ -7104,7 +7151,8 @@ struct Compiler {
           uint32_t lanes = 1u;
           if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(uo->getType())) lanes = vt->getNumElements();
           uint32_t id = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpBitwiseXor, {rty, id, a, splat_const_int(16, 0x8000u, lanes)});
+          spv.emit_op(cur_body, spv::OpBitwiseXor,
+                      {rty, id, a, splat_const_int(16, kBf16SignBit, lanes)});
           val_map[uo] = id;
           return spv.error.empty();
         }
@@ -7213,7 +7261,7 @@ struct Compiler {
             same_addr = spv.alloc_id();
             spv.emit_op(cur_body, spv::OpIEqual, {bty, same_addr, oa, ob});
           } else if (pa.kind == PtrKind::Buffer && pb.kind == PtrKind::Buffer &&
-                     pa.base_id < 16u && pb.base_id < 16u) {
+                     pa.base_id < kPcBufSlots && pb.base_id < kPcBufSlots) {
             uint32_t ida = emit_pc_load(0u, pa.base_id);
             uint32_t idb = emit_pc_load(0u, pb.base_id);
             uint32_t same_id = spv.alloc_id();
@@ -7309,7 +7357,7 @@ struct Compiler {
                           pred == llvm::ICmpInst::ICMP_SLT || pred == llvm::ICmpInst::ICMP_SLE);
         uint32_t u32 = spv.get_int(32);
         uint32_t cmp_ty = u32;
-        uint32_t c_true = spv.get_const_u32(is_signed ? 0xFFFFFFFFu : 1u);
+        uint32_t c_true = spv.get_const_u32(is_signed ? UINT32_MAX : 1u);
         uint32_t c_false = spv.get_const_u32(0u);
         if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(op_ty)) {
           unsigned n = vt->getNumElements();
@@ -7554,13 +7602,13 @@ struct Compiler {
         uint32_t c_one = 0;
         uint32_t c_zero = 0;
         if (dsc->isBFloatTy()) {
-          c_one = spv.get_const_int(16, is_signed ? 0xBF80ULL : 0x3F80ULL);
+          c_one = spv.get_const_int(16, is_signed ? kBf16NegOneBits : kBf16OneBits);
           c_zero = spv.get_const_int(16, 0u);
         } else {
           uint32_t bits = dsc->isHalfTy() ? 16u : 32u;
           uint64_t one_bits =
-              bits == 16u ? (is_signed ? 0xBC00ULL : 0x3C00ULL)
-                          : (is_signed ? 0xBF800000ULL : 0x3F800000ULL);
+              bits == 16u ? (is_signed ? kF16NegOneBits : kF16OneBits)
+                          : (is_signed ? kF32NegOneBits : kF32OneBits);
           c_one = spv.get_const_fp_bits(bits, one_bits);
           c_zero = spv.get_const_fp_bits(bits, 0u);
         }
@@ -7765,7 +7813,7 @@ struct Compiler {
       uint32_t id = spv.alloc_id();
       std::vector<uint32_t> args = {rty, id, v1, v2};
       for (int m : sv->getShuffleMask()) {
-        args.push_back(m < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(m));
+        args.push_back(m < 0 ? kSpvUndefLane : static_cast<uint32_t>(m));
       }
       spv.emit_op_vec(cur_body, spv::OpVectorShuffle, args);
       val_map[sv] = id;
@@ -9076,12 +9124,12 @@ extern "C" bool air2spv_compile_bitcode(const uint8_t *bc,
     eff_caps.has_int64 = true;
     eff_caps.has_coop_matrix_fp16_8x8 = false;
     eff_caps.has_coop_matrix_fp32_8x8 = false;
-    eff_caps.local_size_spec_id_base = 65536u;
-    eff_caps.max_workgroup_memory = 32768u;
+    eff_caps.local_size_spec_id_base = kLocalSizeIdBase;
+    eff_caps.max_workgroup_memory = kDefWgMemBytes;
     eff_caps.subgroup_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_VOTE |
                             AIR2SPV_SUBGROUP_ARITHMETIC | AIR2SPV_SUBGROUP_BALLOT |
                             AIR2SPV_SUBGROUP_SHUFFLE | AIR2SPV_SUBGROUP_SHUFFLE_RELATIVE;
-    eff_caps.subgroup_size = 32u;
+    eff_caps.subgroup_size = kDefSubgroupSize;
   }
   if (eff_caps.local_size_spec_id_base > UINT32_MAX - 2u) {
     set_err(err_buf, err_cap, "local_size_spec_id_base overflows u32 range");

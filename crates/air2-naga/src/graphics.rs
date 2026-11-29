@@ -29,9 +29,16 @@ use air2_core::graphics_ir::{
 use crate::air2naga::{add_type, sanitize_ident, to_vec_size, ByteOffset, LowerCtx, PtrBase, PtrInfo};
 
 /// Base binding offset for Metal `[[texture(i)]]` inside a stage bind group.
-pub const TEXTURE_BINDING_BASE: u32 = 32;
+pub const TEXTURE_BINDING_BASE: u32 = air2_core::TEX_BIND_BASE;
 /// Base binding offset for Metal `[[sampler(i)]]` inside a stage bind group.
-pub const SAMPLER_BINDING_BASE: u32 = 48;
+pub const SAMPLER_BINDING_BASE: u32 = air2_core::SAMP_BIND_BASE;
+
+const MAX_MASK_SLOT: u32 = 31;
+
+const _: () = {
+    assert!(TEXTURE_BINDING_BASE == 32);
+    assert!(SAMPLER_BINDING_BASE == 48);
+};
 
 /// Reflected texture binding metadata emitted by `air2-naga`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +129,7 @@ impl GraphicsReflection {
     pub fn texture_mask(&self) -> u32 {
         let mut mask = 0u32;
         for t in &self.textures {
-            if t.metal_slot < 31 {
+            if t.metal_slot < MAX_MASK_SLOT {
                 mask |= 1u32 << t.metal_slot;
             }
         }
@@ -133,7 +140,7 @@ impl GraphicsReflection {
     pub fn sampler_mask(&self) -> u32 {
         let mut mask = 0u32;
         for s in &self.samplers {
-            if s.metal_slot < 31 {
+            if s.metal_slot < MAX_MASK_SLOT {
                 mask |= 1u32 << s.metal_slot;
             }
         }
@@ -144,7 +151,7 @@ impl GraphicsReflection {
     pub fn vertex_input_mask(&self) -> u32 {
         let mut mask = 0u32;
         for vi in &self.vertex_inputs {
-            if vi.location < 31 {
+            if vi.location < MAX_MASK_SLOT {
                 mask |= 1u32 << vi.location;
             }
         }
@@ -155,7 +162,7 @@ impl GraphicsReflection {
     pub fn color_output_mask(&self) -> u32 {
         let mut mask = 0u32;
         for co in &self.color_outputs {
-            if co.location < 31 {
+            if co.location < MAX_MASK_SLOT {
                 mask |= 1u32 << co.location;
             }
         }

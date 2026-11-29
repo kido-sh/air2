@@ -47,8 +47,21 @@ extern "C" {
 #define AIR2_FN_COMPUTE  2u
 
 /* Stage G3 deterministic binding bases inside each stage's bind group / descriptor set. */
-#define AIR2_TEXTURE_BINDING_BASE 32u
-#define AIR2_SAMPLER_BINDING_BASE 48u
+#define AIR2_TEX_BIND_BASE        32u
+#define AIR2_SAMP_BIND_BASE       48u
+#define AIR2_TEXTURE_BINDING_BASE AIR2_TEX_BIND_BASE
+#define AIR2_SAMPLER_BINDING_BASE AIR2_SAMP_BIND_BASE
+
+/* SPIR-V LocalSizeId specialization constant bases and Metal function constant ceiling. */
+#define AIR2_LOCAL_SIZE_ID_BASE 65536u
+#define AIR2_G18_LOCAL_SIZE_ID  1000u
+#define AIR2_MAX_FC_SPEC_ID     65535u
+
+/* Synthetic ptrtoint hi32 namespace tags shared between SPIR-V shaders and Vulkan runtimes. */
+#define AIR2_PTR_TAG_BYTES 0x80000000u
+#define AIR2_PTR_TAG_TG    0x40000000u
+#define AIR2_PTR_TAG_FN    0x20000000u
+#define AIR2_PTR_TAG_LUT   0x10000000u
 
 typedef enum air2_status {
   AIR2_OK = 0,

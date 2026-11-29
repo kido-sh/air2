@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::error::AirError;
+use crate::metallib::RAW_BC_MAGIC;
+
+const RAW_BC_MAGIC_BITS: usize = RAW_BC_MAGIC.len() * 8;
 
 pub const BLOCKINFO_BLOCK_ID: u32 = 0;
 
@@ -135,7 +138,7 @@ pub struct BitstreamReader<'a> {
 
 impl<'a> BitstreamReader<'a> {
     pub fn new(raw: &'a [u8]) -> Result<Self, AirError> {
-        if raw.len() < 4 || raw[0] != 0x42 || raw[1] != 0x43 || raw[2] != 0xC0 || raw[3] != 0xDE {
+        if raw.len() < RAW_BC_MAGIC.len() || raw[..RAW_BC_MAGIC.len()] != RAW_BC_MAGIC {
             return Err(AirError::Bitstream("invalid LLVM IR bitcode magic".to_string()));
         }
         let total_bits = raw
@@ -144,7 +147,7 @@ impl<'a> BitstreamReader<'a> {
             .ok_or_else(|| AirError::Bitstream("bitcode size bit overflow".to_string()))?;
         Ok(Self {
             data: raw,
-            bit_pos: 32, // skip 4-byte magic (0x42, 0x43, 0xC0, 0xDE)
+            bit_pos: RAW_BC_MAGIC_BITS,
             total_bits,
             frames: Vec::with_capacity(8),
             blockinfo_abbrevs: BTreeMap::new(),

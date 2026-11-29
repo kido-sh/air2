@@ -15,13 +15,16 @@ pub use air2_core::{
     Backend, CompiledOutput, FunctionConstantValue, InterpolationMode, MetallibArchive,
     MetallibFunc, SamplingMode, ShaderStageKind, SubgroupMatrixTier, SubsetReport, SubsetSpec,
     TargetCaps, TextureAccess, TextureDim, TextureSampleKind, INPUT_AIR_BITCODE, INPUT_METALLIB,
-    METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX, TARGET_SPIRV, TARGET_WGSL,
+    METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX, SAMP_BIND_BASE, TARGET_SPIRV,
+    TARGET_WGSL, TEX_BIND_BASE,
 };
 pub use air2naga::{lower_kernel, lower_shader, BufferBindingInfo, CompileOptions, LoweredKernel};
 pub use graphics::{
     ColorOutputInfo, GraphicsReflection, SamplerBindingInfo, TextureBindingInfo, VaryingInfo,
     VertexInputInfo, SAMPLER_BINDING_BASE, TEXTURE_BINDING_BASE,
 };
+
+const MAX_BUF_SLOTS: u32 = 31;
 
 /// Compiled WGSL compute, vertex, or fragment shader plus full binding and stage I/O metadata.
 #[derive(Debug, Clone)]
@@ -43,7 +46,7 @@ impl CompiledWgsl {
     pub fn binding_mask(&self) -> u32 {
         let mut mask = 0u32;
         for b in &self.bindings {
-            if b.binding < 31 {
+            if b.binding < MAX_BUF_SLOTS {
                 mask |= 1u32 << b.binding;
             }
         }
@@ -54,7 +57,7 @@ impl CompiledWgsl {
     pub fn readonly_mask(&self) -> u32 {
         let mut mask = 0u32;
         for b in &self.bindings {
-            if b.read_only && b.binding < 31 {
+            if b.read_only && b.binding < MAX_BUF_SLOTS {
                 mask |= 1u32 << b.binding;
             }
         }
@@ -100,7 +103,7 @@ impl CompiledSpirv {
     pub fn binding_mask(&self) -> u32 {
         let mut mask = 0u32;
         for b in &self.bindings {
-            if b.binding < 31 {
+            if b.binding < MAX_BUF_SLOTS {
                 mask |= 1u32 << b.binding;
             }
         }
@@ -111,7 +114,7 @@ impl CompiledSpirv {
     pub fn readonly_mask(&self) -> u32 {
         let mut mask = 0u32;
         for b in &self.bindings {
-            if b.read_only && b.binding < 31 {
+            if b.read_only && b.binding < MAX_BUF_SLOTS {
                 mask |= 1u32 << b.binding;
             }
         }

@@ -35,6 +35,39 @@ const MAX_INLINE_CALLS: usize = 64;
 const MAX_INLINED_INSTS: usize = 32_768;
 const MAX_MEMOP_UNROLL_BYTES: u32 = 4096;
 const MAX_RECURSION_DEPTH: u32 = 24;
+const MAX_ARRAY_LEN: u32 = 65_536;
+
+const DEF_WG_SIZE: [u32; 3] = [64, 1, 1];
+const DEF_DYN_TG_BYTES: u32 = 16 * 1024;
+const WEBGPU_MIN_WG_MEM: u32 = 16 * 1024;
+
+const U8_MASK: u32 = 0xFF;
+const U16_MASK: u32 = 0xFFFF;
+const BYTE_SPLAT_MUL: u32 = 0x0101_0101;
+const SG32_LANE_MASK: u32 = 31;
+const SG32_BASE_MASK: u32 = 0xFFFF_FFE0;
+
+const F32_ABS_MASK: u32 = 0x7FFF_FFFF;
+const F32_SIGN_MASK: u32 = 0x8000_0000;
+const F32_EXP_MASK: u32 = 0x7F80_0000;
+const F32_EXP_BIAS: i32 = 127;
+const F32_EXP_SHIFT: u32 = 23;
+const F32_EXP_ALL1: u32 = 0xFF;
+const BF16_ROUND_BIAS: u32 = 0x7FFF;
+const BF16_QNAN_BITS: u32 = 0x7FC0;
+const F16_EXP_MASK: u16 = 0x1F;
+const F16_FRAC_MASK: u16 = 0x03FF;
+const F16_IMP_BIT: u32 = 0x0400;
+const F16_EXP_MAX: u32 = 31;
+const F16_SUBNORM_BIAS: i32 = 14;
+const F16_TO_F32_EXP: u32 = 112;
+const F16_TO_F32_FRAC: u32 = 13;
+
+const MMA_VEC2_BYTES: u32 = 8;
+const MMA_PP_VEC2S: u32 = 144;
+const MMA_DUAL_VEC2S: u32 = 72;
+const MMA_SINGLE_VEC2S: u32 = 40;
+const SGM_STAGE_FLOATS: u32 = 192;
 
 type PendingInlineCall = (usize, usize, usize, Option<ValueId>, Vec<ValueId>);
 type PhiBlockEntry = (ValueId, TypeId, Vec<(ValueId, BlockId)>);
@@ -76,10 +109,10 @@ pub struct CompileOptions {
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
-            workgroup_size: [64, 1, 1],
+            workgroup_size: DEF_WG_SIZE,
             function_constants: BTreeMap::new(),
             emit_overrides_for_unspecified: false,
-            dynamic_threadgroup_bytes: 16 * 1024,
+            dynamic_threadgroup_bytes: DEF_DYN_TG_BYTES,
             bind_group: 0,
             fragment_bind_group: 1,
             varying_locations: BTreeMap::new(),
@@ -5423,8 +5456,8 @@ impl<'a> LowerCtx<'a> {
                                out: &mut naga::Block|
          -> Result<naga::Handle<naga::Expression>, AirError> {
             let bits = ctx.bitcast_kind(x, naga::ScalarKind::Uint, out);
-            let abs_mask = make_u32_like(ctx, 0x7FFF_FFFF, out)?;
-            let exp_mask = make_u32_like(ctx, 0x7F80_0000, out)?;
+            let abs_mask = make_u32_like(ctx, F32_ABS_MASK, out)?;
+            let exp_mask = make_u32_like(ctx, F32_EXP_MASK, out)?;
             let abs_bits = ctx.emit_expr(
                 out,
                 naga::Expression::Binary {
@@ -5819,7 +5852,8 @@ impl<'a> LowerCtx<'a> {
                         arg3: None,
                     },
                 );
-                let mask = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0xFFFF)));
+                let mask =
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(U16_MASK)));
                 Ok(self.emit_expr(
                     out,
                     naga::Expression::Binary {
@@ -6240,7 +6274,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let b = self.mask_u32_bits(byte_val, 8, out);
                 let m = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
-                    0x0101_0101,
+                    BYTE_SPLAT_MUL,
                 )));
                 let word = self.emit_expr(
                     out,
@@ -6718,8 +6752,8 @@ impl<'a> LowerCtx<'a> {
             let a1 = self.eval_value(args[1], out)?;
             let b0 = self.bitcast_kind(a0, naga::ScalarKind::Uint, out);
             let b1 = self.bitcast_kind(a1, naga::ScalarKind::Uint, out);
-            let m_mag = self.splat_u32_like(ret_ty, 0x7FFF_FFFF, out)?;
-            let m_sgn = self.splat_u32_like(ret_ty, 0x8000_0000, out)?;
+            let m_mag = self.splat_u32_like(ret_ty, F32_ABS_MASK, out)?;
+            let m_sgn = self.splat_u32_like(ret_ty, F32_SIGN_MASK, out)?;
             let p0 = self.emit_expr(
                 out,
                 naga::Expression::Binary {
@@ -7277,9 +7311,9 @@ impl<'a> LowerCtx<'a> {
         } else {
             self.ensure_naga_builtin_arg(AirBuiltin::LocalInvocationIndex)?
         };
-        let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
+        let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(SG32_LANE_MASK)));
         let c_mask_base =
-            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0xFFFF_FFE0)));
+            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(SG32_BASE_MASK)));
         let sg_base = self.emit_expr(
             out,
             naga::Expression::Binary {
@@ -7438,12 +7472,11 @@ impl<'a> LowerCtx<'a> {
         if self.mma_scratch_var.is_some() {
             return true;
         }
-        const WEBGPU_MIN_WORKGROUP_BYTES: u32 = 16 * 1024;
         let max_sgs = self.workgroup_max_simdgroups();
-        let Some(dual_bytes) = max_sgs.checked_mul(72 * 8) else {
+        let Some(dual_bytes) = max_sgs.checked_mul(MMA_DUAL_VEC2S * MMA_VEC2_BYTES) else {
             return false;
         };
-        self.total_workgroup_bytes.saturating_add(dual_bytes) <= WEBGPU_MIN_WORKGROUP_BYTES
+        self.total_workgroup_bytes.saturating_add(dual_bytes) <= WEBGPU_MIN_WG_MEM
     }
 
     /// Lazily allocate the compact bank-conflict-free `vec2<f32>` workgroup scratchpad for MMA.
@@ -7458,41 +7491,36 @@ impl<'a> LowerCtx<'a> {
         if let Some(cached) = self.mma_scratch_var {
             return Ok(cached);
         }
-        const WEBGPU_MIN_WORKGROUP_BYTES: u32 = 16 * 1024;
         let max_sgs = self.workgroup_max_simdgroups();
-        let pp_elems = max_sgs.checked_mul(144);
-        let pp_bytes = pp_elems.and_then(|e| e.checked_mul(8));
+        let pp_elems = max_sgs.checked_mul(MMA_PP_VEC2S);
+        let pp_bytes = pp_elems.and_then(|e| e.checked_mul(MMA_VEC2_BYTES));
         let dual_elems = max_sgs
-            .checked_mul(72)
+            .checked_mul(MMA_DUAL_VEC2S)
             .ok_or_else(|| AirError::Lower("MMA scratchpad size overflow".to_string()))?;
         let dual_bytes = dual_elems
-            .checked_mul(8)
+            .checked_mul(MMA_VEC2_BYTES)
             .ok_or_else(|| AirError::Lower("MMA scratchpad byte size overflow".to_string()))?;
         let (elems, bytes, mode) = if let (Some(pe), Some(pb)) = (pp_elems, pp_bytes) {
-            if self.total_workgroup_bytes.saturating_add(pb) <= WEBGPU_MIN_WORKGROUP_BYTES {
+            if self.total_workgroup_bytes.saturating_add(pb) <= WEBGPU_MIN_WG_MEM {
                 (pe, pb, MmaScratchMode::PingPong)
-            } else if self.total_workgroup_bytes.saturating_add(dual_bytes)
-                <= WEBGPU_MIN_WORKGROUP_BYTES
-            {
+            } else if self.total_workgroup_bytes.saturating_add(dual_bytes) <= WEBGPU_MIN_WG_MEM {
                 (dual_elems, dual_bytes, MmaScratchMode::DualTile)
             } else {
                 let single_elems = max_sgs
-                    .checked_mul(40)
+                    .checked_mul(MMA_SINGLE_VEC2S)
                     .ok_or_else(|| AirError::Lower("MMA scratchpad size overflow".to_string()))?;
-                let single_bytes = single_elems.checked_mul(8).ok_or_else(|| {
+                let single_bytes = single_elems.checked_mul(MMA_VEC2_BYTES).ok_or_else(|| {
                     AirError::Lower("MMA scratchpad byte size overflow".to_string())
                 })?;
                 (single_elems, single_bytes, MmaScratchMode::SingleTile)
             }
-        } else if self.total_workgroup_bytes.saturating_add(dual_bytes)
-            <= WEBGPU_MIN_WORKGROUP_BYTES
-        {
+        } else if self.total_workgroup_bytes.saturating_add(dual_bytes) <= WEBGPU_MIN_WG_MEM {
             (dual_elems, dual_bytes, MmaScratchMode::DualTile)
         } else {
             let single_elems = max_sgs
-                .checked_mul(40)
+                .checked_mul(MMA_SINGLE_VEC2S)
                 .ok_or_else(|| AirError::Lower("MMA scratchpad size overflow".to_string()))?;
-            let single_bytes = single_elems.checked_mul(8).ok_or_else(|| {
+            let single_bytes = single_elems.checked_mul(MMA_VEC2_BYTES).ok_or_else(|| {
                 AirError::Lower("MMA scratchpad byte size overflow".to_string())
             })?;
             (single_elems, single_bytes, MmaScratchMode::SingleTile)
@@ -7511,7 +7539,7 @@ impl<'a> LowerCtx<'a> {
             naga::TypeInner::Array {
                 base: self.ty_vec2_f32,
                 size: naga::ArraySize::Constant(NonZeroU32::new(elems).expect("non-zero")),
-                stride: 8,
+                stride: MMA_VEC2_BYTES,
             },
             None,
         );
@@ -7541,7 +7569,7 @@ impl<'a> LowerCtx<'a> {
         }
         let max_sgs = self.workgroup_max_simdgroups();
         let elems = max_sgs
-            .checked_mul(192)
+            .checked_mul(SGM_STAGE_FLOATS)
             .ok_or_else(|| AirError::Lower("subgroup_matrix stage size overflow".to_string()))?;
         let bytes = elems
             .checked_mul(4)
@@ -8278,8 +8306,8 @@ impl<'a> LowerCtx<'a> {
         self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
         let sg_id = self.ensure_naga_builtin_arg(AirBuiltin::SubgroupLocalInvocationId)?;
         let c_mask_base =
-            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0xFFFF_FFE0)));
-        let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
+            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(SG32_BASE_MASK)));
+        let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(SG32_LANE_MASK)));
         let c22 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(22)));
         let c9 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(9)));
 
@@ -12038,7 +12066,7 @@ impl<'a> LowerCtx<'a> {
                 right: shift,
             },
         );
-        let mask = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0xFF)));
+        let mask = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(U8_MASK)));
         Ok(self.emit_expr(
             out,
             naga::Expression::Binary {
@@ -12055,7 +12083,7 @@ impl<'a> LowerCtx<'a> {
         val: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
-        self.store_subword_masked(pinfo, val, 0xFF, 3, out)
+        self.store_subword_masked(pinfo, val, U8_MASK, 3, out)
     }
 
     fn load_u16(
@@ -12110,7 +12138,7 @@ impl<'a> LowerCtx<'a> {
                 right: shift,
             },
         );
-        let mask = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0xFFFF)));
+        let mask = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(U16_MASK)));
         Ok(self.emit_expr(
             out,
             naga::Expression::Binary {
@@ -12152,7 +12180,7 @@ impl<'a> LowerCtx<'a> {
                 );
             }
         }
-        self.store_subword_masked(pinfo, val, 0xFFFF, 2, out)
+        self.store_subword_masked(pinfo, val, U16_MASK, 2, out)
     }
 
     fn byte_shift_expr(
@@ -12893,9 +12921,9 @@ impl<'a> LowerCtx<'a> {
                     let base = self.lower_value_type_inner(elem, depth + 1, visiting)?;
                     let len32 = u32::try_from(len)
                         .map_err(|_| AirError::Lower("array length exceeds u32".to_string()))?;
-                    if len32 > 65_536 {
+                    if len32 > MAX_ARRAY_LEN {
                         return Err(AirError::Lower(format!(
-                            "array length {len32} exceeds maximum 65536"
+                            "array length {len32} exceeds maximum {MAX_ARRAY_LEN}"
                         )));
                     }
                     let (esz, ealign) = self.naga_type_size_align(base);
@@ -13085,11 +13113,14 @@ impl<'a> LowerCtx<'a> {
         let bits = self.bitcast_kind(val, naga::ScalarKind::Uint, out);
         let c16 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
         let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
-        let c_7fff = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0x7FFF)));
+        let c_7fff =
+            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(BF16_ROUND_BIAS)));
         let c_abs_mask =
-            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0x7FFF_FFFF)));
-        let c_inf = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0x7F80_0000)));
-        let c_qnan = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0x7FC0)));
+            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(F32_ABS_MASK)));
+        let c_inf =
+            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(F32_EXP_MASK)));
+        let c_qnan =
+            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(BF16_QNAN_BITS)));
         let hi = self.emit_expr(
             out,
             naga::Expression::Binary {
@@ -13801,26 +13832,26 @@ pub(crate) fn sanitize_ident(name: &str) -> String {
 /// Convert IEEE-754 binary16 bit pattern to `f32`.
 fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1) << 31;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let frac = u32::from(bits & 0x03FF);
+    let exp = u32::from((bits >> 10) & F16_EXP_MASK);
+    let frac = u32::from(bits & F16_FRAC_MASK);
     let f32_bits = if exp == 0 {
         if frac == 0 {
             sign
         } else {
             // Subnormal half -> normal f32.
             let mut m = frac;
-            let mut e = 127i32 - 14;
-            while (m & 0x0400) == 0 {
+            let mut e = F32_EXP_BIAS - F16_SUBNORM_BIAS;
+            while (m & F16_IMP_BIT) == 0 {
                 m <<= 1;
                 e -= 1;
             }
-            m &= 0x03FF;
-            sign | ((e as u32) << 23) | (m << 13)
+            m &= u32::from(F16_FRAC_MASK);
+            sign | ((e as u32) << F32_EXP_SHIFT) | (m << F16_TO_F32_FRAC)
         }
-    } else if exp == 31 {
-        sign | (0xFF << 23) | (frac << 13)
+    } else if exp == F16_EXP_MAX {
+        sign | (F32_EXP_ALL1 << F32_EXP_SHIFT) | (frac << F16_TO_F32_FRAC)
     } else {
-        sign | ((exp + 112) << 23) | (frac << 13)
+        sign | ((exp + F16_TO_F32_EXP) << F32_EXP_SHIFT) | (frac << F16_TO_F32_FRAC)
     };
     f32::from_bits(f32_bits)
 }

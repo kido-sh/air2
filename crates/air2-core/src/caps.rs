@@ -5,12 +5,51 @@
 
 use crate::error::AirError;
 
+/// Deterministic graphics binding base for Metal `[[texture(i)]]` (`AIR2_TEX_BIND_BASE`).
+pub const TEX_BIND_BASE: u32 = 32;
+
+/// Deterministic graphics binding base for Metal `[[sampler(i)]]` (`AIR2_SAMP_BIND_BASE`).
+pub const SAMP_BIND_BASE: u32 = 48;
+
 /// Default SPIR-V Specialization Constant base ID for compute workgroup size
-/// `(LocalSizeId X, Y, Z)`. Outside Metal's `0..=65535` function constant range.
-pub const DEFAULT_LOCAL_SIZE_SPEC_ID_BASE: u32 = 65536;
+/// `(LocalSizeId X, Y, Z)` (`AIR2_LOCAL_SIZE_ID_BASE`). Outside Metal's `0..=65535` range.
+pub const LOCAL_SIZE_ID_BASE: u32 = 65536;
 
 /// SPIR-V Specialization Constant base ID for Hikari G18 (`1000, 1001, 1002`).
-pub const HIKARI_G18_LOCAL_SIZE_SPEC_ID_BASE: u32 = 1000;
+pub const G18_LOCAL_SIZE_ID: u32 = 1000;
+
+/// Maximum Metal `[[function_constant(N)]]` specialization ID (`AIR2_MAX_FC_SPEC_ID`).
+pub const MAX_FC_SPEC_ID: u32 = 65535;
+
+/// Synthetic `ptrtoint` hi32 namespace tags matching `include/air2.h` (`AIR2_PTR_TAG_*`).
+pub const PTR_TAG_BYTES: u32 = 0x8000_0000;
+pub const PTR_TAG_TG: u32 = 0x4000_0000;
+pub const PTR_TAG_FN: u32 = 0x2000_0000;
+pub const PTR_TAG_LUT: u32 = 0x1000_0000;
+
+/// Backward-compatible alias for [`LOCAL_SIZE_ID_BASE`].
+pub const DEFAULT_LOCAL_SIZE_SPEC_ID_BASE: u32 = LOCAL_SIZE_ID_BASE;
+
+/// Backward-compatible alias for [`G18_LOCAL_SIZE_ID`].
+pub const HIKARI_G18_LOCAL_SIZE_SPEC_ID_BASE: u32 = G18_LOCAL_SIZE_ID;
+
+const VK_DEF_WG_MEM: u32 = 32 * 1024;
+const WEBGPU_MIN_WG_MEM: u32 = 16 * 1024;
+const DEF_SUBGROUP_SIZE: u32 = 32;
+const HALF_SUBGROUP_SIZE: u32 = 16;
+const ARM_SSBO_ALIGN: u32 = 64;
+const WEBGPU_SSBO_ALIGN: u32 = 256;
+
+const _: () = {
+    assert!(TEX_BIND_BASE < SAMP_BIND_BASE);
+    assert!(LOCAL_SIZE_ID_BASE > MAX_FC_SPEC_ID);
+    assert!((PTR_TAG_BYTES & PTR_TAG_TG) == 0);
+    assert!((PTR_TAG_BYTES & PTR_TAG_FN) == 0);
+    assert!((PTR_TAG_BYTES & PTR_TAG_LUT) == 0);
+    assert!((PTR_TAG_TG & PTR_TAG_FN) == 0);
+    assert!((PTR_TAG_TG & PTR_TAG_LUT) == 0);
+    assert!((PTR_TAG_FN & PTR_TAG_LUT) == 0);
+};
 
 /// Vulkan subgroup capability bitmask matching `VkSubgroupFeatureFlagBits`.
 pub const SUBGROUP_BASIC: u32 = 1 << 0;
@@ -192,7 +231,7 @@ impl TargetCaps {
     pub fn from_profile(profile: TargetProfile) -> Self {
         match profile {
             TargetProfile::VulkanGeneric => Self {
-                local_size_spec_id_base: DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
+                local_size_spec_id_base: LOCAL_SIZE_ID_BASE,
                 has_float16: true,
                 has_bfloat16: false,
                 has_int16: true,
@@ -202,14 +241,14 @@ impl TargetCaps {
                 has_int64: true,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
-                max_workgroup_memory: 32768,
+                max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
-                subgroup_size: 32,
+                subgroup_size: DEF_SUBGROUP_SIZE,
                 ssbo_offset_align: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::HikariG18 => Self {
-                local_size_spec_id_base: HIKARI_G18_LOCAL_SIZE_SPEC_ID_BASE,
+                local_size_spec_id_base: G18_LOCAL_SIZE_ID,
                 has_float16: true,
                 has_bfloat16: true,
                 has_int16: true,
@@ -219,14 +258,14 @@ impl TargetCaps {
                 has_int64: true,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
-                max_workgroup_memory: 32768,
+                max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
-                subgroup_size: 32,
+                subgroup_size: DEF_SUBGROUP_SIZE,
                 ssbo_offset_align: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::MaliPanvk => Self {
-                local_size_spec_id_base: DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
+                local_size_spec_id_base: LOCAL_SIZE_ID_BASE,
                 has_float16: true,
                 has_bfloat16: false,
                 has_int16: true,
@@ -236,14 +275,14 @@ impl TargetCaps {
                 has_int64: true,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
-                max_workgroup_memory: 32768,
+                max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
-                subgroup_size: 16,
-                ssbo_offset_align: 64,
+                subgroup_size: HALF_SUBGROUP_SIZE,
+                ssbo_offset_align: ARM_SSBO_ALIGN,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::BroadcomV3d => Self {
-                local_size_spec_id_base: DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
+                local_size_spec_id_base: LOCAL_SIZE_ID_BASE,
                 has_float16: true,
                 has_bfloat16: false,
                 has_int16: true,
@@ -253,14 +292,14 @@ impl TargetCaps {
                 has_int64: false,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
-                max_workgroup_memory: 32768,
+                max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
-                subgroup_size: 16,
-                ssbo_offset_align: 64,
+                subgroup_size: HALF_SUBGROUP_SIZE,
+                ssbo_offset_align: ARM_SSBO_ALIGN,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::WebGpu => Self {
-                local_size_spec_id_base: DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
+                local_size_spec_id_base: LOCAL_SIZE_ID_BASE,
                 has_float16: false,
                 has_bfloat16: false,
                 has_int16: false,
@@ -270,10 +309,10 @@ impl TargetCaps {
                 has_int64: false,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
-                max_workgroup_memory: 16384,
+                max_workgroup_memory: WEBGPU_MIN_WG_MEM,
                 subgroup_ops: 0,
-                subgroup_size: 32,
-                ssbo_offset_align: 256,
+                subgroup_size: DEF_SUBGROUP_SIZE,
+                ssbo_offset_align: WEBGPU_SSBO_ALIGN,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
         }

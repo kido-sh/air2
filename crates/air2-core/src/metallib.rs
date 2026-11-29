@@ -16,9 +16,41 @@ pub const METALLIB_FN_VERTEX: u8 = 0;
 pub const METALLIB_FN_FRAGMENT: u8 = 1;
 pub const METALLIB_FN_COMPUTE: u8 = 2;
 
+pub const RAW_BC_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
+
 const MTLB_HEADER_SIZE: usize = 88;
+const MTLB_OFF_FILESZ: usize = 16;
+const MTLB_OFF_FN_OFF: usize = 24;
+const MTLB_OFF_FN_SZ: usize = 32;
+const MTLB_OFF_PUB_OFF: usize = 40;
+const MTLB_OFF_PUB_SZ: usize = 48;
+const MTLB_OFF_PRIV_OFF: usize = 56;
+const MTLB_OFF_PRIV_SZ: usize = 64;
+const MTLB_OFF_BC_OFF: usize = 72;
+const MTLB_OFF_BC_SZ: usize = 80;
+const MTLB_OFFT_LEN: usize = 24;
+const MTLB_OFFT_BC_OFF: usize = 16;
+const MTLB_MDSZ_LEN: usize = 8;
+const MTLB_RLST_LEN: usize = 16;
+const MTLB_INIT_CAP: usize = 4096;
+
 const FAT_MAX_ARCHS: usize = 32;
+const FAT_HDR_SIZE: usize = 8;
+const FAT32_ENTRY_SIZE: usize = 20;
+const FAT64_ENTRY_SIZE: usize = 32;
+const FAT32_MAGIC_BE: u32 = 0xCAFE_BABE;
+const FAT32_MAGIC_LE: u32 = 0xBEBA_FECA;
+const FAT32_METAL_BE: u32 = 0xCBFE_BABE;
+const FAT64_MAGIC_BE: u32 = 0xCAFE_BABF;
+const FAT64_MAGIC_LE: u32 = 0xBFBA_FECA;
+
 const BITCODE_WRAPPER_MAGIC: u32 = 0x0B17_C0DE;
+const BC_WRAP_HDR_LEN: usize = 20;
+const BC_WRAP_OFF_FIELD: usize = 8;
+const BC_WRAP_SZ_FIELD: usize = 12;
+
+const ASCII_PRINT_MIN: u8 = 0x20;
+const ASCII_DEL: u8 = 0x7F;
 
 /// Function entry sliced directly out of a parsed Apple `.metallib` archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,17 +85,17 @@ impl<'a> MetallibArchive<'a> {
             return Err(AirError::Metallib("truncated MTLB header".to_string()));
         }
 
-        let declared_sz = read_le64(slice, 16)?;
+        let declared_sz = read_le64(slice, MTLB_OFF_FILESZ)?;
         if declared_sz < MTLB_HEADER_SIZE as u64 || declared_sz > slice.len() as u64 {
             return Err(AirError::Metallib(
                 "MTLB declared file size exceeds buffer".to_string(),
             ));
         }
 
-        let fn_off = read_le64(slice, 24)?;
-        let fn_sz = read_le64(slice, 32)?;
-        let bc_off = read_le64(slice, 72)?;
-        let bc_sz = read_le64(slice, 80)?;
+        let fn_off = read_le64(slice, MTLB_OFF_FN_OFF)?;
+        let fn_sz = read_le64(slice, MTLB_OFF_FN_SZ)?;
+        let bc_off = read_le64(slice, MTLB_OFF_BC_OFF)?;
+        let bc_sz = read_le64(slice, MTLB_OFF_BC_SZ)?;
 
         if fn_off < MTLB_HEADER_SIZE as u64
             || fn_off > declared_sz
@@ -103,7 +135,7 @@ impl<'a> MetallibArchive<'a> {
         }
 
         let fn_entries = &slice[fn_off_usize + 4..fn_off_usize + 4 + fn_sz_usize];
-        let mut functions = Vec::with_capacity(fn_count.min(4096));
+        let mut functions = Vec::with_capacity(fn_count.min(MTLB_INIT_CAP));
         let mut pos = 0usize;
 
         for _ in 0..fn_count {
@@ -158,7 +190,10 @@ impl<'a> MetallibArchive<'a> {
                                 "MTLB function name invalid".to_string(),
                             ));
                         }
-                        if val[..nlen].iter().any(|&c| c < 0x20 || c == 0x7F) {
+                        if val[..nlen]
+                            .iter()
+                            .any(|&c| c < ASCII_PRINT_MIN || c == ASCII_DEL)
+                        {
                             return Err(AirError::Metallib(
                                 "MTLB function name contains control characters".to_string(),
                             ));
@@ -175,15 +210,15 @@ impl<'a> MetallibArchive<'a> {
                         fn_type_opt = Some(val[0]);
                     }
                     b"OFFT" => {
-                        if val.len() != 24 {
+                        if val.len() != MTLB_OFFT_LEN {
                             return Err(AirError::Metallib(
                                 "MTLB OFFT tag size invalid".to_string(),
                             ));
                         }
-                        bc_rel_off_opt = Some(read_le64(val, 16)?);
+                        bc_rel_off_opt = Some(read_le64(val, MTLB_OFFT_BC_OFF)?);
                     }
                     b"MDSZ" => {
-                        if val.len() != 8 {
+                        if val.len() != MTLB_MDSZ_LEN {
                             return Err(AirError::Metallib(
                                 "MTLB MDSZ tag size invalid".to_string(),
                             ));
@@ -350,21 +385,21 @@ pub fn extract_metallib_subset_with_spec(
         return Err(AirError::Metallib("truncated MTLB header".to_string()));
     }
 
-    let declared_sz = read_le64(slice, 16)?;
+    let declared_sz = read_le64(slice, MTLB_OFF_FILESZ)?;
     if declared_sz < MTLB_HEADER_SIZE as u64 || declared_sz > slice.len() as u64 {
         return Err(AirError::Metallib(
             "MTLB declared file size exceeds buffer".to_string(),
         ));
     }
 
-    let fn_off = read_le64(slice, 24)?;
-    let fn_sz = read_le64(slice, 32)?;
-    let pub_off = read_le64(slice, 40)?;
-    let pub_sz = read_le64(slice, 48)?;
-    let priv_off = read_le64(slice, 56)?;
-    let priv_sz = read_le64(slice, 64)?;
-    let bc_off = read_le64(slice, 72)?;
-    let bc_sz = read_le64(slice, 80)?;
+    let fn_off = read_le64(slice, MTLB_OFF_FN_OFF)?;
+    let fn_sz = read_le64(slice, MTLB_OFF_FN_SZ)?;
+    let pub_off = read_le64(slice, MTLB_OFF_PUB_OFF)?;
+    let pub_sz = read_le64(slice, MTLB_OFF_PUB_SZ)?;
+    let priv_off = read_le64(slice, MTLB_OFF_PRIV_OFF)?;
+    let priv_sz = read_le64(slice, MTLB_OFF_PRIV_SZ)?;
+    let bc_off = read_le64(slice, MTLB_OFF_BC_OFF)?;
+    let bc_sz = read_le64(slice, MTLB_OFF_BC_SZ)?;
 
     if fn_off < MTLB_HEADER_SIZE as u64
         || fn_off > declared_sz
@@ -449,7 +484,7 @@ pub fn extract_metallib_subset_with_spec(
             let val = &ext[ep..ep + tlen];
             ep += tlen;
             match &tag {
-                b"RLST" if val.len() == 16 => {
+                b"RLST" if val.len() == MTLB_RLST_LEN => {
                     let roff = read_le64(val, 0)?;
                     let rlen = read_le64(val, 8)?;
                     if roff <= declared_sz && rlen <= declared_sz - roff && rlen >= 4 {
@@ -476,8 +511,8 @@ pub fn extract_metallib_subset_with_spec(
     }
 
     let fn_entries = &slice[fn_off_u + 4..fn_off_u + 4 + fn_sz_u];
-    let mut parsed_entries: Vec<RawEntry<'_>> = Vec::with_capacity(fn_count.min(4096));
-    let mut all_bc_offsets: Vec<u64> = Vec::with_capacity(fn_count.min(4096));
+    let mut parsed_entries: Vec<RawEntry<'_>> = Vec::with_capacity(fn_count.min(MTLB_INIT_CAP));
+    let mut all_bc_offsets: Vec<u64> = Vec::with_capacity(fn_count.min(MTLB_INIT_CAP));
     let mut pos = 0usize;
 
     for _ in 0..fn_count {
@@ -547,19 +582,23 @@ pub fn extract_metallib_subset_with_spec(
                     fn_type_opt = Some(val[0]);
                 }
                 b"OFFT" => {
-                    if val.len() != 24 {
+                    if val.len() != MTLB_OFFT_LEN {
                         return Err(AirError::Metallib("MTLB OFFT tag size invalid".to_string()));
                     }
-                    offt_opt = Some((read_le64(val, 0)?, read_le64(val, 8)?, read_le64(val, 16)?));
+                    offt_opt = Some((
+                        read_le64(val, 0)?,
+                        read_le64(val, 8)?,
+                        read_le64(val, MTLB_OFFT_BC_OFF)?,
+                    ));
                 }
                 b"MDSZ" => {
-                    if val.len() != 8 {
+                    if val.len() != MTLB_MDSZ_LEN {
                         return Err(AirError::Metallib("MTLB MDSZ tag size invalid".to_string()));
                     }
                     mdsz_opt = Some(read_le64(val, 0)?);
                 }
                 b"RFLT" => {
-                    if val.len() != 8 {
+                    if val.len() != MTLB_MDSZ_LEN {
                         return Err(AirError::Metallib("MTLB RFLT tag size invalid".to_string()));
                     }
                     rflt_opt = Some(read_le64(val, 0)?);
@@ -925,17 +964,17 @@ pub fn fn_type_name(fn_type: u8) -> &'static str {
 
 /// Unwrap either raw LLVM bitcode (`BC\xC0\xDE`) or a Darwin `0x0B17C0DE` bitcode wrapper.
 pub fn unwrap_bitcode_slice(raw: &[u8]) -> Result<&[u8], AirError> {
-    if raw.len() < 4 || raw.len() > METALLIB_MAX_BITCODE_BYTES {
+    if raw.len() < RAW_BC_MAGIC.len() || raw.len() > METALLIB_MAX_BITCODE_BYTES {
         return Err(AirError::Metallib("bitcode slice out of bounds".to_string()));
     }
     if is_raw_bitcode_magic(raw) {
         return Ok(raw);
     }
-    if raw.len() >= 20 && read_le32(raw, 0)? == BITCODE_WRAPPER_MAGIC {
-        let inner_off = read_le32(raw, 8)? as usize;
-        let inner_sz = read_le32(raw, 12)? as usize;
-        if inner_off < 20
-            || !(4..=METALLIB_MAX_BITCODE_BYTES).contains(&inner_sz)
+    if raw.len() >= BC_WRAP_HDR_LEN && read_le32(raw, 0)? == BITCODE_WRAPPER_MAGIC {
+        let inner_off = read_le32(raw, BC_WRAP_OFF_FIELD)? as usize;
+        let inner_sz = read_le32(raw, BC_WRAP_SZ_FIELD)? as usize;
+        if inner_off < BC_WRAP_HDR_LEN
+            || !(RAW_BC_MAGIC.len()..=METALLIB_MAX_BITCODE_BYTES).contains(&inner_sz)
             || inner_off > raw.len()
             || inner_sz > raw.len() - inner_off
         {
@@ -955,27 +994,27 @@ pub fn unwrap_bitcode_slice(raw: &[u8]) -> Result<&[u8], AirError> {
 }
 
 fn is_raw_bitcode_magic(p: &[u8]) -> bool {
-    p.len() >= 4 && p[0] == 0x42 && p[1] == 0x43 && p[2] == 0xC0 && p[3] == 0xDE
+    p.len() >= RAW_BC_MAGIC.len() && p[..RAW_BC_MAGIC.len()] == RAW_BC_MAGIC
 }
 
 fn locate_mtlb_slice(data: &[u8]) -> Result<&[u8], AirError> {
     if data.len() >= 4 && &data[..4] == b"MTLB" {
         return Ok(data);
     }
-    if data.len() < 8 {
+    if data.len() < FAT_HDR_SIZE {
         return Err(AirError::Metallib("metallib data truncated".to_string()));
     }
     let magic_be = read_be32(data, 0)?;
     let is_fat32 =
-        magic_be == 0xCAFE_BABE || magic_be == 0xBEBA_FECA || magic_be == 0xCBFE_BABE;
-    let is_fat64 = magic_be == 0xCAFE_BABF || magic_be == 0xBFBA_FECA;
+        magic_be == FAT32_MAGIC_BE || magic_be == FAT32_MAGIC_LE || magic_be == FAT32_METAL_BE;
+    let is_fat64 = magic_be == FAT64_MAGIC_BE || magic_be == FAT64_MAGIC_LE;
     if !is_fat32 && !is_fat64 {
         return Err(AirError::Metallib(
             "invalid metallib magic (expected MTLB or Mach-O FAT)".to_string(),
         ));
     }
     let big_endian =
-        magic_be == 0xCAFE_BABE || magic_be == 0xCAFE_BABF || magic_be == 0xCBFE_BABE;
+        magic_be == FAT32_MAGIC_BE || magic_be == FAT64_MAGIC_BE || magic_be == FAT32_METAL_BE;
     let nfat = if big_endian {
         read_be32(data, 4)?
     } else {
@@ -986,14 +1025,18 @@ fn locate_mtlb_slice(data: &[u8]) -> Result<&[u8], AirError> {
             "invalid Mach-O FAT slice count".to_string(),
         ));
     }
-    let entry_sz = if is_fat64 { 32 } else { 20 };
-    if nfat > (data.len() - 8) / entry_sz {
+    let entry_sz = if is_fat64 {
+        FAT64_ENTRY_SIZE
+    } else {
+        FAT32_ENTRY_SIZE
+    };
+    if nfat > (data.len() - FAT_HDR_SIZE) / entry_sz {
         return Err(AirError::Metallib(
             "truncated Mach-O FAT table".to_string(),
         ));
     }
     for i in 0..nfat {
-        let base = 8 + i * entry_sz;
+        let base = FAT_HDR_SIZE + i * entry_sz;
         let (off, sz) = if is_fat64 {
             if big_endian {
                 (read_be64(data, base + 8)?, read_be64(data, base + 16)?)

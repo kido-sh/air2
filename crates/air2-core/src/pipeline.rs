@@ -232,7 +232,7 @@ mod tests {
             input: &[u8],
             _kernel_name: Option<&str>,
         ) -> Result<AirPayload, AirError> {
-            let mut bc = vec![0x42, 0x43, 0xC0, 0xDE];
+            let mut bc = crate::metallib::RAW_BC_MAGIC.to_vec();
             bc.extend_from_slice(input);
             Ok(AirPayload {
                 data: bc,
@@ -260,7 +260,7 @@ mod tests {
             _caps: &TargetCaps,
         ) -> Result<CompiledOutput, AirError> {
             assert_eq!(input_format, INPUT_AIR_BITCODE);
-            assert_eq!(&air[..4], &[0x42, 0x43, 0xC0, 0xDE]);
+            assert_eq!(&air[..4], &crate::metallib::RAW_BC_MAGIC);
             Ok(CompiledOutput {
                 bytes: format!("@compute fn {kernel_name}() {{}}").into_bytes(),
                 target_format: TARGET_WGSL,

@@ -14,6 +14,9 @@ use air2_core::{
     AirError, Backend, CompiledOutput, TargetCaps, INPUT_AIR_BITCODE, INPUT_METALLIB, TARGET_SPIRV,
 };
 
+const SPV_HDR_BYTES: usize = 20;
+const ERR_BUF_CAP: usize = 512;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Air2SpvCaps {
@@ -117,7 +120,7 @@ fn c_err_string(buf: &[c_char]) -> String {
 }
 
 fn take_result(raw: Air2SpvResult) -> Result<CompiledSpirv, AirError> {
-    if raw.spirv.is_null() || raw.spirv_bytes < 20 || (raw.spirv_bytes & 3) != 0 {
+    if raw.spirv.is_null() || raw.spirv_bytes < SPV_HDR_BYTES || (raw.spirv_bytes & 3) != 0 {
         if !raw.spirv.is_null() {
             // SAFETY: pointer was allocated by air2spv C++ backend.
             unsafe { air2spv_free(raw.spirv.cast::<c_void>()) };
@@ -157,7 +160,7 @@ pub fn compile_bitcode_to_spirv(
         binding_mask: 0,
         readonly_mask: 0,
     };
-    let mut err_buf = [0 as c_char; 512];
+    let mut err_buf = [0 as c_char; ERR_BUF_CAP];
 
     // SAFETY: all pointers and lengths are valid for the duration of the FFI call.
     let ok = unsafe {
@@ -200,7 +203,7 @@ pub fn compile_metallib_to_spirv(
         binding_mask: 0,
         readonly_mask: 0,
     };
-    let mut err_buf = [0 as c_char; 512];
+    let mut err_buf = [0 as c_char; ERR_BUF_CAP];
 
     // SAFETY: all pointers and lengths are valid for the duration of the FFI call.
     let ok = unsafe {

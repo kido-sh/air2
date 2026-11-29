@@ -12,6 +12,37 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* C99 compile-time checks for canonical shader ABI constants exported by air2.h. */
+typedef char chk_tex_bind[(AIR2_TEX_BIND_BASE == 32u &&
+                           AIR2_TEXTURE_BINDING_BASE == AIR2_TEX_BIND_BASE)
+                              ? 1
+                              : -1];
+typedef char chk_samp_bind[(AIR2_SAMP_BIND_BASE == 48u &&
+                            AIR2_SAMPLER_BINDING_BASE == AIR2_SAMP_BIND_BASE)
+                               ? 1
+                               : -1];
+typedef char chk_ls_base[(AIR2_LOCAL_SIZE_ID_BASE == 65536u &&
+                          AIR2_G18_LOCAL_SIZE_ID == 1000u &&
+                          AIR2_MAX_FC_SPEC_ID == 65535u)
+                             ? 1
+                             : -1];
+typedef char chk_ptr_tags[(AIR2_PTR_TAG_BYTES == 0x80000000u &&
+                           AIR2_PTR_TAG_TG == 0x40000000u &&
+                           AIR2_PTR_TAG_FN == 0x20000000u &&
+                           AIR2_PTR_TAG_LUT == 0x10000000u)
+                              ? 1
+                              : -1];
+
+#define SPV_MAGIC          0x07230203u
+#define SPV_OP_CAPABILITY  17u
+#define SPV_OP_DECORATE    71u
+#define SPV_DEC_SPEC_ID    1u
+#define SPV_CAP_COOP_MAT   6022u
+#define MACHO_64_MAGIC     0xFEEDFACFu
+#define CPU_TYPE_APPLEGPU  0x01000013u
+#define SUBTYPE_APPLE_G18  0x01C3u
+#define LC_SEGMENT_64      0x19u
+
 static uint8_t *read_file_all(const char *path, size_t *out_len) {
   FILE *f = fopen(path, "rb");
   if (!f) {
@@ -36,7 +67,7 @@ static bool spirv_has_spec_id(const uint8_t *bytes, size_t len, uint32_t target_
   size_t words = len / 4u;
   uint32_t magic = 0;
   memcpy(&magic, bytes, 4);
-  assert(magic == 0x07230203u);
+  assert(magic == SPV_MAGIC);
   size_t i = 5;
   while (i < words) {
     uint32_t hdr = 0;
@@ -44,11 +75,11 @@ static bool spirv_has_spec_id(const uint8_t *bytes, size_t len, uint32_t target_
     uint32_t wc = hdr >> 16;
     uint32_t op = hdr & 0xFFFFu;
     assert(wc >= 1 && i + wc <= words);
-    if (op == 71u && wc >= 4u) { /* OpDecorate */
+    if (op == SPV_OP_DECORATE && wc >= 4u) {
       uint32_t dec = 0, val = 0;
       memcpy(&dec, bytes + (i + 2u) * 4u, 4);
       memcpy(&val, bytes + (i + 3u) * 4u, 4);
-      if (dec == 1u && val == target_id) { /* DecorationSpecId */
+      if (dec == SPV_DEC_SPEC_ID && val == target_id) {
         return true;
       }
     }
@@ -66,7 +97,7 @@ static bool spirv_has_capability(const uint8_t *bytes, size_t len, uint32_t cap)
     uint32_t wc = hdr >> 16;
     uint32_t op = hdr & 0xFFFFu;
     assert(wc >= 1 && i + wc <= words);
-    if (op == 17u && wc >= 2u) { /* OpCapability */
+    if (op == SPV_OP_CAPABILITY && wc >= 2u) {
       uint32_t c = 0;
       memcpy(&c, bytes + (i + 1u) * 4u, 4);
       if (c == cap) return true;
@@ -152,16 +183,16 @@ static void test_tier0_archive_extraction(void) {
   memset(bin, 0, sizeof(bin));
 
   /* Mach-O 64 header */
-  write_le32(bin + 0, 0xFEEDFACFu);
-  write_le32(bin + 4, 0x01000013u); /* CPU_TYPE_APPLEGPU */
-  write_le32(bin + 8, 0x01C3u);     /* Apple G18 */
+  write_le32(bin + 0, MACHO_64_MAGIC);
+  write_le32(bin + 4, CPU_TYPE_APPLEGPU);
+  write_le32(bin + 8, SUBTYPE_APPLE_G18);
   write_le32(bin + 12, 1u);         /* MH_OBJECT */
   write_le32(bin + 16, 1u);         /* ncmds */
   write_le32(bin + 20, seg_sz);     /* sizeofcmds */
 
   /* LC_SEGMENT_64 */
   uint8_t *seg = bin + 32;
-  write_le32(seg + 0, 0x19u);
+  write_le32(seg + 0, LC_SEGMENT_64);
   write_le32(seg + 4, seg_sz);
   memcpy(seg + 8, "__TEXT", 6);
   write_le64(seg + 32, sizeof(payload));
@@ -222,24 +253,24 @@ int main(int argc, char **argv) {
   air2_target_caps_t vk_caps;
   assert(air2_caps_init_preset(&vk_caps, AIR2_PROFILE_VULKAN_GENERIC) == AIR2_OK);
   assert(vk_caps.struct_size == sizeof(air2_target_caps_t));
-  assert(vk_caps.local_size_spec_id_base == 65536u);
+  assert(vk_caps.local_size_spec_id_base == AIR2_LOCAL_SIZE_ID_BASE);
 
   air2_compile_result_t spv_vk;
   assert(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &vk_caps, &spv_vk, err,
                                      sizeof(err)) == AIR2_OK);
   assert(spv_vk.target_format == AIR2_TARGET_SPIRV);
   assert(spv_vk.binding_mask == 0xFu);
-  assert(spirv_has_spec_id(spv_vk.data, spv_vk.data_len, 65536u));
+  assert(spirv_has_spec_id(spv_vk.data, spv_vk.data_len, AIR2_LOCAL_SIZE_ID_BASE));
   air2_result_free(&spv_vk);
 
   air2_target_caps_t g18_caps;
   assert(air2_caps_init_preset(&g18_caps, AIR2_PROFILE_HIKARI_G18) == AIR2_OK);
-  assert(g18_caps.local_size_spec_id_base == 1000u);
+  assert(g18_caps.local_size_spec_id_base == AIR2_G18_LOCAL_SIZE_ID);
 
   air2_compile_result_t spv_g18;
   assert(air2_compile_metallib_spirv(mlib, mlib_len, "matmul_tiled", &g18_caps, &spv_g18, err,
                                      sizeof(err)) == AIR2_OK);
-  assert(spirv_has_spec_id(spv_g18.data, spv_g18.data_len, 1000u));
+  assert(spirv_has_spec_id(spv_g18.data, spv_g18.data_len, AIR2_G18_LOCAL_SIZE_ID));
   air2_result_free(&spv_g18);
 
   /* 3. Compile WGSL from .metallib */
@@ -278,8 +309,8 @@ int main(int argc, char **argv) {
     air2_compile_result_t r_on;
     assert(air2_compile_bitcode_spirv(bc, bc_len, "gemm_fp16_8x8", &cm_on, &r_on, err,
                                       sizeof(err)) == AIR2_OK);
-    assert(spirv_has_capability(r_on.data, r_on.data_len, 6022u)); /* CooperativeMatrixKHR */
-    assert(spirv_has_spec_id(r_on.data, r_on.data_len, 1000u));
+    assert(spirv_has_capability(r_on.data, r_on.data_len, SPV_CAP_COOP_MAT));
+    assert(spirv_has_spec_id(r_on.data, r_on.data_len, AIR2_G18_LOCAL_SIZE_ID));
     air2_result_free(&r_on);
 
     air2_target_caps_t cm_off = vk_caps;
@@ -287,8 +318,8 @@ int main(int argc, char **argv) {
     air2_compile_result_t r_off;
     assert(air2_compile_bitcode_spirv(bc, bc_len, "gemm_fp16_8x8", &cm_off, &r_off, err,
                                       sizeof(err)) == AIR2_OK);
-    assert(!spirv_has_capability(r_off.data, r_off.data_len, 6022u));
-    assert(spirv_has_spec_id(r_off.data, r_off.data_len, 65536u));
+    assert(!spirv_has_capability(r_off.data, r_off.data_len, SPV_CAP_COOP_MAT));
+    assert(spirv_has_spec_id(r_off.data, r_off.data_len, AIR2_LOCAL_SIZE_ID_BASE));
     air2_result_free(&r_off);
     free(bc);
   }
@@ -324,7 +355,7 @@ int main(int argc, char **argv) {
   /* One-shot custom -> SPIR-V */
   assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
                               "vec_add", &g18_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
-  assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, 1000u));
+  assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_G18_LOCAL_SIZE_ID));
   air2_result_free(&ctx_res);
   assert(mctx.lower_calls == 1 && mctx.free_calls == 1);
 

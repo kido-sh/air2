@@ -2264,6 +2264,9 @@ impl ModuleDecoder {
     }
 }
 
+const VBR6_DATA_MASK: u64 = 0x1F;
+const VBR6_CONT_BIT: u64 = 0x20;
+
 /// Read a bit-packed 6-bit VBR integer from `METADATA_STRINGS` length table
 /// (identical to LLVM's `SimpleBitstreamCursor::ReadVBR(6)`).
 fn read_blob_vbr6(blob: &[u8], bit_pos: &mut usize, bit_limit: usize) -> Result<u64, AirError> {
@@ -2282,11 +2285,11 @@ fn read_blob_vbr6(blob: &[u8], bit_pos: &mut usize, bit_limit: usize) -> Result<
             chunk |= bit << b;
         }
         *bit_pos += 6;
-        let data = chunk & 0x1F;
+        let data = chunk & VBR6_DATA_MASK;
         if shift < 64 {
             val |= data << shift;
         }
-        if (chunk & 0x20) == 0 {
+        if (chunk & VBR6_CONT_BIT) == 0 {
             return Ok(val);
         }
         shift += 5;

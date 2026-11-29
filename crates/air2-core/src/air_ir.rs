@@ -876,10 +876,11 @@ impl AirModule {
             let sid = spec_id.ok_or_else(|| {
                 AirError::Lower("invalid air.function_constants location_index".to_string())
             })?;
-            if sid > 65535 {
-                return Err(AirError::Lower(
-                    "function constant SpecId exceeds 65535".to_string(),
-                ));
+            if sid > crate::caps::MAX_FC_SPEC_ID {
+                return Err(AirError::Lower(format!(
+                    "function constant SpecId exceeds {}",
+                    crate::caps::MAX_FC_SPEC_ID
+                )));
             }
             if !used_ids.insert(sid) {
                 return Err(AirError::Lower(

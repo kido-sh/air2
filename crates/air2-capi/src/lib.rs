@@ -19,14 +19,31 @@ use std::sync::{Arc, Mutex, OnceLock};
 use air2_core::{
     detect_air_entry_stage, extract_native_binary, unwrap_bitcode_slice, AirError, AirPayload,
     ArchiveError, Backend, CompiledOutput, CompilerContext, Frontend, GpuArch, MetallibArchive,
-    ShaderStageKind, TargetCaps, TargetProfile, INPUT_AIR_BITCODE, INPUT_METALLIB, TARGET_SPIRV,
-    TARGET_WGSL,
+    ShaderStageKind, TargetCaps, TargetProfile, G18_LOCAL_SIZE_ID, INPUT_AIR_BITCODE,
+    INPUT_METALLIB, LOCAL_SIZE_ID_BASE, MAX_FC_SPEC_ID, PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT,
+    PTR_TAG_TG, SAMP_BIND_BASE, TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
 };
 #[cfg(any(feature = "llvm", test))]
 use air2_core::METALLIB_FN_COMPUTE;
 use air2_naga::{CompileOptions, GraphicsReflection, WgslBackend};
 
 pub const AIR2_ABI_VERSION: u32 = 1;
+
+const DEF_WG_SIZE: [u32; 3] = [64, 1, 1];
+const ERR_BUF_CAP: usize = 512;
+
+// Compile-time parity checks against canonical shader ABI constants in `include/air2.h`.
+const _: () = {
+    assert!(TEX_BIND_BASE == 32);
+    assert!(SAMP_BIND_BASE == 48);
+    assert!(LOCAL_SIZE_ID_BASE == 65536);
+    assert!(G18_LOCAL_SIZE_ID == 1000);
+    assert!(MAX_FC_SPEC_ID == 65535);
+    assert!(PTR_TAG_BYTES == 0x8000_0000);
+    assert!(PTR_TAG_TG == 0x4000_0000);
+    assert!(PTR_TAG_FN == 0x2000_0000);
+    assert!(PTR_TAG_LUT == 0x1000_0000);
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,7 +274,7 @@ impl Frontend for CFrontendAdapter {
         let mut out_ptr: *mut u8 = ptr::null_mut();
         let mut out_len: usize = 0;
         let mut out_fmt: u32 = 0;
-        let mut err_buf = [0 as c_char; 512];
+        let mut err_buf = [0 as c_char; ERR_BUF_CAP];
 
         // SAFETY: all pointers are valid for the duration of the C callback invocation.
         let status = unsafe {
@@ -360,7 +377,7 @@ fn parse_caps(
     default_profile: TargetProfile,
 ) -> Result<(TargetCaps, [u32; 3]), AirError> {
     if caps_ptr.is_null() {
-        return Ok((TargetCaps::from_profile(default_profile), [64, 1, 1]));
+        return Ok((TargetCaps::from_profile(default_profile), DEF_WG_SIZE));
     }
     // SAFETY: caller passed non-null pointer to Air2TargetCaps; check size/ABI fields first.
     let raw = unsafe { &*caps_ptr };
@@ -401,7 +418,7 @@ fn parse_caps(
     {
         raw.wgsl_workgroup_size
     } else {
-        [64, 1, 1]
+        DEF_WG_SIZE
     };
     Ok((tc, wg))
 }
@@ -689,7 +706,7 @@ pub unsafe extern "C" fn air2_caps_init_preset(caps: *mut Air2TargetCaps, profil
                 subgroup_ops: tc.subgroup_ops,
                 subgroup_size: tc.subgroup_size,
                 ssbo_offset_align: tc.ssbo_offset_align,
-                wgsl_workgroup_size: [64, 1, 1],
+                wgsl_workgroup_size: DEF_WG_SIZE,
                 has_float16: tc.has_float16,
                 has_bfloat16: tc.has_bfloat16,
                 has_int16: tc.has_int16,
@@ -1181,7 +1198,7 @@ mod tests {
         assert_eq!(st, Air2Status::Ok);
         let mut caps = unsafe { caps.assume_init() };
         assert_eq!(caps.abi_version, AIR2_ABI_VERSION);
-        assert_eq!(caps.local_size_spec_id_base, 1000);
+        assert_eq!(caps.local_size_spec_id_base, G18_LOCAL_SIZE_ID);
         assert!(caps.has_bfloat16);
 
         // Corrupt struct_size -> cleanly rejected.
@@ -1255,8 +1272,9 @@ mod tests {
         let mut vs_spv = unsafe { vs_spv.assume_init() };
         assert_eq!(vs_spv.target_format, TARGET_SPIRV);
         assert!(vs_spv.data_len >= 20 && vs_spv.data_len % 4 == 0);
+        const SPV_MAGIC: u32 = 0x0723_0203;
         let magic = unsafe { std::slice::from_raw_parts(vs_spv.data, 4) };
-        assert_eq!(u32::from_le_bytes(magic.try_into().unwrap()), 0x0723_0203);
+        assert_eq!(u32::from_le_bytes(magic.try_into().unwrap()), SPV_MAGIC);
         assert_eq!(vs_spv.binding_mask, 1);
 
         let mut ginfo = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();

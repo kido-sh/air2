@@ -25,6 +25,14 @@ pub const MAX_NATIVE_TEXT_BYTES: usize = 16 * 1024 * 1024;
 /// Size of the Apple G18 `MTLBinaryArchive` NOP preamble stripped before entry.
 pub const G18_PREAMBLE_BYTES: usize = 0x40;
 
+const MACHO64_HDR_SIZE: usize = 32;
+const SEG64_CMD_SIZE: usize = 72;
+const SECT64_SIZE: usize = 80;
+const G18_HDR_PREFIX: [u8; 4] = [0xA3, 0x00, 0x01, 0x00];
+const G18_HDR_TAIL: [u8; 2] = [0x08, 0x04];
+const G18_NOP_PAIR: [u8; 2] = [0x08, 0x00];
+const G18_HDR_LEN: usize = 12;
+
 /// Canonical Mach-O `cpusubtype` tags for Apple GPU families.
 pub const SUBTYPE_APPLE_G13: u32 = 0x0101;
 pub const SUBTYPE_APPLE_G14: u32 = 0x0111;
@@ -148,7 +156,7 @@ pub fn extract_native_binary(
     data: &[u8],
     arch_filter: GpuArch,
 ) -> Result<ExtractedNativeBinary, ArchiveError> {
-    if data.len() < 32 {
+    if data.len() < MACHO64_HDR_SIZE {
         return Err(ArchiveError::Malformed(
             "archive buffer shorter than 32-byte Mach-O 64 header".to_string(),
         ));
@@ -159,7 +167,7 @@ pub fn extract_native_binary(
     let mut saw_malformed_macho = false;
 
     let mut i = 0usize;
-    while i.saturating_add(32) <= data.len() {
+    while i.saturating_add(MACHO64_HDR_SIZE) <= data.len() {
         let magic = read_le32(data, i);
         if magic != MACHO_64_MAGIC {
             i += 4;
@@ -172,7 +180,7 @@ pub fn extract_native_binary(
         let ncmds = read_le32(data, i + 16);
         let sizeofcmds = read_le32(data, i + 20) as usize;
 
-        let cmds_start = match i.checked_add(32) {
+        let cmds_start = match i.checked_add(MACHO64_HDR_SIZE) {
             Some(v) if v <= data.len() => v,
             _ => {
                 saw_malformed_macho = true;
@@ -209,11 +217,11 @@ pub fn extract_native_binary(
                 }
             };
 
-            if cmd == LC_SEGMENT_64 && csz >= 72 {
+            if cmd == LC_SEGMENT_64 && csz >= SEG64_CMD_SIZE {
                 let nsects = read_le32(data, off + 64);
-                let mut so = off + 72;
+                let mut so = off + SEG64_CMD_SIZE;
                 for _ in 0..nsects {
-                    let sect_end = match so.checked_add(80) {
+                    let sect_end = match so.checked_add(SECT64_SIZE) {
                         Some(v) if v <= cmd_end => v,
                         _ => {
                             saw_malformed_macho = true;
@@ -315,17 +323,13 @@ fn is_text_section(sect_name: &[u8], seg_name: &[u8]) -> bool {
 /// up to offset `0x40`.
 fn strip_g18_nop_preamble(code: &[u8]) -> (&[u8], bool) {
     if code.len() > G18_PREAMBLE_BYTES
-        && code[0] == 0xA3
-        && code[1] == 0x00
-        && code[2] == 0x01
-        && code[3] == 0x00
-        && code[10] == 0x08
-        && code[11] == 0x04
+        && code[..4] == G18_HDR_PREFIX
+        && code[10..G18_HDR_LEN] == G18_HDR_TAIL
     {
         let mut only_nops = true;
-        let mut k = 12usize;
+        let mut k = G18_HDR_LEN;
         while k < G18_PREAMBLE_BYTES {
-            if code[k] != 0x08 || code[k + 1] != 0x00 {
+            if code[k..k + 2] != G18_NOP_PAIR {
                 only_nops = false;
                 break;
             }
