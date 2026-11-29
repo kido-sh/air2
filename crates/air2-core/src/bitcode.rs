@@ -846,7 +846,11 @@ impl ModuleDecoder {
                         }
                         CST_CODE_FLOAT => {
                             let bits = rec.ops.first().copied().unwrap_or(0);
-                            match self.types.get(ty) {
+                            let scalar_ty = match self.types.get(ty) {
+                                Some(AirType::Vector { elem, .. }) => self.types.get(*elem),
+                                other => other,
+                            };
+                            match scalar_ty {
                                 Some(AirType::Half) => AirConst::Float16(bits as u16),
                                 Some(AirType::BFloat) => AirConst::BFloat16(bits as u16),
                                 Some(AirType::Float) => AirConst::Float32(f32::from_bits(bits as u32)),

@@ -411,6 +411,15 @@ pub enum AirBuiltin {
     QuadgroupSize,
     QuadgroupId,
     NumQuadgroups,
+    // Vertex & Fragment graphics builtins
+    VertexId,
+    InstanceId,
+    BaseVertex,
+    BaseInstance,
+    Position,
+    FrontFacing,
+    SampleId,
+    PointCoord,
 }
 
 /// Concrete specialization value for a Metal `[[function_constant(N)]]`.
@@ -960,7 +969,7 @@ fn align_up_u32(v: u32, align: u32) -> Result<u32, AirError> {
     }
 }
 
-fn parse_builtin_tag(s: &str) -> Option<AirBuiltin> {
+pub(crate) fn parse_builtin_tag(s: &str) -> Option<AirBuiltin> {
     match s {
         "air.thread_position_in_grid" => Some(AirBuiltin::GlobalInvocationId),
         "air.thread_position_in_threadgroup" => Some(AirBuiltin::LocalInvocationId),
@@ -977,6 +986,14 @@ fn parse_builtin_tag(s: &str) -> Option<AirBuiltin> {
         "air.threads_per_quadgroup" => Some(AirBuiltin::QuadgroupSize),
         "air.quadgroup_index_in_threadgroup" => Some(AirBuiltin::QuadgroupId),
         "air.quadgroups_per_threadgroup" => Some(AirBuiltin::NumQuadgroups),
+        "air.vertex_id" => Some(AirBuiltin::VertexId),
+        "air.instance_id" => Some(AirBuiltin::InstanceId),
+        "air.base_vertex" => Some(AirBuiltin::BaseVertex),
+        "air.base_instance" => Some(AirBuiltin::BaseInstance),
+        "air.position" => Some(AirBuiltin::Position),
+        "air.front_facing" => Some(AirBuiltin::FrontFacing),
+        "air.sample_id" => Some(AirBuiltin::SampleId),
+        "air.point_coord" => Some(AirBuiltin::PointCoord),
         _ => None,
     }
 }

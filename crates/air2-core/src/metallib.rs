@@ -249,11 +249,35 @@ impl<'a> MetallibArchive<'a> {
             .collect()
     }
 
+    pub fn vertex_names(&self) -> Vec<&'a str> {
+        self.functions
+            .iter()
+            .filter(|f| f.fn_type == METALLIB_FN_VERTEX)
+            .map(|f| f.name)
+            .collect()
+    }
+
+    pub fn fragment_names(&self) -> Vec<&'a str> {
+        self.functions
+            .iter()
+            .filter(|f| f.fn_type == METALLIB_FN_FRAGMENT)
+            .map(|f| f.name)
+            .collect()
+    }
+
     pub fn find_compute(&self, name: &str) -> Option<MetallibFunc<'a>> {
+        self.find_by_type(name, METALLIB_FN_COMPUTE)
+    }
+
+    pub fn find_by_type(&self, name: &str, fn_type: u8) -> Option<MetallibFunc<'a>> {
         self.functions
             .iter()
             .copied()
-            .find(|f| f.fn_type == METALLIB_FN_COMPUTE && f.name == name)
+            .find(|f| f.fn_type == fn_type && f.name == name)
+    }
+
+    pub fn find_function(&self, name: &str) -> Option<MetallibFunc<'a>> {
+        self.functions.iter().copied().find(|f| f.name == name)
     }
 
     pub fn inspect_entries(&self) -> Vec<MetallibFuncInfo> {

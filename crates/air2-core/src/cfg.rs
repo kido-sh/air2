@@ -56,7 +56,7 @@ pub enum StructuredNode {
     },
     Break,
     Continue,
-    Return,
+    Return(Option<ValueId>),
     /// Universal fallback for irreducible CFGs or complex multi-exit loops.
     StateMachine {
         entry: BlockId,
@@ -671,14 +671,18 @@ impl CfgInfo {
             let term = match func.blocks[b].insts.last() {
                 Some(t) => t,
                 None => {
-                    out.push(StructuredNode::Return);
+                    out.push(StructuredNode::Return(None));
                     break;
                 }
             };
 
             match term {
-                AirInst::Ret { .. } | AirInst::Unreachable => {
-                    out.push(StructuredNode::Return);
+                AirInst::Ret { val } => {
+                    out.push(StructuredNode::Return(*val));
+                    break;
+                }
+                AirInst::Unreachable => {
+                    out.push(StructuredNode::Return(None));
                     break;
                 }
                 AirInst::Br { dest } => {
@@ -699,7 +703,7 @@ impl CfgInfo {
                         if !ctx.body.contains(&dst) {
                             if is_trivial_return_block(func, dst) {
                                 out.push(StructuredNode::BasicBlock(dst));
-                                out.push(StructuredNode::Return);
+                                out.push(StructuredNode::Return(block_ret_val(func, dst)));
                                 break;
                             }
                             if !in_switch {
@@ -828,7 +832,7 @@ impl CfgInfo {
                     }
                 }
                 _ => {
-                    out.push(StructuredNode::Return);
+                    out.push(StructuredNode::Return(None));
                     break;
                 }
             }
@@ -866,7 +870,7 @@ impl CfgInfo {
             if !ctx.body.contains(&target) {
                 if is_trivial_return_block(func, target) {
                     arm.push(StructuredNode::BasicBlock(target));
-                    arm.push(StructuredNode::Return);
+                    arm.push(StructuredNode::Return(block_ret_val(func, target)));
                     return Ok(arm);
                 }
                 if !in_switch {
@@ -1043,8 +1047,15 @@ struct LoopCtx<'a> {
 fn nodes_end_with_jump(nodes: &[StructuredNode]) -> bool {
     matches!(
         nodes.last(),
-        Some(StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return)
+        Some(StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return(_))
     )
+}
+
+fn block_ret_val(func: &AirFunction, b: BlockId) -> Option<ValueId> {
+    match func.blocks[b].insts.last() {
+        Some(AirInst::Ret { val }) => *val,
+        _ => None,
+    }
 }
 
 fn is_trivial_return_block(func: &AirFunction, b: BlockId) -> bool {
