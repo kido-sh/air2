@@ -684,7 +684,8 @@ fn external_metallib_compatibility_survey() {
     let mut lowered_ok = 0usize;
     let mut wgsl_ok = 0usize;
     let mut err_buckets: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    let families: &[(&str, fn(&str) -> bool)] = &[
+    type FamilyMatcher = (&'static str, fn(&str) -> bool);
+    let families: &[FamilyMatcher] = &[
         ("copy", |n| n.contains("copy")),
         ("binary", |n| {
             n.starts_with("vv_")
@@ -1281,7 +1282,9 @@ fn three_tier_simdgroup_matrix_8x8_and_is_uniform_numerical_e2e() {
             );
         }
 
-        // Tier 1 (Subgroups): zero shared mem, register-tiled subgroupShuffle + fma, real GPU E2E.
+        // Subgroups mode: prefers fast 1-barrier ping-pong vec2<f32> workgroup scratchpad
+        // when it fits within WebGPU's 16 KiB minimum budget (2.5-3.5x faster than subgroupShuffle
+        // on Apple Silicon), while keeping `enable subgroups;` for subgroup builtins & reductions.
         {
             let opts = CompileOptions {
                 workgroup_size: [32, 2, 1],
@@ -1295,11 +1298,7 @@ fn three_tier_simdgroup_matrix_8x8_and_is_uniform_numerical_e2e() {
             assert_eq!(lowered.workgroup_size, [64, 1, 1]);
             let wgsl = to_wgsl(&lowered).expect("Tier 1 WGSL emit failed");
             assert!(wgsl.contains("enable subgroups;"));
-            assert!(wgsl.contains("subgroupShuffle("));
-            assert!(
-                !wgsl.contains("var<workgroup>"),
-                "Tier 1 Subgroups must use ZERO extra workgroup memory:\n{wgsl}"
-            );
+            assert!(wgsl.contains("_air2_mma_scratch: array<vec2<f32>, 288>"));
 
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(gpu) = WgpuHarness::try_new_with_subgroups(true) {
@@ -1354,7 +1353,7 @@ fn three_tier_simdgroup_matrix_8x8_and_is_uniform_numerical_e2e() {
                 !wgsl.contains("enable subgroups"),
                 "Tier 2 Baseline must not emit enable subgroups:\n{wgsl}"
             );
-            assert!(wgsl.contains("_air2_mma_scratch: array<f32, 144>"));
+            assert!(wgsl.contains("_air2_mma_scratch: array<vec2<f32>, 288>"));
 
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(gpu) = WgpuHarness::try_new_with_subgroups(false) {
@@ -1390,6 +1389,396 @@ fn three_tier_simdgroup_matrix_8x8_and_is_uniform_numerical_e2e() {
                     "[WebGPU Tier 2 PASS] simdgroup_matrix_8x8(transpose_b={transpose_b}, 2 tiles, zero extensions): max_err={max_err:.2e}"
                 );
             }
+        }
+
+        // Subgroups tight-workgroup fallback: when 32 simdgroups exceed WebGPU's 16 KiB
+        // fast-scratchpad budget, Subgroups mode automatically falls back to vectorized 12-vec2 subgroupShuffle
+        // with zero extra workgroup memory.
+        {
+            let opts = CompileOptions {
+                workgroup_size: [32, 32, 1],
+                matrix_tier: SubgroupMatrixTier::Subgroups,
+                ..Default::default()
+            };
+            let lowered = air2_naga::lower_kernel(&air, "mma_8x8_test", &opts)
+                .expect("Subgroups shuffle-fallback lowering failed");
+            assert!(lowered.uses_subgroups);
+            let wgsl = to_wgsl(&lowered).expect("Subgroups shuffle-fallback WGSL emit failed");
+            assert!(wgsl.contains("enable subgroups;"));
+            assert!(wgsl.contains("subgroupShuffle("));
+            assert!(
+                !wgsl.contains("var<workgroup>"),
+                "Subgroups shuffle fallback must use ZERO extra workgroup memory:\n{wgsl}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dynamic_offset_memcpy_aligned_vs_unaligned_e2e() {
+    use air2_core::air_ir::*;
+    use std::collections::BTreeMap;
+
+    // Build synthetic AIR kernel testing dynamic-offset `llvm.memcpy` into threadgroup memory:
+    // - `aligned == true`: `float*` GEP at `tid * 4` (`len = 16` bytes = 4 floats) -> 0 atomics!
+    // - `aligned == false`: `i8*` GEP at `tid * 8 + 1` (`len = 7` bytes) -> preserves atomic RMW!
+    let build_memcpy_air = |aligned: bool| -> AirModule {
+        // Types:
+        // 0: void
+        // 1: i1
+        // 2: i8
+        // 3: i32
+        // 4: i64
+        // 5: f32
+        // 6: ptr addrspace(1) i8
+        // 7: ptr addrspace(1) f32
+        // 8: ptr addrspace(3) i8
+        // 9: ptr addrspace(3) f32
+        // 10: [256 x f32] (1024 bytes)
+        // 11: ptr addrspace(3) [256 x f32]
+        // 12: [512 x i8] (512 bytes)
+        // 13: ptr addrspace(3) [512 x i8]
+        // 14: fn void(ptr1, ptr1, i32)
+        // 15: fn void(ptr3 i8, ptr1 i8, i64, i1)  (llvm.memcpy.p3i8.p1i8.i64)
+        // 16: fn void(i32)                         (air.wg.barrier)
+        let buf_ptr_ty = if aligned { 7 } else { 6 };
+        let tg_arr_ty = if aligned { 10 } else { 12 };
+        let tg_ptr_ty = if aligned { 11 } else { 13 };
+        let types = vec![
+            AirType::Void,
+            AirType::Int(1),
+            AirType::Int(8),
+            AirType::Int(32),
+            AirType::Int(64),
+            AirType::Float,
+            AirType::Pointer { pointee: Some(2), addr_space: 1 },
+            AirType::Pointer { pointee: Some(5), addr_space: 1 },
+            AirType::Pointer { pointee: Some(2), addr_space: 3 },
+            AirType::Pointer { pointee: Some(5), addr_space: 3 },
+            AirType::Array { elem: 5, len: 256 },
+            AirType::Pointer { pointee: Some(10), addr_space: 3 },
+            AirType::Array { elem: 2, len: 512 },
+            AirType::Pointer { pointee: Some(12), addr_space: 3 },
+            AirType::Function { ret: 0, params: vec![buf_ptr_ty, buf_ptr_ty, 3], vararg: false },
+            AirType::Function { ret: 0, params: vec![8, 6, 4, 1], vararg: false },
+            AirType::Function { ret: 0, params: vec![3], vararg: false },
+        ];
+
+        // Module values:
+        // 0: fn memcpy_test
+        // 1: fn llvm.memcpy.p3i8.p1i8.i64
+        // 2: fn air.wg.barrier
+        // 3: global tg_buf (addrspace 3)
+        // 4..12: constants
+        let module_values = vec![
+            AirValue { ty: 14, kind: AirValueKind::Function(0) },
+            AirValue { ty: 15, kind: AirValueKind::Function(1) },
+            AirValue { ty: 16, kind: AirValueKind::Function(2) },
+            AirValue { ty: tg_ptr_ty, kind: AirValueKind::Global(0) },
+            AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(0)) },  // 4: i32 0
+            AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(1)) },  // 5: i32 1
+            AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(2)) },  // 6: i32 2
+            AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(4)) },  // 7: i32 4
+            AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(8)) },  // 8: i32 8
+            AirValue { ty: 4, kind: AirValueKind::Const(AirConst::Int(16)) }, // 9: i64 16
+            AirValue { ty: 4, kind: AirValueKind::Const(AirConst::Int(7)) },  // 10: i64 7
+            AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(0)) },  // 11: i1 false
+            AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(3)) },  // 12: i32 3
+        ];
+        let mv_len = module_values.len();
+        let arg_src = mv_len;
+        let arg_dst = mv_len + 1;
+        let arg_tid = mv_len + 2;
+
+        let mut local_values = vec![
+            AirValue { ty: buf_ptr_ty, kind: AirValueKind::Arg(0) },
+            AirValue { ty: buf_ptr_ty, kind: AirValueKind::Arg(1) },
+            AirValue { ty: 3, kind: AirValueKind::Arg(2) },
+        ];
+        let mut push_local = |ty: TypeId, kind: AirValueKind| -> ValueId {
+            let id = mv_len + local_values.len();
+            local_values.push(AirValue { ty, kind });
+            id
+        };
+
+        let mut insts = Vec::new();
+        if aligned {
+            // base_idx = tid * 4
+            let base_idx = push_local(3, AirValueKind::Inst);
+            insts.push(AirInst::BinOp {
+                result: base_idx, ty: 3, op: BinOp::Mul, lhs: arg_tid, rhs: 7,
+            });
+            let src_gep = push_local(7, AirValueKind::Inst);
+            insts.push(AirInst::Gep {
+                result: src_gep, ty: 7, source_elem_ty: Some(5), base: arg_src,
+                indices: vec![base_idx],
+            });
+            let src_i8 = push_local(6, AirValueKind::Inst);
+            insts.push(AirInst::Cast {
+                result: src_i8, ty: 6, op: CastOp::BitCast, operand: src_gep,
+            });
+            let tg_gep = push_local(9, AirValueKind::Inst);
+            insts.push(AirInst::Gep {
+                result: tg_gep, ty: 9, source_elem_ty: Some(10), base: 3,
+                indices: vec![4, base_idx],
+            });
+            let tg_i8 = push_local(8, AirValueKind::Inst);
+            insts.push(AirInst::Cast {
+                result: tg_i8, ty: 8, op: CastOp::BitCast, operand: tg_gep,
+            });
+            // Dynamic-offset 4B-aligned memcpy (16 bytes) from storage to workgroup.
+            insts.push(AirInst::Call {
+                result: None, ty: 0, callee: 1, args: vec![tg_i8, src_i8, 9, 11],
+            });
+            insts.push(AirInst::Call {
+                result: None, ty: 0, callee: 2, args: vec![6],
+            });
+            // Read back 4 floats from workgroup and store to dst.
+            for k in 0..4usize {
+                let k_val = match k {
+                    0 => 4,
+                    1 => 5,
+                    2 => 6,
+                    _ => 12,
+                };
+                let tg_k = push_local(9, AirValueKind::Inst);
+                insts.push(AirInst::Gep {
+                    result: tg_k, ty: 9, source_elem_ty: Some(5), base: tg_gep,
+                    indices: vec![k_val],
+                });
+                let v = push_local(5, AirValueKind::Inst);
+                insts.push(AirInst::Load { result: v, ty: 5, ptr: tg_k, align: 4 });
+                let dst_k = push_local(7, AirValueKind::Inst);
+                insts.push(AirInst::Gep {
+                    result: dst_k, ty: 7, source_elem_ty: Some(5), base: arg_dst,
+                    indices: vec![base_idx],
+                });
+                let dst_ki = push_local(7, AirValueKind::Inst);
+                insts.push(AirInst::Gep {
+                    result: dst_ki, ty: 7, source_elem_ty: Some(5), base: dst_k,
+                    indices: vec![k_val],
+                });
+                insts.push(AirInst::Store { ptr: dst_ki, val: v, align: 4 });
+            }
+        } else {
+            // byte_off = tid * 8 + 1 (unaligned!)
+            let t8 = push_local(3, AirValueKind::Inst);
+            insts.push(AirInst::BinOp {
+                result: t8, ty: 3, op: BinOp::Mul, lhs: arg_tid, rhs: 8,
+            });
+            let off1 = push_local(3, AirValueKind::Inst);
+            insts.push(AirInst::BinOp {
+                result: off1, ty: 3, op: BinOp::Add, lhs: t8, rhs: 5,
+            });
+            let src_p = push_local(6, AirValueKind::Inst);
+            insts.push(AirInst::Gep {
+                result: src_p, ty: 6, source_elem_ty: Some(2), base: arg_src,
+                indices: vec![off1],
+            });
+            let tg_p = push_local(8, AirValueKind::Inst);
+            insts.push(AirInst::Gep {
+                result: tg_p, ty: 8, source_elem_ty: Some(12), base: 3,
+                indices: vec![4, off1],
+            });
+            // Dynamic-offset unaligned memcpy (7 bytes) from storage to workgroup.
+            insts.push(AirInst::Call {
+                result: None, ty: 0, callee: 1, args: vec![tg_p, src_p, 10, 11],
+            });
+            insts.push(AirInst::Call {
+                result: None, ty: 0, callee: 2, args: vec![6],
+            });
+            // Read back 7 bytes from workgroup and store to dst at same unaligned offset.
+            let dst_p = push_local(6, AirValueKind::Inst);
+            insts.push(AirInst::Gep {
+                result: dst_p, ty: 6, source_elem_ty: Some(2), base: arg_dst,
+                indices: vec![off1],
+            });
+            for k in 0..7u32 {
+                let c_k = push_local(3, AirValueKind::Const(AirConst::Int(u64::from(k))));
+                let tg_k = push_local(8, AirValueKind::Inst);
+                insts.push(AirInst::Gep {
+                    result: tg_k, ty: 8, source_elem_ty: Some(2), base: tg_p,
+                    indices: vec![c_k],
+                });
+                let b = push_local(2, AirValueKind::Inst);
+                insts.push(AirInst::Load { result: b, ty: 2, ptr: tg_k, align: 1 });
+                let dst_k = push_local(6, AirValueKind::Inst);
+                insts.push(AirInst::Gep {
+                    result: dst_k, ty: 6, source_elem_ty: Some(2), base: dst_p,
+                    indices: vec![c_k],
+                });
+                insts.push(AirInst::Store { ptr: dst_k, val: b, align: 1 });
+            }
+        }
+        insts.push(AirInst::Ret { val: None });
+
+        let globals = vec![AirGlobal {
+            name: "tg_buf".to_string(),
+            value_id: 3,
+            value_ty: tg_arr_ty,
+            ptr_ty: tg_ptr_ty,
+            addr_space: 3,
+            is_const: false,
+            init_val: None,
+            section: String::new(),
+            strtab_range: None,
+        }];
+        let functions = vec![
+            AirFunction {
+                name: "memcpy_test".to_string(),
+                value_id: 0,
+                func_ty: 14,
+                ret_ty: 0,
+                param_tys: vec![buf_ptr_ty, buf_ptr_ty, 3],
+                is_proto: false,
+                section: String::new(),
+                blocks: vec![AirBasicBlock { insts }],
+                local_values,
+                arg_value_base: mv_len,
+                strtab_range: None,
+            },
+            AirFunction {
+                name: "llvm.memcpy.p3i8.p1i8.i64".to_string(),
+                value_id: 1,
+                func_ty: 15,
+                ret_ty: 0,
+                param_tys: vec![8, 6, 4, 1],
+                is_proto: true,
+                section: String::new(),
+                blocks: Vec::new(),
+                local_values: Vec::new(),
+                arg_value_base: mv_len,
+                strtab_range: None,
+            },
+            AirFunction {
+                name: "air.wg.barrier".to_string(),
+                value_id: 2,
+                func_ty: 16,
+                ret_ty: 0,
+                param_tys: vec![3],
+                is_proto: true,
+                section: String::new(),
+                blocks: Vec::new(),
+                local_values: Vec::new(),
+                arg_value_base: mv_len,
+                strtab_range: None,
+            },
+        ];
+
+        let mut metadata: Vec<AirMd> = Vec::new();
+        let mut add_md = |m: AirMd| -> MdId {
+            let id = metadata.len();
+            metadata.push(m);
+            id
+        };
+        let s_buf = add_md(AirMd::String("air.buffer".to_string()));
+        let s_loc = add_md(AirMd::String("air.location_index".to_string()));
+        let s_rd = add_md(AirMd::String("air.read".to_string()));
+        let s_rw = add_md(AirMd::String("air.read_write".to_string()));
+        let s_as = add_md(AirMd::String("air.address_space".to_string()));
+        let s_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+        let v0 = add_md(AirMd::Value { ty: 3, val: 4 });
+        let v1 = add_md(AirMd::Value { ty: 3, val: 5 });
+        let v2 = add_md(AirMd::Value { ty: 3, val: 6 });
+        let v_fn = add_md(AirMd::Value { ty: 14, val: 0 });
+        let empty = add_md(AirMd::Node(vec![]));
+        let a0 = add_md(AirMd::Node(vec![
+            Some(v0), Some(s_buf), Some(s_loc), Some(v0), Some(s_rd), Some(s_as), Some(v1),
+        ]));
+        let a1 = add_md(AirMd::Node(vec![
+            Some(v1), Some(s_buf), Some(s_loc), Some(v1), Some(s_rw), Some(s_as), Some(v1),
+        ]));
+        let a2 = add_md(AirMd::Node(vec![Some(v2), Some(s_tid)]));
+        let arg_list = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+        let k_entry = add_md(AirMd::Node(vec![Some(v_fn), Some(empty), Some(arg_list)]));
+        let mut named_metadata = BTreeMap::new();
+        named_metadata.insert("air.kernel".to_string(), vec![k_entry]);
+
+        AirModule {
+            types,
+            globals,
+            functions,
+            module_values,
+            metadata,
+            named_metadata,
+            sections: Vec::new(),
+            target_triple: "air64-apple-macosx14.0.0".to_string(),
+            data_layout: String::new(),
+        }
+    };
+
+    let opts = CompileOptions {
+        workgroup_size: [64, 1, 1],
+        matrix_tier: SubgroupMatrixTier::Baseline,
+        ..Default::default()
+    };
+
+    // 1. Aligned dynamic-offset memcpy: ZERO atomics in WGSL + exact GPU output.
+    {
+        let air = build_memcpy_air(true);
+        let lowered = air2_naga::lower_kernel(&air, "memcpy_test", &opts)
+            .expect("aligned memcpy lower failed");
+        let wgsl = to_wgsl(&lowered).expect("aligned memcpy WGSL failed");
+        validate_pure_baseline_wgsl(&wgsl, "aligned_memcpy_test");
+        assert!(
+            !wgsl.contains("atomic"),
+            "4B-aligned dynamic-offset llvm.memcpy must emit ZERO atomics:\n{wgsl}"
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(gpu) = WgpuHarness::try_new_with_subgroups(false) {
+            let src: Vec<f32> = (0..256).map(|i| (i as f32) * 1.25 - 50.0).collect();
+            let dst_init = vec![0.0f32; 256];
+            let res = gpu.run_compute(
+                &wgsl,
+                &lowered.entry_point,
+                &[
+                    (0, &f32_slice_to_bytes(&src), false),
+                    (1, &f32_slice_to_bytes(&dst_init), true),
+                ],
+                [1, 1, 1],
+            );
+            let got = bytes_to_f32_vec(&res[&1]);
+            assert_eq!(got, src, "aligned dynamic-offset memcpy GPU mismatch");
+            println!("[WebGPU PASS] aligned dynamic-offset llvm.memcpy: 0 atomics, bit-exact");
+        }
+    }
+
+    // 2. Unaligned dynamic-offset memcpy: preserves atomicAnd/atomicOr (0 CAS) + exact byte copy.
+    {
+        let air = build_memcpy_air(false);
+        let lowered = air2_naga::lower_kernel(&air, "memcpy_test", &opts)
+            .expect("unaligned memcpy lower failed");
+        let wgsl = to_wgsl(&lowered).expect("unaligned memcpy WGSL failed");
+        validate_pure_baseline_wgsl(&wgsl, "unaligned_memcpy_test");
+        assert!(
+            wgsl.contains("atomicAnd") && wgsl.contains("atomicOr"),
+            "unaligned dynamic-offset llvm.memcpy must preserve wait-free atomic sub-word stores:\n{wgsl}"
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(gpu) = WgpuHarness::try_new_with_subgroups(false) {
+            let src: Vec<u8> = (0..512).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let dst_init = vec![0x55u8; 512];
+            let res = gpu.run_compute(
+                &wgsl,
+                &lowered.entry_point,
+                &[(0, &src, false), (1, &dst_init, true)],
+                [1, 1, 1],
+            );
+            let got = &res[&1];
+            for tid in 0..64usize {
+                let base = tid * 8;
+                assert_eq!(got[base], 0x55u8, "untouched byte at {base} corrupted");
+                for k in 0..7usize {
+                    assert_eq!(
+                        got[base + 1 + k],
+                        src[base + 1 + k],
+                        "unaligned memcpy mismatch at tid={tid} k={k}"
+                    );
+                }
+            }
+            println!("[WebGPU PASS] unaligned dynamic-offset llvm.memcpy: race-free atomicAnd/Or, bit-exact");
         }
     }
 }
@@ -2174,11 +2563,11 @@ fn baseline_t2_subgroup_emulation_and_predication_e2e() {
         // Subgroup 0 (lanes 0..31): finite values 1.0..=32.0
         // Subgroup 1 (lanes 32..63): contains a NaN at lane 40, testing divergent subgroupAny branch!
         let mut inp = vec![0.0f32; 64];
-        for i in 0..32 {
-            inp[i] = (i + 1) as f32;
+        for (i, slot) in inp.iter_mut().enumerate().take(32) {
+            *slot = (i + 1) as f32;
         }
-        for i in 32..64 {
-            inp[i] = (i - 31) as f32 * 0.5;
+        for (i, slot) in inp.iter_mut().enumerate().skip(32) {
+            *slot = (i - 31) as f32 * 0.5;
         }
         inp[40] = f32::NAN;
 
@@ -2198,8 +2587,8 @@ fn baseline_t2_subgroup_emulation_and_predication_e2e() {
         let flags = &res[&2];
 
         // 1. simd_sum for sg0: 1+2+...+32 = 528.0
-        for lane in 0..32 {
-            assert!((out[lane] - 528.0).abs() < 1e-4, "sg0 simd_sum lane {lane}: {}", out[lane]);
+        for (lane, &val) in out.iter().enumerate().take(32) {
+            assert!((val - 528.0).abs() < 1e-4, "sg0 simd_sum lane {lane}: {val}");
         }
         // 2. simd_max (sg0 = 32.0 via else branch) vs sentinel 999.0 (sg1 = any_nan true!)
         for lane in 0..32 {
@@ -2230,9 +2619,9 @@ fn baseline_t2_subgroup_emulation_and_predication_e2e() {
             }
         }
         // 6. concurrent sub-word i8 flags via atomicAnd + atomicOr
-        for i in 0..64 {
+        for (i, &flag) in flags.iter().enumerate().take(64) {
             let expected = if i < 32 { 1u8 } else { 0u8 };
-            assert_eq!(flags[i], expected, "subword flag mismatch at lane {i}");
+            assert_eq!(flag, expected, "subword flag mismatch at lane {i}");
         }
         println!("[WebGPU Tier 2 PASS] baseline_sg_emul_test (all simd/quad ops + predication + atomicAnd/Or)");
     }
@@ -2248,30 +2637,55 @@ fn play_demo_92_kernels_baseline_t2_naga_and_gpu_e2e() {
         return;
     };
 
-    // 1. Validate EVERY compute kernel in the 92-kernel PlayDemo metallib under Baseline T2
-    //    using Naga's WGSL parser + zero-capability Validator (exact wgpu-30 frontend).
+    // 1. Validate EVERY compute kernel in the 92-kernel PlayDemo metallib under T0, T1, AND
+    //    pure Baseline T2 (0 enable subgroups in T2, 0 atomicCompareExchangeWeak across all tiers).
     let names = list_metallib_compute_kernels(&mlx_bytes).expect("failed to list kernels");
-    assert!(!names.is_empty());
+    assert_eq!(names.len(), 92, "expected all 92 PlayDemo kernels");
     let base_opts = CompileOptions {
         workgroup_size: [64, 1, 1],
         matrix_tier: SubgroupMatrixTier::Baseline,
         ..Default::default()
     };
-    for name in &names {
-        let lowered = compile_metallib_kernel_to_naga(&mlx_bytes, name, &base_opts)
-            .unwrap_or_else(|e| panic!("Baseline T2 lower failed for '{name}': {e}"));
-        assert!(
-            !lowered.uses_subgroups,
-            "Baseline T2 kernel '{name}' unexpectedly set uses_subgroups=true"
+    for tier in [
+        SubgroupMatrixTier::SubgroupMatrix,
+        SubgroupMatrixTier::Subgroups,
+        SubgroupMatrixTier::Baseline,
+    ] {
+        let mut total_bytes = 0usize;
+        for name in &names {
+            let opts = CompileOptions {
+                workgroup_size: if name.contains("steel_gemm") {
+                    [32, 2, 2]
+                } else {
+                    [64, 1, 1]
+                },
+                matrix_tier: tier,
+                ..Default::default()
+            };
+            let lowered = compile_metallib_kernel_to_naga(&mlx_bytes, name, &opts)
+                .unwrap_or_else(|e| panic!("tier={} lower failed for '{name}': {e}", tier.as_str()));
+            let wgsl = to_wgsl(&lowered).expect("to_wgsl failed");
+            total_bytes += wgsl.len();
+            assert!(
+                !wgsl.contains("atomicCompareExchangeWeak"),
+                "tier={} kernel '{name}' must not emit atomicCompareExchangeWeak",
+                tier.as_str()
+            );
+            if tier == SubgroupMatrixTier::Baseline {
+                assert!(
+                    !lowered.uses_subgroups,
+                    "Baseline T2 kernel '{name}' unexpectedly set uses_subgroups=true"
+                );
+                validate_pure_baseline_wgsl(&wgsl, name);
+            }
+        }
+        println!(
+            "[Naga {} PASS] {}/{} PlayDemo kernels validated ({total_bytes} B WGSL, 0 CAS)",
+            tier.as_str(),
+            names.len(),
+            names.len()
         );
-        let wgsl = to_wgsl(&lowered).expect("to_wgsl failed");
-        validate_pure_baseline_wgsl(&wgsl, name);
     }
-    println!(
-        "[Naga Baseline T2 PASS] {}/{} PlayDemo kernels validated (0 enable subgroups, 0 CAS)",
-        names.len(),
-        names.len()
-    );
 
     let Some(gpu_base) = WgpuHarness::try_new_with_subgroups(false) else {
         return;
@@ -2597,5 +3011,89 @@ fn play_demo_92_kernels_baseline_t2_naga_and_gpu_e2e() {
             assert_eq!(got[i], exp, "g2_Greaterint32 mismatch at {i}");
         }
         println!("[WebGPU Baseline T2 PASS] g2_Greaterint32 ({rows}x{cols} concurrent bytes): bit-exact");
+    }
+
+    // 9. steel_gemm_fused_nn_float32_float32_bm64_bn64_bk16_wm2_wn2 (aligned 256x256x256):
+    //    Verify 0 atomics, < 32 KB WGSL (FC branch pruning + dead local compaction), and exact GPU result.
+    {
+        let m = 256usize;
+        let n = 256usize;
+        let k = 256usize;
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.125)
+            .collect();
+        let b: Vec<f32> = (0..k * n)
+            .map(|i| (((i * 11 + 5) % 17) as f32 - 8.0) * 0.125)
+            .collect();
+        let tiles_n = (n as u32).div_ceil(64);
+        let tiles_m = (m as u32).div_ceil(64);
+        let k_iters = (k as u32) / 16;
+        let params_words: [u32; 18] = [
+            m as u32, n as u32, k as u32, k as u32, n as u32, n as u32, tiles_n, tiles_m, 0, 0, 0,
+            0, 0, 0, 0, k_iters, 0, 0,
+        ];
+        let mut fcs = BTreeMap::new();
+        fcs.insert(10, FunctionConstantValue::Bool(false));
+        fcs.insert(100, FunctionConstantValue::Bool(false));
+        fcs.insert(110, FunctionConstantValue::Bool(false));
+        fcs.insert(200, FunctionConstantValue::Bool(true));
+        fcs.insert(201, FunctionConstantValue::Bool(true));
+        fcs.insert(202, FunctionConstantValue::Bool(true));
+        let gemm_opts = CompileOptions {
+            workgroup_size: [32, 2, 2],
+            function_constants: fcs,
+            matrix_tier: SubgroupMatrixTier::Baseline,
+            ..Default::default()
+        };
+        let lowered = compile_metallib_kernel_to_naga(
+            &mlx_bytes,
+            "steel_gemm_fused_nn_float32_float32_bm64_bn64_bk16_wm2_wn2",
+            &gemm_opts,
+        )
+        .unwrap();
+        let wgsl = to_wgsl(&lowered).unwrap();
+        validate_pure_baseline_wgsl(&wgsl, "steel_gemm_bm64_aligned");
+        assert!(
+            !wgsl.contains("atomic"),
+            "steel_gemm_bm64 aligned must emit ZERO atomics"
+        );
+        assert!(
+            wgsl.len() < 32_768,
+            "steel_gemm_bm64 aligned WGSL regressed past 32 KiB: {} bytes",
+            wgsl.len()
+        );
+        let d_init = vec![0.0f32; m * n];
+        let res = gpu_base.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &f32_slice_to_bytes(&a), false),
+                (1, &f32_slice_to_bytes(&b), false),
+                (3, &f32_slice_to_bytes(&d_init), true),
+                (4, &u32_slice_to_bytes(&params_words), false),
+            ],
+            [tiles_n, tiles_m, 1],
+        );
+        let got = bytes_to_f32_vec(&res[&3]);
+        let mut max_err = 0.0f32;
+        for idx in 0..256usize {
+            let r = (idx * 37) % m;
+            let c = (idx * 53) % n;
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                acc = a[r * k + kk].mul_add(b[kk * n + c], acc);
+            }
+            let err = (got[r * n + c] - acc).abs();
+            max_err = max_err.max(err);
+            assert!(
+                err < 1e-5,
+                "steel_gemm_bm64 Baseline T2 mismatch at ({r},{c}): got {} expected {acc}",
+                got[r * n + c]
+            );
+        }
+        println!(
+            "[WebGPU Baseline T2 PASS] steel_gemm_bm64 (256x256x256, {} B WGSL, 0 atomics): max_err={max_err:.2e}",
+            wgsl.len()
+        );
     }
 }

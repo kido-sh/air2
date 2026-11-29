@@ -647,10 +647,25 @@ pub(crate) struct PtrInfo {
     pub(crate) offset: ByteOffset,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MmaScratchMode {
+    /// Ping-pong double-buffered dual-tile (`144 vec2<f32>/sg` = 1,152 B/sg):
+    /// 2 slots x (A[40] stride-5 + B[32] stride-4) -> only 1 `workgroupBarrier()` per MMA.
+    PingPong,
+    /// Single-buffered dual-tile (`72 vec2<f32>/sg` = 576 B/sg):
+    /// A[40] stride-5 + B[32] stride-4 -> 2 `workgroupBarrier()` per MMA.
+    DualTile,
+    /// Compact single-tile fallback (`40 vec2<f32>/sg` = 320 B/sg):
+    /// reused stride-5 tile -> 4 `workgroupBarrier()` per MMA.
+    SingleTile,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PtrPhiVar {
     base: PtrBase,
     offset_var: naga::Handle<naga::LocalVariable>,
+    /// True when statically proven 4-byte aligned (`offset_var` stores u32 word offsets).
+    word_aligned: bool,
 }
 
 pub(crate) struct LowerCtx<'a> {
@@ -687,6 +702,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) ptr_bases: HashMap<ValueId, PtrBase>,
     pub(crate) ptr_info: HashMap<ValueId, PtrInfo>,
     ptr_phi_vars: HashMap<ValueId, PtrPhiVar>,
+    /// Pointer ValueIds statically proven to be 4-byte aligned at every execution.
+    ptr_align4: BTreeSet<ValueId>,
     /// Keyed by `(local_var, const_byte_offset)` (None = dynamic offset slot).
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
 
@@ -702,6 +719,14 @@ pub(crate) struct LowerCtx<'a> {
 
     // SSA & spill management.
     spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
+    /// Known scalar constant values currently held in non-loop-header `spill_vars`
+    /// (propagates specialized function constants through folded-If merge PHIs).
+    const_spill_vals: HashMap<naga::Handle<naga::LocalVariable>, naga::Literal>,
+    /// Block IDs that serve as `StructuredNode::Loop` headers (must never read `const_spill_vals`
+    /// as loop-invariant constants for header PHIs).
+    loop_header_blocks: BTreeSet<BlockId>,
+    /// Currently emitting AIR basic block id.
+    cur_block: BlockId,
     /// PHI nodes indexed by target block `to`.
     block_phis: HashMap<BlockId, Vec<PhiBlockEntry>>,
     /// Lexical expression scope stack (for zero-overhead uniform SSA preservation!).
@@ -726,8 +751,13 @@ pub(crate) struct LowerCtx<'a> {
     /// so `@builtin(subgroup_id)` / `@builtin(subgroup_invocation_id)` remain spec-valid
     /// while preserving exact logical `local_id`, `global_id`, and `workgroup_size`.
     flatten_workgroup_1d: bool,
-    /// Lazily allocated compact reused stride-9 workgroup scratchpad for Tier 2 (Baseline) MMA.
-    mma_scratch_var: Option<naga::Handle<naga::GlobalVariable>>,
+    /// Lazily allocated compact workgroup scratchpad for MMA: `(global, mode)`.
+    mma_scratch_var: Option<(naga::Handle<naga::GlobalVariable>, MmaScratchMode)>,
+    /// Lazily allocated ping-pong slot toggle (`0u` / `1u`) for 1-barrier `MmaScratchMode::PingPong`.
+    mma_slot_var: Option<naga::Handle<naga::LocalVariable>>,
+    /// Lazily allocated reusable `vec2<f32>` accumulator local variable that enforces
+    /// per-step FMA live-range termination in MMA loops (prevents 24-register spill!).
+    mma_acc_var: Option<naga::Handle<naga::LocalVariable>>,
     /// Lazily allocated compact reused 8x8 workgroup staging array for Tier 0 (SubgroupMatrix).
     sgm_stage_var: Option<naga::Handle<naga::GlobalVariable>>,
     /// Lazily allocated compact workgroup scratchpad (`wg_total` u32 words) for Tier 2 (Baseline)
@@ -824,9 +854,9 @@ impl<'a> LowerCtx<'a> {
             }
         }
         let has_emulated_subgroups = baseline && has_subgroup_calls;
-        if has_emulated_subgroups {
-            // Emulated Baseline subgroup ops emit `workgroupBarrier()`, so early
-            // non-uniform grid bounds returns must be suppressed just like explicit barriers.
+        if has_emulated_subgroups || has_simdgroup_matrix {
+            // Emulated Baseline subgroup ops and scratchpad/staging MMA emit `workgroupBarrier()`,
+            // so early non-uniform grid bounds returns must be suppressed just like explicit barriers.
             has_barriers = true;
         }
         let has_subgroup_builtins = !baseline
@@ -880,12 +910,16 @@ impl<'a> LowerCtx<'a> {
             ptr_bases: HashMap::new(),
             ptr_info: HashMap::new(),
             ptr_phi_vars: HashMap::new(),
+            ptr_align4: BTreeSet::new(),
             alloca_stored_ptr_base: HashMap::new(),
             fc_overrides: HashMap::new(),
             builtin_args: HashMap::new(),
             arg_values: HashMap::new(),
             nonfinite_tmp_var: None,
             spill_vars: HashMap::new(),
+            const_spill_vals: HashMap::new(),
+            loop_header_blocks: BTreeSet::new(),
+            cur_block: 0,
             block_phis: HashMap::new(),
             scope_stack: vec![HashMap::new()],
             ptr_scope_stack: vec![HashMap::new()],
@@ -897,6 +931,8 @@ impl<'a> LowerCtx<'a> {
             has_emulated_subgroups,
             flatten_workgroup_1d,
             mma_scratch_var: None,
+            mma_slot_var: None,
+            mma_acc_var: None,
             sgm_stage_var: None,
             sg_emul_var: None,
             active_pred: None,
@@ -922,6 +958,11 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn build_module(&mut self) -> Result<(), AirError> {
+        // 0. Static 4-byte pointer alignment analysis (enables word-offset pointer PHIs,
+        // aligned 32-bit `llvm.memcpy`/`memset`/`memmove` copies, and avoids unnecessary
+        // `array<atomic<u32>>` workgroup/storage tiles).
+        self.ptr_align4 = self.compute_ptr_align4();
+
         // 1. Pre-scan pointer origins to detect which buffers / workgroup vars / textures / samplers are used.
         let (accessed_roots, written_roots, atomic_roots) = self.prescan_memory_usage();
         let gscan = self.prescan_graphics_resources();
@@ -939,6 +980,7 @@ impl<'a> LowerCtx<'a> {
         // allocate spill LocalVariables for values that escape their lexical scope.
         let cfg = CfgInfo::analyze(self.func)?;
         let tree = cfg.structurize(self.func);
+        Self::collect_loop_headers(&tree, &mut self.loop_header_blocks);
 
         // 5. Collect PHIs, lexical-scope-escaping values, and allocas.
         self.prescan_ssa_and_allocas(&tree)?;
@@ -982,12 +1024,27 @@ impl<'a> LowerCtx<'a> {
             }
         }
         self.emit_nodes(&tree, &mut body)?;
+        if let Some(slot_lv) = self.mma_slot_var {
+            let mut init_blk = naga::Block::new();
+            let slot_ptr = self.add_pre_emit(naga::Expression::LocalVariable(slot_lv));
+            let zero = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+            init_blk.push(
+                naga::Statement::Store {
+                    pointer: slot_ptr,
+                    value: zero,
+                },
+                naga::Span::UNDEFINED,
+            );
+            init_blk.extend_block(body);
+            body = init_blk;
+        }
         if self.naga_fn.expressions.len() > MAX_NAGA_EXPRS {
             return Err(AirError::Lower(
                 "emitted Naga expression budget exceeded".to_string(),
             ));
         }
         self.naga_fn.body = body;
+        self.compact_unused_local_vars();
 
         // 7. Attach entry point to Naga module.
         let ep = naga::EntryPoint {
@@ -1011,6 +1068,350 @@ impl<'a> LowerCtx<'a> {
         };
         self.module.entry_points.push(ep);
         Ok(())
+    }
+
+    /// Remove unreferenced `LocalVariable` declarations (such as dead allocas and PHIs
+    /// left over after function-constant branch pruning) and remap `Expression::LocalVariable`.
+    fn compact_unused_local_vars(&mut self) {
+        let mut used: BTreeSet<naga::Handle<naga::LocalVariable>> = BTreeSet::new();
+        for (_, expr) in self.naga_fn.expressions.iter() {
+            if let naga::Expression::LocalVariable(lv) = *expr {
+                used.insert(lv);
+            }
+        }
+        if used.len() >= self.naga_fn.local_variables.len() {
+            return;
+        }
+        let old_vars = std::mem::take(&mut self.naga_fn.local_variables);
+        let mut remap: HashMap<
+            naga::Handle<naga::LocalVariable>,
+            naga::Handle<naga::LocalVariable>,
+        > = HashMap::with_capacity(used.len());
+        for (old_h, var) in old_vars.iter() {
+            if used.contains(&old_h) {
+                let new_h = self
+                    .naga_fn
+                    .local_variables
+                    .append(var.clone(), naga::Span::UNDEFINED);
+                remap.insert(old_h, new_h);
+            }
+        }
+        for (_, expr) in self.naga_fn.expressions.iter_mut() {
+            if let naga::Expression::LocalVariable(ref mut lv) = *expr {
+                if let Some(&new_h) = remap.get(lv) {
+                    *lv = new_h;
+                }
+            }
+        }
+    }
+
+    /// Returns true when every GEP step (combined constant offset and every dynamic stride)
+    /// is a multiple of 4 bytes, preserving 4-byte alignment of `base_id`.
+    fn gep_steps_word_aligned(
+        &self,
+        base_id: ValueId,
+        source_elem_ty: Option<TypeId>,
+        indices: &[ValueId],
+    ) -> bool {
+        let mut probe_ty = match source_elem_ty {
+            Some(t) => t,
+            None => {
+                let Ok(bv) = self.air.resolve_value(self.func, base_id) else {
+                    return false;
+                };
+                match self.air.get_type(bv.ty) {
+                    Ok(AirType::Pointer {
+                        pointee: Some(pt), ..
+                    }) => *pt,
+                    _ => return false,
+                }
+            }
+        };
+        let mut acc_const: i64 = 0;
+        for (step, &idx_val) in indices.iter().enumerate() {
+            if step == 0 {
+                let Ok((stride, _)) = self.air.type_layout(probe_ty, 0) else {
+                    return false;
+                };
+                if let Some(cidx) = self.const_i64(idx_val) {
+                    acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
+                } else if (stride & 3) != 0 {
+                    return false;
+                }
+            } else {
+                match self.air.get_type(probe_ty) {
+                    Ok(AirType::Struct { .. }) => {
+                        let Some(field_idx) = self.const_u32(idx_val) else {
+                            return false;
+                        };
+                        let Ok((foff, fty)) = self.air.struct_field_offset(probe_ty, field_idx)
+                        else {
+                            return false;
+                        };
+                        acc_const = acc_const.wrapping_add(foff as i64);
+                        probe_ty = fty;
+                    }
+                    Ok(AirType::Array { elem, .. } | AirType::Vector { elem, .. }) => {
+                        let elem = *elem;
+                        let Ok((stride, _)) = self.air.type_layout(elem, 0) else {
+                            return false;
+                        };
+                        if let Some(cidx) = self.const_i64(idx_val) {
+                            acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
+                        } else if (stride & 3) != 0 {
+                            return false;
+                        }
+                        probe_ty = elem;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        (acc_const & 3) == 0
+    }
+
+    /// Monotone fixed-point dataflow analysis proving which pointer ValueIds are
+    /// guaranteed to be 4-byte aligned on every execution path.
+    /// Lattice: `None` (top / null / undef) < `Some(true)` (4B aligned) < `Some(false)` (maybe unaligned).
+    fn compute_ptr_align4(&self) -> BTreeSet<ValueId> {
+        let join = |a: Option<bool>, b: Option<bool>| -> Option<bool> {
+            match (a, b) {
+                (None, x) | (x, None) => x,
+                (Some(true), Some(true)) => Some(true),
+                _ => Some(false),
+            }
+        };
+
+        let mut state: HashMap<ValueId, Option<bool>> = HashMap::new();
+        let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
+        let mut ptr_parent: HashMap<ValueId, ValueId> = HashMap::new();
+
+        // Roots guaranteed 4-byte aligned (all start at byte offset 0 of u32-array backing).
+        for (i, &pty) in self.func.param_tys.iter().enumerate() {
+            if matches!(self.air.get_type(pty), Ok(AirType::Pointer { .. })) {
+                state.insert(self.func.arg_value_base + i, Some(true));
+            }
+        }
+        for gv in &self.air.globals {
+            state.insert(gv.value_id, Some(true));
+        }
+        for bb in &self.func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    AirInst::Alloca { result, .. } => {
+                        alloca_ids.insert(*result);
+                        state.insert(*result, Some(true));
+                    }
+                    AirInst::Gep { result, base, .. } => {
+                        ptr_parent.insert(*result, *base);
+                    }
+                    AirInst::Cast {
+                        result,
+                        op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                        operand,
+                        ..
+                    } => {
+                        ptr_parent.insert(*result, *operand);
+                    }
+                    AirInst::Cast {
+                        result,
+                        op: CastOp::IntToPtr,
+                        ..
+                    } => {
+                        state.insert(*result, Some(false));
+                    }
+                    AirInst::Call {
+                        result: Some(res),
+                        ty,
+                        ..
+                    }
+                    | AirInst::ExtractValue {
+                        result: res, ty, ..
+                    } => {
+                        if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                            state.insert(*res, Some(false));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let find_alloca_root = |mut cur: ValueId| -> Option<ValueId> {
+            let mut seen = BTreeSet::new();
+            while seen.insert(cur) {
+                if alloca_ids.contains(&cur) {
+                    return Some(cur);
+                }
+                if let Some(&p) = ptr_parent.get(&cur) {
+                    cur = p;
+                } else {
+                    break;
+                }
+            }
+            None
+        };
+
+        let mut alloca_stored_align: HashMap<ValueId, Option<bool>> = HashMap::new();
+        let mod_len = self.air.module_values.len();
+        let max_iters = (self.func.blocks.len() * 4).clamp(16, 256);
+
+        for _ in 0..max_iters {
+            let mut changed = false;
+
+            // Constant GEPs and casts (module and function local).
+            for (vid, v) in self
+                .air
+                .module_values
+                .iter()
+                .enumerate()
+                .chain(
+                    self.func
+                        .local_values
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| (mod_len + i, v)),
+                )
+            {
+                let next = match &v.kind {
+                    AirValueKind::Const(AirConst::ConstGep {
+                        source_elem_ty,
+                        base,
+                        indices,
+                    }) => {
+                        if self.gep_steps_word_aligned(*base, *source_elem_ty, indices) {
+                            state.get(base).copied().flatten()
+                        } else {
+                            Some(false)
+                        }
+                    }
+                    AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
+                        state.get(val).copied().flatten()
+                    }
+                    _ => continue,
+                };
+                let cur = state.get(&vid).copied().flatten();
+                let merged = join(cur, next);
+                if merged != cur {
+                    state.insert(vid, merged);
+                    changed = true;
+                }
+            }
+
+            for bb in &self.func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        AirInst::Gep {
+                            result,
+                            source_elem_ty,
+                            base,
+                            indices,
+                            ..
+                        } => {
+                            let next =
+                                if self.gep_steps_word_aligned(*base, *source_elem_ty, indices) {
+                                    state.get(base).copied().flatten()
+                                } else {
+                                    Some(false)
+                                };
+                            let cur = state.get(result).copied().flatten();
+                            let merged = join(cur, next);
+                            if merged != cur {
+                                state.insert(*result, merged);
+                                changed = true;
+                            }
+                        }
+                        AirInst::Cast {
+                            result,
+                            op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                            operand,
+                            ..
+                        } => {
+                            let next = state.get(operand).copied().flatten();
+                            let cur = state.get(result).copied().flatten();
+                            let merged = join(cur, next);
+                            if merged != cur {
+                                state.insert(*result, merged);
+                                changed = true;
+                            }
+                        }
+                        AirInst::Select {
+                            result,
+                            ty,
+                            true_val,
+                            false_val,
+                            ..
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                            let next = join(
+                                state.get(true_val).copied().flatten(),
+                                state.get(false_val).copied().flatten(),
+                            );
+                            let cur = state.get(result).copied().flatten();
+                            let merged = join(cur, next);
+                            if merged != cur {
+                                state.insert(*result, merged);
+                                changed = true;
+                            }
+                        }
+                        AirInst::Phi {
+                            result,
+                            ty,
+                            incoming,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                            let mut acc = None;
+                            for &(v, _) in incoming {
+                                acc = join(acc, state.get(&v).copied().flatten());
+                            }
+                            let cur = state.get(result).copied().flatten();
+                            let merged = join(cur, acc);
+                            if merged != cur {
+                                state.insert(*result, merged);
+                                changed = true;
+                            }
+                        }
+                        AirInst::Store { ptr, val, .. } => {
+                            if let Ok(v) = self.air.resolve_value(self.func, *val) {
+                                if matches!(self.air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
+                                    if let Some(root) = find_alloca_root(*ptr) {
+                                        let cur = alloca_stored_align.get(&root).copied().flatten();
+                                        let next = state.get(val).copied().flatten();
+                                        let merged = join(cur, next);
+                                        if merged != cur {
+                                            alloca_stored_align.insert(root, merged);
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        AirInst::Load {
+                            result, ty, ptr, ..
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                            let next = if let Some(root) = find_alloca_root(*ptr) {
+                                alloca_stored_align.get(&root).copied().flatten()
+                            } else {
+                                Some(false)
+                            };
+                            let cur = state.get(result).copied().flatten();
+                            let merged = join(cur, next);
+                            if merged != cur {
+                                state.insert(*result, merged);
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        state
+            .into_iter()
+            .filter_map(|(vid, st)| if st == Some(true) { Some(vid) } else { None })
+            .collect()
     }
 
     /// Pre-scan which root pointer ValueIds (args / globals) receive stores or atomics.
@@ -1175,15 +1576,30 @@ impl<'a> LowerCtx<'a> {
                             }
                         }
                         if let Some(cname) = self.callee_name(*callee) {
-                            if (cname.starts_with("llvm.memset")
-                                || cname.starts_with("llvm.memcpy")
-                                || cname.starts_with("llvm.memmove")
-                                || cname.starts_with("air.atomic."))
-                                && !args.is_empty()
-                            {
+                            if cname.starts_with("air.atomic.") && !args.is_empty() {
                                 for r in find_roots(args[0]) {
                                     written.insert(r);
                                     atomic.insert(r);
+                                }
+                            } else if (cname.starts_with("llvm.memset")
+                                || cname.starts_with("llvm.memcpy")
+                                || cname.starts_with("llvm.memmove"))
+                                && !args.is_empty()
+                            {
+                                // Only mark destination root atomic when sub-word byte writes can
+                                // actually occur (unaligned destination or non-4B-multiple length).
+                                // Aligned full-word copies/fills write complete 32-bit words and
+                                // never need atomic read-modify-write masking.
+                                let aligned_word_memop = self.ptr_align4.contains(&args[0])
+                                    && args
+                                        .get(2)
+                                        .and_then(|&l| self.const_u32(l))
+                                        .is_some_and(|len| (len & 3) == 0);
+                                for r in find_roots(args[0]) {
+                                    written.insert(r);
+                                    if !aligned_word_memop {
+                                        atomic.insert(r);
+                                    }
                                 }
                             }
                         }
@@ -2257,6 +2673,7 @@ impl<'a> LowerCtx<'a> {
                     PtrPhiVar {
                         base,
                         offset_var: lv,
+                        word_aligned: self.ptr_align4.contains(&res),
                     },
                 );
             } else {
@@ -2302,6 +2719,7 @@ impl<'a> LowerCtx<'a> {
                         PtrPhiVar {
                             base,
                             offset_var: lv,
+                            word_aligned: self.ptr_align4.contains(&vid),
                         },
                     );
                 }
@@ -2418,6 +2836,36 @@ impl<'a> LowerCtx<'a> {
             StructuredNode::BasicBlock(_)
             | StructuredNode::PhiEdge { .. }
             | StructuredNode::StateMachine { .. } => false,
+        }
+    }
+
+    fn collect_loop_headers(nodes: &[StructuredNode], out: &mut BTreeSet<BlockId>) {
+        for node in nodes {
+            match node {
+                StructuredNode::Loop { header, body } => {
+                    out.insert(*header);
+                    Self::collect_loop_headers(body, out);
+                }
+                StructuredNode::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_loop_headers(then_body, out);
+                    Self::collect_loop_headers(else_body, out);
+                }
+                StructuredNode::Switch {
+                    cases,
+                    default_body,
+                    ..
+                } => {
+                    for (_, b) in cases {
+                        Self::collect_loop_headers(b, out);
+                    }
+                    Self::collect_loop_headers(default_body, out);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2845,6 +3293,7 @@ impl<'a> LowerCtx<'a> {
         in_pred_loop: bool,
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
+        self.const_spill_vals.clear();
         let then_pred = if let Some(outer) = outer_pred {
             if then_body.is_empty() {
                 None
@@ -2917,6 +3366,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
+        self.const_spill_vals.clear();
         Ok(())
     }
 
@@ -3261,15 +3711,24 @@ impl<'a> LowerCtx<'a> {
                     {
                         self.emit_predicated_if(cond, then_body, else_body, None, false, out)?;
                     } else {
+                        let saved_consts = self.const_spill_vals.clone();
                         let mut accept = naga::Block::new();
                         self.push_scope();
                         self.emit_nodes(then_body, &mut accept)?;
                         self.pop_scope();
+                        let then_consts = self.const_spill_vals.clone();
 
+                        self.const_spill_vals = saved_consts;
                         let mut reject = naga::Block::new();
                         self.push_scope();
                         self.emit_nodes(else_body, &mut reject)?;
                         self.pop_scope();
+                        let else_consts = std::mem::take(&mut self.const_spill_vals);
+                        for (lv, lit) in then_consts {
+                            if else_consts.get(&lv) == Some(&lit) {
+                                self.const_spill_vals.insert(lv, lit);
+                            }
+                        }
 
                         out.push(
                             naga::Statement::If {
@@ -3302,6 +3761,7 @@ impl<'a> LowerCtx<'a> {
                         self.emit_nodes(chosen, out)?;
                         continue;
                     }
+                    self.const_spill_vals.clear();
                     let mut seen_u32: BTreeSet<u32> = BTreeSet::new();
                     let mut naga_cases = Vec::new();
                     for (vals, body_nodes) in cases {
@@ -3321,6 +3781,7 @@ impl<'a> LowerCtx<'a> {
                             });
                         }
                         let mut cblk = naga::Block::new();
+                        self.const_spill_vals.clear();
                         self.push_scope();
                         self.emit_nodes(body_nodes, &mut cblk)?;
                         self.pop_scope();
@@ -3331,9 +3792,11 @@ impl<'a> LowerCtx<'a> {
                         });
                     }
                     let mut dblk = naga::Block::new();
+                    self.const_spill_vals.clear();
                     self.push_scope();
                     self.emit_nodes(default_body, &mut dblk)?;
                     self.pop_scope();
+                    self.const_spill_vals.clear();
                     naga_cases.push(naga::SwitchCase {
                         value: naga::SwitchValue::Default,
                         body: dblk,
@@ -3348,10 +3811,12 @@ impl<'a> LowerCtx<'a> {
                     );
                 }
                 StructuredNode::Loop { header: _, body } => {
+                    self.const_spill_vals.clear();
                     let mut loop_body = naga::Block::new();
                     self.push_scope();
                     self.emit_nodes(body, &mut loop_body)?;
                     self.pop_scope();
+                    self.const_spill_vals.clear();
                     out.push(
                         naga::Statement::Loop {
                             body: loop_body,
@@ -3384,6 +3849,7 @@ impl<'a> LowerCtx<'a> {
         blocks: &[BlockId],
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
+        self.const_spill_vals.clear();
         let prev_sm = self.in_state_machine;
         self.in_state_machine = true;
 
@@ -3695,7 +4161,11 @@ impl<'a> LowerCtx<'a> {
             if matches!(self.air.get_type(ty_id), Ok(AirType::Pointer { .. })) {
                 if let Some(&ppv) = self.ptr_phi_vars.get(&res_id) {
                     let pinfo = self.eval_ptr(src_val, out)?;
-                    let off_expr = self.offset_to_u32_expr(pinfo.offset, out);
+                    let off_expr = if ppv.word_aligned {
+                        self.offset_to_word_u32_expr(pinfo.offset, out)
+                    } else {
+                        self.offset_to_u32_expr(pinfo.offset, out)
+                    };
                     pending.push(PendingPhi::Ptr(ppv.offset_var, off_expr));
                 }
             } else if let Some(&lv) = self.spill_vars.get(&res_id) {
@@ -3705,7 +4175,26 @@ impl<'a> LowerCtx<'a> {
         }
         for p in pending {
             match p {
-                PendingPhi::Value(lv, rhs) | PendingPhi::Ptr(lv, rhs) => {
+                PendingPhi::Value(lv, rhs) => {
+                    let ptr = self.add_pre_emit(naga::Expression::LocalVariable(lv));
+                    out.push(
+                        naga::Statement::Store {
+                            pointer: ptr,
+                            value: rhs,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    if !self.in_state_machine && self.active_pred.is_none() {
+                        if let Some(lit) = self.try_extract_scalar_const_lit(rhs) {
+                            self.const_spill_vals.insert(lv, lit);
+                        } else {
+                            self.const_spill_vals.remove(&lv);
+                        }
+                    } else {
+                        self.const_spill_vals.remove(&lv);
+                    }
+                }
+                PendingPhi::Ptr(lv, rhs) => {
                     let ptr = self.add_pre_emit(naga::Expression::LocalVariable(lv));
                     out.push(
                         naga::Statement::Store {
@@ -3721,6 +4210,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn emit_basic_block(&mut self, bi: BlockId, out: &mut naga::Block) -> Result<(), AirError> {
+        self.cur_block = bi;
         let insts = self.func.blocks[bi].insts.clone();
         for inst in &insts {
             if inst.is_terminator() {
@@ -3952,14 +4442,30 @@ impl<'a> LowerCtx<'a> {
                                 *result,
                                 PtrInfo {
                                     base: ppv.base,
-                                    offset: ByteOffset::Dynamic(off),
+                                    offset: if ppv.word_aligned {
+                                        ByteOffset::WordDynamic(off)
+                                    } else {
+                                        ByteOffset::Dynamic(off)
+                                    },
                                 },
                             );
                         }
                     }
                 } else if let Some(&lv) = self.spill_vars.get(result) {
-                    let ptr = self.add_pre_emit(naga::Expression::LocalVariable(lv));
-                    let loaded = self.emit_expr(out, naga::Expression::Load { pointer: ptr });
+                    let loaded = if !self.in_state_machine
+                        && self.active_pred.is_none()
+                        && !self.loop_header_blocks.contains(&self.cur_block)
+                    {
+                        if let Some(&lit) = self.const_spill_vals.get(&lv) {
+                            self.add_pre_emit(naga::Expression::Literal(lit))
+                        } else {
+                            let ptr = self.add_pre_emit(naga::Expression::LocalVariable(lv));
+                            self.emit_expr(out, naga::Expression::Load { pointer: ptr })
+                        }
+                    } else {
+                        let ptr = self.add_pre_emit(naga::Expression::LocalVariable(lv));
+                        self.emit_expr(out, naga::Expression::Load { pointer: ptr })
+                    };
                     // Insert into lexical scope only (no need to store back to itself).
                     if let Some(top) = self.scope_stack.last_mut() {
                         top.insert(*result, loaded);
@@ -3999,11 +4505,17 @@ impl<'a> LowerCtx<'a> {
                         _ => self.ptr_bases.get(result).copied().unwrap_or(PtrBase::Null),
                     };
                     let off = self.load_u32_word(pinfo.base, pinfo.offset, out)?;
+                    let loaded_offset = if self.ptr_align4.contains(result) {
+                        let w = self.offset_to_word_u32_expr(ByteOffset::Dynamic(off), out);
+                        ByteOffset::WordDynamic(w)
+                    } else {
+                        ByteOffset::Dynamic(off)
+                    };
                     self.bind_ptr(
                         *result,
                         PtrInfo {
                             base: loaded_base,
-                            offset: ByteOffset::Dynamic(off),
+                            offset: loaded_offset,
                         },
                         out,
                     );
@@ -4157,8 +4669,22 @@ impl<'a> LowerCtx<'a> {
                         ));
                     }
                     let c = self.eval_bool(*cond, out)?;
-                    let ot = self.offset_to_u32_expr(pt.offset, out);
-                    let of = self.offset_to_u32_expr(pf.offset, out);
+                    let both_w = self.ptr_align4.contains(result)
+                        || ((matches!(pt.offset, ByteOffset::Const(v) if (v & 3) == 0)
+                            || matches!(pt.offset, ByteOffset::WordDynamic(_)))
+                            && (matches!(pf.offset, ByteOffset::Const(v) if (v & 3) == 0)
+                                || matches!(pf.offset, ByteOffset::WordDynamic(_))));
+                    let (ot, of) = if both_w {
+                        (
+                            self.offset_to_word_u32_expr(pt.offset, out),
+                            self.offset_to_word_u32_expr(pf.offset, out),
+                        )
+                    } else {
+                        (
+                            self.offset_to_u32_expr(pt.offset, out),
+                            self.offset_to_u32_expr(pf.offset, out),
+                        )
+                    };
                     let sel_off = self.emit_expr(
                         out,
                         naga::Expression::Select {
@@ -4171,7 +4697,11 @@ impl<'a> LowerCtx<'a> {
                         *result,
                         PtrInfo {
                             base: pt.base,
-                            offset: ByteOffset::Dynamic(sel_off),
+                            offset: if both_w {
+                                ByteOffset::WordDynamic(sel_off)
+                            } else {
+                                ByteOffset::Dynamic(sel_off)
+                            },
                         },
                         out,
                     );
@@ -5694,29 +6224,42 @@ impl<'a> LowerCtx<'a> {
                     "llvm.memset length {len} exceeds {MAX_MEMOP_UNROLL_BYTES}"
                 )));
             }
-            // Fast 32-bit word fill when 4-byte aligned and multiple of 4.
-            if let ByteOffset::Const(base_off) = dst.offset {
-                if base_off % 4 == 0 && len % 4 == 0 {
-                    let b = self.mask_u32_bits(byte_val, 8, out);
-                    let m = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
-                        0x0101_0101,
-                    )));
-                    let word = self.emit_expr(
-                        out,
-                        naga::Expression::Binary {
-                            op: naga::BinaryOperator::Multiply,
-                            left: b,
-                            right: m,
-                        },
-                    );
-                    for off in (0..len).step_by(4) {
-                        let byte_off = base_off.checked_add(off).ok_or_else(|| {
-                            AirError::Lower("llvm.memset offset overflow".to_string())
-                        })?;
-                        self.store_u32_word(dst.base, ByteOffset::Const(byte_off), word, out)?;
-                    }
-                    return Ok(());
+            let dst_aligned4 = matches!(dst.offset, ByteOffset::Const(c) if (c & 3) == 0)
+                || matches!(dst.offset, ByteOffset::WordDynamic(_))
+                || self.ptr_align4.contains(&args[0]);
+            // Fast 32-bit word fill when 4-byte aligned (static or WordDynamic).
+            if dst_aligned4 && len >= 4 {
+                let dst_w = match dst.offset {
+                    ByteOffset::Const(_) | ByteOffset::WordDynamic(_) => dst,
+                    ByteOffset::Dynamic(_) => PtrInfo {
+                        base: dst.base,
+                        offset: ByteOffset::WordDynamic(
+                            self.offset_to_word_u32_expr(dst.offset, out),
+                        ),
+                    },
+                };
+                let b = self.mask_u32_bits(byte_val, 8, out);
+                let m = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                    0x0101_0101,
+                )));
+                let word = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Multiply,
+                        left: b,
+                        right: m,
+                    },
+                );
+                let words = len / 4;
+                for wi in 0..words {
+                    let dp = self.add_byte_offset(dst_w, ByteOffset::Const(wi * 4), out);
+                    self.store_u32_word(dp.base, dp.offset, word, out)?;
                 }
+                for bi in (words * 4)..len {
+                    let p = self.add_byte_offset(dst, ByteOffset::Const(bi), out);
+                    self.store_u8(p, byte_val, out)?;
+                }
+                return Ok(());
             }
             for off in 0..len {
                 let p = self.add_byte_offset(dst, ByteOffset::Const(off), out);
@@ -5738,26 +6281,89 @@ impl<'a> LowerCtx<'a> {
                     "llvm.memcpy/memmove length {len} exceeds {MAX_MEMOP_UNROLL_BYTES}"
                 )));
             }
-            let both_aligned4 = matches!(src.offset, ByteOffset::Const(s) if s % 4 == 0)
-                && matches!(dst.offset, ByteOffset::Const(d) if d % 4 == 0);
-            if is_memmove {
-                // Buffer all bytes before writing back so overlapping src/dst never corrupts data.
-                let mut bytes = Vec::with_capacity(len as usize);
-                for bi in 0..len {
-                    let sp = self.add_byte_offset(src, ByteOffset::Const(bi), out);
-                    bytes.push(self.load_u8(sp, out)?);
+            let src_aligned4 = matches!(src.offset, ByteOffset::Const(s) if (s & 3) == 0)
+                || matches!(src.offset, ByteOffset::WordDynamic(_))
+                || self.ptr_align4.contains(&args[1]);
+            let dst_aligned4 = matches!(dst.offset, ByteOffset::Const(d) if (d & 3) == 0)
+                || matches!(dst.offset, ByteOffset::WordDynamic(_))
+                || self.ptr_align4.contains(&args[0]);
+            let norm_word_ptr = |this: &mut Self, p: PtrInfo, out: &mut naga::Block| -> PtrInfo {
+                match p.offset {
+                    ByteOffset::Const(_) | ByteOffset::WordDynamic(_) => p,
+                    ByteOffset::Dynamic(_) => PtrInfo {
+                        base: p.base,
+                        offset: ByteOffset::WordDynamic(this.offset_to_word_u32_expr(p.offset, out)),
+                    },
                 }
-                for (bi, b) in bytes.into_iter().enumerate() {
-                    let dp = self.add_byte_offset(dst, ByteOffset::Const(bi as u32), out);
+            };
+            let both_aligned4 = src_aligned4 && dst_aligned4;
+            if is_memmove {
+                if both_aligned4 && (len & 3) == 0 {
+                    let src_w = norm_word_ptr(self, src, out);
+                    let dst_w = norm_word_ptr(self, dst, out);
+                    let words = (len / 4) as usize;
+                    let mut buf = Vec::with_capacity(words);
+                    for wi in 0..words {
+                        let sp = self.add_byte_offset(src_w, ByteOffset::Const((wi as u32) * 4), out);
+                        buf.push(self.load_u32_word(sp.base, sp.offset, out)?);
+                    }
+                    for (wi, w) in buf.into_iter().enumerate() {
+                        let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as u32) * 4), out);
+                        self.store_u32_word(dp.base, dp.offset, w, out)?;
+                    }
+                } else if dst_aligned4 && (len & 3) == 0 {
+                    let dst_w = norm_word_ptr(self, dst, out);
+                    let words = (len / 4) as usize;
+                    let mut buf = Vec::with_capacity(words);
+                    for wi in 0..words {
+                        let sp = self.add_byte_offset(src, ByteOffset::Const((wi as u32) * 4), out);
+                        buf.push(self.load_u32_packed_bytes(sp, out)?);
+                    }
+                    for (wi, w) in buf.into_iter().enumerate() {
+                        let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as u32) * 4), out);
+                        self.store_u32_word(dp.base, dp.offset, w, out)?;
+                    }
+                } else {
+                    // Buffer all bytes before writing back so overlapping src/dst never corrupts data.
+                    let mut bytes = Vec::with_capacity(len as usize);
+                    for bi in 0..len {
+                        let sp = self.add_byte_offset(src, ByteOffset::Const(bi), out);
+                        bytes.push(self.load_u8(sp, out)?);
+                    }
+                    for (bi, b) in bytes.into_iter().enumerate() {
+                        let dp = self.add_byte_offset(dst, ByteOffset::Const(bi as u32), out);
+                        self.store_u8(dp, b, out)?;
+                    }
+                }
+            } else if both_aligned4 && len >= 4 {
+                let src_w = norm_word_ptr(self, src, out);
+                let dst_w = norm_word_ptr(self, dst, out);
+                let words = len / 4;
+                for wi in 0..words {
+                    let off = ByteOffset::Const(wi * 4);
+                    let sp = self.add_byte_offset(src_w, off, out);
+                    let dp = self.add_byte_offset(dst_w, off, out);
+                    let w = self.load_u32_word(sp.base, sp.offset, out)?;
+                    self.store_u32_word(dp.base, dp.offset, w, out)?;
+                }
+                for bi in (words * 4)..len {
+                    let off = ByteOffset::Const(bi);
+                    let sp = self.add_byte_offset(src, off, out);
+                    let dp = self.add_byte_offset(dst, off, out);
+                    let b = self.load_u8(sp, out)?;
                     self.store_u8(dp, b, out)?;
                 }
-            } else if both_aligned4 {
+            } else if dst_aligned4 && len >= 4 {
+                // Destination is 4-byte aligned while source may be unaligned: pack 4 bytes
+                // from source into each 32-bit word so destination still emits plain word stores
+                // (zero atomic RMW overhead on workgroup/storage tiles!).
+                let dst_w = norm_word_ptr(self, dst, out);
                 let words = len / 4;
                 for wi in 0..words {
                     let off = ByteOffset::Const(wi * 4);
                     let sp = self.add_byte_offset(src, off, out);
-                    let dp = self.add_byte_offset(dst, off, out);
-                    let w = self.load_u32_word(sp.base, sp.offset, out)?;
+                    let dp = self.add_byte_offset(dst_w, off, out);
+                    let w = self.load_u32_packed_bytes(sp, out)?;
                     self.store_u32_word(dp.base, dp.offset, w, out)?;
                 }
                 for bi in (words * 4)..len {
@@ -6652,6 +7258,7 @@ impl<'a> LowerCtx<'a> {
     ///
     /// On 64-lane AMD wavefronts `sg_base = sg_id & ~31u` isolates each 32-lane simdgroup
     /// independently when shuffling, while `lane32 = sg_id & 31u` indexes within 0..31.
+    #[allow(clippy::type_complexity)]
     fn emit_sg32_morton_coords(
         &mut self,
         use_subgroup_builtin: bool,
@@ -6790,21 +7397,106 @@ impl<'a> LowerCtx<'a> {
         wg_total.div_ceil(32).max(1)
     }
 
-    /// Lazily allocate the compact reused stride-9 bank-conflict-free workgroup scratchpad
-    /// (`max_simdgroups * 8 * 9` floats, ~1.1 KB for 4 simdgroups) for Tier 2 (Baseline) MMA.
+    /// Lazily allocate the reusable `vec2<f32>` accumulator local used to force step-by-step
+    /// live-range termination of shuffled/loaded operands inside unrolled 8x8 MMA loops.
+    fn get_or_create_mma_acc_var(&mut self) -> naga::Handle<naga::LocalVariable> {
+        if let Some(lv) = self.mma_acc_var {
+            return lv;
+        }
+        let lv = self.naga_fn.local_variables.append(
+            naga::LocalVariable {
+                name: Some("_air2_mma_acc".to_string()),
+                ty: self.ty_vec2_f32,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        self.mma_acc_var = Some(lv);
+        lv
+    }
+
+    /// Lazily allocate the ping-pong slot parity local (`0u` / `1u`) for 1-barrier MMA.
+    fn get_or_create_mma_slot_var(&mut self) -> naga::Handle<naga::LocalVariable> {
+        if let Some(lv) = self.mma_slot_var {
+            return lv;
+        }
+        let lv = self.naga_fn.local_variables.append(
+            naga::LocalVariable {
+                name: Some("_air2_mma_slot".to_string()),
+                ty: self.ty_u32,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        self.mma_slot_var = Some(lv);
+        lv
+    }
+
+    /// Returns true when the fast bank-conflict-free workgroup scratchpad (PingPong 1-barrier
+    /// or DualTile 2-barrier) fits inside WebGPU's 16 KiB minimum workgroup storage budget.
+    fn can_use_fast_mma_scratchpad(&self) -> bool {
+        if self.mma_scratch_var.is_some() {
+            return true;
+        }
+        const WEBGPU_MIN_WORKGROUP_BYTES: u32 = 16 * 1024;
+        let max_sgs = self.workgroup_max_simdgroups();
+        let Some(dual_bytes) = max_sgs.checked_mul(72 * 8) else {
+            return false;
+        };
+        self.total_workgroup_bytes.saturating_add(dual_bytes) <= WEBGPU_MIN_WORKGROUP_BYTES
+    }
+
+    /// Lazily allocate the compact bank-conflict-free `vec2<f32>` workgroup scratchpad for MMA.
+    /// Layout hierarchy (all fitting within WebGPU's 16 KiB minimum workgroup storage limit):
+    /// 1. `PingPong` (`144 vec2<f32>/sg` = 1,152 B/sg): 2 slots x (A stride-5 + B stride-4) ->
+    ///    only **1** `workgroupBarrier()` per 8x8 MMA!
+    /// 2. `DualTile` (`72 vec2<f32>/sg` = 576 B/sg): A stride-5 + B stride-4 -> 2 barriers/MMA.
+    /// 3. `SingleTile` (`40 vec2<f32>/sg` = 320 B/sg): reused stride-5 tile -> 4 barriers/MMA.
     fn get_or_create_mma_scratch_var(
         &mut self,
-    ) -> Result<naga::Handle<naga::GlobalVariable>, AirError> {
-        if let Some(gv) = self.mma_scratch_var {
-            return Ok(gv);
+    ) -> Result<(naga::Handle<naga::GlobalVariable>, MmaScratchMode), AirError> {
+        if let Some(cached) = self.mma_scratch_var {
+            return Ok(cached);
         }
+        const WEBGPU_MIN_WORKGROUP_BYTES: u32 = 16 * 1024;
         let max_sgs = self.workgroup_max_simdgroups();
-        let elems = max_sgs
+        let pp_elems = max_sgs.checked_mul(144);
+        let pp_bytes = pp_elems.and_then(|e| e.checked_mul(8));
+        let dual_elems = max_sgs
             .checked_mul(72)
             .ok_or_else(|| AirError::Lower("MMA scratchpad size overflow".to_string()))?;
-        let bytes = elems
-            .checked_mul(4)
+        let dual_bytes = dual_elems
+            .checked_mul(8)
             .ok_or_else(|| AirError::Lower("MMA scratchpad byte size overflow".to_string()))?;
+        let (elems, bytes, mode) = if let (Some(pe), Some(pb)) = (pp_elems, pp_bytes) {
+            if self.total_workgroup_bytes.saturating_add(pb) <= WEBGPU_MIN_WORKGROUP_BYTES {
+                (pe, pb, MmaScratchMode::PingPong)
+            } else if self.total_workgroup_bytes.saturating_add(dual_bytes)
+                <= WEBGPU_MIN_WORKGROUP_BYTES
+            {
+                (dual_elems, dual_bytes, MmaScratchMode::DualTile)
+            } else {
+                let single_elems = max_sgs
+                    .checked_mul(40)
+                    .ok_or_else(|| AirError::Lower("MMA scratchpad size overflow".to_string()))?;
+                let single_bytes = single_elems.checked_mul(8).ok_or_else(|| {
+                    AirError::Lower("MMA scratchpad byte size overflow".to_string())
+                })?;
+                (single_elems, single_bytes, MmaScratchMode::SingleTile)
+            }
+        } else if self.total_workgroup_bytes.saturating_add(dual_bytes)
+            <= WEBGPU_MIN_WORKGROUP_BYTES
+        {
+            (dual_elems, dual_bytes, MmaScratchMode::DualTile)
+        } else {
+            let single_elems = max_sgs
+                .checked_mul(40)
+                .ok_or_else(|| AirError::Lower("MMA scratchpad size overflow".to_string()))?;
+            let single_bytes = single_elems.checked_mul(8).ok_or_else(|| {
+                AirError::Lower("MMA scratchpad byte size overflow".to_string())
+            })?;
+            (single_elems, single_bytes, MmaScratchMode::SingleTile)
+        };
         self.total_workgroup_bytes = self
             .total_workgroup_bytes
             .checked_add(bytes)
@@ -6817,9 +7509,9 @@ impl<'a> LowerCtx<'a> {
         let arr_ty = add_type(
             &mut self.module,
             naga::TypeInner::Array {
-                base: self.ty_f32,
+                base: self.ty_vec2_f32,
                 size: naga::ArraySize::Constant(NonZeroU32::new(elems).expect("non-zero")),
-                stride: 4,
+                stride: 8,
             },
             None,
         );
@@ -6834,8 +7526,8 @@ impl<'a> LowerCtx<'a> {
             },
             naga::Span::UNDEFINED,
         );
-        self.mma_scratch_var = Some(gv);
-        Ok(gv)
+        self.mma_scratch_var = Some((gv, mode));
+        Ok((gv, mode))
     }
 
     /// Lazily allocate the compact reused 3-tile 8x8 workgroup staging array
@@ -7242,7 +7934,16 @@ impl<'a> LowerCtx<'a> {
                     self.emit_mma_tier0_subgroup_matrix(a_mat, b_mat, c_mat, out)?
                 }
                 SubgroupMatrixTier::Subgroups | SubgroupMatrixTier::Auto => {
-                    self.emit_mma_tier1_subgroups(a_mat, b_mat, c_mat, out)?
+                    // Empirical Apple Silicon Chrome Dawn benchmarks show vectorized ping-pong /
+                    // dual-tile workgroup scratchpad MMA is >2.5x faster than `subgroupShuffle`
+                    // MMA (24-shuffle crossbar bottleneck). Prefer the fast workgroup scratchpad
+                    // whenever it fits inside WebGPU's 16 KiB minimum budget, falling back to
+                    // zero-shared-memory 12-vec2 `subgroupShuffle` when shared memory is full.
+                    if self.can_use_fast_mma_scratchpad() {
+                        self.emit_mma_tier2_baseline(a_mat, b_mat, c_mat, out)?
+                    } else {
+                        self.emit_mma_tier1_subgroups(a_mat, b_mat, c_mat, out)?
+                    }
                 }
                 SubgroupMatrixTier::Baseline => {
                     self.emit_mma_tier2_baseline(a_mat, b_mat, c_mat, out)?
@@ -7442,8 +8143,11 @@ impl<'a> LowerCtx<'a> {
             );
         };
 
-        // Stage A, B, and (optionally) C into their disjoint per-simdgroup tiles,
-        // then synchronize once before cooperative loads.
+        // Stage ONLY A and B into their disjoint per-simdgroup tiles before Barrier #1.
+        // Keeping C in registers (`d = c + coopMul(A, B, 0)`) avoids staging C into shared
+        // memory, eliminates `subgroupMatrixLoad(C)`, and makes the trailing WAR barrier on
+        // `c_tile` mathematically redundant (Barrier #1 of the next MMA separates reads of
+        // `c_tile` from the next `subgroupMatrixStore(c_tile)`, cutting 3 -> 2 barriers/MMA).
         let a0 = self.emit_expr(out, naga::Expression::AccessIndex { base: a_mat, index: 0 });
         let a1 = self.emit_expr(out, naga::Expression::AccessIndex { base: a_mat, index: 1 });
         let b0 = self.emit_expr(out, naga::Expression::AccessIndex { base: b_mat, index: 0 });
@@ -7476,24 +8180,6 @@ impl<'a> LowerCtx<'a> {
             },
             naga::Span::UNDEFINED,
         );
-        if let Some(cm) = c_mat {
-            let c0 = self.emit_expr(out, naga::Expression::AccessIndex { base: cm, index: 0 });
-            let c1v = self.emit_expr(out, naga::Expression::AccessIndex { base: cm, index: 1 });
-            out.push(
-                naga::Statement::Store {
-                    pointer: pc0,
-                    value: c0,
-                },
-                naga::Span::UNDEFINED,
-            );
-            out.push(
-                naga::Statement::Store {
-                    pointer: pc1,
-                    value: c1v,
-                },
-                naga::Span::UNDEFINED,
-            );
-        }
         emit_barrier(out);
 
         let ma = self.emit_expr(
@@ -7522,35 +8208,19 @@ impl<'a> LowerCtx<'a> {
                 },
             },
         );
-        let mc = if c_mat.is_some() {
-            self.emit_expr(
-                out,
-                naga::Expression::CooperativeLoad {
-                    columns: naga::CooperativeSize::Eight,
-                    rows: naga::CooperativeSize::Eight,
-                    role: naga::CooperativeRole::C,
-                    data: naga::CooperativeData {
-                        pointer: c_tile_ptr,
-                        stride: c8,
-                        row_major: true,
-                    },
-                },
-            )
-        } else {
-            let ty_c = add_type(
-                &mut self.module,
-                naga::TypeInner::CooperativeMatrix {
-                    columns: naga::CooperativeSize::Eight,
-                    rows: naga::CooperativeSize::Eight,
-                    scalar: naga::Scalar::F32,
-                    role: naga::CooperativeRole::C,
-                },
-                None,
-            );
-            self.add_pre_emit(naga::Expression::ZeroValue(ty_c))
-        };
+        let ty_c = add_type(
+            &mut self.module,
+            naga::TypeInner::CooperativeMatrix {
+                columns: naga::CooperativeSize::Eight,
+                rows: naga::CooperativeSize::Eight,
+                scalar: naga::Scalar::F32,
+                role: naga::CooperativeRole::C,
+            },
+            None,
+        );
+        let mc = self.add_pre_emit(naga::Expression::ZeroValue(ty_c));
 
-        // Hardware subgroup matrix multiply-accumulate + store back to C/D tile.
+        // Hardware subgroup matrix multiply + store product into C tile.
         let md = self.emit_expr(
             out,
             naga::Expression::CooperativeMultiplyAdd {
@@ -7572,20 +8242,32 @@ impl<'a> LowerCtx<'a> {
         );
         emit_barrier(out);
 
-        let d0 = self.emit_expr(out, naga::Expression::Load { pointer: pc0 });
-        let d1 = self.emit_expr(out, naga::Expression::Load { pointer: pc1 });
-        emit_barrier(out);
-        Ok(self.emit_expr(
+        let p0 = self.emit_expr(out, naga::Expression::Load { pointer: pc0 });
+        let p1 = self.emit_expr(out, naga::Expression::Load { pointer: pc1 });
+        let prod = self.emit_expr(
             out,
             naga::Expression::Compose {
                 ty: self.ty_vec2_f32,
-                components: vec![d0, d1],
+                components: vec![p0, p1],
             },
-        ))
+        );
+        if let Some(cm) = c_mat {
+            Ok(self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Add,
+                    left: cm,
+                    right: prod,
+                },
+            ))
+        } else {
+            Ok(prod)
+        }
     }
 
     /// Tier 1 (`Subgroups`): zero-shared-memory, zero-barrier register-tiled 8x8 MMA using
-    /// pure `subgroupShuffle` + unrolled `fma` in Apple Silicon's exact 32-lane Morton layout.
+    /// vectorized `vec2<f32>` `subgroupShuffle` (12 shuffles instead of 24) with step-by-step
+    /// accumulator updates that terminate shuffled operand live ranges immediately.
     fn emit_mma_tier1_subgroups(
         &mut self,
         a_mat: naga::Handle<naga::Expression>,
@@ -7652,31 +8334,29 @@ impl<'a> LowerCtx<'a> {
             },
         );
 
-        let a0 = self.emit_expr(out, naga::Expression::AccessIndex { base: a_mat, index: 0 });
-        let a1 = self.emit_expr(out, naga::Expression::AccessIndex { base: a_mat, index: 1 });
-        let b0 = self.emit_expr(out, naga::Expression::AccessIndex { base: b_mat, index: 0 });
-        let b1 = self.emit_expr(out, naga::Expression::AccessIndex { base: b_mat, index: 1 });
+        let acc_lv = self.get_or_create_mma_acc_var();
+        let acc_ptr = self.add_pre_emit(naga::Expression::LocalVariable(acc_lv));
+        let acc_init = c_mat.unwrap_or_else(|| {
+            self.add_pre_emit(naga::Expression::ZeroValue(self.ty_vec2_f32))
+        });
+        out.push(
+            naga::Statement::Store {
+                pointer: acc_ptr,
+                value: acc_init,
+            },
+            naga::Span::UNDEFINED,
+        );
 
-        let (mut acc0, mut acc1) = if let Some(cm) = c_mat {
-            (
-                self.emit_expr(out, naga::Expression::AccessIndex { base: cm, index: 0 }),
-                self.emit_expr(out, naga::Expression::AccessIndex { base: cm, index: 1 }),
-            )
-        } else {
-            let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
-            (z, z)
-        };
-
-        // Precomputed Morton column bits and row bits for k = 0..8.
-        const K_COL_BITS: [u32; 8] = [0, 0, 1, 1, 8, 8, 9, 9];
+        // Precomputed Morton column-pair bits (4 pairs -> 8 k-steps) and row bits for k = 0..8.
+        const K_COL_PAIR_BITS: [u32; 4] = [0, 1, 8, 9];
         const K_ROW_BITS: [u32; 8] = [0, 2, 4, 6, 16, 18, 20, 22];
 
-        for k in 0..8usize {
-            let a_lane = if K_COL_BITS[k] == 0 {
+        for (p, &col_pair_bits) in K_COL_PAIR_BITS.iter().enumerate() {
+            let a_lane = if col_pair_bits == 0 {
                 row_base
             } else {
                 let kb =
-                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(K_COL_BITS[k])));
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(col_pair_bits)));
                 self.emit_expr(
                     out,
                     naga::Expression::Binary {
@@ -7686,89 +8366,90 @@ impl<'a> LowerCtx<'a> {
                     },
                 )
             };
-            let a_src = if (k & 1) == 0 { a0 } else { a1 };
-            let a_val = self.add_pre_emit(naga::Expression::SubgroupOperationResult {
-                ty: self.ty_f32,
+            let a_pair = self.add_pre_emit(naga::Expression::SubgroupOperationResult {
+                ty: self.ty_vec2_f32,
             });
             out.push(
                 naga::Statement::SubgroupGather {
                     mode: naga::GatherMode::Shuffle(a_lane),
-                    argument: a_src,
-                    result: a_val,
+                    argument: a_mat,
+                    result: a_pair,
                 },
                 naga::Span::UNDEFINED,
             );
 
-            let b_lane = if K_ROW_BITS[k] == 0 {
-                col_base
-            } else {
-                let kb =
-                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(K_ROW_BITS[k])));
-                self.emit_expr(
-                    out,
-                    naga::Expression::Binary {
-                        op: naga::BinaryOperator::InclusiveOr,
-                        left: col_base,
-                        right: kb,
+            for sub in 0..2u32 {
+                let k = p * 2 + sub as usize;
+                let b_lane = if K_ROW_BITS[k] == 0 {
+                    col_base
+                } else {
+                    let kb = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        K_ROW_BITS[k],
+                    )));
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::InclusiveOr,
+                            left: col_base,
+                            right: kb,
+                        },
+                    )
+                };
+                let bk = self.add_pre_emit(naga::Expression::SubgroupOperationResult {
+                    ty: self.ty_vec2_f32,
+                });
+                out.push(
+                    naga::Statement::SubgroupGather {
+                        mode: naga::GatherMode::Shuffle(b_lane),
+                        argument: b_mat,
+                        result: bk,
                     },
-                )
-            };
-            let bk0 = self.add_pre_emit(naga::Expression::SubgroupOperationResult {
-                ty: self.ty_f32,
-            });
-            out.push(
-                naga::Statement::SubgroupGather {
-                    mode: naga::GatherMode::Shuffle(b_lane),
-                    argument: b0,
-                    result: bk0,
-                },
-                naga::Span::UNDEFINED,
-            );
-            let bk1 = self.add_pre_emit(naga::Expression::SubgroupOperationResult {
-                ty: self.ty_f32,
-            });
-            out.push(
-                naga::Statement::SubgroupGather {
-                    mode: naga::GatherMode::Shuffle(b_lane),
-                    argument: b1,
-                    result: bk1,
-                },
-                naga::Span::UNDEFINED,
-            );
-
-            acc0 = self.emit_expr(
-                out,
-                naga::Expression::Math {
-                    fun: naga::MathFunction::Fma,
-                    arg: a_val,
-                    arg1: Some(bk0),
-                    arg2: Some(acc0),
-                    arg3: None,
-                },
-            );
-            acc1 = self.emit_expr(
-                out,
-                naga::Expression::Math {
-                    fun: naga::MathFunction::Fma,
-                    arg: a_val,
-                    arg1: Some(bk1),
-                    arg2: Some(acc1),
-                    arg3: None,
-                },
-            );
+                    naga::Span::UNDEFINED,
+                );
+                let ak = self.emit_expr(
+                    out,
+                    naga::Expression::AccessIndex {
+                        base: a_pair,
+                        index: sub,
+                    },
+                );
+                let ak_vec = self.emit_expr(
+                    out,
+                    naga::Expression::Splat {
+                        size: naga::VectorSize::Bi,
+                        value: ak,
+                    },
+                );
+                let cur_acc = self.emit_expr(out, naga::Expression::Load { pointer: acc_ptr });
+                let next_acc = self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun: naga::MathFunction::Fma,
+                        arg: ak_vec,
+                        arg1: Some(bk),
+                        arg2: Some(cur_acc),
+                        arg3: None,
+                    },
+                );
+                out.push(
+                    naga::Statement::Store {
+                        pointer: acc_ptr,
+                        value: next_acc,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+            }
         }
 
-        Ok(self.emit_expr(
-            out,
-            naga::Expression::Compose {
-                ty: self.ty_vec2_f32,
-                components: vec![acc0, acc1],
-            },
-        ))
+        Ok(self.emit_expr(out, naga::Expression::Load { pointer: acc_ptr }))
     }
 
-    /// Tier 2 (`Baseline`): universal WebGPU 1.0 8x8 MMA with zero extensions, using a single
-    /// compact reused stride-9 bank-conflict-free workgroup scratchpad (`max_sgs * 8 * 9` floats).
+    /// Universal bank-conflict-free `vec2<f32>` workgroup-scratchpad 8x8 MMA (used by
+    /// Baseline and as the Subgroups fast path whenever it fits within WebGPU's 16 KiB workgroup
+    /// budget):
+    /// - `PingPong`: 2 alternating A+B slots (144 `vec2<f32>`/sg) -> **1 `workgroupBarrier()`/MMA**!
+    /// - `DualTile`: single A+B slot (72 `vec2<f32>`/sg) -> 2 `workgroupBarrier()`/MMA.
+    /// - `SingleTile`: compact reused slot (40 `vec2<f32>`/sg) -> 4 `workgroupBarrier()`/MMA.
     fn emit_mma_tier2_baseline(
         &mut self,
         a_mat: naga::Handle<naga::Expression>,
@@ -7776,14 +8457,15 @@ impl<'a> LowerCtx<'a> {
         c_mat: Option<naga::Handle<naga::Expression>>,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
-        let scratch_gv = self.get_or_create_mma_scratch_var()?;
+        let (scratch_gv, mode) = self.get_or_create_mma_scratch_var()?;
         let scratch_base = self.add_pre_emit(naga::Expression::GlobalVariable(scratch_gv));
+        let acc_lv = self.get_or_create_mma_acc_var();
+        let acc_ptr = self.add_pre_emit(naga::Expression::LocalVariable(acc_lv));
 
         let lid = self.ensure_naga_builtin_arg(AirBuiltin::LocalInvocationIndex)?;
         let c5 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(5)));
-        let c72 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(72)));
-        let c9 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(9)));
         let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+        let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
         let sg = self.emit_expr(
             out,
             naga::Expression::Binary {
@@ -7792,76 +8474,323 @@ impl<'a> LowerCtx<'a> {
                 right: c5,
             },
         );
-        let sg_off = self.emit_expr(
+        let (_, lane, row, _) = self.emit_sg32_morton_coords(false, out)?;
+        // `cp = col0 >> 1 = ((lane & 8u) >> 2u) | (lane & 1u)` in `0..4`.
+        let c8 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(8)));
+        let cp_hi = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::And,
+                left: lane,
+                right: c8,
+            },
+        );
+        let cp_hi_s = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::ShiftRight,
+                left: cp_hi,
+                right: c2,
+            },
+        );
+        let cp_lo = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::And,
+                left: lane,
+                right: c1,
+            },
+        );
+        let cp = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::InclusiveOr,
+                left: cp_hi_s,
+                right: cp_lo,
+            },
+        );
+
+        let sg_stride = match mode {
+            MmaScratchMode::PingPong => 144u32,
+            MmaScratchMode::DualTile => 72u32,
+            MmaScratchMode::SingleTile => 40u32,
+        };
+        let c_sg_stride =
+            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(sg_stride)));
+        let sg_base_off = self.emit_expr(
             out,
             naga::Expression::Binary {
                 op: naga::BinaryOperator::Multiply,
                 left: sg,
-                right: c72,
+                right: c_sg_stride,
             },
         );
-        let (_, _, row, col0) = self.emit_sg32_morton_coords(false, out)?;
-        let row9 = self.emit_expr(
+        let (sg_off, slot_toggle) = if mode == MmaScratchMode::PingPong {
+            let slot_lv = self.get_or_create_mma_slot_var();
+            let slot_ptr = self.add_pre_emit(naga::Expression::LocalVariable(slot_lv));
+            let cur_slot = self.emit_expr(out, naga::Expression::Load { pointer: slot_ptr });
+            let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+            let c72 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(72)));
+            let slot_nz = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::NotEqual,
+                    left: cur_slot,
+                    right: c0,
+                },
+            );
+            let slot_off = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: slot_nz,
+                    accept: c72,
+                    reject: c0,
+                },
+            );
+            let off = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Add,
+                    left: sg_base_off,
+                    right: slot_off,
+                },
+            );
+            (off, Some((slot_ptr, cur_slot)))
+        } else {
+            (sg_base_off, None)
+        };
+        let row5 = self.emit_expr(
             out,
             naga::Expression::Binary {
                 op: naga::BinaryOperator::Multiply,
                 left: row,
-                right: c9,
+                right: c5,
             },
         );
-        let row_base = self.emit_expr(
+        let a_row_base = self.emit_expr(
             out,
             naga::Expression::Binary {
                 op: naga::BinaryOperator::Add,
                 left: sg_off,
-                right: row9,
+                right: row5,
             },
         );
-        let st_idx0 = self.emit_expr(
+        let a_st_idx = self.emit_expr(
             out,
             naga::Expression::Binary {
                 op: naga::BinaryOperator::Add,
-                left: row_base,
-                right: col0,
+                left: a_row_base,
+                right: cp,
             },
         );
-        let st_idx1 = self.emit_expr(
-            out,
-            naga::Expression::Binary {
-                op: naga::BinaryOperator::Add,
-                left: st_idx0,
-                right: c1,
-            },
-        );
-        let st_p0 = self.emit_expr(
+        let a_st_ptr = self.emit_expr(
             out,
             naga::Expression::Access {
                 base: scratch_base,
-                index: st_idx0,
-            },
-        );
-        let st_p1 = self.emit_expr(
-            out,
-            naga::Expression::Access {
-                base: scratch_base,
-                index: st_idx1,
+                index: a_st_idx,
             },
         );
 
-        // Stage A into stride-9 scratchpad, barrier, then load thread's full 8-element row into regs.
-        let a0 = self.emit_expr(out, naga::Expression::AccessIndex { base: a_mat, index: 0 });
-        let a1 = self.emit_expr(out, naga::Expression::AccessIndex { base: a_mat, index: 1 });
+        let acc_init = c_mat.unwrap_or_else(|| {
+            self.add_pre_emit(naga::Expression::ZeroValue(self.ty_vec2_f32))
+        });
+
+        if matches!(mode, MmaScratchMode::PingPong | MmaScratchMode::DualTile) {
+            // Dual-tile layout per simdgroup (72 vec2<f32> = 576 bytes):
+            //   A tile: [0..40)  stride-5 vec2<f32> (zero bank conflicts on 8-row read)
+            //   B tile: [40..72) stride-4 vec2<f32> (zero bank conflicts on 4-col broadcast read)
+            // Stage BOTH A and B before ONE barrier, compute with step-by-step FMA, ONE trailing barrier.
+            let c40 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(40)));
+            let b_base = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Add,
+                    left: sg_off,
+                    right: c40,
+                },
+            );
+            let row4 = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::ShiftLeft,
+                    left: row,
+                    right: c2,
+                },
+            );
+            let b_row_base = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Add,
+                    left: b_base,
+                    right: row4,
+                },
+            );
+            let b_st_idx = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Add,
+                    left: b_row_base,
+                    right: cp,
+                },
+            );
+            let b_st_ptr = self.emit_expr(
+                out,
+                naga::Expression::Access {
+                    base: scratch_base,
+                    index: b_st_idx,
+                },
+            );
+            out.push(
+                naga::Statement::Store {
+                    pointer: a_st_ptr,
+                    value: a_mat,
+                },
+                naga::Span::UNDEFINED,
+            );
+            out.push(
+                naga::Statement::Store {
+                    pointer: b_st_ptr,
+                    value: b_mat,
+                },
+                naga::Span::UNDEFINED,
+            );
+            out.push(
+                naga::Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
+                naga::Span::UNDEFINED,
+            );
+
+            let b_col_base = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Add,
+                    left: b_base,
+                    right: cp,
+                },
+            );
+            out.push(
+                naga::Statement::Store {
+                    pointer: acc_ptr,
+                    value: acc_init,
+                },
+                naga::Span::UNDEFINED,
+            );
+
+            for p in 0..4u32 {
+                let a_idx = if p == 0 {
+                    a_row_base
+                } else {
+                    let cp_lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(p)));
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: a_row_base,
+                            right: cp_lit,
+                        },
+                    )
+                };
+                let ap_ptr = self.emit_expr(
+                    out,
+                    naga::Expression::Access {
+                        base: scratch_base,
+                        index: a_idx,
+                    },
+                );
+                let ap = self.emit_expr(out, naga::Expression::Load { pointer: ap_ptr });
+
+                for sub in 0..2u32 {
+                    let k = p * 2 + sub;
+                    let b_idx = if k == 0 {
+                        b_col_base
+                    } else {
+                        let k4 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                            k * 4,
+                        )));
+                        self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::Add,
+                                left: b_col_base,
+                                right: k4,
+                            },
+                        )
+                    };
+                    let bp = self.emit_expr(
+                        out,
+                        naga::Expression::Access {
+                            base: scratch_base,
+                            index: b_idx,
+                        },
+                    );
+                    let bk = self.emit_expr(out, naga::Expression::Load { pointer: bp });
+                    let ak = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: ap,
+                            index: sub,
+                        },
+                    );
+                    let ak_vec = self.emit_expr(
+                        out,
+                        naga::Expression::Splat {
+                            size: naga::VectorSize::Bi,
+                            value: ak,
+                        },
+                    );
+                    let cur_acc =
+                        self.emit_expr(out, naga::Expression::Load { pointer: acc_ptr });
+                    let next_acc = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Fma,
+                            arg: ak_vec,
+                            arg1: Some(bk),
+                            arg2: Some(cur_acc),
+                            arg3: None,
+                        },
+                    );
+                    out.push(
+                        naga::Statement::Store {
+                            pointer: acc_ptr,
+                            value: next_acc,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+            }
+            if let Some((slot_ptr, cur_slot)) = slot_toggle {
+                // Ping-pong mode: flip parity so the next MMA writes the disjoint alternate slot.
+                // That next MMA's pre-read barrier guarantees all lanes finished reading this slot
+                // before it can ever be reused, eliminating the trailing WAR barrier completely!
+                let next_slot = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ExclusiveOr,
+                        left: cur_slot,
+                        right: c1,
+                    },
+                );
+                out.push(
+                    naga::Statement::Store {
+                        pointer: slot_ptr,
+                        value: next_slot,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+            } else {
+                out.push(
+                    naga::Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
+                    naga::Span::UNDEFINED,
+                );
+            }
+            return Ok(self.emit_expr(out, naga::Expression::Load { pointer: acc_ptr }));
+        }
+
+        // Single-tile fallback (40 vec2<f32>/sg, stride-5): stage A, read row, stage B, FMA.
         out.push(
             naga::Statement::Store {
-                pointer: st_p0,
-                value: a0,
-            },
-            naga::Span::UNDEFINED,
-        );
-        out.push(
-            naga::Statement::Store {
-                pointer: st_p1,
-                value: a1,
+                pointer: a_st_ptr,
+                value: a_mat,
             },
             naga::Span::UNDEFINED,
         );
@@ -7869,50 +8798,39 @@ impl<'a> LowerCtx<'a> {
             naga::Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
             naga::Span::UNDEFINED,
         );
-
-        let mut a_row = [a0; 8];
-        for (k, slot) in a_row.iter_mut().enumerate() {
-            let idx = if k == 0 {
-                row_base
+        let mut a_pairs = [a_mat; 4];
+        for (p, slot) in a_pairs.iter_mut().enumerate() {
+            let idx = if p == 0 {
+                a_row_base
             } else {
-                let ck = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(k as u32)));
+                let cp_lit =
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(p as u32)));
                 self.emit_expr(
                     out,
                     naga::Expression::Binary {
                         op: naga::BinaryOperator::Add,
-                        left: row_base,
-                        right: ck,
+                        left: a_row_base,
+                        right: cp_lit,
                     },
                 )
             };
-            let p = self.emit_expr(
+            let ptr = self.emit_expr(
                 out,
                 naga::Expression::Access {
                     base: scratch_base,
                     index: idx,
                 },
             );
-            *slot = self.emit_expr(out, naga::Expression::Load { pointer: p });
+            *slot = self.emit_expr(out, naga::Expression::Load { pointer: ptr });
         }
         out.push(
             naga::Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
             naga::Span::UNDEFINED,
         );
-
-        // Reuse the SAME stride-9 scratchpad to stage B, then unroll 8 FMA steps.
-        let b0 = self.emit_expr(out, naga::Expression::AccessIndex { base: b_mat, index: 0 });
-        let b1 = self.emit_expr(out, naga::Expression::AccessIndex { base: b_mat, index: 1 });
         out.push(
             naga::Statement::Store {
-                pointer: st_p0,
-                value: b0,
-            },
-            naga::Span::UNDEFINED,
-        );
-        out.push(
-            naga::Statement::Store {
-                pointer: st_p1,
-                value: b1,
+                pointer: a_st_ptr,
+                value: b_mat,
             },
             naga::Span::UNDEFINED,
         );
@@ -7920,98 +8838,86 @@ impl<'a> LowerCtx<'a> {
             naga::Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
             naga::Span::UNDEFINED,
         );
-
-        let (mut acc0, mut acc1) = if let Some(cm) = c_mat {
-            (
-                self.emit_expr(out, naga::Expression::AccessIndex { base: cm, index: 0 }),
-                self.emit_expr(out, naga::Expression::AccessIndex { base: cm, index: 1 }),
-            )
-        } else {
-            let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
-            (z, z)
-        };
-
-        let col_base = self.emit_expr(
+        let b_col_base = self.emit_expr(
             out,
             naga::Expression::Binary {
                 op: naga::BinaryOperator::Add,
                 left: sg_off,
-                right: col0,
+                right: cp,
             },
         );
-        for (k, &ak) in a_row.iter().enumerate() {
-            let b_idx0 = if k == 0 {
-                col_base
-            } else {
-                let k9 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
-                    (k as u32) * 9,
-                )));
-                self.emit_expr(
+        out.push(
+            naga::Statement::Store {
+                pointer: acc_ptr,
+                value: acc_init,
+            },
+            naga::Span::UNDEFINED,
+        );
+        for (p, &ap) in a_pairs.iter().enumerate() {
+            for sub in 0..2u32 {
+                let k = (p as u32) * 2 + sub;
+                let b_idx = if k == 0 {
+                    b_col_base
+                } else {
+                    let k5 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        k * 5,
+                    )));
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: b_col_base,
+                            right: k5,
+                        },
+                    )
+                };
+                let bp = self.emit_expr(
                     out,
-                    naga::Expression::Binary {
-                        op: naga::BinaryOperator::Add,
-                        left: col_base,
-                        right: k9,
+                    naga::Expression::Access {
+                        base: scratch_base,
+                        index: b_idx,
                     },
-                )
-            };
-            let b_idx1 = self.emit_expr(
-                out,
-                naga::Expression::Binary {
-                    op: naga::BinaryOperator::Add,
-                    left: b_idx0,
-                    right: c1,
-                },
-            );
-            let bp0 = self.emit_expr(
-                out,
-                naga::Expression::Access {
-                    base: scratch_base,
-                    index: b_idx0,
-                },
-            );
-            let bp1 = self.emit_expr(
-                out,
-                naga::Expression::Access {
-                    base: scratch_base,
-                    index: b_idx1,
-                },
-            );
-            let bk0 = self.emit_expr(out, naga::Expression::Load { pointer: bp0 });
-            let bk1 = self.emit_expr(out, naga::Expression::Load { pointer: bp1 });
-            acc0 = self.emit_expr(
-                out,
-                naga::Expression::Math {
-                    fun: naga::MathFunction::Fma,
-                    arg: ak,
-                    arg1: Some(bk0),
-                    arg2: Some(acc0),
-                    arg3: None,
-                },
-            );
-            acc1 = self.emit_expr(
-                out,
-                naga::Expression::Math {
-                    fun: naga::MathFunction::Fma,
-                    arg: ak,
-                    arg1: Some(bk1),
-                    arg2: Some(acc1),
-                    arg3: None,
-                },
-            );
+                );
+                let bk = self.emit_expr(out, naga::Expression::Load { pointer: bp });
+                let ak = self.emit_expr(
+                    out,
+                    naga::Expression::AccessIndex {
+                        base: ap,
+                        index: sub,
+                    },
+                );
+                let ak_vec = self.emit_expr(
+                    out,
+                    naga::Expression::Splat {
+                        size: naga::VectorSize::Bi,
+                        value: ak,
+                    },
+                );
+                let cur_acc = self.emit_expr(out, naga::Expression::Load { pointer: acc_ptr });
+                let next_acc = self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun: naga::MathFunction::Fma,
+                        arg: ak_vec,
+                        arg1: Some(bk),
+                        arg2: Some(cur_acc),
+                        arg3: None,
+                    },
+                );
+                out.push(
+                    naga::Statement::Store {
+                        pointer: acc_ptr,
+                        value: next_acc,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+            }
         }
         out.push(
             naga::Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
             naga::Span::UNDEFINED,
         );
-
-        Ok(self.emit_expr(
-            out,
-            naga::Expression::Compose {
-                ty: self.ty_vec2_f32,
-                components: vec![acc0, acc1],
-            },
-        ))
+        Ok(self.emit_expr(out, naga::Expression::Load { pointer: acc_ptr }))
     }
 
     /// Lazily allocate the compact reused workgroup scratchpad (`wg_total` u32 words, max 4 KiB)
@@ -8401,7 +9307,7 @@ impl<'a> LowerCtx<'a> {
             // Matches hardware pairwise SIMD reduction trees, requires zero local loop vars,
             // and keeps every `workgroupBarrier()` strictly workgroup-uniform.
             let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
-            let needs_bounds = wg_total % group_width != 0;
+            let needs_bounds = !wg_total.is_multiple_of(group_width);
             let wg_lit = if needs_bounds {
                 Some(self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(wg_total))))
             } else {
@@ -8565,7 +9471,7 @@ impl<'a> LowerCtx<'a> {
 
         let mut lane0_blk = naga::Block::new();
         let gw_lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(group_width)));
-        let sg_len = if wg_total % group_width == 0 {
+        let sg_len = if wg_total.is_multiple_of(group_width) {
             gw_lit
         } else {
             let wg_lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(wg_total)));
@@ -8766,7 +9672,7 @@ impl<'a> LowerCtx<'a> {
         out: &mut naga::Block,
     ) -> naga::Handle<naga::Expression> {
         let wg_total = self.workgroup_total_threads();
-        if wg_total % group_width == 0 {
+        if wg_total.is_multiple_of(group_width) {
             raw_idx
         } else {
             let wg_lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(wg_total)));
@@ -9299,7 +10205,7 @@ impl<'a> LowerCtx<'a> {
                         },
                     );
                     let wg_total = self.workgroup_total_threads();
-                    let in_bounds = if wg_total % 32 == 0 {
+                    let in_bounds = if wg_total.is_multiple_of(32) {
                         in_sg
                     } else {
                         let wg_lit = self
@@ -10269,7 +11175,11 @@ impl<'a> LowerCtx<'a> {
             let off = self.emit_expr(out, naga::Expression::Load { pointer: lptr });
             return Ok(PtrInfo {
                 base: ppv.base,
-                offset: ByteOffset::Dynamic(off),
+                offset: if ppv.word_aligned {
+                    ByteOffset::WordDynamic(off)
+                } else {
+                    ByteOffset::Dynamic(off)
+                },
             });
         }
         // Check constant GEP / constant BitCast / null pointer in module or function-local constants.
@@ -11431,6 +12341,11 @@ impl<'a> LowerCtx<'a> {
         }
         // 2. Check spill variable (for PHIs or cross-block values outside enclosing lexical scope).
         if let Some(&lv) = self.spill_vars.get(&val_id) {
+            if !self.in_state_machine && self.active_pred.is_none() {
+                if let Some(&lit) = self.const_spill_vals.get(&lv) {
+                    return Ok(self.add_pre_emit(naga::Expression::Literal(lit)));
+                }
+            }
             let ptr = self.add_pre_emit(naga::Expression::LocalVariable(lv));
             return Ok(self.emit_expr(out, naga::Expression::Load { pointer: ptr }));
         }
@@ -12354,6 +13269,36 @@ impl<'a> LowerCtx<'a> {
         )
     }
 
+    fn load_u32_packed_bytes(
+        &mut self,
+        pinfo: PtrInfo,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let mut acc = self.load_u8(pinfo, out)?;
+        for bi in 1..4u32 {
+            let bp = self.add_byte_offset(pinfo, ByteOffset::Const(bi), out);
+            let b = self.load_u8(bp, out)?;
+            let sh = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(bi * 8)));
+            let shifted = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::ShiftLeft,
+                    left: b,
+                    right: sh,
+                },
+            );
+            acc = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::InclusiveOr,
+                    left: acc,
+                    right: shifted,
+                },
+            );
+        }
+        Ok(acc)
+    }
+
     fn offset_to_u32_expr(
         &mut self,
         offset: ByteOffset,
@@ -12375,6 +13320,30 @@ impl<'a> LowerCtx<'a> {
                 )
             }
             ByteOffset::Dynamic(h) => h,
+        }
+    }
+
+    fn offset_to_word_u32_expr(
+        &mut self,
+        offset: ByteOffset,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        match offset {
+            ByteOffset::Const(c) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c >> 2)))
+            }
+            ByteOffset::WordDynamic(w) => w,
+            ByteOffset::Dynamic(h) => {
+                let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
+                self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftRight,
+                        left: h,
+                        right: c2,
+                    },
+                )
+            }
         }
     }
 
@@ -12466,6 +13435,19 @@ impl<'a> LowerCtx<'a> {
                 ) =>
             {
                 Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    fn try_extract_scalar_const_lit(&self, h: naga::Handle<naga::Expression>) -> Option<naga::Literal> {
+        match self.naga_fn.expressions[h] {
+            naga::Expression::Literal(lit @ (naga::Literal::U32(_) | naga::Literal::Bool(_))) => {
+                Some(lit)
+            }
+            naga::Expression::ZeroValue(ty) if ty == self.ty_u32 => Some(naga::Literal::U32(0)),
+            naga::Expression::ZeroValue(ty) if ty == self.ty_bool => {
+                Some(naga::Literal::Bool(false))
             }
             _ => None,
         }
@@ -12737,6 +13719,15 @@ impl<'a> LowerCtx<'a> {
                 },
                 naga::Span::UNDEFINED,
             );
+            if !self.in_state_machine && self.active_pred.is_none() {
+                if let Some(lit) = self.try_extract_scalar_const_lit(expr) {
+                    self.const_spill_vals.insert(lv, lit);
+                } else {
+                    self.const_spill_vals.remove(&lv);
+                }
+            } else {
+                self.const_spill_vals.remove(&lv);
+            }
         }
     }
 
@@ -12745,7 +13736,11 @@ impl<'a> LowerCtx<'a> {
             top.insert(vid, pinfo);
         }
         if let Some(&ppv) = self.ptr_phi_vars.get(&vid) {
-            let off = self.offset_to_u32_expr(pinfo.offset, out);
+            let off = if ppv.word_aligned {
+                self.offset_to_word_u32_expr(pinfo.offset, out)
+            } else {
+                self.offset_to_u32_expr(pinfo.offset, out)
+            };
             let ptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
             out.push(
                 naga::Statement::Store {
