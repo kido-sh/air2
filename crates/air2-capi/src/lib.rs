@@ -325,6 +325,7 @@ fn parse_caps(
         subgroup_ops: raw.subgroup_ops,
         subgroup_size: raw.subgroup_size,
         ssbo_offset_align: raw.ssbo_offset_align,
+        wgsl_matrix_tier: air2_core::SubgroupMatrixTier::Auto,
     };
     tc.validate()?;
     let wg = if raw.wgsl_workgroup_size[0] > 0

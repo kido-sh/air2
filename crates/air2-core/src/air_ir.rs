@@ -54,6 +54,7 @@ pub enum AirConst {
     Poison,
     Int(u64),
     Float16(u16),
+    BFloat16(u16),
     Float32(f32),
     Float64(f64),
     Aggregate(Vec<ValueId>),
@@ -406,6 +407,21 @@ pub enum AirBuiltin {
     SubgroupSize,
     SubgroupId,
     NumSubgroups,
+    QuadgroupLocalInvocationId,
+    QuadgroupSize,
+    QuadgroupId,
+    NumQuadgroups,
+}
+
+/// Concrete specialization value for a Metal `[[function_constant(N)]]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FunctionConstantValue {
+    Bool(bool),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    U64(u64),
+    I64(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -416,6 +432,11 @@ pub struct KernelArgMeta {
     pub is_readonly: bool,
     pub is_writable: bool,
     pub builtin: Option<AirBuiltin>,
+    /// Optional global `ValueId` holding the implicit predicate for `[[function_constant(P)]]`
+    /// conditional kernel buffer arguments.
+    pub fc_predicate_global: Option<ValueId>,
+    /// Optional predicate symbol name recorded in `!air.kernel` `air.function_constant` metadata.
+    pub fc_predicate_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -682,6 +703,8 @@ impl AirModule {
                 is_readonly: false,
                 is_writable: false,
                 builtin: None,
+                fc_predicate_global: None,
+                fc_predicate_name: None,
             };
             n_args
         ];
@@ -714,16 +737,39 @@ impl AirModule {
                 return Err(AirError::Lower("duplicate air.kernel arg metadata".to_string()));
             }
             seen[aidx_u] = true;
-            let Some(tag_md) = entry[1] else {
+            let am = &mut arg_meta[aidx_u];
+
+            // Optional leading `!"air.function_constant", !pred_md` predicate on conditional args.
+            let mut tag_idx = 1usize;
+            if let Some("air.function_constant") = entry[tag_idx].and_then(|id| self.md_str(id)) {
+                if let Some(pred_md) = entry.get(tag_idx + 1).and_then(|o| *o) {
+                    if let Some(pred_ops) = self.md_node(pred_md) {
+                        if let Some(gv_val_id) =
+                            pred_ops.first().and_then(|o| *o).and_then(|id| self.md_value_id(id))
+                        {
+                            am.fc_predicate_global = Some(gv_val_id);
+                        }
+                        if let Some(pname) =
+                            pred_ops.get(2).and_then(|o| *o).and_then(|id| self.md_str(id))
+                        {
+                            am.fc_predicate_name = Some(pname.to_string());
+                        }
+                    }
+                }
+                tag_idx += 2;
+            }
+            if tag_idx >= entry.len() {
+                continue;
+            }
+            let Some(tag_md) = entry[tag_idx] else {
                 continue;
             };
             let Some(tag) = self.md_str(tag_md) else {
                 continue;
             };
-            let am = &mut arg_meta[aidx_u];
             if tag == "air.buffer" {
                 am.is_buffer = true;
-                for j in 2..entry.len() {
+                for j in (tag_idx + 1)..entry.len() {
                     let Some(k_md) = entry[j] else { continue };
                     let Some(key) = self.md_str(k_md) else {
                         continue;
@@ -845,7 +891,9 @@ impl AirModule {
             );
         }
 
-        // Propagate through Apple's `air.static_init` / `_GLOBAL__sub_I_*` initializer stores.
+        // Propagate through Apple's `air.static_init` / `_GLOBAL__sub_I_*` initializer stores,
+        // including `air.normalize_function_constant_predicate.*` wrapper calls for conditional
+        // kernel buffer predicates (`@__metal_implicit_fc_pred_*`).
         for sf in &self.functions {
             if sf.is_proto {
                 continue;
@@ -859,6 +907,25 @@ impl AirModule {
                     match inst {
                         AirInst::Load { result, ptr, .. } => {
                             load_src.insert(*result, *ptr);
+                        }
+                        AirInst::Call {
+                            result: Some(res),
+                            callee,
+                            args,
+                            ..
+                        } if !args.is_empty() => {
+                            if let Some(AirValue {
+                                kind: AirValueKind::Function(fidx),
+                                ..
+                            }) = self.module_values.get(*callee)
+                            {
+                                let cname = &self.functions[*fidx].name;
+                                if cname.starts_with("air.normalize_function_constant_predicate") {
+                                    if let Some(&src_gv) = load_src.get(&args[0]) {
+                                        load_src.insert(*res, src_gv);
+                                    }
+                                }
+                            }
                         }
                         AirInst::Store { ptr, val, .. } => {
                             if let Some(&src_gv) = load_src.get(val) {
@@ -906,6 +973,10 @@ fn parse_builtin_tag(s: &str) -> Option<AirBuiltin> {
         "air.threads_per_simdgroup" => Some(AirBuiltin::SubgroupSize),
         "air.simdgroup_index_in_threadgroup" => Some(AirBuiltin::SubgroupId),
         "air.simdgroups_per_threadgroup" => Some(AirBuiltin::NumSubgroups),
+        "air.thread_index_in_quadgroup" => Some(AirBuiltin::QuadgroupLocalInvocationId),
+        "air.threads_per_quadgroup" => Some(AirBuiltin::QuadgroupSize),
+        "air.quadgroup_index_in_threadgroup" => Some(AirBuiltin::QuadgroupId),
+        "air.quadgroups_per_threadgroup" => Some(AirBuiltin::NumQuadgroups),
         _ => None,
     }
 }

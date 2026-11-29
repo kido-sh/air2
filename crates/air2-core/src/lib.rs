@@ -22,16 +22,18 @@ pub mod error;
 pub mod metallib;
 pub mod pipeline;
 
+pub use air_ir::FunctionConstantValue;
 pub use archive::{extract_native_binary, ExtractedNativeBinary, GpuArch};
 pub use caps::{
-    TargetCaps, TargetProfile, DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
+    SubgroupMatrixTier, TargetCaps, TargetProfile, DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
     HIKARI_G18_LOCAL_SIZE_SPEC_ID_BASE, SUBGROUP_ALL, SUBGROUP_ARITHMETIC, SUBGROUP_BALLOT,
     SUBGROUP_BASIC, SUBGROUP_SHUFFLE, SUBGROUP_SHUFFLE_RELATIVE, SUBGROUP_VOTE,
 };
 pub use error::{AirError, ArchiveError};
 pub use metallib::{
-    fn_type_name, unwrap_bitcode_slice, MetallibArchive, MetallibFunc, MetallibFuncInfo,
-    METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX,
+    extract_metallib_subset, extract_metallib_subset_with_spec, fn_type_name, match_subset_pattern,
+    unwrap_bitcode_slice, MetallibArchive, MetallibFunc, MetallibFuncInfo, SubsetReport,
+    SubsetSpec, METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX,
 };
 pub use pipeline::{
     AirPayload, Backend, CompiledOutput, CompilerContext, Frontend, INPUT_AIR_BITCODE,

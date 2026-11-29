@@ -609,9 +609,13 @@ impl CfgInfo {
                     linfo.exits.iter().next().copied()
                 } else if non_ret_exits.len() == 1 {
                     Some(non_ret_exits[0])
+                } else if non_ret_exits.is_empty() {
+                    None
                 } else {
-                    // Multi-exit loop: fall back to state machine cleanly.
-                    return Err(());
+                    match self.find_convergent_loop_exit(&non_ret_exits, &linfo.body, loop_ctx) {
+                        Some(m) => Some(m),
+                        None => return Err(()),
+                    }
                 };
 
                 let inner_ctx = LoopCtx {
@@ -697,6 +701,28 @@ impl CfgInfo {
                                 out.push(StructuredNode::BasicBlock(dst));
                                 out.push(StructuredNode::Return);
                                 break;
+                            }
+                            if !in_switch {
+                                if let Some(ex) = ctx.exit {
+                                    if self.is_acyclic_exit_tail(dst, ex, ctx.body) {
+                                        let sub = self.structurize_region(
+                                            func,
+                                            dst,
+                                            Some(ex),
+                                            None,
+                                            false,
+                                            depth + 1,
+                                            emitted_count,
+                                            budget,
+                                        )?;
+                                        let terminates = nodes_end_with_jump(&sub);
+                                        out.extend(sub);
+                                        if !terminates {
+                                            out.push(StructuredNode::Break);
+                                        }
+                                        break;
+                                    }
+                                }
                             }
                             return Err(());
                         }
@@ -843,6 +869,28 @@ impl CfgInfo {
                     arm.push(StructuredNode::Return);
                     return Ok(arm);
                 }
+                if !in_switch {
+                    if let Some(ex) = ctx.exit {
+                        if self.is_acyclic_exit_tail(target, ex, ctx.body) {
+                            let sub = self.structurize_region(
+                                func,
+                                target,
+                                Some(ex),
+                                None,
+                                false,
+                                depth + 1,
+                                emitted_count,
+                                budget,
+                            )?;
+                            let terminates = nodes_end_with_jump(&sub);
+                            arm.extend(sub);
+                            if !terminates {
+                                arm.push(StructuredNode::Break);
+                            }
+                            return Ok(arm);
+                        }
+                    }
+                }
                 return Err(());
             }
         }
@@ -888,6 +936,80 @@ impl CfgInfo {
         Some(m)
     }
 
+    fn find_convergent_loop_exit(
+        &self,
+        non_ret_exits: &[BlockId],
+        loop_body: &BTreeSet<BlockId>,
+        outer: Option<LoopCtx<'_>>,
+    ) -> Option<BlockId> {
+        // Candidate merge points: any exit itself, or the immediate post-dominator of any exit.
+        let mut candidates: Vec<BlockId> = Vec::new();
+        for &ex in non_ret_exits {
+            if !candidates.contains(&ex) {
+                candidates.push(ex);
+            }
+            if let Some(p) = self.ipdom[ex] {
+                if !loop_body.contains(&p) && !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            }
+        }
+        for cand in candidates {
+            if let Some(o) = outer {
+                if cand != o.header && Some(cand) != o.exit && !o.body.contains(&cand) {
+                    continue;
+                }
+            }
+            let all_ok = non_ret_exits
+                .iter()
+                .all(|&ex| ex == cand || self.is_acyclic_exit_tail(ex, cand, loop_body));
+            if all_ok {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    fn is_acyclic_exit_tail(
+        &self,
+        start: BlockId,
+        target_exit: BlockId,
+        loop_body: &BTreeSet<BlockId>,
+    ) -> bool {
+        if start == target_exit {
+            return true;
+        }
+        let mut visited: BTreeSet<BlockId> = BTreeSet::new();
+        let mut q = VecDeque::new();
+        visited.insert(start);
+        q.push_back(start);
+        let mut reaches_target = false;
+        while let Some(u) = q.pop_front() {
+            if visited.len() > 10 {
+                return false;
+            }
+            if loop_body.contains(&u) || self.loops.contains_key(&u) {
+                return false;
+            }
+            for &s in &self.succs[u] {
+                if s == target_exit {
+                    reaches_target = true;
+                    continue;
+                }
+                if loop_body.contains(&s) || self.loops.contains_key(&s) {
+                    return false;
+                }
+                if visited.contains(&s) {
+                    // Reject any cycle or complex reconvergence inside the exit tail.
+                    return false;
+                }
+                visited.insert(s);
+                q.push_back(s);
+            }
+        }
+        reaches_target
+    }
+
     fn reachable_without(&self, src: BlockId, target: BlockId, forbidden: BlockId) -> bool {
         if src == forbidden {
             return false;
@@ -918,15 +1040,32 @@ struct LoopCtx<'a> {
     body: &'a BTreeSet<BlockId>,
 }
 
+fn nodes_end_with_jump(nodes: &[StructuredNode]) -> bool {
+    matches!(
+        nodes.last(),
+        Some(StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return)
+    )
+}
+
 fn is_trivial_return_block(func: &AirFunction, b: BlockId) -> bool {
     let bb = &func.blocks[b];
     if bb.insts.is_empty() {
         return true;
     }
-    matches!(
-        bb.insts.as_slice(),
-        [AirInst::Ret { .. }] | [AirInst::Unreachable]
-    )
+    if !matches!(
+        bb.insts.last(),
+        Some(AirInst::Ret { .. } | AirInst::Unreachable)
+    ) {
+        return false;
+    }
+    if bb.insts.len() > 8 {
+        return false;
+    }
+    // Allow empty return blocks or simple cleanup blocks (e.g. single-arg llvm.lifetime.end).
+    bb.insts[..bb.insts.len() - 1].iter().all(|inst| {
+        matches!(inst, AirInst::Cast { .. })
+            || matches!(inst, AirInst::Call { result: None, args, .. } if args.len() <= 1)
+    })
 }
 
 fn dominates_vec(idom: &[Option<BlockId>], a: BlockId, mut b: BlockId) -> bool {

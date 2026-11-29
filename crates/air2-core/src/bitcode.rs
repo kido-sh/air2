@@ -848,6 +848,7 @@ impl ModuleDecoder {
                             let bits = rec.ops.first().copied().unwrap_or(0);
                             match self.types.get(ty) {
                                 Some(AirType::Half) => AirConst::Float16(bits as u16),
+                                Some(AirType::BFloat) => AirConst::BFloat16(bits as u16),
                                 Some(AirType::Float) => AirConst::Float32(f32::from_bits(bits as u32)),
                                 Some(AirType::Double) => AirConst::Float64(f64::from_bits(bits)),
                                 _ => AirConst::Float32(f32::from_bits(bits as u32)),

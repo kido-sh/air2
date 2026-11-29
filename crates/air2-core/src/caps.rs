@@ -76,6 +76,70 @@ impl TargetProfile {
     }
 }
 
+/// Adaptive lowering tier for Apple `simdgroup_matrix_8x8` operations in WebGPU WGSL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum SubgroupMatrixTier {
+    /// Select best supported tier from `TargetCaps` (SubgroupMatrix, Subgroups, then Baseline).
+    #[default]
+    Auto = 0,
+    /// Tier 0: Hardware-native `chromium_experimental_subgroup_matrix`.
+    SubgroupMatrix = 1,
+    /// Tier 1: Zero-shared-memory register-tiled `enable subgroups;` with `subgroupShuffle`.
+    Subgroups = 2,
+    /// Tier 2: Universal WebGPU 1.0 fallback using a compact reused stride-9 workgroup scratchpad.
+    Baseline = 3,
+}
+
+impl SubgroupMatrixTier {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Auto),
+            1 => Some(Self::SubgroupMatrix),
+            2 => Some(Self::Subgroups),
+            3 => Some(Self::Baseline),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "subgroup-matrix" | "subgroup_matrix" | "tier0" | "hw" => Some(Self::SubgroupMatrix),
+            "subgroups" | "subgroup" | "shuffle" | "tier1" => Some(Self::Subgroups),
+            "baseline" | "fallback" | "webgpu1" | "tier2" => Some(Self::Baseline),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::SubgroupMatrix => "subgroup-matrix",
+            Self::Subgroups => "subgroups",
+            Self::Baseline => "baseline",
+        }
+    }
+
+    /// Resolve `Auto` into a concrete execution tier using `TargetCaps`.
+    pub fn resolve(self, caps: &TargetCaps) -> Self {
+        match self {
+            Self::Auto => {
+                if caps.has_coop_matrix_fp32_8x8 || caps.has_coop_matrix_fp16_8x8 {
+                    Self::SubgroupMatrix
+                } else if (caps.subgroup_ops & (SUBGROUP_BASIC | SUBGROUP_SHUFFLE))
+                    == (SUBGROUP_BASIC | SUBGROUP_SHUFFLE)
+                {
+                    Self::Subgroups
+                } else {
+                    Self::Baseline
+                }
+            }
+            concrete => concrete,
+        }
+    }
+}
+
 /// Hardware and runtime capability descriptor passed to `air2` compiler backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetCaps {
@@ -96,9 +160,9 @@ pub struct TargetCaps {
     pub has_storage_8bit: bool,
     /// Native 64-bit integer arithmetic support (when false, index narrowing is active).
     pub has_int64: bool,
-    /// Probe-gated `SPV_KHR_cooperative_matrix` 8x8 FP16 MMA support.
+    /// Probe-gated `SPV_KHR_cooperative_matrix` / `chromium_experimental_subgroup_matrix` FP16 8x8 support.
     pub has_coop_matrix_fp16_8x8: bool,
-    /// Probe-gated `SPV_KHR_cooperative_matrix` 8x8 FP32 MMA support.
+    /// Probe-gated `SPV_KHR_cooperative_matrix` / `chromium_experimental_subgroup_matrix` FP32 8x8 support.
     pub has_coop_matrix_fp32_8x8: bool,
     /// Maximum threadgroup / workgroup shared memory in bytes.
     pub max_workgroup_memory: u32,
@@ -108,6 +172,8 @@ pub struct TargetCaps {
     pub subgroup_size: u32,
     /// Minimum storage buffer offset alignment (power of 2; `0` or `1` disables sub-offset tracking).
     pub ssbo_offset_align: u32,
+    /// Adaptive `simdgroup_matrix_8x8` tier selection for WGSL output.
+    pub wgsl_matrix_tier: SubgroupMatrixTier,
 }
 
 impl Default for TargetCaps {
@@ -140,6 +206,7 @@ impl TargetCaps {
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: 32,
                 ssbo_offset_align: 0,
+                wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::HikariG18 => Self {
                 local_size_spec_id_base: HIKARI_G18_LOCAL_SIZE_SPEC_ID_BASE,
@@ -156,6 +223,7 @@ impl TargetCaps {
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: 32,
                 ssbo_offset_align: 0,
+                wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::MaliPanvk => Self {
                 local_size_spec_id_base: DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
@@ -172,6 +240,7 @@ impl TargetCaps {
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: 16,
                 ssbo_offset_align: 64,
+                wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::BroadcomV3d => Self {
                 local_size_spec_id_base: DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
@@ -188,6 +257,7 @@ impl TargetCaps {
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: 16,
                 ssbo_offset_align: 64,
+                wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::WebGpu => Self {
                 local_size_spec_id_base: DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
@@ -204,6 +274,7 @@ impl TargetCaps {
                 subgroup_ops: 0,
                 subgroup_size: 32,
                 ssbo_offset_align: 256,
+                wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
         }
     }

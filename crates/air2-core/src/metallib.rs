@@ -3,6 +3,8 @@
 
 //! Pure-Rust Apple `.metallib` (MTLB and Mach-O FAT) container parser.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::error::AirError;
 
 pub const METALLIB_MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -264,6 +266,627 @@ impl<'a> MetallibArchive<'a> {
             })
             .collect()
     }
+}
+
+/// Selection criteria for extracting a subset of functions from a `.metallib`.
+#[derive(Debug, Clone, Default)]
+pub struct SubsetSpec {
+    /// Exact function names to include.
+    pub exact_names: Vec<String>,
+    /// Prefix or wildcard (`*` / `?`) patterns matched against function names.
+    pub patterns: Vec<String>,
+    /// When true, restrict matches to compute kernels only (`METALLIB_FN_COMPUTE`).
+    pub compute_only: bool,
+    /// When true, strip optional reflection (`RLST`/`RFLT`) payloads to reduce size.
+    pub strip_reflection: bool,
+}
+
+/// Summary metadata returned by [`extract_metallib_subset_with_spec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubsetReport {
+    pub total_input_functions: usize,
+    pub matched_functions: Vec<String>,
+    pub missing_exact: Vec<String>,
+    pub input_bytes: usize,
+    pub output_bytes: usize,
+}
+
+/// Extract an exact list of named functions from a `.metallib` (or Mach-O FAT
+/// archive wrapping `.metallib`) and write a compact, Apple-Metal-valid `.metallib`.
+pub fn extract_metallib_subset(data: &[u8], selected_names: &[&str]) -> Result<Vec<u8>, AirError> {
+    let spec = SubsetSpec {
+        exact_names: selected_names.iter().map(|s| (*s).to_string()).collect(),
+        patterns: Vec::new(),
+        compute_only: false,
+        strip_reflection: false,
+    };
+    let (bytes, report) = extract_metallib_subset_with_spec(data, &spec)?;
+    if !report.missing_exact.is_empty() {
+        return Err(AirError::Metallib(format!(
+            "requested function(s) not found in metallib: {}",
+            report.missing_exact.join(", ")
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Extract functions matching `spec` from a `.metallib` (or Mach-O FAT archive)
+/// and produce a compact, Apple-Metal-valid `.metallib` preserving headers,
+/// public/private metadata (`CNST` function constants), hashes, and optional reflection.
+pub fn extract_metallib_subset_with_spec(
+    data: &[u8],
+    spec: &SubsetSpec,
+) -> Result<(Vec<u8>, SubsetReport), AirError> {
+    if data.len() < MTLB_HEADER_SIZE || data.len() > METALLIB_MAX_BYTES {
+        return Err(AirError::Metallib("metallib size out of bounds".to_string()));
+    }
+
+    let slice = locate_mtlb_slice(data)?;
+    if slice.len() < MTLB_HEADER_SIZE || &slice[..4] != b"MTLB" {
+        return Err(AirError::Metallib("truncated MTLB header".to_string()));
+    }
+
+    let declared_sz = read_le64(slice, 16)?;
+    if declared_sz < MTLB_HEADER_SIZE as u64 || declared_sz > slice.len() as u64 {
+        return Err(AirError::Metallib(
+            "MTLB declared file size exceeds buffer".to_string(),
+        ));
+    }
+
+    let fn_off = read_le64(slice, 24)?;
+    let fn_sz = read_le64(slice, 32)?;
+    let pub_off = read_le64(slice, 40)?;
+    let pub_sz = read_le64(slice, 48)?;
+    let priv_off = read_le64(slice, 56)?;
+    let priv_sz = read_le64(slice, 64)?;
+    let bc_off = read_le64(slice, 72)?;
+    let bc_sz = read_le64(slice, 80)?;
+
+    if fn_off < MTLB_HEADER_SIZE as u64
+        || fn_off > declared_sz
+        || declared_sz - fn_off < 4
+        || fn_sz > declared_sz - fn_off - 4
+    {
+        return Err(AirError::Metallib(
+            "MTLB function list bounds invalid".to_string(),
+        ));
+    }
+    if pub_sz > 0 && (pub_off > declared_sz || pub_sz > declared_sz - pub_off) {
+        return Err(AirError::Metallib(
+            "MTLB public metadata section bounds invalid".to_string(),
+        ));
+    }
+    if priv_sz > 0 && (priv_off > declared_sz || priv_sz > declared_sz - priv_off) {
+        return Err(AirError::Metallib(
+            "MTLB private metadata section bounds invalid".to_string(),
+        ));
+    }
+    if bc_off < MTLB_HEADER_SIZE as u64 || bc_off > declared_sz || bc_sz > declared_sz - bc_off {
+        return Err(AirError::Metallib(
+            "MTLB bitcode section bounds invalid".to_string(),
+        ));
+    }
+
+    let fn_off_u = usize::try_from(fn_off)
+        .map_err(|_| AirError::Metallib("function list offset overflow".to_string()))?;
+    let fn_sz_u = usize::try_from(fn_sz)
+        .map_err(|_| AirError::Metallib("function list size overflow".to_string()))?;
+    let pub_off_u = usize::try_from(pub_off)
+        .map_err(|_| AirError::Metallib("public metadata offset overflow".to_string()))?;
+    let pub_sz_u = usize::try_from(pub_sz)
+        .map_err(|_| AirError::Metallib("public metadata size overflow".to_string()))?;
+    let priv_off_u = usize::try_from(priv_off)
+        .map_err(|_| AirError::Metallib("private metadata offset overflow".to_string()))?;
+    let priv_sz_u = usize::try_from(priv_sz)
+        .map_err(|_| AirError::Metallib("private metadata size overflow".to_string()))?;
+    let bc_off_u = usize::try_from(bc_off)
+        .map_err(|_| AirError::Metallib("bitcode offset overflow".to_string()))?;
+
+    let fn_count = read_le32(slice, fn_off_u)? as usize;
+    if fn_count > METALLIB_MAX_FUNCS {
+        return Err(AirError::Metallib(
+            "MTLB function count exceeds limit".to_string(),
+        ));
+    }
+
+    // Parse optional extended header tags located right after the function list
+    // (before the first metadata or bitcode section), e.g. `RLST` and `UUID`.
+    let fn_end = fn_off_u + 4 + fn_sz_u;
+    let next_sec_off = [
+        (pub_sz > 0).then_some(pub_off_u),
+        (priv_sz > 0).then_some(priv_off_u),
+        Some(bc_off_u),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|&o| o >= fn_end)
+    .min()
+    .unwrap_or(fn_end);
+
+    let mut src_rlst: Option<(usize, usize)> = None;
+    let mut preserved_ext_tags: Vec<([u8; 4], &[u8])> = Vec::new();
+    if next_sec_off > fn_end {
+        let ext = &slice[fn_end..next_sec_off];
+        let mut ep = 0usize;
+        while ep.saturating_add(4) <= ext.len() {
+            let tag = [ext[ep], ext[ep + 1], ext[ep + 2], ext[ep + 3]];
+            ep += 4;
+            if &tag == b"ENDT" {
+                break;
+            }
+            if ext.len() - ep < 2 {
+                break;
+            }
+            let tlen = read_le16(ext, ep)? as usize;
+            ep += 2;
+            if tlen > ext.len() - ep {
+                break;
+            }
+            let val = &ext[ep..ep + tlen];
+            ep += tlen;
+            match &tag {
+                b"RLST" if val.len() == 16 => {
+                    let roff = read_le64(val, 0)?;
+                    let rlen = read_le64(val, 8)?;
+                    if roff <= declared_sz && rlen <= declared_sz - roff && rlen >= 4 {
+                        src_rlst = Some((roff as usize, rlen as usize));
+                    }
+                }
+                b"UUID" => {
+                    preserved_ext_tags.push((tag, val));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    struct RawEntry<'a> {
+        name: &'a str,
+        fn_type: u8,
+        pub_rel: u64,
+        priv_rel: u64,
+        bc_rel: u64,
+        mdsz: Option<u64>,
+        rflt_rel: Option<u64>,
+        tags: Vec<([u8; 4], &'a [u8])>,
+    }
+
+    let fn_entries = &slice[fn_off_u + 4..fn_off_u + 4 + fn_sz_u];
+    let mut parsed_entries: Vec<RawEntry<'_>> = Vec::with_capacity(fn_count.min(4096));
+    let mut all_bc_offsets: Vec<u64> = Vec::with_capacity(fn_count.min(4096));
+    let mut pos = 0usize;
+
+    for _ in 0..fn_count {
+        if fn_entries.len().saturating_sub(pos) < 4 {
+            return Err(AirError::Metallib(
+                "MTLB function entry truncated".to_string(),
+            ));
+        }
+        let entry_sz = read_le32(fn_entries, pos)? as usize;
+        if entry_sz < 4 || entry_sz > fn_entries.len() - pos {
+            return Err(AirError::Metallib(
+                "MTLB function entry size invalid".to_string(),
+            ));
+        }
+        let entry_end = pos + entry_sz;
+        let mut cur = pos + 4;
+
+        let mut name_opt: Option<&str> = None;
+        let mut fn_type_opt: Option<u8> = None;
+        let mut offt_opt: Option<(u64, u64, u64)> = None;
+        let mut mdsz_opt: Option<u64> = None;
+        let mut rflt_opt: Option<u64> = None;
+        let mut tags: Vec<([u8; 4], &[u8])> = Vec::new();
+
+        while cur.saturating_add(4) <= entry_end {
+            let tag = [
+                fn_entries[cur],
+                fn_entries[cur + 1],
+                fn_entries[cur + 2],
+                fn_entries[cur + 3],
+            ];
+            cur += 4;
+            if &tag == b"ENDT" {
+                break;
+            }
+            if entry_end - cur < 2 {
+                return Err(AirError::Metallib("MTLB tag length truncated".to_string()));
+            }
+            let tlen = read_le16(fn_entries, cur)? as usize;
+            cur += 2;
+            if tlen > entry_end - cur {
+                return Err(AirError::Metallib(
+                    "MTLB tag value exceeds entry bounds".to_string(),
+                ));
+            }
+            let val = &fn_entries[cur..cur + tlen];
+            cur += tlen;
+
+            match &tag {
+                b"NAME" => {
+                    let mut nlen = val.len();
+                    while nlen > 0 && val[nlen - 1] == 0 {
+                        nlen -= 1;
+                    }
+                    if nlen == 0 || nlen > METALLIB_MAX_NAME_LEN || val[..nlen].contains(&0) {
+                        return Err(AirError::Metallib("MTLB function name invalid".to_string()));
+                    }
+                    let name = std::str::from_utf8(&val[..nlen]).map_err(|_| {
+                        AirError::Metallib("MTLB function name not valid UTF-8".to_string())
+                    })?;
+                    name_opt = Some(name);
+                }
+                b"TYPE" => {
+                    if val.is_empty() {
+                        return Err(AirError::Metallib("MTLB TYPE tag empty".to_string()));
+                    }
+                    fn_type_opt = Some(val[0]);
+                }
+                b"OFFT" => {
+                    if val.len() != 24 {
+                        return Err(AirError::Metallib("MTLB OFFT tag size invalid".to_string()));
+                    }
+                    offt_opt = Some((read_le64(val, 0)?, read_le64(val, 8)?, read_le64(val, 16)?));
+                }
+                b"MDSZ" => {
+                    if val.len() != 8 {
+                        return Err(AirError::Metallib("MTLB MDSZ tag size invalid".to_string()));
+                    }
+                    mdsz_opt = Some(read_le64(val, 0)?);
+                }
+                b"RFLT" => {
+                    if val.len() != 8 {
+                        return Err(AirError::Metallib("MTLB RFLT tag size invalid".to_string()));
+                    }
+                    rflt_opt = Some(read_le64(val, 0)?);
+                }
+                _ => {}
+            }
+            tags.push((tag, val));
+        }
+
+        pos = entry_end;
+        let name =
+            name_opt.ok_or_else(|| AirError::Metallib("MTLB entry missing NAME tag".to_string()))?;
+        let fn_type = fn_type_opt
+            .ok_or_else(|| AirError::Metallib("MTLB entry missing TYPE tag".to_string()))?;
+        let (pub_rel, priv_rel, bc_rel) =
+            offt_opt.ok_or_else(|| AirError::Metallib("MTLB entry missing OFFT tag".to_string()))?;
+        all_bc_offsets.push(bc_rel);
+        parsed_entries.push(RawEntry {
+            name,
+            fn_type,
+            pub_rel,
+            priv_rel,
+            bc_rel,
+            mdsz: mdsz_opt,
+            rflt_rel: rflt_opt,
+            tags,
+        });
+    }
+
+    all_bc_offsets.sort_unstable();
+    all_bc_offsets.dedup();
+
+    let exact_set: BTreeSet<&str> = spec.exact_names.iter().map(|s| s.as_str()).collect();
+    let mut found_exact: BTreeSet<&str> = BTreeSet::new();
+    let mut selected_indices: Vec<usize> = Vec::new();
+
+    for (idx, e) in parsed_entries.iter().enumerate() {
+        if spec.compute_only && e.fn_type != METALLIB_FN_COMPUTE {
+            continue;
+        }
+        let is_exact = exact_set.contains(e.name);
+        if is_exact {
+            found_exact.insert(e.name);
+        }
+        let is_pat = !is_exact
+            && spec
+                .patterns
+                .iter()
+                .any(|p| match_subset_pattern(e.name, p));
+        if is_exact || is_pat {
+            selected_indices.push(idx);
+        }
+    }
+
+    let missing_exact: Vec<String> = spec
+        .exact_names
+        .iter()
+        .filter(|n| !found_exact.contains(n.as_str()))
+        .cloned()
+        .collect();
+
+    if selected_indices.is_empty() {
+        return Err(AirError::Metallib(
+            "no matching functions found in metallib".to_string(),
+        ));
+    }
+
+    let keep_rlst = !spec.strip_reflection
+        && src_rlst.is_some()
+        && selected_indices
+            .iter()
+            .any(|&idx| parsed_entries[idx].rflt_rel.is_some());
+
+    let mut out_fn_entries: Vec<u8> = Vec::new();
+    let mut out_pub: Vec<u8> = Vec::new();
+    let mut out_priv: Vec<u8> = Vec::new();
+    let mut out_bc: Vec<u8> = Vec::new();
+    let mut out_rlst: Vec<u8> = if keep_rlst { vec![0u8; 4] } else { Vec::new() };
+    let mut out_rflt_count: u32 = 0;
+
+    let mut bc_dedup: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    let mut matched_functions: Vec<String> = Vec::with_capacity(selected_indices.len());
+
+    for &idx in &selected_indices {
+        let entry = &parsed_entries[idx];
+        matched_functions.push(entry.name.to_string());
+
+        // Copy public metadata entry if source has a public metadata section.
+        let new_pub_rel = if pub_sz_u > 0 {
+            let rel = usize::try_from(entry.pub_rel)
+                .map_err(|_| AirError::Metallib("public metadata offset overflow".to_string()))?;
+            if rel.saturating_add(4) > pub_sz_u {
+                return Err(AirError::Metallib(
+                    "MTLB public metadata entry offset out of bounds".to_string(),
+                ));
+            }
+            let esz = read_le32(slice, pub_off_u + rel)? as usize;
+            if esz < 4 || esz > pub_sz_u - rel {
+                return Err(AirError::Metallib(
+                    "MTLB public metadata entry size out of bounds".to_string(),
+                ));
+            }
+            let new_off = out_pub.len() as u64;
+            out_pub.extend_from_slice(&slice[pub_off_u + rel..pub_off_u + rel + esz]);
+            new_off
+        } else {
+            0
+        };
+
+        // Copy private metadata entry if source has a private metadata section.
+        let new_priv_rel = if priv_sz_u > 0 {
+            let rel = usize::try_from(entry.priv_rel)
+                .map_err(|_| AirError::Metallib("private metadata offset overflow".to_string()))?;
+            if rel.saturating_add(4) > priv_sz_u {
+                return Err(AirError::Metallib(
+                    "MTLB private metadata entry offset out of bounds".to_string(),
+                ));
+            }
+            let esz = read_le32(slice, priv_off_u + rel)? as usize;
+            if esz < 4 || esz > priv_sz_u - rel {
+                return Err(AirError::Metallib(
+                    "MTLB private metadata entry size out of bounds".to_string(),
+                ));
+            }
+            let new_off = out_priv.len() as u64;
+            out_priv.extend_from_slice(&slice[priv_off_u + rel..priv_off_u + rel + esz]);
+            new_off
+        } else {
+            0
+        };
+
+        // Copy raw bitcode slice (preserving any 0x0B17C0DE wrapper so HASH stays valid).
+        if entry.bc_rel > bc_sz {
+            return Err(AirError::Metallib(
+                "MTLB bitcode offset out of range".to_string(),
+            ));
+        }
+        let raw_bc_len = match entry.mdsz {
+            Some(sz) => sz,
+            None => {
+                let next_off = all_bc_offsets
+                    .partition_point(|&o| o <= entry.bc_rel)
+                    .checked_sub(0)
+                    .and_then(|i| all_bc_offsets.get(i).copied())
+                    .unwrap_or(bc_sz);
+                next_off.saturating_sub(entry.bc_rel)
+            }
+        };
+        if raw_bc_len == 0
+            || raw_bc_len > bc_sz - entry.bc_rel
+            || raw_bc_len > METALLIB_MAX_BITCODE_BYTES as u64
+        {
+            return Err(AirError::Metallib(
+                "MTLB bitcode slice length out of range".to_string(),
+            ));
+        }
+        let new_bc_rel = if let Some(&existing) = bc_dedup.get(&(entry.bc_rel, raw_bc_len)) {
+            existing
+        } else {
+            let start = bc_off_u
+                .checked_add(usize::try_from(entry.bc_rel).map_err(|_| {
+                    AirError::Metallib("MTLB bitcode offset overflow".to_string())
+                })?)
+                .ok_or_else(|| AirError::Metallib("MTLB bitcode start overflow".to_string()))?;
+            let len = usize::try_from(raw_bc_len)
+                .map_err(|_| AirError::Metallib("MTLB bitcode len overflow".to_string()))?;
+            let raw_slice = slice
+                .get(start..start + len)
+                .ok_or_else(|| AirError::Metallib("MTLB bitcode slice OOB".to_string()))?;
+            let _ = unwrap_bitcode_slice(raw_slice)?;
+            let new_off = out_bc.len() as u64;
+            out_bc.extend_from_slice(raw_slice);
+            bc_dedup.insert((entry.bc_rel, raw_bc_len), new_off);
+            new_off
+        };
+
+        // Copy optional reflection entry if keeping reflection.
+        let new_rflt_rel = if keep_rlst {
+            if let (Some((rlst_off, rlst_len)), Some(old_rflt_rel)) = (src_rlst, entry.rflt_rel) {
+                let rel = usize::try_from(old_rflt_rel)
+                    .map_err(|_| AirError::Metallib("reflection offset overflow".to_string()))?;
+                if rel.saturating_add(4) > rlst_len {
+                    return Err(AirError::Metallib(
+                        "MTLB reflection entry offset out of bounds".to_string(),
+                    ));
+                }
+                let rsz = read_le32(slice, rlst_off + rel)? as usize;
+                if rsz < 4 || rsz > rlst_len - rel {
+                    return Err(AirError::Metallib(
+                        "MTLB reflection entry size out of bounds".to_string(),
+                    ));
+                }
+                let new_off = out_rlst.len() as u64;
+                out_rlst.extend_from_slice(&slice[rlst_off + rel..rlst_off + rel + rsz]);
+                out_rflt_count = out_rflt_count.saturating_add(1);
+                Some(new_off)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Re-serialize function list entry preserving all original tags in order.
+        let mut body = Vec::with_capacity(160);
+        for &(tag, val) in &entry.tags {
+            match &tag {
+                b"OFFT" => {
+                    body.extend_from_slice(b"OFFT");
+                    body.extend_from_slice(&24u16.to_le_bytes());
+                    body.extend_from_slice(&new_pub_rel.to_le_bytes());
+                    body.extend_from_slice(&new_priv_rel.to_le_bytes());
+                    body.extend_from_slice(&new_bc_rel.to_le_bytes());
+                }
+                b"RFLT" => {
+                    if let Some(nr) = new_rflt_rel {
+                        body.extend_from_slice(b"RFLT");
+                        body.extend_from_slice(&8u16.to_le_bytes());
+                        body.extend_from_slice(&nr.to_le_bytes());
+                    }
+                }
+                _ => {
+                    body.extend_from_slice(&tag);
+                    body.extend_from_slice(&(val.len() as u16).to_le_bytes());
+                    body.extend_from_slice(val);
+                }
+            }
+        }
+        body.extend_from_slice(b"ENDT");
+        let entry_sz = u32::try_from(4 + body.len())
+            .map_err(|_| AirError::Metallib("output function entry size overflow".to_string()))?;
+        out_fn_entries.extend_from_slice(&entry_sz.to_le_bytes());
+        out_fn_entries.extend_from_slice(&body);
+    }
+
+    if keep_rlst {
+        out_rlst[0..4].copy_from_slice(&out_rflt_count.to_le_bytes());
+    }
+
+    let has_ext = keep_rlst || !preserved_ext_tags.is_empty();
+    let out_ext_len: usize = if has_ext {
+        let rlst_tag_sz = if keep_rlst { 4 + 2 + 16 } else { 0 };
+        let other_sz: usize = preserved_ext_tags.iter().map(|(_, v)| 4 + 2 + v.len()).sum();
+        rlst_tag_sz + other_sz + 4
+    } else {
+        0
+    };
+
+    let out_fn_off = MTLB_HEADER_SIZE as u64;
+    let out_fn_sz = out_fn_entries.len() as u64;
+    let cursor = out_fn_off + 4 + out_fn_sz + (out_ext_len as u64);
+    let out_pub_off = if out_pub.is_empty() && !has_ext {
+        0
+    } else {
+        cursor
+    };
+    let out_pub_sz = out_pub.len() as u64;
+    let cursor_after_pub = cursor + out_pub_sz;
+    let out_priv_off = if out_priv.is_empty() && !has_ext {
+        0
+    } else {
+        cursor_after_pub
+    };
+    let out_priv_sz = out_priv.len() as u64;
+    let out_bc_off = cursor_after_pub + out_priv_sz;
+    let out_bc_sz = out_bc.len() as u64;
+    let out_rlst_off = out_bc_off + out_bc_sz;
+    let out_rlst_sz = out_rlst.len() as u64;
+    let total_sz = out_rlst_off + out_rlst_sz;
+
+    let mut out_ext = Vec::with_capacity(out_ext_len);
+    if has_ext {
+        if keep_rlst {
+            out_ext.extend_from_slice(b"RLST");
+            out_ext.extend_from_slice(&16u16.to_le_bytes());
+            out_ext.extend_from_slice(&out_rlst_off.to_le_bytes());
+            out_ext.extend_from_slice(&out_rlst_sz.to_le_bytes());
+        }
+        for &(tag, val) in &preserved_ext_tags {
+            out_ext.extend_from_slice(&tag);
+            out_ext.extend_from_slice(&(val.len() as u16).to_le_bytes());
+            out_ext.extend_from_slice(val);
+        }
+        out_ext.extend_from_slice(b"ENDT");
+    }
+    debug_assert_eq!(out_ext.len(), out_ext_len);
+
+    let mut out = Vec::with_capacity(total_sz as usize);
+    out.extend_from_slice(&slice[0..16]);
+    out.extend_from_slice(&total_sz.to_le_bytes());
+    out.extend_from_slice(&out_fn_off.to_le_bytes());
+    out.extend_from_slice(&out_fn_sz.to_le_bytes());
+    out.extend_from_slice(&out_pub_off.to_le_bytes());
+    out.extend_from_slice(&out_pub_sz.to_le_bytes());
+    out.extend_from_slice(&out_priv_off.to_le_bytes());
+    out.extend_from_slice(&out_priv_sz.to_le_bytes());
+    out.extend_from_slice(&out_bc_off.to_le_bytes());
+    out.extend_from_slice(&out_bc_sz.to_le_bytes());
+    debug_assert_eq!(out.len(), MTLB_HEADER_SIZE);
+
+    out.extend_from_slice(&(selected_indices.len() as u32).to_le_bytes());
+    out.extend_from_slice(&out_fn_entries);
+    out.extend_from_slice(&out_ext);
+    out.extend_from_slice(&out_pub);
+    out.extend_from_slice(&out_priv);
+    out.extend_from_slice(&out_bc);
+    out.extend_from_slice(&out_rlst);
+    debug_assert_eq!(out.len(), total_sz as usize);
+
+    let report = SubsetReport {
+        total_input_functions: fn_count,
+        matched_functions,
+        missing_exact,
+        input_bytes: data.len(),
+        output_bytes: out.len(),
+    };
+    Ok((out, report))
+}
+
+/// Match a kernel name against a prefix or wildcard pattern (`*` matches any
+/// sequence of characters, `?` matches any single character). Patterns with no
+/// wildcard characters match as a prefix (`name.starts_with(pattern)`).
+pub fn match_subset_pattern(name: &str, pattern: &str) -> bool {
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return name.starts_with(pattern);
+    }
+    let n = name.as_bytes();
+    let p = pattern.as_bytes();
+    let (mut ni, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ni = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == n[ni]) {
+            ni += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ni = ni;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ni += 1;
+            ni = star_ni;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Human-readable label for a Metal function type code.
@@ -574,5 +1197,63 @@ mod tests {
             .copy_from_slice(&((METALLIB_MAX_FUNCS + 1) as u32).to_le_bytes());
         let err = MetallibArchive::parse(&bad).expect_err("function count over limit must fail");
         assert!(err.to_string().contains("function count exceeds limit"));
+    }
+
+    #[test]
+    fn subset_extractor_preserves_selected_kernels_and_deduplicates_bitcode() {
+        let bc_a = [0x42u8, 0x43, 0xC0, 0xDE, 0x11, 0x22, 0x33, 0x44];
+        let bc_b = [0x42u8, 0x43, 0xC0, 0xDE, 0x55, 0x66, 0x77, 0x88];
+        let bc_c = [0x42u8, 0x43, 0xC0, 0xDE, 0x99, 0xAA, 0xBB, 0xCC];
+        let full = build_synth_mtlb(
+            &[
+                ("copy_f32", METALLIB_FN_COMPUTE, &bc_a),
+                ("vv_Addfloat32", METALLIB_FN_COMPUTE, &bc_b),
+                ("steel_gemm_f32", METALLIB_FN_COMPUTE, &bc_c),
+                ("unused_vert", METALLIB_FN_VERTEX, &bc_a),
+            ],
+            0,
+        );
+
+        let sub = extract_metallib_subset(&full, &["copy_f32", "steel_gemm_f32"])
+            .expect("subset extraction should succeed");
+        assert!(sub.len() < full.len());
+        let parsed = MetallibArchive::parse(&sub).expect("subset should parse");
+        assert_eq!(parsed.functions.len(), 2);
+        assert_eq!(parsed.functions[0].name, "copy_f32");
+        assert_eq!(parsed.functions[0].bitcode, &bc_a);
+        assert_eq!(parsed.functions[1].name, "steel_gemm_f32");
+        assert_eq!(parsed.functions[1].bitcode, &bc_c);
+
+        // Pattern matching with prefix + wildcard + compute_only.
+        let spec = SubsetSpec {
+            exact_names: vec!["vv_Addfloat32".to_string()],
+            patterns: vec!["*gemm*".to_string(), "copy_".to_string()],
+            compute_only: true,
+            strip_reflection: false,
+        };
+        let (sub2, report) = extract_metallib_subset_with_spec(&full, &spec)
+            .expect("pattern subset should succeed");
+        assert_eq!(report.total_input_functions, 4);
+        assert_eq!(
+            report.matched_functions,
+            vec!["copy_f32", "vv_Addfloat32", "steel_gemm_f32"]
+        );
+        assert!(report.missing_exact.is_empty());
+        let parsed2 = MetallibArchive::parse(&sub2).expect("pattern subset should parse");
+        assert_eq!(parsed2.functions.len(), 3);
+
+        // Missing exact name fails cleanly in `extract_metallib_subset`.
+        let err = extract_metallib_subset(&full, &["copy_f32", "does_not_exist"])
+            .expect_err("missing exact function must error");
+        assert!(err.to_string().contains("does_not_exist"));
+    }
+
+    #[test]
+    fn match_subset_pattern_handles_prefix_and_wildcards() {
+        assert!(match_subset_pattern("steel_gemm_fused_nn", "steel_gemm_"));
+        assert!(!match_subset_pattern("vv_Addfloat32", "steel_gemm_"));
+        assert!(match_subset_pattern("block_softmax_float32", "*softmax*"));
+        assert!(match_subset_pattern("v_Sinfloat32", "v_???float32"));
+        assert!(!match_subset_pattern("v_Sinhfloat32", "v_???float32"));
     }
 }
