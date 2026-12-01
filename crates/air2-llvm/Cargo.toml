@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Phase 1 native C++ LLVM-backed Apple AIR to Vulkan 1.3 SPIR-V compiler backend"
+description = "Native C++ LLVM-backed Apple AIR to Vulkan 1.3 SPIR-V compiler backend"
 build = "build.rs"
 
 [dependencies]

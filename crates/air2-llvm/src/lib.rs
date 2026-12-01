@@ -1,7 +1,7 @@
 // Copyright (c) 2026 The air2 authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase 1 native LLVM-backed Apple AIR to Vulkan 1.3 SPIR-V backend (`air2-llvm`).
+//! Native LLVM-backed Apple AIR to Vulkan 1.3 SPIR-V backend (`air2-llvm`).
 //!
 //! Wraps the battle-hardened C++ `air2spv` compiler with safe Rust types, configurable
 //! `LocalSizeId` SpecId base (`65536` default, `1000` for Hikari G18), and first-class

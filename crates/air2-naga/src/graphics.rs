@@ -3,7 +3,7 @@
 
 //! Vertex, Fragment, and Texture/Sampler lowering for `air2-naga`.
 //!
-//! Implements the Stage G3 deterministic binding and location ABI contract:
+//! Implements the deterministic graphics binding and location ABI contract:
 //! - Compute & Vertex use bind group 0 (`options.bind_group`); Fragment uses
 //!   bind group 1 (`options.fragment_bind_group`).
 //! - Within each stage's bind group:

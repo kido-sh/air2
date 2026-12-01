@@ -48,7 +48,7 @@ impl ShaderStageKind {
         }
     }
 
-    /// Default Stage G3 bind group / Vulkan descriptor set index for this stage.
+    /// Default graphics bind group / Vulkan descriptor set index for this stage.
     /// Compute & Vertex use group 0; Fragment uses group 1.
     pub fn default_bind_group(self) -> u32 {
         match self {

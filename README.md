@@ -12,7 +12,7 @@ Standalone Apache-2.0 compiler and container library for Apple Metal AIR (`.meta
 | --- | --- | --- |
 | `air2-core` | Native + `wasm32-unknown-unknown` | Zero-dependency `.metallib` (MTLB and Mach-O FAT) parser, LLVM bitstream and AIR bitcode decoder, typed IR, CFG structurizer, Tier-0 `MTLBinaryArchive` Mach-O 64 extractor, target capability profiles, and hub-and-spoke `Frontend` / `Backend` traits |
 | `air2-naga` | Native + `wasm32-unknown-unknown` | Zero-LLVM Apple AIR to Naga IR and validated WebGPU WGSL backend (`WgslBackend`) |
-| `air2-llvm` | Native (macOS / Linux) | Phase 1 LLVM-backed Apple AIR to Vulkan 1.3 / SPIR-V 1.6 compiler (`SpirvBackend`) with configurable `LocalSizeId` SpecId base, BF16 software lowering, zero-Int64 index narrowing, 32-lane subgroup emulation on 16-lane GPUs, and probe-gated `SPV_KHR_cooperative_matrix` 8x8 MMA lowering |
+| `air2-llvm` | Native (macOS / Linux) | LLVM-backed Apple AIR to Vulkan 1.3 / SPIR-V 1.6 compiler (`SpirvBackend`) with configurable `LocalSizeId` SpecId base, BF16 software lowering, zero-Int64 index narrowing, 32-lane subgroup emulation on 16-lane GPUs, and probe-gated `SPV_KHR_cooperative_matrix` 8x8 MMA lowering |
 | `air2-capi` | Native (`libair2.a` / `.so` / `.dylib`) | Stable versioned C99 ABI matching [`include/air2.h`](include/air2.h) and `air2.pc.in` |
 | `air2-cli` | Native (`air2` binary) | CLI for inspecting `.metallib` archives, compiling to SPIR-V or WGSL, extracting Tier-0 native binaries, and benchmarking throughput |
 

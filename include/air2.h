@@ -47,7 +47,7 @@ extern "C" {
 #define AIR2_FN_FRAGMENT 1u
 #define AIR2_FN_COMPUTE  2u
 
-/* Stage G3 deterministic binding bases inside each stage's bind group / descriptor set. */
+/* Deterministic graphics binding bases inside each stage's bind group / descriptor set. */
 #define AIR2_TEX_BIND_BASE        32u
 #define AIR2_SAMP_BIND_BASE       48u
 #define AIR2_TEXTURE_BINDING_BASE AIR2_TEX_BIND_BASE
