@@ -12,6 +12,8 @@
 //! - Optional `OpSpecConstantComposite %v3u %wg %sx %sy %sz` replacing any
 //!   `BuiltIn WorkgroupSize` input variable loads emitted by Naga.
 
+use std::collections::{HashMap, HashSet};
+
 use air2_core::error::AirError;
 
 const SPV_MAGIC: u32 = 0x0723_0203;
@@ -33,6 +35,7 @@ const OP_CAPABILITY: u16 = 17;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_VEC: u16 = 23;
 const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_PTR: u16 = 32;
 const OP_SPEC_CONST: u16 = 50;
@@ -52,9 +55,12 @@ const OP_DECORATE_ID: u16 = 332;
 const OP_DECORATE_STR: u16 = 5632;
 const OP_MEM_DEC_STR: u16 = 5633;
 
+const CAP_WG_EXPLICIT_LAYOUT: u32 = 4428;
 const EXEC_LOCAL_SIZE: u32 = 17;
 const EXEC_LOCAL_SIZE_ID: u32 = 38;
 const DEC_SPEC_ID: u32 = 1;
+const DEC_BLOCK: u32 = 2;
+const DEC_BUFFER_BLOCK: u32 = 3;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
 const BI_WG_SIZE: u32 = 25;
@@ -63,6 +69,7 @@ const SC_UNIFORM: u32 = 2;
 const SC_WORKGROUP: u32 = 4;
 const SC_PUSH_CONST: u32 = 9;
 const SC_STORAGE_BUF: u32 = 12;
+const SC_SHADER_RECORD_BUF: u32 = 5343;
 const SC_PHYS_STORAGE: u32 = 5349;
 
 fn pack_hdr(word_count: usize, opcode: u16) -> u32 {
@@ -123,20 +130,18 @@ struct SpvScan {
     u32_ty_id: Option<u32>,
     v3u_ty_id: Option<u32>,
     wg_builtin_var: Option<u32>,
-    wg_only_arrays: Vec<u32>,
+    non_explicit_arrays: HashSet<u32>,
 }
 
-fn validate_and_scan(words: &[u32], spec_id_base: u32) -> Result<SpvScan, AirError> {
+fn collect_non_explicit_array_types(words: &[u32]) -> Result<HashSet<u32>, AirError> {
     if words.len() < SPV_HDR_WORDS || words[0] != SPV_MAGIC {
         return Err(AirError::Backend("invalid SPIR-V header".to_string()));
     }
-    let mut has_local_size = false;
-    let mut u32_ty_id: Option<u32> = None;
-    let mut vec3_candidates: Vec<(u32, u32)> = Vec::new();
-    let mut wg_builtin_var: Option<u32> = None;
-    let mut array_types: Vec<u32> = Vec::new();
+    let mut wg_explicit_layout = false;
+    let mut fixed_arrays: Vec<u32> = Vec::new();
+    let mut composite_children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut wg_ptr_pointees: Vec<u32> = Vec::new();
-    let mut explicit_layout_refs: Vec<u32> = Vec::new();
+    let mut explicit_queue: Vec<u32> = Vec::new();
 
     let mut pos = SPV_HDR_WORDS;
     while pos < words.len() {
@@ -146,6 +151,114 @@ fn validate_and_scan(words: &[u32], spec_id_base: u32) -> Result<SpvScan, AirErr
         if wc == 0 || pos + wc > words.len() {
             return Err(AirError::Backend("corrupt SPIR-V instruction stream".to_string()));
         }
+        let inst = &words[pos..pos + wc];
+        match op {
+            OP_CAPABILITY if wc == 2 && inst[1] == CAP_WG_EXPLICIT_LAYOUT => {
+                wg_explicit_layout = true;
+            }
+            OP_TYPE_ARRAY if wc == 4 => {
+                fixed_arrays.push(inst[1]);
+                composite_children.entry(inst[1]).or_default().push(inst[2]);
+            }
+            OP_TYPE_RUNTIME_ARRAY if wc == 3 => {
+                composite_children.entry(inst[1]).or_default().push(inst[2]);
+            }
+            OP_TYPE_STRUCT if wc >= 2 => {
+                composite_children
+                    .entry(inst[1])
+                    .or_default()
+                    .extend_from_slice(&inst[2..]);
+            }
+            OP_DECORATE if wc >= 3 && matches!(inst[2], DEC_BLOCK | DEC_BUFFER_BLOCK) => {
+                explicit_queue.push(inst[1]);
+            }
+            OP_TYPE_PTR if wc == 4 => {
+                if matches!(
+                    inst[2],
+                    SC_UNIFORM
+                        | SC_PUSH_CONST
+                        | SC_STORAGE_BUF
+                        | SC_SHADER_RECORD_BUF
+                        | SC_PHYS_STORAGE
+                ) {
+                    explicit_queue.push(inst[3]);
+                    composite_children.entry(inst[1]).or_default().push(inst[3]);
+                } else if inst[2] == SC_WORKGROUP {
+                    wg_ptr_pointees.push(inst[3]);
+                }
+            }
+            _ => {}
+        }
+        pos += wc;
+    }
+
+    if wg_explicit_layout {
+        explicit_queue.extend(wg_ptr_pointees);
+    }
+
+    let mut explicit_types: HashSet<u32> = HashSet::new();
+    while let Some(ty) = explicit_queue.pop() {
+        if explicit_types.insert(ty) {
+            if let Some(children) = composite_children.get(&ty) {
+                explicit_queue.extend(children.iter().copied());
+            }
+        }
+    }
+
+    Ok(fixed_arrays
+        .into_iter()
+        .filter(|id| !explicit_types.contains(id))
+        .collect())
+}
+
+/// Strip `OpDecorate %arr ArrayStride` from `OpTypeArray` types not reachable
+/// from explicit-layout storage classes (`Uniform`, `StorageBuffer`,
+/// `PushConstant`, `PhysicalStorageBuffer`, `ShaderRecordBufferKHR`, or
+/// `Block`/`BufferBlock`-decorated structs).
+///
+/// Naga emits `ArrayStride` unconditionally on `OpTypeArray`, which violates
+/// Vulkan standalone SPIR-V validation (`VUID-StandaloneSpirv-None-10684`) for
+/// `Function`, `Private`, and non-explicit `Workgroup` arrays across compute
+/// and graphics shaders.
+pub fn strip_non_explicit_array_strides(words: &[u32]) -> Result<Vec<u32>, AirError> {
+    let strip_arrays = collect_non_explicit_array_types(words)?;
+    if strip_arrays.is_empty() {
+        return Ok(words.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[..SPV_HDR_WORDS]);
+    let mut pos = SPV_HDR_WORDS;
+    while pos < words.len() {
+        let hdr = words[pos];
+        let wc = (hdr >> 16) as usize;
+        let op = (hdr & 0xFFFF) as u16;
+        let inst = &words[pos..pos + wc];
+        pos += wc;
+        if op == OP_DECORATE
+            && wc == 4
+            && inst[2] == DEC_ARRAY_STRIDE
+            && strip_arrays.contains(&inst[1])
+        {
+            continue;
+        }
+        out.extend_from_slice(inst);
+    }
+    Ok(out)
+}
+
+fn validate_and_scan(words: &[u32], spec_id_base: u32) -> Result<SpvScan, AirError> {
+    let non_explicit_arrays = collect_non_explicit_array_types(words)?;
+    let mut has_local_size = false;
+    let mut u32_ty_id: Option<u32> = None;
+    let mut vec3_candidates: Vec<(u32, u32)> = Vec::new();
+    let mut wg_builtin_var: Option<u32> = None;
+
+    let mut pos = SPV_HDR_WORDS;
+    while pos < words.len() {
+        let hdr = words[pos];
+        let wc = (hdr >> 16) as usize;
+        let op = (hdr & 0xFFFF) as u16;
         let inst = &words[pos..pos + wc];
         match op {
             OP_EXEC_MODE if wc == 6 && inst[2] == EXEC_LOCAL_SIZE => {
@@ -171,31 +284,10 @@ fn validate_and_scan(words: &[u32], spec_id_base: u32) -> Result<SpvScan, AirErr
             OP_TYPE_VEC if wc == 4 && inst[3] == 3 => {
                 vec3_candidates.push((inst[1], inst[2]));
             }
-            OP_TYPE_ARRAY if wc == 4 => {
-                array_types.push(inst[1]);
-            }
-            OP_TYPE_STRUCT if wc >= 2 => {
-                explicit_layout_refs.extend_from_slice(&inst[2..]);
-            }
-            OP_TYPE_PTR if wc == 4 => {
-                if inst[2] == SC_WORKGROUP {
-                    wg_ptr_pointees.push(inst[3]);
-                } else if matches!(
-                    inst[2],
-                    SC_UNIFORM | SC_PUSH_CONST | SC_STORAGE_BUF | SC_PHYS_STORAGE
-                ) {
-                    explicit_layout_refs.push(inst[3]);
-                }
-            }
             _ => {}
         }
         pos += wc;
     }
-
-    let wg_only_arrays: Vec<u32> = array_types
-        .into_iter()
-        .filter(|id| wg_ptr_pointees.contains(id) && !explicit_layout_refs.contains(id))
-        .collect();
 
     let v3u_ty_id = u32_ty_id.and_then(|u32_id| {
         vec3_candidates
@@ -230,7 +322,7 @@ fn validate_and_scan(words: &[u32], spec_id_base: u32) -> Result<SpvScan, AirErr
         u32_ty_id,
         v3u_ty_id,
         wg_builtin_var,
-        wg_only_arrays,
+        non_explicit_arrays,
     })
 }
 
@@ -253,7 +345,7 @@ pub fn patch_local_size_id(words: &[u32], spec_id_base: u32) -> Result<Vec<u32>,
         u32_ty_id: existing_u32_ty,
         v3u_ty_id: existing_v3u_ty,
         wg_builtin_var,
-        wg_only_arrays,
+        non_explicit_arrays,
     } = validate_and_scan(words, spec_id_base)?;
     if !has_local_size {
         return Ok(words.to_vec());
@@ -382,11 +474,11 @@ pub fn patch_local_size_id(words: &[u32], spec_id_base: u32) -> Result<Vec<u32>,
             }
             OP_NAME if wg_builtin_var == Some(inst[1]) => {}
             OP_DECORATE if wc >= 3 && wg_builtin_var == Some(inst[1]) => {}
-            // Vulkan 1.3 forbids ArrayStride on Workgroup-only arrays without WorkgroupMemoryExplicitLayoutKHR.
+            // Vulkan 1.3 forbids ArrayStride on non-explicit arrays (Function, Private, Workgroup).
             OP_DECORATE
                 if wc == 4
                     && inst[2] == DEC_ARRAY_STRIDE
-                    && wg_only_arrays.contains(&inst[1]) => {}
+                    && non_explicit_arrays.contains(&inst[1]) => {}
             OP_VARIABLE if !in_funcs && wc >= 4 && wg_builtin_var == Some(inst[2]) && inst[3] == SC_INPUT => {}
             OP_LOAD if in_funcs && wc >= 4 && wg_builtin_var == Some(inst[3]) => {
                 let wg_comp = wg_v3_id.expect("wg_v3_id allocated when wg_builtin_var is Some");
@@ -421,10 +513,10 @@ mod tests {
         AirValueKind, BinOp, MdId, TypeId, ValueId,
     };
     use air2_core::{
-        Backend, ShaderStageKind, TargetCaps, TargetProfile, G18_LOCAL_SIZE_ID, INPUT_METALLIB,
-        LOCAL_SIZE_ID_BASE,
+        Backend, ShaderStageKind, SubgroupMatrixTier, TargetCaps, TargetProfile, G18_LOCAL_SIZE_ID,
+        INPUT_METALLIB, LOCAL_SIZE_ID_BASE,
     };
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
 
     const REAL_KERNELS: &[u8] = include_bytes!("../tests/fixtures/real_apple_kernels.metallib");
     const REAL_GFX: &[u8] = include_bytes!("../tests/fixtures/real_graphics_shaders.metallib");
@@ -845,6 +937,629 @@ mod tests {
             "loads of BuiltIn WorkgroupSize must be rewritten to OpCopyObject from SpecConstantComposite"
         );
         maybe_run_spirv_val(&words, "wg_grid_probe_g18");
+    }
+
+    #[test]
+    fn local_size_id_mma_uses_subgroup_shuffle_without_workgroup_scratchpad() {
+        // Synthetic AIR kernel calling air.simdgroup_matrix_8x8_{load,multiply_accumulate,store}.
+        // Types:
+        // 0: void, 1: i1, 2: i32, 3: i64, 4: f32
+        // 5: ptr addrspace(1) f32, 6: <64 x f32>, 7: <2 x i64>
+        // 8: fn void(ptr1, ptr1, ptr1)
+        // 9: fn <64 x f32>(ptr1, i64, <2 x i64>, i1)
+        // 10: fn <64 x f32>(<64 x f32>, <64 x f32>, <64 x f32>)
+        // 11: fn void(<64 x f32>, ptr1, i64, <2 x i64>, i1)
+        let types = vec![
+            AirType::Void,
+            AirType::Int(1),
+            AirType::Int(32),
+            AirType::Int(64),
+            AirType::Float,
+            AirType::Pointer {
+                pointee: Some(4),
+                addr_space: 1,
+            },
+            AirType::Vector { elem: 4, len: 64 },
+            AirType::Vector { elem: 3, len: 2 },
+            AirType::Function {
+                ret: 0,
+                params: vec![5, 5, 5],
+                vararg: false,
+            },
+            AirType::Function {
+                ret: 6,
+                params: vec![5, 3, 7, 1],
+                vararg: false,
+            },
+            AirType::Function {
+                ret: 6,
+                params: vec![6, 6, 6],
+                vararg: false,
+            },
+            AirType::Function {
+                ret: 0,
+                params: vec![6, 5, 3, 7, 1],
+                vararg: false,
+            },
+        ];
+
+        // Module values: 0..3 = funcs, 4 = i1 0, 5 = i32 0, 6 = i32 1, 7 = i32 2,
+        // 8 = i64 8 (stride), 9 = <2 x i64> zero (origin).
+        let module_values = vec![
+            AirValue { ty: 8, kind: AirValueKind::Function(0) },
+            AirValue { ty: 9, kind: AirValueKind::Function(1) },
+            AirValue { ty: 10, kind: AirValueKind::Function(2) },
+            AirValue { ty: 11, kind: AirValueKind::Function(3) },
+            AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(0)) },
+            AirValue { ty: 2, kind: AirValueKind::Const(AirConst::Int(0)) },
+            AirValue { ty: 2, kind: AirValueKind::Const(AirConst::Int(1)) },
+            AirValue { ty: 2, kind: AirValueKind::Const(AirConst::Int(2)) },
+            AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(8)) },
+            AirValue { ty: 7, kind: AirValueKind::Const(AirConst::Null) },
+        ];
+        let mv_len = module_values.len();
+        let v_a = mv_len;
+        let v_b = mv_len + 1;
+        let v_c = mv_len + 2;
+        let mut local_values = vec![
+            AirValue { ty: 5, kind: AirValueKind::Arg(0) },
+            AirValue { ty: 5, kind: AirValueKind::Arg(1) },
+            AirValue { ty: 5, kind: AirValueKind::Arg(2) },
+        ];
+        let mut push_local = |ty: TypeId| -> ValueId {
+            let id = mv_len + local_values.len();
+            local_values.push(AirValue { ty, kind: AirValueKind::Inst });
+            id
+        };
+        let ma = push_local(6);
+        let mb = push_local(6);
+        let mc = push_local(6);
+        let md = push_local(6);
+
+        let functions = vec![
+            AirFunction {
+                name: "mma_local_size_id".to_string(),
+                value_id: 0,
+                func_ty: 8,
+                ret_ty: 0,
+                param_tys: vec![5, 5, 5],
+                is_proto: false,
+                section: String::new(),
+                blocks: vec![AirBasicBlock {
+                    insts: vec![
+                        AirInst::Call {
+                            result: Some(ma),
+                            ty: 6,
+                            callee: 1,
+                            args: vec![v_a, 8, 9, 4],
+                        },
+                        AirInst::Call {
+                            result: Some(mb),
+                            ty: 6,
+                            callee: 1,
+                            args: vec![v_b, 8, 9, 4],
+                        },
+                        AirInst::Call {
+                            result: Some(mc),
+                            ty: 6,
+                            callee: 1,
+                            args: vec![v_c, 8, 9, 4],
+                        },
+                        AirInst::Call {
+                            result: Some(md),
+                            ty: 6,
+                            callee: 2,
+                            args: vec![ma, mb, mc],
+                        },
+                        AirInst::Call {
+                            result: None,
+                            ty: 0,
+                            callee: 3,
+                            args: vec![md, v_c, 8, 9, 4],
+                        },
+                        AirInst::Ret { val: None },
+                    ],
+                }],
+                local_values,
+                arg_value_base: mv_len,
+                strtab_range: None,
+            },
+            AirFunction {
+                name: "air.simdgroup_matrix_8x8_load.v64f32.p1f32".to_string(),
+                value_id: 1,
+                func_ty: 9,
+                ret_ty: 6,
+                param_tys: vec![5, 3, 7, 1],
+                is_proto: true,
+                section: String::new(),
+                blocks: Vec::new(),
+                local_values: Vec::new(),
+                arg_value_base: mv_len,
+                strtab_range: None,
+            },
+            AirFunction {
+                name: "air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32"
+                    .to_string(),
+                value_id: 2,
+                func_ty: 10,
+                ret_ty: 6,
+                param_tys: vec![6, 6, 6],
+                is_proto: true,
+                section: String::new(),
+                blocks: Vec::new(),
+                local_values: Vec::new(),
+                arg_value_base: mv_len,
+                strtab_range: None,
+            },
+            AirFunction {
+                name: "air.simdgroup_matrix_8x8_store.v64f32.p1f32".to_string(),
+                value_id: 3,
+                func_ty: 11,
+                ret_ty: 0,
+                param_tys: vec![6, 5, 3, 7, 1],
+                is_proto: true,
+                section: String::new(),
+                blocks: Vec::new(),
+                local_values: Vec::new(),
+                arg_value_base: mv_len,
+                strtab_range: None,
+            },
+        ];
+
+        let mut metadata = Vec::new();
+        let mut add_md = |m: AirMd| -> MdId {
+            let id = metadata.len();
+            metadata.push(m);
+            id
+        };
+        let md_fn = add_md(AirMd::Value { ty: 8, val: 0 });
+        let md_empty = add_md(AirMd::Node(vec![]));
+        let md_0 = add_md(AirMd::Value { ty: 2, val: 5 });
+        let md_1 = add_md(AirMd::Value { ty: 2, val: 6 });
+        let md_2 = add_md(AirMd::Value { ty: 2, val: 7 });
+        let s_buf = add_md(AirMd::String("air.buffer".to_string()));
+        let s_loc = add_md(AirMd::String("air.location_index".to_string()));
+        let s_ro = add_md(AirMd::String("air.read".to_string()));
+        let s_rw = add_md(AirMd::String("air.read_write".to_string()));
+        let s_as = add_md(AirMd::String("air.address_space".to_string()));
+        let a0 = add_md(AirMd::Node(vec![
+            Some(md_0), Some(s_buf), Some(s_loc), Some(md_0), Some(md_1), Some(s_ro), Some(s_as), Some(md_1),
+        ]));
+        let a1 = add_md(AirMd::Node(vec![
+            Some(md_1), Some(s_buf), Some(s_loc), Some(md_1), Some(md_1), Some(s_ro), Some(s_as), Some(md_1),
+        ]));
+        let a2 = add_md(AirMd::Node(vec![
+            Some(md_2), Some(s_buf), Some(s_loc), Some(md_2), Some(md_1), Some(s_rw), Some(s_as), Some(md_1),
+        ]));
+        let md_args = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+        let md_kern = add_md(AirMd::Node(vec![Some(md_fn), Some(md_empty), Some(md_args)]));
+        let mut named_metadata = BTreeMap::new();
+        named_metadata.insert("air.kernel".to_string(), vec![md_kern]);
+
+        let air = AirModule {
+            types,
+            globals: Vec::new(),
+            functions,
+            module_values,
+            metadata,
+            named_metadata,
+            sections: Vec::new(),
+            target_triple: "air64-apple-macosx14.0.0".to_string(),
+            data_layout: String::new(),
+        };
+
+        // Static workgroup size (local_size_spec_id_base == 0) keeps fast workgroup scratchpad.
+        let static_lowered = crate::lower_shader(
+            &air,
+            "mma_local_size_id",
+            Some(ShaderStageKind::Compute),
+            &CompileOptions {
+                workgroup_size: [64, 1, 1],
+                matrix_tier: SubgroupMatrixTier::Auto,
+                ..Default::default()
+            },
+        )
+        .expect("static MMA lowering");
+        assert!(
+            static_lowered
+                .module
+                .global_variables
+                .iter()
+                .any(|(_, gv)| gv.name.as_deref() == Some("_air2_mma_scratch")),
+            "static LocalSize MMA should keep fast _air2_mma_scratch"
+        );
+
+        // Runtime LocalSizeId (both SpecId 65536 and 1000 bases) must NOT emit fixed-size
+        // _air2_mma_scratch workgroup memory; it must route to OpGroupNonUniformShuffle.
+        const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+        for base in [LOCAL_SIZE_ID_BASE, G18_LOCAL_SIZE_ID] {
+            for tier in [SubgroupMatrixTier::Auto, SubgroupMatrixTier::Subgroups] {
+                let opts = CompileOptions {
+                    workgroup_size: [64, 1, 1],
+                    matrix_tier: tier,
+                    local_size_spec_id_base: base,
+                    allow_non_wgsl_builtins: true,
+                    ..Default::default()
+                };
+                let lowered = crate::lower_shader(
+                    &air,
+                    "mma_local_size_id",
+                    Some(ShaderStageKind::Compute),
+                    &opts,
+                )
+                .expect("LocalSizeId MMA lowering");
+                assert!(lowered.uses_subgroups);
+                assert!(
+                    !lowered
+                        .module
+                        .global_variables
+                        .iter()
+                        .any(|(_, gv)| gv.space == naga::AddressSpace::WorkGroup),
+                    "LocalSizeId MMA must not emit fixed-size WorkGroup scratchpad"
+                );
+                let words = crate::to_spirv_with_local_size_id(&lowered, base)
+                    .expect("emit LocalSizeId MMA SPIR-V");
+                let info = decode_spirv(&words);
+                let [sx, sy, sz] = info.local_size_id_args.expect("LocalSizeId present");
+                assert_eq!(info.spec_id_for_target.get(&sx), Some(&base));
+                assert_eq!(info.spec_id_for_target.get(&sy), Some(&(base + 1)));
+                assert_eq!(info.spec_id_for_target.get(&sz), Some(&(base + 2)));
+
+                let mut has_shuffle = false;
+                let mut has_wg_var = false;
+                let mut pos = SPV_HDR_WORDS;
+                while pos < words.len() {
+                    let hdr = words[pos];
+                    let wc = (hdr >> 16) as usize;
+                    let op = (hdr & 0xFFFF) as u16;
+                    let inst = &words[pos..pos + wc];
+                    if op == OP_GROUP_NON_UNIFORM_SHUFFLE {
+                        has_shuffle = true;
+                    }
+                    if op == OP_VARIABLE && wc >= 4 && inst[3] == SC_WORKGROUP {
+                        has_wg_var = true;
+                    }
+                    pos += wc;
+                }
+                assert!(has_shuffle, "LocalSizeId MMA must emit OpGroupNonUniformShuffle");
+                assert!(!has_wg_var, "LocalSizeId MMA must not declare Workgroup variables");
+                maybe_run_spirv_val(&words, &format!("mma_local_size_id_{base}"));
+            }
+        }
+    }
+
+    #[test]
+    fn strip_non_explicit_array_strides_cleans_function_private_and_workgroup_arrays() {
+        const SC_PRIVATE: u32 = 6;
+        const SC_FUNCTION: u32 = 7;
+
+        let array_stride_targets = |words: &[u32]| -> HashSet<u32> {
+            let mut targets = HashSet::new();
+            let mut pos = SPV_HDR_WORDS;
+            while pos < words.len() {
+                let hdr = words[pos];
+                let wc = (hdr >> 16) as usize;
+                let op = (hdr & 0xFFFF) as u16;
+                let inst = &words[pos..pos + wc];
+                if op == OP_DECORATE && wc == 4 && inst[2] == DEC_ARRAY_STRIDE {
+                    targets.insert(inst[1]);
+                }
+                pos += wc;
+            }
+            targets
+        };
+
+        // 1. Direct SPIR-V module containing:
+        //    - Function array (%10) -> ArrayStride MUST be stripped
+        //    - Private array (%11) -> ArrayStride MUST be stripped
+        //    - Workgroup array (%12) -> ArrayStride MUST be stripped (no explicit WG cap)
+        //    - Nested Uniform Block array (%13 inner, %14 outer) -> ArrayStride MUST be kept
+        let build_spv = |with_wg_explicit_cap: bool| -> Vec<u32> {
+            let mut w = vec![SPV_MAGIC, 0x0001_0500, 0, 32, 0];
+            if with_wg_explicit_cap {
+                w.extend_from_slice(&[pack_hdr(2, OP_CAPABILITY), CAP_WG_EXPLICIT_LAYOUT]);
+            }
+            // Decorations: Block on %20; ArrayStride on %10, %11, %12, %13, %14.
+            w.extend_from_slice(&[pack_hdr(3, OP_DECORATE), 20, DEC_BLOCK]);
+            for (arr_id, stride) in [(10, 8), (11, 4), (12, 4), (13, 16), (14, 32)] {
+                w.extend_from_slice(&[pack_hdr(4, OP_DECORATE), arr_id, DEC_ARRAY_STRIDE, stride]);
+            }
+            // Types: %1=u32, %2=const3, %10..%14=arrays, %20=struct(%14), pointers.
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_INT), 1, 32, 0]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_ARRAY), 10, 1, 2]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_ARRAY), 11, 1, 2]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_ARRAY), 12, 1, 2]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_ARRAY), 13, 1, 2]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_ARRAY), 14, 13, 2]);
+            w.extend_from_slice(&[pack_hdr(3, OP_TYPE_STRUCT), 20, 14]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_PTR), 21, SC_FUNCTION, 10]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_PTR), 22, SC_PRIVATE, 11]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_PTR), 23, SC_WORKGROUP, 12]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_PTR), 24, SC_UNIFORM, 20]);
+            w
+        };
+
+        let raw = build_spv(false);
+        assert_eq!(array_stride_targets(&raw), HashSet::from([10, 11, 12, 13, 14]));
+        let stripped = strip_non_explicit_array_strides(&raw).expect("strip strides");
+        assert_eq!(
+            array_stride_targets(&stripped),
+            HashSet::from([13, 14]),
+            "Function/Private/Workgroup ArrayStride must be stripped while nested Uniform arrays stay intact"
+        );
+
+        let raw_wg_cap = build_spv(true);
+        let stripped_wg_cap =
+            strip_non_explicit_array_strides(&raw_wg_cap).expect("strip strides w/ WG cap");
+        assert_eq!(
+            array_stride_targets(&stripped_wg_cap),
+            HashSet::from([12, 13, 14]),
+            "WorkgroupMemoryExplicitLayoutKHR must preserve Workgroup ArrayStride"
+        );
+
+        // 2. End-to-end Naga vertex shader (like bg_vs with Function array + Uniform array):
+        //    verify to_spirv() strips Function/Private ArrayStride while keeping Uniform ArrayStride
+        //    and round-tripping cleanly through naga::front::spv.
+        let mut module = naga::Module::default();
+        let ty_f32 = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Scalar(naga::Scalar::F32),
+            },
+            naga::Span::UNDEFINED,
+        );
+        let ty_u32 = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Scalar(naga::Scalar::U32),
+            },
+            naga::Span::UNDEFINED,
+        );
+        let ty_v2f = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Vector {
+                    size: naga::VectorSize::Bi,
+                    scalar: naga::Scalar::F32,
+                },
+            },
+            naga::Span::UNDEFINED,
+        );
+        let ty_v4f = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Vector {
+                    size: naga::VectorSize::Quad,
+                    scalar: naga::Scalar::F32,
+                },
+            },
+            naga::Span::UNDEFINED,
+        );
+        let ty_fn_arr = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Array {
+                    base: ty_v2f,
+                    size: naga::ArraySize::Constant(std::num::NonZeroU32::new(3).unwrap()),
+                    stride: 8,
+                },
+            },
+            naga::Span::UNDEFINED,
+        );
+        let ty_priv_arr = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Array {
+                    base: ty_f32,
+                    size: naga::ArraySize::Constant(std::num::NonZeroU32::new(4).unwrap()),
+                    stride: 4,
+                },
+            },
+            naga::Span::UNDEFINED,
+        );
+        let ty_ubo_arr = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Array {
+                    base: ty_v4f,
+                    size: naga::ArraySize::Constant(std::num::NonZeroU32::new(2).unwrap()),
+                    stride: 16,
+                },
+            },
+            naga::Span::UNDEFINED,
+        );
+        let ty_ubo_struct = module.types.insert(
+            naga::Type {
+                name: Some("Ubo".to_string()),
+                inner: naga::TypeInner::Struct {
+                    members: vec![naga::StructMember {
+                        name: Some("c".to_string()),
+                        ty: ty_ubo_arr,
+                        binding: None,
+                        offset: 0,
+                    }],
+                    span: 32,
+                },
+            },
+            naga::Span::UNDEFINED,
+        );
+        let gv_priv = module.global_variables.append(
+            naga::GlobalVariable {
+                name: Some("priv_lut".to_string()),
+                space: naga::AddressSpace::Private,
+                binding: None,
+                ty: ty_priv_arr,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            naga::Span::UNDEFINED,
+        );
+        let gv_ubo = module.global_variables.append(
+            naga::GlobalVariable {
+                name: Some("ubo".to_string()),
+                space: naga::AddressSpace::Uniform,
+                binding: Some(naga::ResourceBinding { group: 0, binding: 0 }),
+                ty: ty_ubo_struct,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            naga::Span::UNDEFINED,
+        );
+
+        let mut func = naga::Function {
+            name: Some("bg_vs_arrays".to_string()),
+            arguments: vec![naga::FunctionArgument {
+                name: Some("vid".to_string()),
+                ty: ty_u32,
+                binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::VertexIndex)),
+            }],
+            result: Some(naga::FunctionResult {
+                ty: ty_v4f,
+                binding: Some(naga::Binding::BuiltIn(naga::BuiltIn::Position { invariant: false })),
+            }),
+            ..Default::default()
+        };
+        let lv_pts = func.local_variables.append(
+            naga::LocalVariable {
+                name: Some("pts".to_string()),
+                ty: ty_fn_arr,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let e_vid = func
+            .expressions
+            .append(naga::Expression::FunctionArgument(0), naga::Span::UNDEFINED);
+        let e_pts_ptr = func
+            .expressions
+            .append(naga::Expression::LocalVariable(lv_pts), naga::Span::UNDEFINED);
+        let e_priv_ptr = func
+            .expressions
+            .append(naga::Expression::GlobalVariable(gv_priv), naga::Span::UNDEFINED);
+        let e_ubo_ptr = func
+            .expressions
+            .append(naga::Expression::GlobalVariable(gv_ubo), naga::Span::UNDEFINED);
+        let e_pt_elem_ptr = func.expressions.append(
+            naga::Expression::Access { base: e_pts_ptr, index: e_vid },
+            naga::Span::UNDEFINED,
+        );
+        let e_pt = func
+            .expressions
+            .append(naga::Expression::Load { pointer: e_pt_elem_ptr }, naga::Span::UNDEFINED);
+        let e_priv_elem_ptr = func.expressions.append(
+            naga::Expression::Access { base: e_priv_ptr, index: e_vid },
+            naga::Span::UNDEFINED,
+        );
+        let e_z = func
+            .expressions
+            .append(naga::Expression::Load { pointer: e_priv_elem_ptr }, naga::Span::UNDEFINED);
+        let e_ubo_field = func.expressions.append(
+            naga::Expression::AccessIndex { base: e_ubo_ptr, index: 0 },
+            naga::Span::UNDEFINED,
+        );
+        let e_ubo_elem = func.expressions.append(
+            naga::Expression::AccessIndex { base: e_ubo_field, index: 0 },
+            naga::Span::UNDEFINED,
+        );
+        let e_ubo_v4 = func
+            .expressions
+            .append(naga::Expression::Load { pointer: e_ubo_elem }, naga::Span::UNDEFINED);
+        let e_w = func.expressions.append(
+            naga::Expression::AccessIndex { base: e_ubo_v4, index: 3 },
+            naga::Span::UNDEFINED,
+        );
+        let e_x = func.expressions.append(
+            naga::Expression::AccessIndex { base: e_pt, index: 0 },
+            naga::Span::UNDEFINED,
+        );
+        let e_y = func.expressions.append(
+            naga::Expression::AccessIndex { base: e_pt, index: 1 },
+            naga::Span::UNDEFINED,
+        );
+        let e_out = func.expressions.append(
+            naga::Expression::Compose {
+                ty: ty_v4f,
+                components: vec![e_x, e_y, e_z, e_w],
+            },
+            naga::Span::UNDEFINED,
+        );
+        func.body.push(
+            naga::Statement::Emit(func.expressions.range_from(4)),
+            naga::Span::UNDEFINED,
+        );
+        func.body.push(
+            naga::Statement::Return { value: Some(e_out) },
+            naga::Span::UNDEFINED,
+        );
+        module.entry_points.push(naga::EntryPoint {
+            name: "bg_vs_arrays".to_string(),
+            stage: naga::ShaderStage::Vertex,
+            early_depth_test: None,
+            workgroup_size: [0, 0, 0],
+            workgroup_size_overrides: None,
+            function: func,
+            mesh_info: None,
+            task_payload: None,
+            incoming_ray_payload: None,
+        });
+
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        let info = validator.validate(&module).expect("validate vertex module");
+        let lowered = crate::LoweredKernel {
+            module,
+            module_info: info,
+            entry_point: "bg_vs_arrays".to_string(),
+            stage: ShaderStageKind::Vertex,
+            workgroup_size: [0, 0, 0],
+            bindings: Vec::new(),
+            graphics: crate::GraphicsReflection::default(),
+            function_constants: Vec::new(),
+            uses_subgroups: false,
+            uses_subgroup_matrix: false,
+            matrix_tier: SubgroupMatrixTier::Auto,
+        };
+
+        let spv_words = crate::to_spirv(&lowered).expect("to_spirv for vertex arrays");
+        // Exactly one ArrayStride remains (for the Uniform buffer array); Function & Private stripped.
+        assert_eq!(
+            array_stride_targets(&spv_words).len(),
+            1,
+            "expected only Uniform array to retain ArrayStride after to_spirv()"
+        );
+        assert!(
+            collect_non_explicit_array_types(&spv_words)
+                .expect("scan patched spv")
+                .is_disjoint(&array_stride_targets(&spv_words)),
+            "no non-explicit array may retain ArrayStride"
+        );
+        maybe_run_spirv_val(&spv_words, "bg_vs_arrays_vertex");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut bytes = Vec::with_capacity(spv_words.len() * 4);
+            for &word in &spv_words {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            let parsed = naga::front::spv::parse_u8_slice(
+                &bytes,
+                &naga::front::spv::Options {
+                    adjust_coordinate_space: false,
+                    strict_capabilities: false,
+                    block_ctx_dump_prefix: None,
+                },
+            )
+            .expect("naga::front::spv round-trip parse");
+            let mut rt_val = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            rt_val
+                .validate(&parsed)
+                .expect("naga::front::spv round-trip validate");
+        }
     }
 }
 

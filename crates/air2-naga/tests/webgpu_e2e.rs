@@ -327,7 +327,9 @@ fn real_metallib_lists_all_six_kernels_and_emits_wgsl_and_spirv() {
         #[cfg(feature = "spv")]
         {
             let spv2 = air2_naga::to_spirv(&lowered).expect("air2_naga::to_spirv");
-            assert_eq!(spv, spv2);
+            let expected = air2_naga::spv_patch::strip_non_explicit_array_strides(&spv)
+                .expect("strip_non_explicit_array_strides");
+            assert_eq!(expected, spv2);
         }
         println!(
             "[air2naga] {name:16} -> WGSL {:4} bytes | SPIR-V {:4} words | bindings={}",

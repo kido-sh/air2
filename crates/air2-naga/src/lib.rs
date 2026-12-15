@@ -481,8 +481,9 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
         shader_stage: naga_stage,
         entry_point: lowered.entry_point.clone(),
     };
-    naga::back::spv::write_vec(&module, &info, &spv_opts, Some(&pipe_opts))
-        .map_err(|e| AirError::Backend(format!("spirv emit failed: {e}")))
+    let words = naga::back::spv::write_vec(&module, &info, &spv_opts, Some(&pipe_opts))
+        .map_err(|e| AirError::Backend(format!("spirv emit failed: {e}")))?;
+    spv_patch::strip_non_explicit_array_strides(&words)
 }
 
 /// Emit validated Vulkan 1.3 SPIR-V words, rewriting compute `OpExecutionMode LocalSize`

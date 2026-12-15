@@ -7716,8 +7716,12 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Returns true when the fast bank-conflict-free workgroup scratchpad (PingPong 1-barrier
-    /// or DualTile 2-barrier) fits inside WebGPU's 16 KiB minimum workgroup storage budget.
+    /// or DualTile 2-barrier) fits inside WebGPU's 16 KiB minimum workgroup storage budget
+    /// and the workgroup size is statically fixed (not specialized via Vulkan `LocalSizeId`).
     fn can_use_fast_mma_scratchpad(&self) -> bool {
+        if self.options.local_size_spec_id_base != 0 {
+            return false;
+        }
         if self.mma_scratch_var.is_some() {
             return true;
         }
