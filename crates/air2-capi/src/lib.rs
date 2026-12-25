@@ -532,34 +532,60 @@ fn detect_shader_stage(input: &[u8], is_metallib: bool, name: &str) -> Option<Sh
     }
 }
 
-fn compute_uses_texture_or_sampler(input: &[u8], is_metallib: bool, name: &str) -> bool {
+#[derive(Default)]
+struct ComputeRoutingHints {
+    uses_texture_or_sampler: bool,
+    uses_simdgroup_matrix: bool,
+    uses_subgroup_ops: bool,
+}
+
+fn inspect_compute_routing(input: &[u8], is_metallib: bool, name: &str) -> ComputeRoutingHints {
+    let mut hints = ComputeRoutingHints::default();
     let bc = if is_metallib {
         let Ok(archive) = MetallibArchive::parse(input) else {
-            return false;
+            return hints;
         };
         let Some(mf) = archive
             .find_compute(name)
             .or_else(|| archive.find_function(name))
         else {
-            return false;
+            return hints;
         };
         mf.bitcode
     } else {
         input
     };
     let Ok(raw) = unwrap_bitcode_slice(bc) else {
-        return false;
+        return hints;
     };
     let Ok(air) = air2_core::bitcode::parse_bitcode(raw) else {
-        return false;
+        return hints;
     };
-    let Ok(entry) = parse_air_entry(&air, name, Some(ShaderStageKind::Compute)) else {
-        return false;
-    };
-    entry
-        .args
-        .iter()
-        .any(|a| matches!(a, ShaderArgKind::Texture(_) | ShaderArgKind::Sampler(_)))
+    if let Ok(entry) = parse_air_entry(&air, name, Some(ShaderStageKind::Compute)) {
+        hints.uses_texture_or_sampler = entry
+            .args
+            .iter()
+            .any(|a| matches!(a, ShaderArgKind::Texture(_) | ShaderArgKind::Sampler(_)));
+        hints.uses_subgroup_ops = entry.args.iter().any(|a| {
+            matches!(
+                a,
+                ShaderArgKind::Builtin(
+                    air2_core::air_ir::AirBuiltin::SubgroupLocalInvocationId
+                        | air2_core::air_ir::AirBuiltin::SubgroupSize
+                        | air2_core::air_ir::AirBuiltin::SubgroupId
+                        | air2_core::air_ir::AirBuiltin::NumSubgroups
+                )
+            )
+        });
+    }
+    for f in &air.functions {
+        if f.name.starts_with("air.simdgroup_matrix_") {
+            hints.uses_simdgroup_matrix = true;
+        } else if f.name.starts_with("air.simd_") || f.name.starts_with("air.quad_") {
+            hints.uses_subgroup_ops = true;
+        }
+    }
+    hints
 }
 
 fn guard_ffi<F>(err_buf: *mut c_char, err_cap: usize, f: F) -> Air2Status
@@ -586,18 +612,39 @@ fn compile_spirv_impl(
     caps: &TargetCaps,
 ) -> Result<(CompiledOutput, Air2GraphicsInfo), AirError> {
     let stage = detect_shader_stage(input, is_metallib, kernel_name);
+    let hints = if stage == Some(ShaderStageKind::Compute) {
+        inspect_compute_routing(input, is_metallib, kernel_name)
+    } else {
+        ComputeRoutingHints::default()
+    };
     let route_to_naga = matches!(
         stage,
         Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
-    ) || compute_uses_texture_or_sampler(input, is_metallib, kernel_name);
+    ) || hints.uses_texture_or_sampler;
 
-    if route_to_naga || caps.max_immediate_bytes > 0 {
+    // Keep simdgroup_matrix and non-32-lane / no-Int64 subgroup compute kernels on the LLVM
+    // SPIR-V backend when available so cooperative-matrix lowering, 16/64/128-lane emulation,
+    // and no-Int64 ballot narrowing are preserved instead of opportunistic push-constant routing.
+    let prefer_llvm_compute = cfg!(feature = "llvm")
+        && stage == Some(ShaderStageKind::Compute)
+        && !route_to_naga
+        && (hints.uses_simdgroup_matrix
+            || (hints.uses_subgroup_ops
+                && (caps.subgroup_size != 32 || !caps.has_int64 || caps.subgroup_ops == 0)));
+
+    if route_to_naga || (caps.max_immediate_bytes > 0 && !prefer_llvm_compute) {
+        let matrix_tier = if caps.subgroup_size == 32 && caps.subgroup_ops != 0 {
+            air2_core::SubgroupMatrixTier::Subgroups
+        } else {
+            air2_core::SubgroupMatrixTier::Baseline
+        };
         let mut opts = CompileOptions {
             local_size_spec_id_base: if stage == Some(ShaderStageKind::Compute) {
                 caps.effective_local_size_spec_id_base()
             } else {
                 0
             },
+            matrix_tier,
             max_immediate_bytes: caps.max_immediate_bytes,
             ..Default::default()
         };
@@ -2002,5 +2049,67 @@ kernel void tg_copy(
         let info_over = unsafe { info_over.assume_init() };
         assert_eq!(info_over.immediate_size, 0);
         unsafe { air2_result_free(&mut res_over) };
+
+        // 6. On subgroup_size=16 GPUs, simdgroup_matrix kernels stay on the LLVM SPIR-V backend
+        //    rather than routing opportunistically through Naga's 32-lane subgroup shuffle path,
+        //    while non-subgroup compute kernels (add_small_uniform) still promote to Immediate.
+        let mut caps_sg16 = caps;
+        caps_sg16.subgroup_size = 16;
+        caps_sg16.has_float16 = true;
+        caps_sg16.has_int64 = false;
+        caps_sg16.max_immediate_bytes = 256;
+        let mma_name = CString::new("simdgroup_matmul_f16_f32acc").unwrap();
+        let mut res_mma = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    M41_MLIB.as_ptr(),
+                    M41_MLIB.len(),
+                    mma_name.as_ptr(),
+                    &caps_sg16,
+                    res_mma.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_mma = unsafe { res_mma.assume_init() };
+        let mut info_mma = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res_mma, info_mma.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let info_mma = unsafe { info_mma.assume_init() };
+        assert_eq!(info_mma.fn_type, METALLIB_FN_COMPUTE);
+        #[cfg(feature = "llvm")]
+        assert_eq!(info_mma.immediate_size, 0);
+        unsafe { air2_result_free(&mut res_mma) };
+
+        let mut res_small16 = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    M41_MLIB.as_ptr(),
+                    M41_MLIB.len(),
+                    small_name.as_ptr(),
+                    &caps_sg16,
+                    res_small16.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_small16 = unsafe { res_small16.assume_init() };
+        let mut info_small16 = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res_small16, info_small16.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let info_small16 = unsafe { info_small16.assume_init() };
+        assert_eq!(info_small16.immediate_slot, 2);
+        assert_eq!(info_small16.immediate_size, 32);
+        unsafe { air2_result_free(&mut res_small16) };
     }
 }

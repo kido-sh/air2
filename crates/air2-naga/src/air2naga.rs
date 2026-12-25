@@ -8412,7 +8412,16 @@ impl<'a> LowerCtx<'a> {
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
         let tier = self.options.effective_matrix_tier();
-        let use_sg_builtin = tier != SubgroupMatrixTier::Baseline;
+        // Match the lane-indexing source used by multiply: the fast workgroup scratchpad
+        // indexes virtual 32-lane simdgroups via `local_invocation_index & 31u`, so load/store
+        // must use the same source on GPUs whose hardware subgroup size differs from 32.
+        let use_sg_builtin = match tier {
+            SubgroupMatrixTier::SubgroupMatrix => true,
+            SubgroupMatrixTier::Subgroups | SubgroupMatrixTier::Auto => {
+                !self.can_use_fast_mma_scratchpad()
+            }
+            SubgroupMatrixTier::Baseline => false,
+        };
 
         // 1. `create` / `fill` / `init_filled`: splat scalar into per-lane `vec2<f32>`.
         if name.starts_with("air.simdgroup_matrix_8x8_create")
