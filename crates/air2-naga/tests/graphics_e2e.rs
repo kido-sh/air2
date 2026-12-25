@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! End-to-end graphics shader compilation, SPIR-V round-trip validation, and real
-//! `wgpu` 30 GPU render/compute execution tests for Apple AIR vertex, fragment,
+//! `wgpu` 31 GPU render/compute execution tests for Apple AIR vertex, fragment,
 //! and texture/sampler shaders.
 
 use std::path::Path;
@@ -591,6 +591,7 @@ mod gpu_tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = rt.create_view(&Default::default());
 
@@ -765,6 +766,7 @@ mod gpu_tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             tex.as_image_copy(),
@@ -824,6 +826,7 @@ mod gpu_tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = rt.create_view(&Default::default());
 
@@ -1026,6 +1029,7 @@ mod gpu_tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let rt0 = mk_rt("mrt-rt0");
@@ -1043,6 +1047,7 @@ mod gpu_tests {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let v0 = rt0.create_view(&Default::default());
@@ -1193,6 +1198,7 @@ mod gpu_tests {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             src_tex.as_image_copy(),
@@ -1221,6 +1227,7 @@ mod gpu_tests {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let src_view = src_tex.create_view(&Default::default());
@@ -1303,4 +1310,71 @@ mod gpu_tests {
         drop(mapped);
         readback.unmap();
     }
+}
+
+#[test]
+fn real_graphics_fragment_constant_struct_lowers_to_immediate_when_opted_in() {
+    let default_opts = CompileOptions::default();
+    let def_wgsl = compile_metallib_shader_to_wgsl(
+        GRAPHICS_METALLIB,
+        "cube_fragment",
+        Some(ShaderStageKind::Fragment),
+        &default_opts,
+    )
+    .expect("default cube_fragment wgsl");
+    assert_eq!(def_wgsl.immediate_buffer, None);
+    assert!(!def_wgsl.wgsl.contains("immediate_address_space"));
+    assert!(!def_wgsl.wgsl.contains("var<immediate>"));
+
+    let imm_opts = CompileOptions {
+        max_immediate_bytes: air2_naga::MAX_IMMEDIATE_BYTES,
+        ..Default::default()
+    };
+    let imm_wgsl = compile_metallib_shader_to_wgsl(
+        GRAPHICS_METALLIB,
+        "cube_fragment",
+        Some(ShaderStageKind::Fragment),
+        &imm_opts,
+    )
+    .expect("immediate cube_fragment wgsl");
+    let imm = imm_wgsl
+        .immediate_buffer
+        .expect("cube_fragment small constant struct should promote to immediate");
+    assert_eq!(imm.slot, 0);
+    assert!(imm.size_bytes > 0 && imm.size_bytes <= air2_naga::MAX_IMMEDIATE_BYTES);
+    assert!(imm_wgsl.bindings.is_empty());
+    assert!(imm_wgsl.wgsl.starts_with("requires immediate_address_space;\n"));
+    assert!(imm_wgsl.wgsl.contains("var<immediate>"));
+
+    let parsed = naga::front::wgsl::parse_str(&imm_wgsl.wgsl)
+        .unwrap_or_else(|e| panic!("cube_fragment immediate WGSL parse failed:\n{}", e.emit_to_string(&imm_wgsl.wgsl)));
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::IMMEDIATES,
+    );
+    validator
+        .validate(&parsed)
+        .unwrap_or_else(|e| panic!("cube_fragment immediate WGSL validate failed:\n{}", e.emit_to_string(&imm_wgsl.wgsl)));
+
+    let imm_spv = compile_metallib_shader_to_spirv(
+        GRAPHICS_METALLIB,
+        "cube_fragment",
+        Some(ShaderStageKind::Fragment),
+        &imm_opts,
+    )
+    .expect("immediate cube_fragment spirv");
+    assert_eq!(imm_spv.immediate_buffer, Some(imm));
+    assert!(imm_spv.bindings.is_empty());
+    let parsed_spv = roundtrip_validate_spirv(
+        &imm_spv.words,
+        naga::ShaderStage::Fragment,
+        "cube_fragment",
+    );
+    assert!(
+        parsed_spv
+            .global_variables
+            .iter()
+            .any(|(_, gv)| gv.space == naga::AddressSpace::Immediate),
+        "round-tripped SPIR-V must contain an Immediate (PushConstant) global"
+    );
 }

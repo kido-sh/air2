@@ -1515,6 +1515,7 @@ mod tests {
             stage: ShaderStageKind::Vertex,
             workgroup_size: [0, 0, 0],
             bindings: Vec::new(),
+            immediate_buffer: None,
             graphics: crate::GraphicsReflection::default(),
             function_constants: Vec::new(),
             uses_subgroups: false,

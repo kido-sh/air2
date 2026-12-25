@@ -465,6 +465,7 @@ fn parse_stage_inputs(
                     addr_space: 0,
                     is_readonly: false,
                     is_writable: false,
+                    buffer_size: None,
                     builtin: None,
                     fc_predicate_global: fc_pred_gv,
                     fc_predicate_name: fc_pred_name,
@@ -490,6 +491,13 @@ fn parse_stage_inputs(
                         }
                         "air.read" => km.is_readonly = true,
                         "air.write" | "air.read_write" => km.is_writable = true,
+                        "air.buffer_size" => {
+                            if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
+                                if let Some(sz) = air.md_u32(v_md) {
+                                    km.buffer_size = Some(sz);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }

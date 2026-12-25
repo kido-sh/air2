@@ -1250,6 +1250,7 @@ impl<'a> LowerCtx<'a> {
         match interp {
             InterpolationMode::Flat => (naga::Interpolation::Flat, None),
             InterpolationMode::Linear => {
+                self.used_capabilities |= naga::valid::Capabilities::LINEAR_INTERPOLATION;
                 let ns = self.lower_sampling(sampling);
                 (naga::Interpolation::Linear, Some(ns))
             }

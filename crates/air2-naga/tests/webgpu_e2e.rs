@@ -2095,7 +2095,7 @@ fn validate_pure_baseline_wgsl(wgsl: &str, label: &str) {
         .unwrap_or_else(|e| panic!("{label}: naga WGSL parse failed:\n{}", e.emit_to_string(wgsl)));
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        naga::valid::Capabilities::empty(),
     );
     validator.validate(&parsed).unwrap_or_else(|e| {
         panic!(

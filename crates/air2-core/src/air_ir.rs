@@ -440,6 +440,8 @@ pub struct KernelArgMeta {
     pub addr_space: u32,
     pub is_readonly: bool,
     pub is_writable: bool,
+    /// Optional declared buffer byte size from Apple AIR `"air.buffer_size"` metadata.
+    pub buffer_size: Option<u32>,
     pub builtin: Option<AirBuiltin>,
     /// Optional global `ValueId` holding the implicit predicate for `[[function_constant(P)]]`
     /// conditional kernel buffer arguments.
@@ -711,6 +713,7 @@ impl AirModule {
                 addr_space: 0,
                 is_readonly: false,
                 is_writable: false,
+                buffer_size: None,
                 builtin: None,
                 fc_predicate_global: None,
                 fc_predicate_name: None,
@@ -799,6 +802,12 @@ impl AirModule {
                         am.is_readonly = true;
                     } else if key == "air.read_write" || key == "air.write" {
                         am.is_writable = true;
+                    } else if key == "air.buffer_size" {
+                        if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
+                            if let Some(sz) = self.md_u32(v_md) {
+                                am.buffer_size = Some(sz);
+                            }
+                        }
                     }
                 }
                 if am.addr_space == 0 {

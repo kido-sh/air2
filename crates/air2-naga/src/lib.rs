@@ -20,7 +20,10 @@ pub use air2_core::{
     METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX, SAMP_BIND_BASE, TARGET_SPIRV,
     TARGET_WGSL, TEX_BIND_BASE,
 };
-pub use air2naga::{lower_kernel, lower_shader, BufferBindingInfo, CompileOptions, LoweredKernel};
+pub use air2naga::{
+    lower_kernel, lower_shader, BufferBindingInfo, CompileOptions, ImmediateBufferInfo,
+    LoweredKernel, MAX_IMMEDIATE_BYTES,
+};
 pub use graphics::{
     ColorOutputInfo, GraphicsReflection, SamplerBindingInfo, TextureBindingInfo, VaryingInfo,
     VertexInputInfo, SAMPLER_BINDING_BASE, TEXTURE_BINDING_BASE,
@@ -35,6 +38,7 @@ pub struct CompiledWgsl {
     pub stage: ShaderStageKind,
     pub workgroup_size: [u32; 3],
     pub bindings: Vec<BufferBindingInfo>,
+    pub immediate_buffer: Option<ImmediateBufferInfo>,
     pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
     pub uses_subgroups: bool,
@@ -85,6 +89,7 @@ pub struct CompiledSpirv {
     pub stage: ShaderStageKind,
     pub workgroup_size: [u32; 3],
     pub bindings: Vec<BufferBindingInfo>,
+    pub immediate_buffer: Option<ImmediateBufferInfo>,
     pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
     pub words: Vec<u32>,
@@ -165,7 +170,7 @@ pub fn to_wgsl(lowered: &LoweredKernel) -> Result<String, AirError> {
     // kernel name to `createComputePipeline` match directly.
     wgsl = restore_numeric_entry_point_name(&wgsl, &lowered.entry_point);
 
-    // Naga 30.0 WGSL writer does not yet emit `enable subgroups;` automatically even when
+    // Naga 31.0 WGSL writer does not yet emit `enable subgroups;` automatically even when
     // subgroup builtins or collective/shuffle calls are emitted. Prepend the W3C WGSL
     // enable directive cleanly whenever the lowered module uses subgroup operations.
     if lowered.uses_subgroups
@@ -173,6 +178,18 @@ pub fn to_wgsl(lowered: &LoweredKernel) -> Result<String, AirError> {
         && !wgsl.contains("\nenable subgroups;")
     {
         wgsl = format!("enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n{wgsl}");
+    }
+    let uses_immediates = lowered.immediate_buffer.is_some()
+        || lowered
+            .module
+            .global_variables
+            .iter()
+            .any(|(_, gv)| gv.space == naga::AddressSpace::Immediate);
+    if uses_immediates
+        && !wgsl.starts_with("requires immediate_address_space;")
+        && !wgsl.contains("\nrequires immediate_address_space;")
+    {
+        wgsl = format!("requires immediate_address_space;\n{wgsl}");
     }
     Ok(wgsl)
 }
@@ -544,6 +561,7 @@ fn lowered_to_compiled_wgsl(lowered: LoweredKernel) -> Result<CompiledWgsl, AirE
         stage: lowered.stage,
         workgroup_size: lowered.workgroup_size,
         bindings: lowered.bindings,
+        immediate_buffer: lowered.immediate_buffer,
         graphics: lowered.graphics,
         function_constants: lowered.function_constants,
         uses_subgroups: lowered.uses_subgroups,
@@ -665,6 +683,7 @@ fn lowered_to_compiled_spirv(
         stage: lowered.stage,
         workgroup_size,
         bindings: lowered.bindings,
+        immediate_buffer: lowered.immediate_buffer,
         graphics: lowered.graphics,
         function_constants: lowered.function_constants,
         words,

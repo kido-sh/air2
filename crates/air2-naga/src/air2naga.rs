@@ -26,6 +26,8 @@ use air2_core::graphics_ir::{
 use crate::graphics::{to_naga_stage, GraphicsReflection, StageReturnPlan};
 
 const MAX_WORKGROUP_BYTES: u32 = 32 * 1024;
+/// Maximum byte size supported for Naga `AddressSpace::Immediate` (`64 * 4` bytes).
+pub const MAX_IMMEDIATE_BYTES: u32 = 256;
 const MAX_ALLOCA_BYTES: u32 = 16 * 1024;
 const MAX_TOTAL_ALLOCA_BYTES: u32 = 64 * 1024;
 const MAX_TOTAL_CONST_GLOBAL_WORDS: usize = 65_536;
@@ -110,6 +112,13 @@ pub struct CompileOptions {
     /// (e.g. `1000` for custom SpecId bases, `65536` for Vulkan 1.3) emit runtime-specializable
     /// `LocalSizeId` SPIR-V for compute kernels. Ignored by WGSL output.
     pub local_size_spec_id_base: u32,
+    /// Opt-in maximum byte size for promoting a small read-only Metal `constant`
+    /// (`addr_space == 2`) buffer parameter into Naga `AddressSpace::Immediate`
+    /// (WGSL `requires immediate_address_space;` / SPIR-V `PushConstant`).
+    /// `0` (default) disables immediate lowering completely so existing Vulkan and
+    /// WebGPU backends remain unchanged. Non-zero values are capped at
+    /// `MAX_IMMEDIATE_BYTES` (`256`).
+    pub max_immediate_bytes: u32,
 }
 
 impl Default for CompileOptions {
@@ -127,6 +136,7 @@ impl Default for CompileOptions {
             matrix_tier: SubgroupMatrixTier::Auto,
             grid_size: None,
             local_size_spec_id_base: 0,
+            max_immediate_bytes: 0,
         }
     }
 }
@@ -150,6 +160,16 @@ pub struct BufferBindingInfo {
     pub atomic: bool,
 }
 
+/// Metadata describing a small read-only Metal `constant` buffer promoted into
+/// Naga `AddressSpace::Immediate` (WGSL `var<immediate>` / SPIR-V `PushConstant`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImmediateBufferInfo {
+    /// Original Metal `[[buffer(slot)]]` index.
+    pub slot: u32,
+    /// Size in bytes (4-byte aligned, `<= MAX_IMMEDIATE_BYTES`).
+    pub size_bytes: u32,
+}
+
 /// Result of lowering a compute, vertex, or fragment shader from Apple AIR into validated Naga IR.
 #[derive(Debug, Clone)]
 pub struct LoweredKernel {
@@ -157,6 +177,7 @@ pub struct LoweredKernel {
     pub stage: ShaderStageKind,
     pub workgroup_size: [u32; 3],
     pub bindings: Vec<BufferBindingInfo>,
+    pub immediate_buffer: Option<ImmediateBufferInfo>,
     pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
     pub uses_subgroups: bool,
@@ -257,6 +278,7 @@ pub fn lower_shader(
         stage: entry_meta.stage,
         workgroup_size,
         bindings: ctx.binding_infos,
+        immediate_buffer: ctx.immediate_buffer,
         graphics: ctx.graphics,
         function_constants: ctx.used_fc_ids.into_iter().collect(),
         uses_subgroups,
@@ -645,6 +667,10 @@ pub(crate) enum PtrBase {
         atomic: bool,
         read_only: bool,
     },
+    Immediate {
+        global: naga::Handle<naga::GlobalVariable>,
+        num_words: u32,
+    },
     Workgroup {
         global: naga::Handle<naga::GlobalVariable>,
         atomic: bool,
@@ -720,6 +746,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) entry_point_name: String,
     pub(crate) used_capabilities: naga::valid::Capabilities,
     pub(crate) binding_infos: Vec<BufferBindingInfo>,
+    pub(crate) immediate_buffer: Option<ImmediateBufferInfo>,
+    immediate_candidates: HashMap<ValueId, u32>,
     pub(crate) graphics: GraphicsReflection,
     pub(crate) stage_return_plan: Option<StageReturnPlan>,
     pub(crate) signed_stage_in_args: BTreeSet<ValueId>,
@@ -934,8 +962,10 @@ impl<'a> LowerCtx<'a> {
             module,
             naga_fn,
             entry_point_name: ep_name,
-            used_capabilities: naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            used_capabilities: naga::valid::Capabilities::empty(),
             binding_infos: Vec::new(),
+            immediate_buffer: None,
+            immediate_candidates: HashMap::new(),
             graphics: GraphicsReflection::default(),
             stage_return_plan: None,
             signed_stage_in_args: BTreeSet::new(),
@@ -1008,6 +1038,8 @@ impl<'a> LowerCtx<'a> {
 
         // 1. Pre-scan pointer origins to detect which buffers / workgroup vars / textures / samplers are used.
         let (accessed_roots, written_roots, atomic_roots) = self.prescan_memory_usage();
+        self.immediate_candidates =
+            self.analyze_immediate_candidates(&accessed_roots, &written_roots, &atomic_roots);
         let gscan = self.prescan_graphics_resources();
 
         // 2. Declare storage buffers, dynamic threadgroup buffers, textures, samplers, stage inputs, and builtins.
@@ -1211,6 +1243,274 @@ impl<'a> LowerCtx<'a> {
             }
         }
         (acc_const & 3) == 0
+    }
+
+    /// Evaluate the exact constant byte offset delta of a GEP when every index is a
+    /// compile-time integer constant. Returns `None` if any index is dynamic or layout fails.
+    fn try_const_gep_byte_offset(
+        &self,
+        base: ValueId,
+        source_elem_ty: Option<TypeId>,
+        indices: &[ValueId],
+    ) -> Option<i64> {
+        let mut probe_ty = match source_elem_ty {
+            Some(ty) => ty,
+            None => {
+                let bv = self.air.resolve_value(self.func, base).ok()?;
+                match self.air.get_type(bv.ty) {
+                    Ok(AirType::Pointer {
+                        pointee: Some(pt), ..
+                    }) => *pt,
+                    _ => return None,
+                }
+            }
+        };
+        let mut acc_const: i64 = 0;
+        for (step, &idx_val) in indices.iter().enumerate() {
+            if step == 0 {
+                let (stride, _) = self.air.type_layout(probe_ty, 0).ok()?;
+                let cidx = self.const_i64(idx_val)?;
+                let delta = cidx.checked_mul(stride as i64)?;
+                acc_const = acc_const.checked_add(delta)?;
+            } else {
+                match self.air.get_type(probe_ty) {
+                    Ok(AirType::Struct { .. }) => {
+                        let field_idx = self.const_u32(idx_val)?;
+                        let (foff, fty) = self.air.struct_field_offset(probe_ty, field_idx).ok()?;
+                        acc_const = acc_const.checked_add(foff as i64)?;
+                        probe_ty = fty;
+                    }
+                    Ok(AirType::Array { elem, .. } | AirType::Vector { elem, .. }) => {
+                        let elem = *elem;
+                        let (stride, _) = self.air.type_layout(elem, 0).ok()?;
+                        let cidx = self.const_i64(idx_val)?;
+                        let delta = cidx.checked_mul(stride as i64)?;
+                        acc_const = acc_const.checked_add(delta)?;
+                        probe_ty = elem;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(acc_const)
+    }
+
+    /// Identify read-only Metal `constant` (`addr_space == 2`) buffer parameters eligible for
+    /// opt-in `AddressSpace::Immediate` promotion (`<= min(max_immediate_bytes, 256)` bytes,
+    /// statically known in-bounds constant byte offsets, and no pointer escape).
+    fn analyze_immediate_candidates(
+        &self,
+        accessed_roots: &BTreeSet<ValueId>,
+        written_roots: &BTreeSet<ValueId>,
+        atomic_roots: &BTreeSet<ValueId>,
+    ) -> HashMap<ValueId, u32> {
+        if self.options.max_immediate_bytes == 0 {
+            return HashMap::new();
+        }
+        let max_bytes = self.options.max_immediate_bytes.min(MAX_IMMEDIATE_BYTES);
+        let mut candidates: HashMap<ValueId, u32> = HashMap::new();
+
+        for (i, arg_kind) in self.entry_meta.args.iter().enumerate() {
+            let ShaderArgKind::Buffer(meta) = arg_kind else {
+                continue;
+            };
+            let arg_val_id = self.func.arg_value_base + i;
+            if meta.addr_space != 2
+                || !accessed_roots.contains(&arg_val_id)
+                || written_roots.contains(&arg_val_id)
+                || atomic_roots.contains(&arg_val_id)
+                || meta.is_writable
+            {
+                continue;
+            }
+            if let Some(pred_gv) = meta.fc_predicate_global {
+                if self.is_fc_predicate_statically_false(pred_gv) {
+                    continue;
+                }
+            }
+            let raw_bytes = meta.buffer_size.filter(|&s| s > 0).or_else(|| {
+                let param_ty = *self.func.param_tys.get(i)?;
+                match self.air.get_type(param_ty) {
+                    Ok(AirType::Pointer {
+                        pointee: Some(pty), ..
+                    }) => self
+                        .air
+                        .type_layout(*pty, 0)
+                        .ok()
+                        .map(|(sz, _)| sz)
+                        .filter(|&s| s > 0),
+                    _ => None,
+                }
+            });
+            let Some(raw_bytes) = raw_bytes else {
+                continue;
+            };
+            let Some(aligned_bytes) = raw_bytes.checked_add(3).map(|s| (s / 4) * 4) else {
+                continue;
+            };
+            if aligned_bytes == 0 || aligned_bytes > max_bytes {
+                continue;
+            }
+            candidates.insert(arg_val_id, aligned_bytes);
+        }
+
+        if candidates.is_empty() {
+            return candidates;
+        }
+
+        let mut ptr_const_off: HashMap<ValueId, (ValueId, u32)> = candidates
+            .keys()
+            .map(|&root| (root, (root, 0u32)))
+            .collect();
+        let mut disqualified: BTreeSet<ValueId> = BTreeSet::new();
+
+        for _pass in 0..16 {
+            let mut changed = false;
+            for bb in &self.func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        AirInst::Gep {
+                            result,
+                            source_elem_ty,
+                            base,
+                            indices,
+                            ..
+                        } => {
+                            if let Some(&(root, base_off)) = ptr_const_off.get(base) {
+                                if disqualified.contains(&root) {
+                                    continue;
+                                }
+                                let limit = candidates[&root];
+                                let valid_off = self
+                                    .try_const_gep_byte_offset(*base, *source_elem_ty, indices)
+                                    .and_then(|d| u32::try_from(d).ok())
+                                    .and_then(|d| base_off.checked_add(d))
+                                    .filter(|&off| off <= limit);
+                                if let Some(new_off) = valid_off {
+                                    if ptr_const_off.insert(*result, (root, new_off))
+                                        != Some((root, new_off))
+                                    {
+                                        changed = true;
+                                    }
+                                } else {
+                                    disqualified.insert(root);
+                                }
+                            }
+                        }
+                        AirInst::Cast {
+                            result,
+                            op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                            operand,
+                            ..
+                        } => {
+                            if let Some(&(root, off)) = ptr_const_off.get(operand) {
+                                if !disqualified.contains(&root)
+                                    && ptr_const_off.insert(*result, (root, off))
+                                        != Some((root, off))
+                                {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        AirInst::Cast { operand, .. } => {
+                            if let Some(&(root, _)) = ptr_const_off.get(operand) {
+                                disqualified.insert(root);
+                            }
+                        }
+                        AirInst::Load { ty, ptr, .. } => {
+                            if let Some(&(root, off)) = ptr_const_off.get(ptr) {
+                                if disqualified.contains(&root) {
+                                    continue;
+                                }
+                                let limit = candidates[&root];
+                                let in_bounds = self
+                                    .air
+                                    .type_layout(*ty, 0)
+                                    .ok()
+                                    .and_then(|(sz, _)| off.checked_add(sz.max(1)))
+                                    .and_then(|end| end.checked_add(3))
+                                    .map(|end| (end / 4) * 4 <= limit)
+                                    .unwrap_or(false);
+                                if !in_bounds {
+                                    disqualified.insert(root);
+                                }
+                            }
+                        }
+                        AirInst::Store { ptr, val, .. } => {
+                            if let Some(&(root, _)) = ptr_const_off.get(ptr) {
+                                disqualified.insert(root);
+                            }
+                            if let Some(&(root, _)) = ptr_const_off.get(val) {
+                                disqualified.insert(root);
+                            }
+                        }
+                        AirInst::AtomicRmw { ptr, .. } => {
+                            if let Some(&(root, _)) = ptr_const_off.get(ptr) {
+                                disqualified.insert(root);
+                            }
+                        }
+                        AirInst::Phi { incoming, .. } => {
+                            for &(v, _) in incoming {
+                                if let Some(&(root, _)) = ptr_const_off.get(&v) {
+                                    disqualified.insert(root);
+                                }
+                            }
+                        }
+                        AirInst::Select {
+                            true_val,
+                            false_val,
+                            ..
+                        } => {
+                            if let Some(&(root, _)) = ptr_const_off.get(true_val) {
+                                disqualified.insert(root);
+                            }
+                            if let Some(&(root, _)) = ptr_const_off.get(false_val) {
+                                disqualified.insert(root);
+                            }
+                        }
+                        AirInst::Call { args, .. } => {
+                            for &a in args {
+                                if let Some(&(root, _)) = ptr_const_off.get(&a) {
+                                    disqualified.insert(root);
+                                }
+                            }
+                        }
+                        AirInst::Cmp { lhs, rhs, .. } => {
+                            if let Some(&(root, _)) = ptr_const_off.get(lhs) {
+                                disqualified.insert(root);
+                            }
+                            if let Some(&(root, _)) = ptr_const_off.get(rhs) {
+                                disqualified.insert(root);
+                            }
+                        }
+                        AirInst::Ret { val: Some(v) } => {
+                            if let Some(&(root, _)) = ptr_const_off.get(v) {
+                                disqualified.insert(root);
+                            }
+                        }
+                        AirInst::Freeze { val, .. } => {
+                            if let Some(&(root, _)) = ptr_const_off.get(val) {
+                                disqualified.insert(root);
+                            }
+                        }
+                        AirInst::InsertValue { elem, .. } | AirInst::InsertElement { elem, .. } => {
+                            if let Some(&(root, _)) = ptr_const_off.get(elem) {
+                                disqualified.insert(root);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for root in disqualified {
+            candidates.remove(&root);
+        }
+        candidates
     }
 
     /// Monotone fixed-point dataflow analysis proving which pointer ValueIds are
@@ -1818,6 +2118,58 @@ impl<'a> LowerCtx<'a> {
                     },
                 );
                 return Ok(());
+            }
+            // Opt-in promotion of a small read-only `constant` (`addr_space == 2`) buffer
+            // into Naga `AddressSpace::Immediate` (max one immediate block per entry point).
+            if self.immediate_buffer.is_none() {
+                if let Some(&imm_bytes) = self.immediate_candidates.get(&arg_val_id) {
+                    let num_words = imm_bytes / 4;
+                    let members: Vec<naga::StructMember> = (0..num_words)
+                        .map(|w| naga::StructMember {
+                            name: Some(format!("w{w}")),
+                            ty: self.ty_u32,
+                            binding: None,
+                            offset: w * 4,
+                        })
+                        .collect();
+                    let imm_struct_ty = add_type(
+                        &mut self.module,
+                        naga::TypeInner::Struct {
+                            members,
+                            span: imm_bytes,
+                        },
+                        Some(format!("ImmediateBuf{}", meta.slot)),
+                    );
+                    let gv = self.module.global_variables.append(
+                        naga::GlobalVariable {
+                            name: Some(format!("imm_buf_{}", meta.slot)),
+                            space: naga::AddressSpace::Immediate,
+                            binding: None,
+                            ty: imm_struct_ty,
+                            init: None,
+                            memory_decorations: naga::MemoryDecorations::empty(),
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    self.used_capabilities |= naga::valid::Capabilities::IMMEDIATES;
+                    self.immediate_buffer = Some(ImmediateBufferInfo {
+                        slot: meta.slot,
+                        size_bytes: imm_bytes,
+                    });
+                    let base = PtrBase::Immediate {
+                        global: gv,
+                        num_words,
+                    };
+                    self.ptr_bases.insert(arg_val_id, base);
+                    self.ptr_info.insert(
+                        arg_val_id,
+                        PtrInfo {
+                            base,
+                            offset: ByteOffset::Const(0),
+                        },
+                    );
+                    return Ok(());
+                }
             }
             let is_atomic = atomic_roots.contains(&arg_val_id);
             let is_written = written_roots.contains(&arg_val_id);
@@ -3082,6 +3434,7 @@ impl<'a> LowerCtx<'a> {
                             atomic: false,
                             ..
                         })
+                        | Some(PtrBase::Immediate { .. })
                         | Some(PtrBase::PrivateConst { .. }) => {
                             self.is_air_value_workgroup_uniform(*ptr, depth + 1)
                         }
@@ -5898,8 +6251,7 @@ impl<'a> LowerCtx<'a> {
                     out,
                     naga::Expression::As {
                         expr: m,
-                        kind: naga::ScalarKind::Float,
-                        convert: Some(4),
+                        target: naga::Scalar::F32,
                     },
                 )
             }
@@ -5924,8 +6276,7 @@ impl<'a> LowerCtx<'a> {
                     out,
                     naga::Expression::As {
                         expr: s,
-                        kind: naga::ScalarKind::Float,
-                        convert: Some(4),
+                        target: naga::Scalar::F32,
                     },
                 )
             }
@@ -5934,8 +6285,7 @@ impl<'a> LowerCtx<'a> {
                     out,
                     naga::Expression::As {
                         expr: src,
-                        kind: naga::ScalarKind::Uint,
-                        convert: Some(4),
+                        target: naga::Scalar::U32,
                     },
                 );
                 if self.int_elem_bits(dst_ty) == Some(1) {
@@ -5966,8 +6316,7 @@ impl<'a> LowerCtx<'a> {
                     out,
                     naga::Expression::As {
                         expr: src,
-                        kind: naga::ScalarKind::Sint,
-                        convert: Some(4),
+                        target: naga::Scalar::I32,
                     },
                 );
                 let u = self.bitcast_kind(s, naga::ScalarKind::Uint, out);
@@ -6745,8 +7094,7 @@ impl<'a> LowerCtx<'a> {
                                 out,
                                 naga::Expression::As {
                                     expr: m,
-                                    kind: naga::ScalarKind::Float,
-                                    convert: Some(4),
+                                    target: naga::Scalar::F32,
                                 },
                             )
                         }
@@ -6771,8 +7119,7 @@ impl<'a> LowerCtx<'a> {
                                 out,
                                 naga::Expression::As {
                                     expr: s,
-                                    kind: naga::ScalarKind::Float,
-                                    convert: Some(4),
+                                    target: naga::Scalar::F32,
                                 },
                             )
                         }
@@ -6782,8 +7129,7 @@ impl<'a> LowerCtx<'a> {
                                 out,
                                 naga::Expression::As {
                                     expr: src,
-                                    kind: naga::ScalarKind::Uint,
-                                    convert: Some(4),
+                                    target: naga::Scalar::U32,
                                 },
                             );
                             self.mask_narrow_uint(u, ret_ty, out)?
@@ -6793,8 +7139,7 @@ impl<'a> LowerCtx<'a> {
                                 out,
                                 naga::Expression::As {
                                     expr: src,
-                                    kind: naga::ScalarKind::Sint,
-                                    convert: Some(4),
+                                    target: naga::Scalar::I32,
                                 },
                             );
                             let u = self.bitcast_kind(s, naga::ScalarKind::Uint, out);
@@ -12011,6 +12356,29 @@ impl<'a> LowerCtx<'a> {
         offset: ByteOffset,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        if let PtrBase::Immediate { global, num_words } = base {
+            let base_expr = self.add_pre_emit(naga::Expression::GlobalVariable(global));
+            return match offset {
+                ByteOffset::Const(c) => {
+                    let word_idx = c >> 2;
+                    if word_idx >= num_words {
+                        return Err(AirError::Lower(format!(
+                            "immediate buffer word index {word_idx} out of bounds ({num_words} words)"
+                        )));
+                    }
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: base_expr,
+                            index: word_idx,
+                        },
+                    ))
+                }
+                ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => Err(AirError::Lower(
+                    "dynamic indexing into immediate buffer is unsupported".to_string(),
+                )),
+            };
+        }
         let base_expr = match base {
             PtrBase::Storage { global, .. }
             | PtrBase::Workgroup { global, .. }
@@ -12018,7 +12386,8 @@ impl<'a> LowerCtx<'a> {
                 self.add_pre_emit(naga::Expression::GlobalVariable(global))
             }
             PtrBase::Local { local } => self.add_pre_emit(naga::Expression::LocalVariable(local)),
-            PtrBase::Texture { .. }
+            PtrBase::Immediate { .. }
+            | PtrBase::Texture { .. }
             | PtrBase::Sampler { .. }
             | PtrBase::FuncConst(_)
             | PtrBase::DisabledFc
@@ -12134,7 +12503,8 @@ impl<'a> LowerCtx<'a> {
             PtrBase::Storage {
                 read_only: true,
                 ..
-            } | PtrBase::PrivateConst { .. }
+            } | PtrBase::Immediate { .. }
+                | PtrBase::PrivateConst { .. }
         ) {
             return Err(AirError::Lower(
                 "store into read-only buffer/constant".to_string(),
@@ -12214,7 +12584,8 @@ impl<'a> LowerCtx<'a> {
             PtrBase::Storage {
                 read_only: true,
                 ..
-            } | PtrBase::PrivateConst { .. }
+            } | PtrBase::Immediate { .. }
+                | PtrBase::PrivateConst { .. }
         ) {
             return Err(AirError::Lower(
                 "store into read-only buffer/constant".to_string(),
@@ -12652,6 +13023,7 @@ impl<'a> LowerCtx<'a> {
         match self.naga_fn.expressions[h] {
             naga::Expression::ZeroValue(ty)
             | naga::Expression::Compose { ty, .. }
+            | naga::Expression::Bitcast { ty, .. }
             | naga::Expression::SubgroupOperationResult { ty }
             | naga::Expression::AtomicResult { ty, .. } => Some(ty),
             naga::Expression::Constant(c) => Some(self.module.constants[c].ty),
@@ -12769,14 +13141,51 @@ impl<'a> LowerCtx<'a> {
                 }
             },
             naga::Expression::Select { accept, .. } => self.expr_scalar_shape(accept, depth + 1),
-            naga::Expression::As {
-                expr,
-                kind,
-                convert,
+            naga::Expression::As { expr, target } => {
+                let (vsize, _) = self.expr_scalar_shape(expr, depth + 1)?;
+                Some((vsize, target))
+            }
+            naga::Expression::Bitcast { ty, .. } => self.naga_type_scalar_shape(ty),
+            naga::Expression::ImageSample {
+                image, depth_ref, ..
             } => {
-                let (vsize, orig) = self.expr_scalar_shape(expr, depth + 1)?;
-                let width = convert.unwrap_or(orig.width);
-                Some((vsize, naga::Scalar { kind, width }))
+                if depth_ref.is_some() {
+                    return Some((None, naga::Scalar::F32));
+                }
+                let ty = self.ptr_pointee_naga_type(image, depth + 1)?;
+                match self.module.types[ty].inner {
+                    naga::TypeInner::Image { class, .. } => match class {
+                        naga::ImageClass::Depth { .. } => Some((None, naga::Scalar::F32)),
+                        naga::ImageClass::Sampled { kind, .. } => {
+                            Some((Some(naga::VectorSize::Quad), naga::Scalar { kind, width: 4 }))
+                        }
+                        naga::ImageClass::Storage { format, .. } => {
+                            Some((Some(naga::VectorSize::Quad), format.into()))
+                        }
+                        naga::ImageClass::External => {
+                            Some((Some(naga::VectorSize::Quad), naga::Scalar::F32))
+                        }
+                    },
+                    _ => None,
+                }
+            }
+            naga::Expression::ImageLoad { image, .. } => {
+                let ty = self.ptr_pointee_naga_type(image, depth + 1)?;
+                match self.module.types[ty].inner {
+                    naga::TypeInner::Image { class, .. } => match class {
+                        naga::ImageClass::Depth { .. } => Some((None, naga::Scalar::F32)),
+                        naga::ImageClass::Sampled { kind, .. } => {
+                            Some((Some(naga::VectorSize::Quad), naga::Scalar { kind, width: 4 }))
+                        }
+                        naga::ImageClass::Storage { format, .. } => {
+                            Some((Some(naga::VectorSize::Quad), format.into()))
+                        }
+                        naga::ImageClass::External => {
+                            Some((Some(naga::VectorSize::Quad), naga::Scalar::F32))
+                        }
+                    },
+                    _ => None,
+                }
             }
             naga::Expression::Load { pointer } => {
                 let ty = self.ptr_pointee_naga_type(pointer, depth + 1)?;
@@ -13274,8 +13683,7 @@ impl<'a> LowerCtx<'a> {
                             out,
                             naga::Expression::As {
                                 expr: src,
-                                kind: naga::ScalarKind::Uint,
-                                convert: Some(4),
+                                target: naga::Scalar::U32,
                             },
                         );
                         if self.int_elem_bits(ty_id) == Some(1) {
@@ -13306,8 +13714,7 @@ impl<'a> LowerCtx<'a> {
                             out,
                             naga::Expression::As {
                                 expr: src,
-                                kind: naga::ScalarKind::Sint,
-                                convert: Some(4),
+                                target: naga::Scalar::I32,
                             },
                         );
                         let u = self.bitcast_kind(s, naga::ScalarKind::Uint, out);
@@ -13354,8 +13761,7 @@ impl<'a> LowerCtx<'a> {
                             out,
                             naga::Expression::As {
                                 expr: u,
-                                kind: naga::ScalarKind::Float,
-                                convert: Some(4),
+                                target: naga::Scalar::F32,
                             },
                         ))
                     }
@@ -13378,8 +13784,7 @@ impl<'a> LowerCtx<'a> {
                                 out,
                                 naga::Expression::As {
                                     expr: s,
-                                    kind: naga::ScalarKind::Float,
-                                    convert: Some(4),
+                                    target: naga::Scalar::F32,
                                 },
                             ))
                         }
@@ -13931,14 +14336,17 @@ impl<'a> LowerCtx<'a> {
         kind: naga::ScalarKind,
         out: &mut naga::Block,
     ) -> naga::Handle<naga::Expression> {
-        self.emit_expr(
-            out,
-            naga::Expression::As {
-                expr,
-                kind,
-                convert: None,
-            },
-        )
+        let (vsize, width) = match self.expr_scalar_shape(expr, 0) {
+            Some((vs, s)) => (vs, s.width),
+            None => (None, 4),
+        };
+        let scalar = naga::Scalar { kind, width };
+        let inner = match vsize {
+            Some(size) => naga::TypeInner::Vector { size, scalar },
+            None => naga::TypeInner::Scalar(scalar),
+        };
+        let ty = add_type(&mut self.module, inner, None);
+        self.emit_expr(out, naga::Expression::Bitcast { expr, ty })
     }
 
     fn load_u32_packed_bytes(
@@ -15478,5 +15886,496 @@ mod tests {
             naga::ShaderStage::Compute,
             "bool_casts_and_conds",
         );
+    }
+
+    fn build_const_struct_compute_module(
+        struct_words: u32,
+        dynamic_index: bool,
+        second_const_struct: bool,
+    ) -> AirModule {
+        let mut m = empty_air_module();
+        let ty_void = 0usize;
+        let ty_i32 = 1usize;
+        let ty_f32 = 2usize;
+        let ty_dev_f32_ptr = 3usize;
+        let ty_const_struct = 4usize;
+        let ty_const_ptr = 5usize;
+        let ty_f32_const_ptr = 6usize;
+        let ty_fn = 7usize;
+
+        let struct_fields = vec![ty_f32; struct_words as usize];
+        let mut params = vec![ty_dev_f32_ptr, ty_const_ptr];
+        if second_const_struct {
+            params.push(ty_const_ptr);
+        }
+        if dynamic_index {
+            params.push(ty_i32);
+        }
+
+        m.types = vec![
+            AirType::Void,
+            AirType::Int(32),
+            AirType::Float,
+            AirType::Pointer {
+                pointee: Some(ty_f32),
+                addr_space: 1,
+            },
+            AirType::Struct {
+                name: Some("Params".to_string()),
+                packed: false,
+                fields: struct_fields,
+            },
+            AirType::Pointer {
+                pointee: Some(ty_const_struct),
+                addr_space: 2,
+            },
+            AirType::Pointer {
+                pointee: Some(ty_f32),
+                addr_space: 2,
+            },
+            AirType::Function {
+                ret: ty_void,
+                params: params.clone(),
+                vararg: false,
+            },
+        ];
+
+        // Module values:
+        // 0 = fn
+        // 1 = i32 0
+        // 2 = i32 1
+        // 3 = i32 2
+        // 4 = i32 (struct_words - 1)
+        // 5 = i32 (struct_words * 4)  (air.buffer_size)
+        m.module_values = vec![
+            AirValue {
+                ty: ty_fn,
+                kind: AirValueKind::Function(0),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(0)),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(1)),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(2)),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int((struct_words - 1) as u64)),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int((struct_words * 4) as u64)),
+            },
+        ];
+
+        let arg_base = 6usize;
+        let arg_out = arg_base;
+        let arg_params = arg_base + 1;
+        let arg_params2 = if second_const_struct {
+            Some(arg_base + 2)
+        } else {
+            None
+        };
+        let arg_tid = if dynamic_index {
+            Some(arg_base + 2 + usize::from(second_const_struct))
+        } else {
+            None
+        };
+
+        let mut local_values: Vec<AirValue> = params
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| AirValue {
+                ty,
+                kind: AirValueKind::Arg(i),
+            })
+            .collect();
+        let mut alloc = |ty: usize| {
+            let id = arg_base + local_values.len();
+            local_values.push(AirValue {
+                ty,
+                kind: AirValueKind::Inst,
+            });
+            id
+        };
+
+        let mut insts = Vec::new();
+        let mut v_sum;
+
+        if let Some(tid) = arg_tid {
+            // Dynamically index into the constant buffer as f32* via GEP(tid).
+            let v_cast = alloc(ty_f32_const_ptr);
+            let v_gep_dyn = alloc(ty_f32_const_ptr);
+            v_sum = alloc(ty_f32);
+            insts.push(AirInst::Cast {
+                result: v_cast,
+                ty: ty_f32_const_ptr,
+                op: CastOp::BitCast,
+                operand: arg_params,
+            });
+            insts.push(AirInst::Gep {
+                result: v_gep_dyn,
+                ty: ty_f32_const_ptr,
+                source_elem_ty: Some(ty_f32),
+                base: v_cast,
+                indices: vec![tid],
+            });
+            insts.push(AirInst::Load {
+                result: v_sum,
+                ty: ty_f32,
+                ptr: v_gep_dyn,
+                align: 4,
+            });
+        } else {
+            let v_gep0 = alloc(ty_f32_const_ptr);
+            let v_ld0 = alloc(ty_f32);
+            let v_gep_last = alloc(ty_f32_const_ptr);
+            let v_ld_last = alloc(ty_f32);
+            v_sum = alloc(ty_f32);
+            insts.push(AirInst::Gep {
+                result: v_gep0,
+                ty: ty_f32_const_ptr,
+                source_elem_ty: Some(ty_const_struct),
+                base: arg_params,
+                indices: vec![1, 1], // field 0
+            });
+            insts.push(AirInst::Load {
+                result: v_ld0,
+                ty: ty_f32,
+                ptr: v_gep0,
+                align: 4,
+            });
+            insts.push(AirInst::Gep {
+                result: v_gep_last,
+                ty: ty_f32_const_ptr,
+                source_elem_ty: Some(ty_const_struct),
+                base: arg_params,
+                indices: vec![1, 4], // field (struct_words - 1)
+            });
+            insts.push(AirInst::Load {
+                result: v_ld_last,
+                ty: ty_f32,
+                ptr: v_gep_last,
+                align: 4,
+            });
+            insts.push(AirInst::BinOp {
+                result: v_sum,
+                ty: ty_f32,
+                op: BinOp::FAdd,
+                lhs: v_ld0,
+                rhs: v_ld_last,
+            });
+        }
+
+        if let Some(p2) = arg_params2 {
+            let v_p2_gep = alloc(ty_f32_const_ptr);
+            let v_p2_ld = alloc(ty_f32);
+            let v_sum2 = alloc(ty_f32);
+            insts.push(AirInst::Gep {
+                result: v_p2_gep,
+                ty: ty_f32_const_ptr,
+                source_elem_ty: Some(ty_const_struct),
+                base: p2,
+                indices: vec![1, 1],
+            });
+            insts.push(AirInst::Load {
+                result: v_p2_ld,
+                ty: ty_f32,
+                ptr: v_p2_gep,
+                align: 4,
+            });
+            insts.push(AirInst::BinOp {
+                result: v_sum2,
+                ty: ty_f32,
+                op: BinOp::FAdd,
+                lhs: v_sum,
+                rhs: v_p2_ld,
+            });
+            v_sum = v_sum2;
+        }
+
+        insts.push(AirInst::Store {
+            ptr: arg_out,
+            val: v_sum,
+            align: 4,
+        });
+        insts.push(AirInst::Ret { val: None });
+
+        m.functions.push(AirFunction {
+            name: "const_struct_kernel".to_string(),
+            value_id: 0,
+            func_ty: ty_fn,
+            ret_ty: ty_void,
+            param_tys: params,
+            is_proto: false,
+            section: String::new(),
+            arg_value_base: arg_base,
+            local_values,
+            blocks: vec![AirBasicBlock { insts }],
+            strtab_range: None,
+        });
+
+        // Metadata entries:
+        // 0: fn val
+        // 1: "air.buffer"
+        // 2: "air.location_index"
+        // 3: "air.address_space"
+        // 4: "air.read"
+        // 5: "air.read_write"
+        // 6: "air.buffer_size"
+        // 7: i32 0 (val 1)
+        // 8: i32 1 (val 2)
+        // 9: i32 2 (val 3)
+        // 10: i32 (struct_words * 4) (val 5)
+        // 11: "air.thread_position_in_grid"
+        m.metadata = vec![
+            AirMd::Value { ty: ty_fn, val: 0 },
+            AirMd::String("air.buffer".to_string()),
+            AirMd::String("air.location_index".to_string()),
+            AirMd::String("air.address_space".to_string()),
+            AirMd::String("air.read".to_string()),
+            AirMd::String("air.read_write".to_string()),
+            AirMd::String("air.buffer_size".to_string()),
+            AirMd::Value { ty: ty_i32, val: 1 },
+            AirMd::Value { ty: ty_i32, val: 2 },
+            AirMd::Value { ty: ty_i32, val: 3 },
+            AirMd::Value { ty: ty_i32, val: 5 },
+            AirMd::String("air.thread_position_in_grid".to_string()),
+        ];
+
+        // Arg 0: device rw buffer(0)
+        let md_arg0 = m.metadata.len();
+        m.metadata.push(AirMd::Node(vec![
+            Some(7),
+            Some(1),
+            Some(2),
+            Some(7),
+            Some(3),
+            Some(8),
+            Some(5),
+        ]));
+        // Arg 1: constant ro buffer(1), buffer_size = struct_words * 4
+        let md_arg1 = m.metadata.len();
+        m.metadata.push(AirMd::Node(vec![
+            Some(8),
+            Some(1),
+            Some(2),
+            Some(8),
+            Some(3),
+            Some(9),
+            Some(4),
+            Some(6),
+            Some(10),
+        ]));
+        let mut arg_list = vec![Some(md_arg0), Some(md_arg1)];
+
+        if second_const_struct {
+            let md_arg2 = m.metadata.len();
+            m.metadata.push(AirMd::Node(vec![
+                Some(9),
+                Some(1),
+                Some(2),
+                Some(9),
+                Some(3),
+                Some(9),
+                Some(4),
+                Some(6),
+                Some(10),
+            ]));
+            arg_list.push(Some(md_arg2));
+        }
+        if dynamic_index {
+            let tid_idx_md = if second_const_struct {
+                // val for 3 not needed since dynamic_index & second_const_struct aren't combined
+                9
+            } else {
+                9
+            };
+            let md_tid = m.metadata.len();
+            m.metadata
+                .push(AirMd::Node(vec![Some(tid_idx_md), Some(11)]));
+            arg_list.push(Some(md_tid));
+        }
+
+        let md_inputs = m.metadata.len();
+        m.metadata.push(AirMd::Node(arg_list));
+        let md_kernel = m.metadata.len();
+        m.metadata
+            .push(AirMd::Node(vec![Some(0), None, Some(md_inputs)]));
+        m.named_metadata
+            .insert("air.kernel".to_string(), vec![md_kernel]);
+        m
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spirv_has_push_constant_var(words: &[u32]) -> bool {
+        const OP_VARIABLE: u16 = 59;
+        const STORAGE_CLASS_PUSH_CONSTANT: u32 = 9;
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let hdr = words[pos];
+            let wc = (hdr >> 16) as usize;
+            let op = (hdr & 0xFFFF) as u16;
+            if wc == 0 || pos + wc > words.len() {
+                break;
+            }
+            if op == OP_VARIABLE && wc >= 4 && words[pos + 3] == STORAGE_CLASS_PUSH_CONSTANT {
+                return true;
+            }
+            pos += wc;
+        }
+        false
+    }
+
+    #[test]
+    fn immediate_address_space_is_opt_in_and_validates_wgsl_and_spirv() {
+        let m = build_const_struct_compute_module(8, false, false); // 32B constant struct
+
+        // 1. Default options: immediate lowering MUST be disabled (100% unchanged).
+        let default_lowered = lower_kernel(
+            &m,
+            "const_struct_kernel",
+            &CompileOptions {
+                workgroup_size: [1, 1, 1],
+                ..Default::default()
+            },
+        )
+        .expect("default lowering should succeed");
+        assert_eq!(default_lowered.immediate_buffer, None);
+        assert_eq!(default_lowered.bindings.len(), 2);
+        let default_wgsl = assert_valid_wgsl_and_spirv(
+            &default_lowered,
+            naga::ShaderStage::Compute,
+            "const_struct_kernel",
+        );
+        assert!(!default_wgsl.contains("immediate_address_space"));
+        assert!(!default_wgsl.contains("var<immediate>"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let spv = crate::to_spirv(&default_lowered).expect("default spirv");
+            assert!(!spirv_has_push_constant_var(&spv));
+        }
+
+        // 2. Opt-in `max_immediate_bytes: 256`: promotes 32B constant struct at slot 1.
+        let imm_lowered = lower_kernel(
+            &m,
+            "const_struct_kernel",
+            &CompileOptions {
+                workgroup_size: [1, 1, 1],
+                max_immediate_bytes: MAX_IMMEDIATE_BYTES,
+                ..Default::default()
+            },
+        )
+        .expect("opt-in immediate lowering should succeed");
+        assert_eq!(
+            imm_lowered.immediate_buffer,
+            Some(ImmediateBufferInfo {
+                slot: 1,
+                size_bytes: 32,
+            })
+        );
+        assert_eq!(imm_lowered.bindings.len(), 1);
+        assert_eq!(imm_lowered.bindings[0].binding, 0);
+
+        let imm_wgsl = assert_valid_wgsl_and_spirv(
+            &imm_lowered,
+            naga::ShaderStage::Compute,
+            "const_struct_kernel",
+        );
+        assert!(
+            imm_wgsl.starts_with("requires immediate_address_space;\n"),
+            "expected immediate_address_space directive:\n{imm_wgsl}"
+        );
+        assert!(
+            imm_wgsl.contains("var<immediate> imm_buf_1"),
+            "expected immediate global variable:\n{imm_wgsl}"
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Round-trip parse and validate emitted WGSL via Naga v31 frontend.
+            let parsed_wgsl = naga::front::wgsl::parse_str(&imm_wgsl)
+                .unwrap_or_else(|e| panic!("WGSL parse failed:\n{}", e.emit_to_string(&imm_wgsl)));
+            let mut wgsl_val = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::IMMEDIATES,
+            );
+            wgsl_val.validate(&parsed_wgsl).unwrap_or_else(|e| {
+                panic!(
+                    "WGSL validation failed:\n{}",
+                    e.emit_to_string(&imm_wgsl)
+                )
+            });
+
+            // Verify PushConstant storage class in emitted SPIR-V.
+            let spv = crate::to_spirv(&imm_lowered).expect("immediate spirv");
+            assert!(
+                spirv_has_push_constant_var(&spv),
+                "expected PushConstant OpVariable in SPIR-V output"
+            );
+        }
+    }
+
+    #[test]
+    fn immediate_address_space_respects_size_limit_dynamic_index_and_single_block_cap() {
+        let opt_in = CompileOptions {
+            workgroup_size: [1, 1, 1],
+            max_immediate_bytes: MAX_IMMEDIATE_BYTES,
+            ..Default::default()
+        };
+
+        // 1. Constant struct > 256B (65 words = 260B) MUST stay a storage buffer.
+        let oversized = build_const_struct_compute_module(65, false, false);
+        let lowered_over =
+            lower_kernel(&oversized, "const_struct_kernel", &opt_in).expect("oversized lowers");
+        assert_eq!(lowered_over.immediate_buffer, None);
+        assert_eq!(lowered_over.bindings.len(), 2);
+        let over_wgsl = assert_valid_wgsl_and_spirv(
+            &lowered_over,
+            naga::ShaderStage::Compute,
+            "const_struct_kernel",
+        );
+        assert!(!over_wgsl.contains("var<immediate>"));
+
+        // 2. Dynamically indexed constant buffer MUST stay a storage buffer.
+        let dyn_mod = build_const_struct_compute_module(8, true, false);
+        let lowered_dyn =
+            lower_kernel(&dyn_mod, "const_struct_kernel", &opt_in).expect("dynamic lowers");
+        assert_eq!(lowered_dyn.immediate_buffer, None);
+        assert_eq!(lowered_dyn.bindings.len(), 2);
+        let dyn_wgsl = assert_valid_wgsl_and_spirv(
+            &lowered_dyn,
+            naga::ShaderStage::Compute,
+            "const_struct_kernel",
+        );
+        assert!(!dyn_wgsl.contains("var<immediate>"));
+
+        // 3. Two small constant structs (slots 1 and 2): promote ONLY slot 1, keep slot 2 storage.
+        let two_mod = build_const_struct_compute_module(4, false, true);
+        let lowered_two =
+            lower_kernel(&two_mod, "const_struct_kernel", &opt_in).expect("two structs lower");
+        assert_eq!(
+            lowered_two.immediate_buffer,
+            Some(ImmediateBufferInfo {
+                slot: 1,
+                size_bytes: 16,
+            })
+        );
+        assert_eq!(lowered_two.bindings.len(), 2);
+        assert_eq!(lowered_two.bindings[0].binding, 0);
+        assert_eq!(lowered_two.bindings[1].binding, 2);
+        let two_wgsl = assert_valid_wgsl_and_spirv(
+            &lowered_two,
+            naga::ShaderStage::Compute,
+            "const_struct_kernel",
+        );
+        assert!(two_wgsl.contains("var<immediate> imm_buf_1"));
+        assert!(two_wgsl.contains("@binding(2)"));
     }
 }
