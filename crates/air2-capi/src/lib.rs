@@ -19,16 +19,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod msl;
 
 use air2_core::{
-    detect_air_entry_stage, extract_native_binary, unwrap_bitcode_slice, AirError, AirPayload,
-    ArchiveError, Backend, CompiledOutput, CompilerContext, Frontend, GpuArch, MetallibArchive,
-    ShaderStageKind, TargetCaps, TargetProfile, G18_LOCAL_SIZE_ID, INPUT_AIR_BITCODE,
-    INPUT_METALLIB, INPUT_MSL_SOURCE, LOCAL_SIZE_ID_BASE, MAX_FC_SPEC_ID, PTR_TAG_BYTES,
-    PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG, SAMP_BIND_BASE, TARGET_GLSL, TARGET_SPIRV, TARGET_WGSL,
-    TEX_BIND_BASE,
+    detect_air_entry_stage, extract_native_binary, parse_air_entry, unwrap_bitcode_slice, AirError,
+    AirPayload, ArchiveError, Backend, CompiledOutput, CompilerContext, Frontend, GpuArch,
+    MetallibArchive, ShaderArgKind, ShaderStageKind, TargetCaps, TargetProfile, G18_LOCAL_SIZE_ID,
+    INPUT_AIR_BITCODE, INPUT_METALLIB, INPUT_MSL_SOURCE, LOCAL_SIZE_ID_BASE, MAX_FC_SPEC_ID,
+    MAX_IMMEDIATE_BYTES, PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG, SAMP_BIND_BASE,
+    TARGET_GLSL, TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
 };
 #[cfg(any(feature = "llvm", test))]
 use air2_core::METALLIB_FN_COMPUTE;
-use air2_naga::{CompileOptions, GraphicsReflection, WgslBackend};
+use air2_naga::{CompileOptions, GraphicsReflection, ImmediateBufferInfo, WgslBackend};
 
 pub const AIR2_ABI_VERSION: u32 = 1;
 
@@ -42,6 +42,7 @@ const _: () = {
     assert!(LOCAL_SIZE_ID_BASE == 65536);
     assert!(G18_LOCAL_SIZE_ID == 1000);
     assert!(MAX_FC_SPEC_ID == 65535);
+    assert!(MAX_IMMEDIATE_BYTES == 256);
     assert!(PTR_TAG_BYTES == 0x8000_0000);
     assert!(PTR_TAG_TG == 0x4000_0000);
     assert!(PTR_TAG_FN == 0x2000_0000);
@@ -84,7 +85,8 @@ pub struct Air2TargetCaps {
     pub has_coop_matrix_fp16_8x8: bool,
     pub has_coop_matrix_fp32_8x8: bool,
     pub _pad: [u8; 3],
-    pub reserved: [u32; 8],
+    pub max_immediate_bytes: u32,
+    pub reserved: [u32; 7],
 }
 
 #[repr(C)]
@@ -140,7 +142,9 @@ pub struct Air2GraphicsInfo {
     pub writes_depth: bool,
     pub early_fragment_tests: bool,
     pub _pad2: [u8; 2],
-    pub reserved: [u32; 8],
+    pub immediate_slot: u32,
+    pub immediate_size: u32,
+    pub reserved: [u32; 6],
 }
 
 fn graphics_info_table() -> &'static Mutex<HashMap<usize, Air2GraphicsInfo>> {
@@ -148,7 +152,14 @@ fn graphics_info_table() -> &'static Mutex<HashMap<usize, Air2GraphicsInfo>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn graphics_info_from_reflection(g: &GraphicsReflection) -> Air2GraphicsInfo {
+fn graphics_info_from_reflection(
+    g: &GraphicsReflection,
+    imm: Option<ImmediateBufferInfo>,
+) -> Air2GraphicsInfo {
+    let (immediate_slot, immediate_size) = match imm {
+        Some(info) => (info.slot, info.size_bytes),
+        None => (0, 0),
+    };
     Air2GraphicsInfo {
         struct_size: std::mem::size_of::<Air2GraphicsInfo>() as u32,
         abi_version: AIR2_ABI_VERSION,
@@ -163,7 +174,9 @@ fn graphics_info_from_reflection(g: &GraphicsReflection) -> Air2GraphicsInfo {
         writes_depth: g.writes_depth,
         early_fragment_tests: g.early_fragment_tests,
         _pad2: [0; 2],
-        reserved: [0; 8],
+        immediate_slot,
+        immediate_size,
+        reserved: [0; 6],
     }
 }
 
@@ -183,7 +196,9 @@ fn default_compute_graphics_info() -> Air2GraphicsInfo {
         writes_depth: false,
         early_fragment_tests: false,
         _pad2: [0; 2],
-        reserved: [0; 8],
+        immediate_slot: 0,
+        immediate_size: 0,
+        reserved: [0; 6],
     }
 }
 
@@ -421,6 +436,7 @@ fn parse_caps(
         subgroup_ops: raw.subgroup_ops,
         subgroup_size: raw.subgroup_size,
         ssbo_offset_align: raw.ssbo_offset_align,
+        max_immediate_bytes: raw.max_immediate_bytes,
         wgsl_matrix_tier: air2_core::SubgroupMatrixTier::Auto,
     };
     tc.validate()?;
@@ -516,6 +532,36 @@ fn detect_shader_stage(input: &[u8], is_metallib: bool, name: &str) -> Option<Sh
     }
 }
 
+fn compute_uses_texture_or_sampler(input: &[u8], is_metallib: bool, name: &str) -> bool {
+    let bc = if is_metallib {
+        let Ok(archive) = MetallibArchive::parse(input) else {
+            return false;
+        };
+        let Some(mf) = archive
+            .find_compute(name)
+            .or_else(|| archive.find_function(name))
+        else {
+            return false;
+        };
+        mf.bitcode
+    } else {
+        input
+    };
+    let Ok(raw) = unwrap_bitcode_slice(bc) else {
+        return false;
+    };
+    let Ok(air) = air2_core::bitcode::parse_bitcode(raw) else {
+        return false;
+    };
+    let Ok(entry) = parse_air_entry(&air, name, Some(ShaderStageKind::Compute)) else {
+        return false;
+    };
+    entry
+        .args
+        .iter()
+        .any(|a| matches!(a, ShaderArgKind::Texture(_) | ShaderArgKind::Sampler(_)))
+}
+
 fn guard_ffi<F>(err_buf: *mut c_char, err_cap: usize, f: F) -> Air2Status
 where
     F: FnOnce() -> Result<(), AirError>,
@@ -543,34 +589,64 @@ fn compile_spirv_impl(
     let route_to_naga = matches!(
         stage,
         Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
-    );
+    ) || compute_uses_texture_or_sampler(input, is_metallib, kernel_name);
 
-    if route_to_naga {
-        let mut opts = CompileOptions::default();
+    if route_to_naga || caps.max_immediate_bytes > 0 {
+        let mut opts = CompileOptions {
+            local_size_spec_id_base: if stage == Some(ShaderStageKind::Compute) {
+                caps.effective_local_size_spec_id_base()
+            } else {
+                0
+            },
+            max_immediate_bytes: caps.max_immediate_bytes,
+            ..Default::default()
+        };
         if caps.max_workgroup_memory > 0 {
             opts.dynamic_threadgroup_bytes = opts
                 .dynamic_threadgroup_bytes
                 .min(caps.max_workgroup_memory);
         }
-        let compiled = if is_metallib {
-            air2_naga::compile_metallib_shader_to_spirv(input, kernel_name, stage, &opts)?
+        let naga_res = if is_metallib {
+            air2_naga::compile_metallib_shader_to_spirv(input, kernel_name, stage, &opts)
         } else {
-            air2_naga::compile_bitcode_shader_to_spirv(input, kernel_name, stage, &opts)?
+            air2_naga::compile_bitcode_shader_to_spirv(input, kernel_name, stage, &opts)
         };
-        let binding_mask = compiled.binding_mask();
-        let readonly_mask = compiled.readonly_mask();
-        let ginfo = graphics_info_from_reflection(&compiled.graphics);
-        return Ok((
-            CompiledOutput {
-                bytes: compiled.to_bytes(),
-                target_format: TARGET_SPIRV,
-                binding_mask,
-                readonly_mask,
-                workgroup_size: compiled.workgroup_size,
-                entry_point: compiled.entry_point,
-            },
-            ginfo,
-        ));
+        if route_to_naga {
+            let compiled = naga_res?;
+            let binding_mask = compiled.binding_mask();
+            let readonly_mask = compiled.readonly_mask();
+            let ginfo = graphics_info_from_reflection(&compiled.graphics, compiled.immediate_buffer);
+            return Ok((
+                CompiledOutput {
+                    bytes: compiled.to_bytes(),
+                    target_format: TARGET_SPIRV,
+                    binding_mask,
+                    readonly_mask,
+                    workgroup_size: compiled.workgroup_size,
+                    entry_point: compiled.entry_point,
+                },
+                ginfo,
+            ));
+        }
+        if let Ok(compiled) = naga_res {
+            if compiled.immediate_buffer.is_some() {
+                let binding_mask = compiled.binding_mask();
+                let readonly_mask = compiled.readonly_mask();
+                let ginfo =
+                    graphics_info_from_reflection(&compiled.graphics, compiled.immediate_buffer);
+                return Ok((
+                    CompiledOutput {
+                        bytes: compiled.to_bytes(),
+                        target_format: TARGET_SPIRV,
+                        binding_mask,
+                        readonly_mask,
+                        workgroup_size: compiled.workgroup_size,
+                        entry_point: compiled.entry_point,
+                    },
+                    ginfo,
+                ));
+            }
+        }
     }
 
     #[cfg(feature = "llvm")]
@@ -596,6 +672,7 @@ fn compile_spirv_impl(
     {
         let mut opts = CompileOptions {
             local_size_spec_id_base: caps.effective_local_size_spec_id_base(),
+            max_immediate_bytes: caps.max_immediate_bytes,
             ..Default::default()
         };
         if caps.max_workgroup_memory > 0 {
@@ -610,7 +687,7 @@ fn compile_spirv_impl(
         };
         let binding_mask = compiled.binding_mask();
         let readonly_mask = compiled.readonly_mask();
-        let ginfo = graphics_info_from_reflection(&compiled.graphics);
+        let ginfo = graphics_info_from_reflection(&compiled.graphics, compiled.immediate_buffer);
         Ok((
             CompiledOutput {
                 bytes: compiled.to_bytes(),
@@ -666,6 +743,7 @@ fn compile_wgsl_impl(
 ) -> Result<(CompiledOutput, Air2GraphicsInfo), AirError> {
     let mut opts = CompileOptions {
         workgroup_size: wg,
+        max_immediate_bytes: caps.max_immediate_bytes,
         ..Default::default()
     };
     if caps.max_workgroup_memory > 0 {
@@ -680,7 +758,7 @@ fn compile_wgsl_impl(
     };
     let binding_mask = compiled.binding_mask();
     let readonly_mask = compiled.readonly_mask();
-    let ginfo = graphics_info_from_reflection(&compiled.graphics);
+    let ginfo = graphics_info_from_reflection(&compiled.graphics, compiled.immediate_buffer);
     Ok((
         CompiledOutput {
             bytes: compiled.wgsl.into_bytes(),
@@ -732,7 +810,8 @@ pub unsafe extern "C" fn air2_caps_init_preset(caps: *mut Air2TargetCaps, profil
                 has_coop_matrix_fp16_8x8: tc.has_coop_matrix_fp16_8x8,
                 has_coop_matrix_fp32_8x8: tc.has_coop_matrix_fp32_8x8,
                 _pad: [0; 3],
-                reserved: [0; 8],
+                max_immediate_bytes: tc.max_immediate_bytes,
+                reserved: [0; 7],
             };
         }
         Ok(())
@@ -1741,5 +1820,187 @@ kernel void tg_copy(
             assert_eq!(spec_ids.get(&sz), Some(&(expected_base + 2)));
             unsafe { air2_result_free(&mut res) };
         }
+    }
+
+    #[test]
+    fn capi_metal4_immediate_push_constants_and_texture_compute_routing() {
+        const M41_MLIB: &[u8] =
+            include_bytes!("../../air2-naga/tests/fixtures/real_metal41_shaders.metallib");
+
+        let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_caps_init_preset(caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32)
+            },
+            Air2Status::Ok
+        );
+        let mut caps = unsafe { caps.assume_init() };
+        assert_eq!(caps.max_immediate_bytes, 0);
+
+        let mut err = [0 as c_char; 512];
+        let vs_name = CString::new("render_vs").unwrap();
+
+        // 1. Default max_immediate_bytes=0 keeps buffer(0) as a regular binding.
+        let mut res_off = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    M41_MLIB.as_ptr(),
+                    M41_MLIB.len(),
+                    vs_name.as_ptr(),
+                    &caps,
+                    res_off.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_off = unsafe { res_off.assume_init() };
+        assert_eq!(res_off.binding_mask, 1);
+        let mut info_off = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res_off, info_off.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let info_off = unsafe { info_off.assume_init() };
+        assert_eq!(info_off.immediate_size, 0);
+        unsafe { air2_result_free(&mut res_off) };
+
+        // 2. Opt-in max_immediate_bytes=128 promotes FrameUniforms (96B) at buffer(0).
+        caps.max_immediate_bytes = 128;
+        let mut res_on = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    M41_MLIB.as_ptr(),
+                    M41_MLIB.len(),
+                    vs_name.as_ptr(),
+                    &caps,
+                    res_on.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_on = unsafe { res_on.assume_init() };
+        assert_eq!(res_on.binding_mask, 0);
+        let mut info_on = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res_on, info_on.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let info_on = unsafe { info_on.assume_init() };
+        assert_eq!(info_on.fn_type, METALLIB_FN_VERTEX);
+        assert_eq!(info_on.immediate_slot, 0);
+        assert_eq!(info_on.immediate_size, 96);
+        unsafe { air2_result_free(&mut res_on) };
+
+        // 3. Reject max_immediate_bytes > 256 cleanly.
+        caps.max_immediate_bytes = 512;
+        let mut res_bad = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    M41_MLIB.as_ptr(),
+                    M41_MLIB.len(),
+                    vs_name.as_ptr(),
+                    &caps,
+                    res_bad.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::ErrInvalidArg
+        );
+
+        // 4. Metal 4.1 texture compute kernel routes cleanly to Naga SPIR-V with texture_mask=0x3.
+        caps.max_immediate_bytes = 0;
+        let tex_name = CString::new("texture_scale_compute").unwrap();
+        let mut res_tex = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    M41_MLIB.as_ptr(),
+                    M41_MLIB.len(),
+                    tex_name.as_ptr(),
+                    &caps,
+                    res_tex.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_tex = unsafe { res_tex.assume_init() };
+        let mut info_tex = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res_tex, info_tex.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let info_tex = unsafe { info_tex.assume_init() };
+        assert_eq!(info_tex.fn_type, METALLIB_FN_COMPUTE);
+        assert_eq!(info_tex.texture_mask, 0b11);
+        unsafe { air2_result_free(&mut res_tex) };
+
+        // 5. Metal 4.1 compute kernel with small constant struct promotes to Immediate when
+        //    max_immediate_bytes > 0, while oversized (288B) falls back cleanly.
+        caps.max_immediate_bytes = 256;
+        let small_name = CString::new("add_small_uniform").unwrap();
+        let mut res_small = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    M41_MLIB.as_ptr(),
+                    M41_MLIB.len(),
+                    small_name.as_ptr(),
+                    &caps,
+                    res_small.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_small = unsafe { res_small.assume_init() };
+        assert_eq!(res_small.binding_mask & (1 << 2), 0);
+        let mut info_small = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res_small, info_small.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let info_small = unsafe { info_small.assume_init() };
+        assert_eq!(info_small.fn_type, METALLIB_FN_COMPUTE);
+        assert_eq!(info_small.immediate_slot, 2);
+        assert_eq!(info_small.immediate_size, 32);
+        unsafe { air2_result_free(&mut res_small) };
+
+        let over_name = CString::new("add_oversized_uniform").unwrap();
+        let mut res_over = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    M41_MLIB.as_ptr(),
+                    M41_MLIB.len(),
+                    over_name.as_ptr(),
+                    &caps,
+                    res_over.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_over = unsafe { res_over.assume_init() };
+        assert_ne!(res_over.binding_mask & (1 << 2), 0);
+        let mut info_over = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res_over, info_over.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let info_over = unsafe { info_over.assume_init() };
+        assert_eq!(info_over.immediate_size, 0);
+        unsafe { air2_result_free(&mut res_over) };
     }
 }

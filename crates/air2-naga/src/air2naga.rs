@@ -1797,8 +1797,21 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
-        // Also walk module constant GEPs/casts.
+        // Also walk both module-level and function-local constant GEPs/casts.
         for (vid, v) in self.air.module_values.iter().enumerate() {
+            match &v.kind {
+                AirValueKind::Const(AirConst::ConstGep { base, .. }) => {
+                    parent.entry(vid).or_default().push(*base);
+                }
+                AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
+                    parent.entry(vid).or_default().push(*val);
+                }
+                _ => {}
+            }
+        }
+        let mod_val_count = self.air.module_values.len();
+        for (li, v) in self.func.local_values.iter().enumerate() {
+            let vid = mod_val_count + li;
             match &v.kind {
                 AirValueKind::Const(AirConst::ConstGep { base, .. }) => {
                     parent.entry(vid).or_default().push(*base);
@@ -1923,6 +1936,11 @@ impl<'a> LowerCtx<'a> {
                                 for r in find_roots(args[0]) {
                                     written.insert(r);
                                     atomic.insert(r);
+                                }
+                                if cname.contains(".cmpxchg.") && args.len() >= 2 {
+                                    for r in find_roots(args[1]) {
+                                        written.insert(r);
+                                    }
                                 }
                             } else if (cname.starts_with("llvm.memset")
                                 || cname.starts_with("llvm.memcpy")
@@ -7008,7 +7026,21 @@ impl<'a> LowerCtx<'a> {
                 };
                 self.store_u32_word(pinfo.base, pinfo.offset, v, out)?;
                 return Ok(());
+            } else if op_part == "cmpxchg" && args.len() >= 3 {
+                let exp_pinfo = self.eval_ptr(args[1], out)?;
+                let desired_raw = self.eval_value(args[2], out)?;
+                let desired = if is_fp {
+                    self.bitcast_kind(desired_raw, naga::ScalarKind::Uint, out)
+                } else {
+                    desired_raw
+                };
+                let exchanged = self.emit_atomic_cmpxchg(pinfo, exp_pinfo, desired, out)?;
+                if let Some(r) = result {
+                    self.bind_val(r, exchanged, out);
+                }
+                return Ok(());
             } else if args.len() >= 2 {
+                let is_signed = name.contains(".s.");
                 let rmw_op = match op_part {
                     "add" => AtomicRmwOp::Add,
                     "sub" => AtomicRmwOp::Sub,
@@ -7016,8 +7048,20 @@ impl<'a> LowerCtx<'a> {
                     "or" => AtomicRmwOp::Or,
                     "xor" => AtomicRmwOp::Xor,
                     "xchg" => AtomicRmwOp::Xchg,
-                    "min" => AtomicRmwOp::UMin,
-                    "max" => AtomicRmwOp::UMax,
+                    "min" => {
+                        if is_signed {
+                            AtomicRmwOp::Min
+                        } else {
+                            AtomicRmwOp::UMin
+                        }
+                    }
+                    "max" => {
+                        if is_signed {
+                            AtomicRmwOp::Max
+                        } else {
+                            AtomicRmwOp::UMax
+                        }
+                    }
                     _ => {
                         return Err(AirError::Lower(format!(
                             "unsupported atomic intrinsic '{name}'"
@@ -7027,6 +7071,8 @@ impl<'a> LowerCtx<'a> {
                 let v = self.eval_value(args[1], out)?;
                 let old = if is_fp {
                     self.emit_atomic_fp32_rmw(pinfo, rmw_op, v, out)?
+                } else if matches!(rmw_op, AtomicRmwOp::Min | AtomicRmwOp::Max) {
+                    self.emit_atomic_i32_minmax(pinfo, matches!(rmw_op, AtomicRmwOp::Max), v, out)?
                 } else {
                     self.emit_atomic_rmw(pinfo, rmw_op, v, out)?
                 };
@@ -10598,6 +10644,67 @@ impl<'a> LowerCtx<'a> {
         let nty = self.lower_value_type(ret_ty)?;
         let baseline = self.options.effective_matrix_tier() == SubgroupMatrixTier::Baseline;
 
+        // Subgroup ballot (`air.simd_ballot.i64` / `air.simd_ballot.*`).
+        if base == "ballot" && !args.is_empty() {
+            let pred = self.eval_bool(args[0], out)?;
+            if baseline {
+                let local_idx = self.ensure_naga_builtin_arg(AirBuiltin::LocalInvocationIndex)?;
+                let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
+                let lane = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: local_idx,
+                        right: c31,
+                    },
+                );
+                let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                let lane_bit = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: c1,
+                        right: lane,
+                    },
+                );
+                let contrib = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: pred,
+                        accept: lane_bit,
+                        reject: c0,
+                    },
+                );
+                let mask = self.emit_sg_emul_collective(
+                    naga::SubgroupOperation::Or,
+                    naga::CollectiveOperation::Reduce,
+                    contrib,
+                    self.ty_u32,
+                    32,
+                    out,
+                )?;
+                return Ok(Some(mask));
+            }
+            self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
+            let ballot = self.add_pre_emit(naga::Expression::SubgroupBallotResult);
+            out.push(
+                naga::Statement::SubgroupBallot {
+                    predicate: Some(pred),
+                    result: ballot,
+                },
+                naga::Span::UNDEFINED,
+            );
+            let low32 = self.emit_expr(
+                out,
+                naga::Expression::AccessIndex {
+                    base: ballot,
+                    index: 0,
+                },
+            );
+            return Ok(Some(low32));
+        }
+
         // Collective reductions & scans.
         let collective = match base {
             "sum" => Some((
@@ -11394,6 +11501,154 @@ impl<'a> LowerCtx<'a> {
             naga::Statement::Store {
                 pointer: old_var_ptr,
                 value: old_f,
+            },
+            naga::Span::UNDEFINED,
+        );
+        brk.push(naga::Statement::Break, naga::Span::UNDEFINED);
+        loop_body.push(
+            naga::Statement::If {
+                condition: exchanged,
+                accept: brk,
+                reject: naga::Block::new(),
+            },
+            naga::Span::UNDEFINED,
+        );
+        out.push(
+            naga::Statement::Loop {
+                body: loop_body,
+                continuing: naga::Block::new(),
+                break_if: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        Ok(self.emit_expr(out, naga::Expression::Load { pointer: old_var_ptr }))
+    }
+
+    /// Lower `air.atomic.{global,local}.cmpxchg.{weak,strong}.i32(dst, expected_ptr, desired, ...)`.
+    /// Updates `*expected_ptr` with the previous value and returns `1u` on exchange or `0u` otherwise.
+    fn emit_atomic_cmpxchg(
+        &mut self,
+        dst_pinfo: PtrInfo,
+        exp_pinfo: PtrInfo,
+        desired: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let word_ptr = self.word_ptr_expr(dst_pinfo.base, dst_pinfo.offset, out)?;
+        let expected = self.load_u32_word(exp_pinfo.base, exp_pinfo.offset, out)?;
+        let cas_ty = self.module.generate_predeclared_type(
+            naga::PredeclaredType::AtomicCompareExchangeWeakResult(naga::Scalar::U32),
+        );
+        let cas_res = self.add_pre_emit(naga::Expression::AtomicResult {
+            ty: cas_ty,
+            comparison: true,
+        });
+        out.push(
+            naga::Statement::Atomic {
+                pointer: word_ptr,
+                fun: naga::AtomicFunction::Exchange {
+                    compare: Some(expected),
+                },
+                value: desired,
+                result: Some(cas_res),
+            },
+            naga::Span::UNDEFINED,
+        );
+        let old_val = self.emit_expr(
+            out,
+            naga::Expression::AccessIndex {
+                base: cas_res,
+                index: 0,
+            },
+        );
+        let exchanged = self.emit_expr(
+            out,
+            naga::Expression::AccessIndex {
+                base: cas_res,
+                index: 1,
+            },
+        );
+        self.store_u32_word(exp_pinfo.base, exp_pinfo.offset, old_val, out)?;
+        let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+        let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+        // Apple AIR `air.atomic.*.cmpxchg.*` returns 0 on exchange success and non-zero on failure.
+        Ok(self.emit_expr(
+            out,
+            naga::Expression::Select {
+                condition: exchanged,
+                accept: c0,
+                reject: c1,
+            },
+        ))
+    }
+
+    /// Race-free signed `i32` atomic min/max over `atomic<u32>` storage using CAS.
+    fn emit_atomic_i32_minmax(
+        &mut self,
+        pinfo: PtrInfo,
+        is_max: bool,
+        val: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let word_ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
+        let cas_ty = self.module.generate_predeclared_type(
+            naga::PredeclaredType::AtomicCompareExchangeWeakResult(naga::Scalar::U32),
+        );
+        let old_var = self.naga_fn.local_variables.append(
+            naga::LocalVariable {
+                name: Some("_iatom_old".to_string()),
+                ty: self.ty_u32,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let old_var_ptr = self.add_pre_emit(naga::Expression::LocalVariable(old_var));
+        let val_s = self.bitcast_kind(val, naga::ScalarKind::Sint, out);
+
+        let mut loop_body = naga::Block::new();
+        let old_u = self.emit_expr(&mut loop_body, naga::Expression::Load { pointer: word_ptr });
+        let old_s = self.bitcast_kind(old_u, naga::ScalarKind::Sint, &mut loop_body);
+        let next_s = self.emit_expr(
+            &mut loop_body,
+            naga::Expression::Math {
+                fun: if is_max {
+                    naga::MathFunction::Max
+                } else {
+                    naga::MathFunction::Min
+                },
+                arg: old_s,
+                arg1: Some(val_s),
+                arg2: None,
+                arg3: None,
+            },
+        );
+        let next_u = self.bitcast_kind(next_s, naga::ScalarKind::Uint, &mut loop_body);
+        let cas_res = self.add_pre_emit(naga::Expression::AtomicResult {
+            ty: cas_ty,
+            comparison: true,
+        });
+        loop_body.push(
+            naga::Statement::Atomic {
+                pointer: word_ptr,
+                fun: naga::AtomicFunction::Exchange {
+                    compare: Some(old_u),
+                },
+                value: next_u,
+                result: Some(cas_res),
+            },
+            naga::Span::UNDEFINED,
+        );
+        let exchanged = self.emit_expr(
+            &mut loop_body,
+            naga::Expression::AccessIndex {
+                base: cas_res,
+                index: 1,
+            },
+        );
+        let mut brk = naga::Block::new();
+        brk.push(
+            naga::Statement::Store {
+                pointer: old_var_ptr,
+                value: old_u,
             },
             naga::Span::UNDEFINED,
         );

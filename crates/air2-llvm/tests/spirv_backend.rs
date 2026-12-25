@@ -882,3 +882,36 @@ entry:
         .expect("large metallib with long kernel name must compile");
     let _ = inspect_spirv(&spv.words);
 }
+
+#[test]
+fn real_metal40_and_metal41_compute_kernels_compile_to_spirv() {
+    const M40_MLIB: &[u8] =
+        include_bytes!("../../air2-naga/tests/fixtures/real_metal40_shaders.metallib");
+    const M41_MLIB: &[u8] =
+        include_bytes!("../../air2-naga/tests/fixtures/real_metal41_shaders.metallib");
+
+    let mut vk_caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    vk_caps.has_coop_matrix_fp16_8x8 = true;
+    vk_caps.has_coop_matrix_fp32_8x8 = true;
+    let v3d_caps = TargetCaps::from_profile(TargetProfile::BroadcomV3d);
+
+    for mlib in [M40_MLIB, M41_MLIB] {
+        for kernel in [
+            "add_small_uniform",
+            "add_oversized_uniform",
+            "simdgroup_matmul_f16_f32acc",
+            "atomics_tg_and_ballot",
+        ] {
+            let spv = compile_metallib_to_spirv(mlib, kernel, &vk_caps)
+                .unwrap_or_else(|e| panic!("air2-llvm failed for Metal 4 kernel {kernel}: {e}"));
+            let info = inspect_spirv(&spv.words);
+            assert!(info.spec_ids.contains(&65536));
+
+            let spv_v3d = compile_metallib_to_spirv(mlib, kernel, &v3d_caps)
+                .unwrap_or_else(|e| panic!("air2-llvm v3d failed for Metal 4 kernel {kernel}: {e}"));
+            let info_v3d = inspect_spirv(&spv_v3d.words);
+            assert!(info_v3d.spec_ids.contains(&65536));
+            assert!(!info_v3d.capabilities.contains(&CAP_INT64));
+        }
+    }
+}

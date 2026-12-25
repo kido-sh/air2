@@ -23,7 +23,8 @@ typedef char chk_samp_bind[(AIR2_SAMP_BIND_BASE == 48u &&
                                : -1];
 typedef char chk_ls_base[(AIR2_LOCAL_SIZE_ID_BASE == 65536u &&
                           AIR2_G18_LOCAL_SIZE_ID == 1000u &&
-                          AIR2_MAX_FC_SPEC_ID == 65535u)
+                          AIR2_MAX_FC_SPEC_ID == 65535u &&
+                          AIR2_MAX_IMMEDIATE_BYTES == 256u)
                              ? 1
                              : -1];
 typedef char chk_ptr_tags[(AIR2_PTR_TAG_BYTES == 0x80000000u &&
@@ -305,6 +306,10 @@ int main(int argc, char **argv) {
   bad_caps.struct_size = 8u;
   air2_compile_result_t bad_res;
   assert(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &bad_caps, &bad_res, err,
+                                     sizeof(err)) == AIR2_ERR_INVALID_ARG);
+  air2_target_caps_t bad_imm = vk_caps;
+  bad_imm.max_immediate_bytes = AIR2_MAX_IMMEDIATE_BYTES + 4u;
+  assert(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &bad_imm, &bad_res, err,
                                      sizeof(err)) == AIR2_ERR_INVALID_ARG);
   assert(air2_compile_metallib_spirv(mlib, 16, "vec_add", &vk_caps, &bad_res, err, sizeof(err)) ==
          AIR2_ERR_COMPILE ||

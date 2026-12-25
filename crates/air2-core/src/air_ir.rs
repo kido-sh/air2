@@ -459,6 +459,22 @@ pub struct FuncConstMeta {
     pub name: String,
 }
 
+/// Decoded Apple AIR IR version from `!air.version` (for example `2.9.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AirVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+/// Decoded Metal Shading Language version from `!air.language_version` (for example `4.0.0`, `4.1.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MetalLanguageVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct AirModule {
     pub types: Vec<AirType>,
@@ -662,6 +678,41 @@ impl AirModule {
             AirMd::Node(ops) => Some(ops.as_slice()),
             _ => None,
         }
+    }
+
+    /// Parse the Apple AIR IR version tuple from `!air.version = !{!{i32 major, i32 minor, i32 patch}}`.
+    pub fn air_version(&self) -> Option<AirVersion> {
+        let nodes = self.named_metadata.get("air.version")?;
+        for &nid in nodes {
+            let ops = self.md_node(nid)?;
+            if ops.len() < 2 {
+                continue;
+            }
+            let major = ops[0].and_then(|id| self.md_u32(id))?;
+            let minor = ops[1].and_then(|id| self.md_u32(id))?;
+            let patch = ops.get(2).and_then(|o| *o).and_then(|id| self.md_u32(id)).unwrap_or(0);
+            return Some(AirVersion { major, minor, patch });
+        }
+        None
+    }
+
+    /// Parse the Metal language version from `!air.language_version = !{!{!"Metal", i32 major, i32 minor, i32 patch}}`.
+    pub fn language_version(&self) -> Option<MetalLanguageVersion> {
+        let nodes = self.named_metadata.get("air.language_version")?;
+        for &nid in nodes {
+            let ops = self.md_node(nid)?;
+            if ops.len() < 3 {
+                continue;
+            }
+            if ops[0].and_then(|id| self.md_str(id)) != Some("Metal") {
+                continue;
+            }
+            let major = ops[1].and_then(|id| self.md_u32(id))?;
+            let minor = ops[2].and_then(|id| self.md_u32(id))?;
+            let patch = ops.get(3).and_then(|o| *o).and_then(|id| self.md_u32(id)).unwrap_or(0);
+            return Some(MetalLanguageVersion { major, minor, patch });
+        }
+        None
     }
 
     /// Find the kernel function index and its parsed argument metadata from `!air.kernel`.

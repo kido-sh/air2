@@ -488,6 +488,7 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
 
     let mut spv_opts = naga::back::spv::Options {
         lang_version: (1, 5),
+        zero_initialize_workgroup_memory: naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
         ..Default::default()
     };
     spv_opts
@@ -723,6 +724,9 @@ impl Backend for NagaSpirvBackend {
         if opts.local_size_spec_id_base == 0 {
             opts.local_size_spec_id_base = caps.effective_local_size_spec_id_base();
         }
+        if opts.max_immediate_bytes == 0 && caps.max_immediate_bytes > 0 {
+            opts.max_immediate_bytes = caps.max_immediate_bytes;
+        }
         let compiled = match input_format {
             INPUT_AIR_BITCODE => compile_bitcode_shader_to_spirv(air, kernel_name, None, &opts)?,
             INPUT_METALLIB => compile_metallib_shader_to_spirv(air, kernel_name, None, &opts)?,
@@ -783,6 +787,9 @@ impl Backend for WgslBackend {
         }
         if opts.matrix_tier == SubgroupMatrixTier::Auto {
             opts.matrix_tier = caps.wgsl_matrix_tier.resolve(caps);
+        }
+        if opts.max_immediate_bytes == 0 && caps.max_immediate_bytes > 0 {
+            opts.max_immediate_bytes = caps.max_immediate_bytes;
         }
         let compiled = match input_format {
             INPUT_AIR_BITCODE => compile_bitcode_kernel_to_wgsl(air, kernel_name, &opts)?,

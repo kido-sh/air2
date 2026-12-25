@@ -1878,32 +1878,9 @@ struct Compiler {
                           ? std::min(spv.hw_caps.max_workgroup_memory, kMaxWorkgroupBytes)
                           : kMaxWorkgroupBytes;
 
-    /* 1. Register kernel buffer arguments (device, constant, dynamic threadgroup). */
-    for (unsigned i = 0; i < fn.arg_size(); i++) {
-      const KernelArgMeta &am = arg_meta[i];
-      if (!am.is_buffer) continue;
-      if (am.addr_space == 1 || am.addr_space == 2) {
-        if (am.slot >= kMaxBufferSlots) return spv.fail("buffer binding slot >= 31");
-        if (buffers[am.slot].used) return spv.fail("duplicate buffer binding slot");
-        buffers[am.slot].used = true;
-        buffers[am.slot].readonly = (am.is_readonly && !am.is_writable) ||
-                                    fn.getArg(i)->onlyReadsMemory();
-      } else if (am.addr_space == 3) {
-        uint32_t sz = std::min(kDefaultDynWgBytes, max_wg);
-        if (sz > max_wg - wg_bytes_used) return spv.fail("threadgroup memory exceeds device limit");
-        uint32_t idx = static_cast<uint32_t>(wg_arrays.size());
-        MemArrayInfo info;
-        info.total_bytes = sz;
-        info.storage = spv::StorageClassWorkgroup;
-        wg_arrays.push_back(info);
-        wg_arg_map[fn.getArg(i)] = idx;
-        wg_bytes_used += sz;
-      } else {
-        return spv.fail("unsupported buffer address space in AIR");
-      }
-    }
-
-    /* 2. Register static workgroup (addrspace 3) and read-only constant LUT (addrspace 2) globals. */
+    /* 1. Register static workgroup (addrspace 3) and read-only constant LUT (addrspace 2) globals
+     *    first so fixed-size static threadgroup variables reserve space before dynamic
+     *    [[threadgroup(n)]] arguments claim the remaining budget. */
     for (llvm::GlobalVariable &gv : mod.globals()) {
       if (fc_map.count(&gv)) continue;
       if (gv.getAddressSpace() == 3) {
@@ -1940,6 +1917,42 @@ struct Compiler {
         const_lut_data.push_back(std::move(bytes));
         const_lut_gv_map[&gv] = idx;
         const_lut_bytes_used += static_cast<uint32_t>(sz);
+      }
+    }
+
+    /* 2. Register kernel buffer arguments (device, constant, dynamic threadgroup). */
+    std::vector<llvm::Argument *> dyn_wg_args;
+    for (unsigned i = 0; i < fn.arg_size(); i++) {
+      const KernelArgMeta &am = arg_meta[i];
+      if (!am.is_buffer) continue;
+      if (am.addr_space == 1 || am.addr_space == 2) {
+        if (am.slot >= kMaxBufferSlots) return spv.fail("buffer binding slot >= 31");
+        if (buffers[am.slot].used) return spv.fail("duplicate buffer binding slot");
+        buffers[am.slot].used = true;
+        buffers[am.slot].readonly = (am.is_readonly && !am.is_writable) ||
+                                    fn.getArg(i)->onlyReadsMemory();
+      } else if (am.addr_space == 3) {
+        dyn_wg_args.push_back(fn.getArg(i));
+      } else {
+        return spv.fail("unsupported buffer address space in AIR");
+      }
+    }
+    if (!dyn_wg_args.empty()) {
+      uint32_t rem = (max_wg > wg_bytes_used) ? (max_wg - wg_bytes_used) : 0u;
+      uint32_t per_arg = (rem / static_cast<uint32_t>(dyn_wg_args.size())) & ~15u;
+      uint32_t sz = std::min(kDefaultDynWgBytes, per_arg);
+      if (sz < 16u || sz > max_wg - wg_bytes_used) {
+        return spv.fail("threadgroup memory exceeds device limit");
+      }
+      for (llvm::Argument *arg : dyn_wg_args) {
+        if (sz > max_wg - wg_bytes_used) return spv.fail("threadgroup memory exceeds device limit");
+        uint32_t idx = static_cast<uint32_t>(wg_arrays.size());
+        MemArrayInfo info;
+        info.total_bytes = sz;
+        info.storage = spv::StorageClassWorkgroup;
+        wg_arrays.push_back(info);
+        wg_arg_map[arg] = idx;
+        wg_bytes_used += sz;
       }
     }
 
@@ -2255,8 +2268,18 @@ struct Compiler {
             llvm::Type *mty = byte_gran ? i8_ty : i32_ty;
             record_ptr_access(ci->getArgOperand(0), mty, true, false);
             record_ptr_access(ci->getArgOperand(1), mty, false, false);
-          } else if (cname.starts_with("air.atomic.") && ci->arg_size() >= 2) {
-            record_ptr_access(ci->getArgOperand(0), ci->getType(), true, true);
+          } else if (cname.starts_with("air.atomic.") && ci->arg_size() >= 1) {
+            llvm::Type *aty = ci->getType();
+            bool is_store = cname.contains(".store.");
+            bool is_load = cname.contains(".load.");
+            bool is_cmpxchg = cname.contains(".cmpxchg.");
+            if (is_store && ci->arg_size() >= 2) {
+              aty = ci->getArgOperand(1)->getType();
+            } else if (is_cmpxchg && ci->arg_size() >= 3) {
+              aty = ci->getArgOperand(2)->getType();
+              record_ptr_access(ci->getArgOperand(1), aty, true, false);
+            }
+            record_ptr_access(ci->getArgOperand(0), aty, !is_load, true);
           } else if (cname.starts_with("air.simdgroup_matrix_8x8_load") && ci->arg_size() >= 2) {
             if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(ci->getType())) {
               record_ptr_access(ci->getArgOperand(0), vt->getElementType(), false, false);
@@ -2677,6 +2700,17 @@ struct Compiler {
             ok = true;
           }
         }
+        if (!spv.hw_caps.has_int64 && spv.hw_caps.subgroup_size <= 32u) {
+          if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+            if (llvm::Function *callee = ci->getCalledFunction()) {
+              llvm::StringRef cn = callee->getName();
+              if (cn == "air.simd_ballot" || cn.starts_with("air.simd_ballot.") ||
+                  cn == "llvm.ctpop.i64" || cn == "air.popcount.i64") {
+                ok = true;
+              }
+            }
+          }
+        }
         if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
           switch (bo->getOpcode()) {
           case llvm::Instruction::Add:
@@ -2813,6 +2847,7 @@ struct Compiler {
               }
               if (u.getOperandNo() != 2) { keep = false; break; }
             } else if (auto *ci = llvm::dyn_cast<llvm::CallInst>(usr)) {
+              if (narrowed_i64_set.count(usr)) continue;
               llvm::Function *callee = ci->getCalledFunction();
               if (callee) {
                 llvm::StringRef cn = callee->getName();
@@ -3012,6 +3047,11 @@ struct Compiler {
       uint32_t r = spv.alloc_id();
       spv.emit_op(cur_body, op, {spv.get_int(32), r, a, b});
       return r;
+    }
+    if (auto *ci = llvm::dyn_cast<llvm::CallInst>(inst)) {
+      if (!emit_call(ci)) return 0;
+      auto it = val_map.find(ci);
+      return (it != val_map.end()) ? it->second : 0;
     }
     spv.fail("unsupported narrowed i64 instruction");
     return 0;
@@ -5873,11 +5913,50 @@ struct Compiler {
       return emit_simdgroup_matrix_call(ci, name);
     }
 
+    /* Void Apple AIR atomic store: air.atomic.{global,local}.store.{i32,f32}. */
+    if (name.starts_with("air.atomic.") && ci->getType()->isVoidTy()) {
+      llvm::StringRef rest = name.drop_front(11);
+      if (rest.starts_with("global.")) rest = rest.drop_front(7);
+      else if (rest.starts_with("local.")) rest = rest.drop_front(6);
+      if (!rest.starts_with("store.") || ci->arg_size() < 2) {
+        return spv.fail("unsupported void air.atomic intrinsic: " + name.str());
+      }
+      llvm::Type *vty = ci->getArgOperand(1)->getType();
+      if (!vty->isIntegerTy(32) && !vty->isFloatTy()) {
+        return spv.fail("air.atomic.store currently supports i32 and f32");
+      }
+      PtrInfo ptr = resolve_ptr(ci->getArgOperand(0));
+      if (ptr.is_dual() || (ptr.kind != PtrKind::Buffer && ptr.kind != PtrKind::Workgroup)) {
+        return spv.fail("air.atomic.store requires single-root buffer or workgroup memory");
+      }
+      if (is_ptr_readonly(ptr)) {
+        return spv.fail("air.atomic.store on readonly buffer binding");
+      }
+      uint32_t ep = emit_elem_ptr(ptr, materialize_elem_idx(ptr, 2));
+      if (!ep) return false;
+      uint32_t val = get_val(ci->getArgOperand(1));
+      if (!val) return false;
+      if (vty->isFloatTy()) {
+        uint32_t bits = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitcast, {spv.get_int(32), bits, val});
+        val = bits;
+      }
+      if (ptr.kind != PtrKind::Workgroup) spv.uses_device_scope = true;
+      uint32_t scope = spv.get_const_u32(
+          ptr.kind == PtrKind::Workgroup ? static_cast<uint32_t>(spv::ScopeWorkgroup)
+                                         : static_cast<uint32_t>(spv::ScopeDevice));
+      uint32_t sem = spv.get_const_u32(0u);
+      spv.emit_op(cur_body, spv::OpAtomicStore, {ep, scope, sem, val});
+      return spv.error.empty();
+    }
+
     llvm::Type *rty = ci->getType();
     if (rty->isVoidTy()) {
       return spv.fail("unsupported void AIR/LLVM intrinsic call: " + name.str());
     }
-    uint32_t spv_rty = spv.map_llvm_type(rty);
+    uint32_t spv_rty = (is_i64_index_only(ci) && rty->isIntegerTy(64))
+                           ? spv.get_int(32)
+                           : spv.map_llvm_type(rty);
     if (!spv_rty) return false;
 
     auto is_nonbool_int = [](llvm::Type *t) -> bool {
@@ -6128,22 +6207,137 @@ struct Compiler {
       return spv.error.empty();
     }
 
-    /* Apple AIR atomic intrinsics: air.atomic.{global,local}.{add,sub,min,max,and,or,xor,xchg}.* */
+    /* Apple AIR atomic intrinsics: air.atomic.{global,local}.{load,add,sub,min,max,and,or,xor,xchg,cmpxchg}.* */
     if (name.starts_with("air.atomic.")) {
-      if (ci->arg_size() < 2) return spv.fail("missing air.atomic arguments");
-      if (!rty->isIntegerTy(32) || !ci->getArgOperand(1)->getType()->isIntegerTy(32)) {
-        return spv.fail("air.atomic currently supports i32");
-      }
+      if (ci->arg_size() < 1) return spv.fail("missing air.atomic arguments");
       PtrInfo ptr = resolve_ptr(ci->getArgOperand(0));
       if (ptr.is_dual() || (ptr.kind != PtrKind::Buffer && ptr.kind != PtrKind::Workgroup)) {
         return spv.fail("air.atomic requires single-root buffer or workgroup memory");
       }
-      if (is_ptr_readonly(ptr)) {
-        return spv.fail("air.atomic on readonly buffer binding");
-      }
       llvm::StringRef rest = name.drop_front(11);
       if (rest.starts_with("global.")) rest = rest.drop_front(7);
       else if (rest.starts_with("local.")) rest = rest.drop_front(6);
+      if (ptr.kind != PtrKind::Workgroup) spv.uses_device_scope = true;
+      uint32_t scope = spv.get_const_u32(
+          ptr.kind == PtrKind::Workgroup ? static_cast<uint32_t>(spv::ScopeWorkgroup)
+                                         : static_cast<uint32_t>(spv::ScopeDevice));
+      uint32_t sem = spv.get_const_u32(0u);
+      uint32_t u32 = spv.get_int(32);
+
+      if (rest.starts_with("load.")) {
+        if (!rty->isIntegerTy(32) && !rty->isFloatTy()) {
+          return spv.fail("air.atomic.load currently supports i32 and f32");
+        }
+        uint32_t ep = emit_elem_ptr(ptr, materialize_elem_idx(ptr, 2));
+        if (!ep) return false;
+        uint32_t raw = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpAtomicLoad, {u32, raw, ep, scope, sem});
+        if (rty->isFloatTy()) {
+          uint32_t fv = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitcast, {spv.get_float(32), fv, raw});
+          raw = fv;
+        }
+        val_map[ci] = raw;
+        return spv.error.empty();
+      }
+
+      if (is_ptr_readonly(ptr)) {
+        return spv.fail("air.atomic on readonly buffer binding");
+      }
+      if (rest.starts_with("cmpxchg.")) {
+        if (ci->arg_size() < 3) return spv.fail("missing air.atomic.cmpxchg arguments");
+        if (!rty->isIntegerTy(32) || !ci->getArgOperand(2)->getType()->isIntegerTy(32)) {
+          return spv.fail("air.atomic.cmpxchg currently supports i32");
+        }
+        uint32_t ep = emit_elem_ptr(ptr, materialize_elem_idx(ptr, 2));
+        if (!ep) return false;
+        PtrInfo exp_ptr = resolve_ptr(ci->getArgOperand(1));
+        if (exp_ptr.kind == PtrKind::Invalid) return false;
+        llvm::Type *i32_ty = llvm::Type::getInt32Ty(mod.getContext());
+        uint32_t expected = emit_mem_load_ptr(exp_ptr, i32_ty);
+        uint32_t desired = get_val(ci->getArgOperand(2));
+        if (!expected || !desired) return false;
+        uint32_t old = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpAtomicCompareExchange,
+                    {u32, old, ep, scope, sem, sem, desired, expected});
+        if (!emit_mem_store_ptr(exp_ptr, i32_ty, old)) return false;
+        uint32_t eq = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIEqual, {spv.get_bool(), eq, old, expected});
+        uint32_t res = spv.alloc_id();
+        /* Apple AIR `air.atomic.*.cmpxchg.*` returns 0 on exchange success and non-zero on failure. */
+        spv.emit_op(cur_body, spv::OpSelect,
+                    {u32, res, eq, spv.get_const_u32(0u), spv.get_const_u32(1u)});
+        val_map[ci] = res;
+        return spv.error.empty();
+      }
+
+      if (ci->arg_size() < 2) return spv.fail("missing air.atomic arguments");
+      if (rty->isFloatTy() && ci->getArgOperand(1)->getType()->isFloatTy()) {
+        uint32_t ep = emit_elem_ptr(ptr, materialize_elem_idx(ptr, 2));
+        if (!ep) return false;
+        uint32_t val_f = get_val(ci->getArgOperand(1));
+        if (!val_f) return false;
+        uint32_t f32 = spv.get_float(32);
+        if (rest.starts_with("xchg.")) {
+          uint32_t bits = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitcast, {u32, bits, val_f});
+          uint32_t old_bits = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpAtomicExchange, {u32, old_bits, ep, scope, sem, bits});
+          uint32_t old_f = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitcast, {f32, old_f, old_bits});
+          val_map[ci] = old_f;
+          return spv.error.empty();
+        }
+        int fop = -1;
+        if (rest.starts_with("add.")) fop = 0;
+        else if (rest.starts_with("sub.")) fop = 1;
+        else if (rest.starts_with("min.")) fop = 2;
+        else if (rest.starts_with("max.")) fop = 3;
+        else return spv.fail("unsupported float air.atomic intrinsic: " + name.str());
+
+        uint32_t loop_hdr = spv.alloc_id();
+        uint32_t loop_cont = spv.alloc_id();
+        uint32_t loop_merge = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBranch, {loop_hdr});
+        spv.emit_op(cur_body, spv::OpLabel, {loop_hdr});
+        uint32_t cur_u = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpAtomicLoad, {u32, cur_u, ep, scope, sem});
+        uint32_t cur_f = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitcast, {f32, cur_f, cur_u});
+        uint32_t next_f = 0;
+        if (fop == 0) {
+          next_f = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpFAdd, {f32, next_f, cur_f, val_f});
+        } else if (fop == 1) {
+          next_f = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpFSub, {f32, next_f, cur_f, val_f});
+        } else if (fop == 2) {
+          next_f = emit_glsl_ext(f32, GLSLstd450FMin, {cur_f, val_f});
+        } else {
+          next_f = emit_glsl_ext(f32, GLSLstd450FMax, {cur_f, val_f});
+        }
+        uint32_t next_u = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitcast, {u32, next_u, next_f});
+        uint32_t old_u = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpAtomicCompareExchange,
+                    {u32, old_u, ep, scope, sem, sem, next_u, cur_u});
+        uint32_t ok = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIEqual, {spv.get_bool(), ok, old_u, cur_u});
+        spv.emit_op(cur_body, spv::OpLoopMerge, {loop_merge, loop_cont, 0u});
+        spv.emit_op(cur_body, spv::OpBranchConditional, {ok, loop_merge, loop_cont});
+        spv.emit_op(cur_body, spv::OpLabel, {loop_cont});
+        spv.emit_op(cur_body, spv::OpBranch, {loop_hdr});
+        spv.emit_op(cur_body, spv::OpLabel, {loop_merge});
+        cur_exit_label = loop_merge;
+        uint32_t old_f = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitcast, {f32, old_f, old_u});
+        val_map[ci] = old_f;
+        return spv.error.empty();
+      }
+
+      if (!rty->isIntegerTy(32) || !ci->getArgOperand(1)->getType()->isIntegerTy(32)) {
+        return spv.fail("air.atomic currently supports i32 and f32");
+      }
       spv::Op aop = spv::OpNop;
       if (rest.starts_with("add.")) aop = spv::OpAtomicIAdd;
       else if (rest.starts_with("sub.")) aop = spv::OpAtomicISub;
@@ -6160,13 +6354,8 @@ struct Compiler {
       if (!ep) return false;
       uint32_t val = get_val(ci->getArgOperand(1));
       if (!val) return false;
-      if (ptr.kind != PtrKind::Workgroup) spv.uses_device_scope = true;
-      uint32_t scope = spv.get_const_u32(
-          ptr.kind == PtrKind::Workgroup ? static_cast<uint32_t>(spv::ScopeWorkgroup)
-                                         : static_cast<uint32_t>(spv::ScopeDevice));
-      uint32_t sem = spv.get_const_u32(0u);
       uint32_t id = spv.alloc_id();
-      spv.emit_op(cur_body, aop, {spv.get_int(32), id, ep, scope, sem, val});
+      spv.emit_op(cur_body, aop, {u32, id, ep, scope, sem, val});
       val_map[ci] = id;
       return spv.error.empty();
     }
@@ -6509,6 +6698,97 @@ struct Compiler {
       spv.emit_op(cur_body, op,
                   {spv_rty, id, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
                    val, delta});
+      val_map[ci] = id;
+      return spv.error.empty();
+    }
+    if (match_math("air.simd_ballot")) {
+      if (ci->arg_size() < 1) return spv.fail("missing simd_ballot arg");
+      uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_BALLOT;
+      if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
+        return spv.fail("subgroup ballot capability unsupported by GPU");
+      }
+      uint32_t pred = get_val(ci->getArgOperand(0));
+      if (!pred) return false;
+      spv.caps.insert(spv::CapabilityGroupNonUniform);
+      spv.caps.insert(spv::CapabilityGroupNonUniformBallot);
+      uint32_t u32 = spv.get_int(32);
+      uint32_t uvec4 = spv.get_vec(u32, 4);
+      uint32_t bvec = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpGroupNonUniformBallot,
+                  {uvec4, bvec, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)), pred});
+      uint32_t lo = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, lo, bvec, 0u});
+      if (rty->isIntegerTy(64) && spv_rty != u32) {
+        uint32_t hi = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, hi, bvec, 1u});
+        uint32_t lo64 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpUConvert, {spv_rty, lo64, lo});
+        uint32_t hi64 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpUConvert, {spv_rty, hi64, hi});
+        uint32_t sh = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpShiftLeftLogical, {spv_rty, sh, hi64, spv.get_const_u32(32u)});
+        uint32_t mask64 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseOr, {spv_rty, mask64, lo64, sh});
+        val_map[ci] = mask64;
+      } else {
+        val_map[ci] = lo;
+      }
+      return spv.error.empty();
+    }
+    if (match_math("air.quad_shuffle_xor") || match_math("air.quad_shuffle") ||
+        match_math("air.quad_broadcast") || match_math("air.quad_shuffle_down") ||
+        match_math("air.quad_shuffle_up")) {
+      if (ci->arg_size() < 2) return spv.fail("missing quad shuffle args");
+      if ((!rty->isFPOrFPVectorTy() && !rty->isIntOrIntVectorTy()) ||
+          ci->getArgOperand(0)->getType() != rty) {
+        return spv.fail("quad shuffle operand type mismatch");
+      }
+      uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_SHUFFLE;
+      if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
+        return spv.fail("quad shuffle capability unsupported by GPU");
+      }
+      uint32_t val = get_val(ci->getArgOperand(0));
+      uint32_t arg = get_index_u32(ci->getArgOperand(1));
+      if (!val || !arg) return false;
+      spv.caps.insert(spv::CapabilityGroupNonUniform);
+      spv.caps.insert(spv::CapabilityGroupNonUniformShuffle);
+      uint32_t u32 = spv.get_int(32);
+      uint32_t sg_scope = spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup));
+      if (match_math("air.quad_shuffle_xor")) {
+        uint32_t m = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, m, arg, spv.get_const_u32(3u)});
+        uint32_t id = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpGroupNonUniformShuffleXor, {spv_rty, id, sg_scope, val, m});
+        val_map[ci] = id;
+        return spv.error.empty();
+      }
+      uint32_t lane_var = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
+      if (!lane_var) return false;
+      uint32_t lane = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpLoad, {u32, lane, lane_var});
+      uint32_t qbase = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, qbase, lane, spv.get_const_u32(~3u)});
+      uint32_t qlane = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, qlane, lane, spv.get_const_u32(3u)});
+      uint32_t tql = 0;
+      if (match_math("air.quad_shuffle_down")) {
+        uint32_t s = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIAdd, {u32, s, qlane, arg});
+        tql = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, tql, s, spv.get_const_u32(3u)});
+      } else if (match_math("air.quad_shuffle_up")) {
+        uint32_t s = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpISub, {u32, s, qlane, arg});
+        tql = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, tql, s, spv.get_const_u32(3u)});
+      } else {
+        tql = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, tql, arg, spv.get_const_u32(3u)});
+      }
+      uint32_t tlane = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, tlane, qbase, tql});
+      uint32_t id = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpGroupNonUniformShuffle, {spv_rty, id, sg_scope, val, tlane});
       val_map[ci] = id;
       return spv.error.empty();
     }
@@ -7997,6 +8277,9 @@ struct Compiler {
                 hptr = ci->getArgOperand(0);
               } else if (cn.starts_with("air.simdgroup_matrix_8x8_store") && ci->arg_size() >= 3) {
                 hptr = ci->getArgOperand(1);
+              } else if (cn.starts_with("air.atomic.") && ci->getType()->isFloatTy()) {
+                need_header_split = true;
+                break;
               }
             }
           }

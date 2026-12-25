@@ -307,6 +307,8 @@ fn real_metallib_lists_all_six_kernels_and_emits_wgsl_and_spirv() {
         .unwrap_or_else(|e| panic!("process_overrides failed for {name}: {e}"));
         let mut spv_opts = naga::back::spv::Options {
             lang_version: (1, 5),
+            zero_initialize_workgroup_memory:
+                naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
             ..Default::default()
         };
         spv_opts

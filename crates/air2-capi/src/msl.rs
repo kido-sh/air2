@@ -293,7 +293,9 @@ pub fn compile_msl_to_glsl(
         writes_depth: raw_res.writes_depth,
         early_fragment_tests: false,
         _pad2: [0; 2],
-        reserved: [0; 8],
+        immediate_slot: 0,
+        immediate_size: 0,
+        reserved: [0; 6],
     };
 
     Ok((

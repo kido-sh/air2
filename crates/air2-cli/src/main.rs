@@ -11,8 +11,9 @@ use std::time::Instant;
 
 use air2_core::{
     detect_air_entry_stage, extract_metallib_subset_with_spec, extract_native_binary, fn_type_name,
-    unwrap_bitcode_slice, FunctionConstantValue, GpuArch, MetallibArchive, ShaderStageKind,
-    SubgroupMatrixTier, SubsetSpec, TargetCaps, TargetProfile, MAX_FC_SPEC_ID, METALLIB_FN_COMPUTE,
+    parse_air_entry, unwrap_bitcode_slice, FunctionConstantValue, GpuArch, MetallibArchive,
+    ShaderArgKind, ShaderStageKind, SubgroupMatrixTier, SubsetSpec, TargetCaps, TargetProfile,
+    MAX_FC_SPEC_ID, MAX_IMMEDIATE_BYTES, METALLIB_FN_COMPUTE,
 };
 use air2_naga::CompileOptions;
 
@@ -38,6 +39,7 @@ fn print_usage() {
          \x20 --wgsl-matrix-tier <tier>        WGSL simdgroup_matrix_8x8 tier: auto|subgroup-matrix|subgroups|baseline\n\
          \x20 --fc <id>=<val>                  Bind Metal [[function_constant(id)]] (repeatable; bool/int/float)\n\
          \x20 --workgroup <X,Y,Z>              Static workgroup size for WGSL output (default: 64,1,1)\n\
+         \x20 --max-immediate-bytes <N>        Opt-in small constant buffer PushConstant/immediate cap (0..=256)\n\
          \x20 -o, --output <path>              Output file path\n\n\
          SUBSET OPTIONS:\n\
          \x20 --kernels-file <list.txt>        File with one kernel name per line (# comments allowed)\n\
@@ -172,6 +174,36 @@ fn detect_cli_shader_stage(data: &[u8], is_raw_bc: bool, name: &str) -> Option<S
     }
 }
 
+fn cli_compute_uses_texture_or_sampler(data: &[u8], is_raw_bc: bool, name: &str) -> bool {
+    let bc = if is_raw_bc {
+        data
+    } else {
+        let Ok(archive) = MetallibArchive::parse(data) else {
+            return false;
+        };
+        let Some(mf) = archive
+            .find_compute(name)
+            .or_else(|| archive.find_function(name))
+        else {
+            return false;
+        };
+        mf.bitcode
+    };
+    let Ok(raw) = unwrap_bitcode_slice(bc) else {
+        return false;
+    };
+    let Ok(air) = air2_core::bitcode::parse_bitcode(raw) else {
+        return false;
+    };
+    let Ok(entry) = parse_air_entry(&air, name, Some(ShaderStageKind::Compute)) else {
+        return false;
+    };
+    entry
+        .args
+        .iter()
+        .any(|a| matches!(a, ShaderArgKind::Texture(_) | ShaderArgKind::Sampler(_)))
+}
+
 fn cmd_compile(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err(
@@ -189,6 +221,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut wgsl_matrix_tier = SubgroupMatrixTier::Auto;
     let mut function_constants = std::collections::BTreeMap::new();
     let mut workgroup = DEF_WG_SIZE;
+    let mut max_immediate_bytes = 0u32;
     let mut output_path: Option<PathBuf> = None;
 
     let mut i = 0usize;
@@ -265,6 +298,21 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "missing value for --workgroup".to_string())?;
                 workgroup = parse_workgroup(s)?;
             }
+            "--max-immediate-bytes" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --max-immediate-bytes".to_string())?;
+                let val = s
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --max-immediate-bytes '{s}'"))?;
+                if val > MAX_IMMEDIATE_BYTES {
+                    return Err(format!(
+                        "--max-immediate-bytes {val} exceeds {MAX_IMMEDIATE_BYTES}"
+                    ));
+                }
+                max_immediate_bytes = val;
+            }
             "-o" | "--output" => {
                 i += 1;
                 output_path = Some(PathBuf::from(
@@ -305,6 +353,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     if coop_fp32 {
         caps.has_coop_matrix_fp32_8x8 = true;
     }
+    caps.max_immediate_bytes = max_immediate_bytes;
     caps.validate().map_err(|e| e.to_string())?;
 
     let is_raw_bc = unwrap_bitcode_slice(&data).is_ok();
@@ -318,35 +367,71 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             let route_to_naga = matches!(
                 detected_stage,
                 Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
-            );
-            if route_to_naga {
-                let opts = CompileOptions {
-                    function_constants,
+            ) || cli_compute_uses_texture_or_sampler(&data, is_raw_bc, &kname);
+            if route_to_naga || max_immediate_bytes > 0 {
+                let mut opts = CompileOptions {
+                    local_size_spec_id_base: if detected_stage == Some(ShaderStageKind::Compute) {
+                        caps.effective_local_size_spec_id_base()
+                    } else {
+                        0
+                    },
+                    function_constants: function_constants.clone(),
+                    max_immediate_bytes,
                     ..Default::default()
                 };
-                let compiled = if is_raw_bc {
+                if caps.max_workgroup_memory > 0 {
+                    opts.dynamic_threadgroup_bytes = opts
+                        .dynamic_threadgroup_bytes
+                        .min(caps.max_workgroup_memory);
+                }
+                let naga_res = if is_raw_bc {
                     air2_naga::compile_bitcode_shader_to_spirv(&data, &kname, detected_stage, &opts)
                 } else {
                     air2_naga::compile_metallib_shader_to_spirv(&data, &kname, detected_stage, &opts)
+                };
+                if route_to_naga {
+                    let compiled = naga_res.map_err(|e| e.to_string())?;
+                    let bytes = compiled.to_bytes();
+                    fs::write(&out_p, &bytes)
+                        .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
+                    println!(
+                        "compiled '{}' [{}] -> {} ({} bytes, {} words, group={}, bindings=0x{:x}, textures=0x{:x}, samplers=0x{:x}, colors=0x{:x}, imm={:?})",
+                        kname,
+                        compiled.stage.as_str(),
+                        out_p.display(),
+                        bytes.len(),
+                        compiled.words.len(),
+                        compiled.graphics.bind_group,
+                        compiled.binding_mask(),
+                        compiled.texture_mask(),
+                        compiled.sampler_mask(),
+                        compiled.graphics.color_output_mask(),
+                        compiled.immediate_buffer
+                    );
+                    return Ok(());
                 }
-                .map_err(|e| e.to_string())?;
-                let bytes = compiled.to_bytes();
-                fs::write(&out_p, &bytes)
-                    .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
-                println!(
-                    "compiled '{}' [{}] -> {} ({} bytes, {} words, group={}, bindings=0x{:x}, textures=0x{:x}, samplers=0x{:x}, colors=0x{:x})",
-                    kname,
-                    compiled.stage.as_str(),
-                    out_p.display(),
-                    bytes.len(),
-                    compiled.words.len(),
-                    compiled.graphics.bind_group,
-                    compiled.binding_mask(),
-                    compiled.texture_mask(),
-                    compiled.sampler_mask(),
-                    compiled.graphics.color_output_mask()
-                );
-                return Ok(());
+                if let Ok(compiled) = naga_res {
+                    if compiled.immediate_buffer.is_some() {
+                        let bytes = compiled.to_bytes();
+                        fs::write(&out_p, &bytes)
+                            .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
+                        println!(
+                            "compiled '{}' [{}] -> {} ({} bytes, {} words, group={}, bindings=0x{:x}, textures=0x{:x}, samplers=0x{:x}, colors=0x{:x}, imm={:?})",
+                            kname,
+                            compiled.stage.as_str(),
+                            out_p.display(),
+                            bytes.len(),
+                            compiled.words.len(),
+                            compiled.graphics.bind_group,
+                            compiled.binding_mask(),
+                            compiled.texture_mask(),
+                            compiled.sampler_mask(),
+                            compiled.graphics.color_output_mask(),
+                            compiled.immediate_buffer
+                        );
+                        return Ok(());
+                    }
+                }
             }
 
             #[cfg(feature = "llvm")]
@@ -378,6 +463,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                     workgroup_size: workgroup,
                     function_constants,
                     local_size_spec_id_base: caps.effective_local_size_spec_id_base(),
+                    max_immediate_bytes,
                     ..Default::default()
                 };
                 if caps.max_workgroup_memory > 0 {
@@ -420,6 +506,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                 workgroup_size: workgroup,
                 function_constants,
                 matrix_tier: eff_tier,
+                max_immediate_bytes,
                 ..Default::default()
             };
             let compiled = if is_raw_bc {

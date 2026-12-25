@@ -57,6 +57,7 @@ extern "C" {
 #define AIR2_LOCAL_SIZE_ID_BASE 65536u
 #define AIR2_G18_LOCAL_SIZE_ID  1000u
 #define AIR2_MAX_FC_SPEC_ID     65535u
+#define AIR2_MAX_IMMEDIATE_BYTES 256u
 
 /* Synthetic ptrtoint hi32 namespace tags shared between SPIR-V shaders and Vulkan runtimes. */
 #define AIR2_PTR_TAG_BYTES 0x80000000u
@@ -118,7 +119,8 @@ typedef struct air2_target_caps {
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
   uint8_t _pad[3];
-  uint32_t reserved[8];
+  uint32_t max_immediate_bytes; /* Opt-in <= 256B small constant buffer PushConstant cap (0 = off). */
+  uint32_t reserved[7];
 } air2_target_caps_t;
 
 typedef struct air2_metallib_func {
@@ -161,7 +163,9 @@ typedef struct air2_graphics_info {
   bool writes_depth;          /* fragment writes [[depth(...)]] */
   bool early_fragment_tests;
   uint8_t _pad2[2];
-  uint32_t reserved[8];
+  uint32_t immediate_slot;    /* Promoted Metal [[buffer(N)]] slot when immediate_size > 0 */
+  uint32_t immediate_size;    /* Promoted PushConstant byte size (<= 256, 4B-aligned; 0 = none) */
+  uint32_t reserved[6];
 } air2_graphics_info_t;
 
 typedef struct air2_native_binary {

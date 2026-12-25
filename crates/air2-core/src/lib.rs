@@ -23,13 +23,13 @@ pub mod graphics_ir;
 pub mod metallib;
 pub mod pipeline;
 
-pub use air_ir::FunctionConstantValue;
+pub use air_ir::{AirVersion, FunctionConstantValue, MetalLanguageVersion};
 pub use archive::{extract_native_binary, ExtractedNativeBinary, GpuArch};
 pub use caps::{
     SubgroupMatrixTier, TargetCaps, TargetProfile, DEFAULT_LOCAL_SIZE_SPEC_ID_BASE,
     G18_LOCAL_SIZE_ID, HIKARI_G18_LOCAL_SIZE_SPEC_ID_BASE, LOCAL_SIZE_ID_BASE, MAX_FC_SPEC_ID,
-    PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG, SAMP_BIND_BASE, SUBGROUP_ALL,
-    SUBGROUP_ARITHMETIC, SUBGROUP_BALLOT, SUBGROUP_BASIC, SUBGROUP_SHUFFLE,
+    MAX_IMMEDIATE_BYTES, PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG, SAMP_BIND_BASE,
+    SUBGROUP_ALL, SUBGROUP_ARITHMETIC, SUBGROUP_BALLOT, SUBGROUP_BASIC, SUBGROUP_SHUFFLE,
     SUBGROUP_SHUFFLE_RELATIVE, SUBGROUP_VOTE, TEX_BIND_BASE,
 };
 pub use error::{AirError, ArchiveError};

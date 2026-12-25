@@ -21,6 +21,9 @@ pub const G18_LOCAL_SIZE_ID: u32 = 1000;
 /// Maximum Metal `[[function_constant(N)]]` specialization ID (`AIR2_MAX_FC_SPEC_ID`).
 pub const MAX_FC_SPEC_ID: u32 = 65535;
 
+/// Maximum byte size eligible for opt-in `AddressSpace::Immediate` / PushConstant promotion.
+pub const MAX_IMMEDIATE_BYTES: u32 = 256;
+
 /// Synthetic `ptrtoint` hi32 namespace tags matching `include/air2.h` (`AIR2_PTR_TAG_*`).
 pub const PTR_TAG_BYTES: u32 = 0x8000_0000;
 pub const PTR_TAG_TG: u32 = 0x4000_0000;
@@ -212,6 +215,9 @@ pub struct TargetCaps {
     pub subgroup_size: u32,
     /// Minimum storage buffer offset alignment (power of 2; `0` or `1` disables sub-offset tracking).
     pub ssbo_offset_align: u32,
+    /// Opt-in byte budget (`<= 256`) for promoting a small read-only `constant` buffer into
+    /// `AddressSpace::Immediate` / SPIR-V `PushConstant`. `0` disables promotion.
+    pub max_immediate_bytes: u32,
     /// Adaptive `simdgroup_matrix_8x8` tier selection for WGSL output.
     pub wgsl_matrix_tier: SubgroupMatrixTier,
 }
@@ -246,6 +252,7 @@ impl TargetCaps {
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
                 ssbo_offset_align: 0,
+                max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::HikariG18 => Self {
@@ -263,6 +270,7 @@ impl TargetCaps {
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
                 ssbo_offset_align: 0,
+                max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::MaliPanvk => Self {
@@ -280,6 +288,7 @@ impl TargetCaps {
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
                 ssbo_offset_align: ARM_SSBO_ALIGN,
+                max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::BroadcomV3d => Self {
@@ -297,6 +306,7 @@ impl TargetCaps {
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
                 ssbo_offset_align: ARM_SSBO_ALIGN,
+                max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
             TargetProfile::WebGpu => Self {
@@ -314,6 +324,7 @@ impl TargetCaps {
                 subgroup_ops: 0,
                 subgroup_size: DEF_SUBGROUP_SIZE,
                 ssbo_offset_align: WEBGPU_SSBO_ALIGN,
+                max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
             },
         }
@@ -340,6 +351,12 @@ impl TargetCaps {
             return Err(AirError::InvalidInput(
                 "ssbo_offset_align must be zero, one, or a power of two".to_string(),
             ));
+        }
+        if self.max_immediate_bytes > MAX_IMMEDIATE_BYTES {
+            return Err(AirError::InvalidInput(format!(
+                "max_immediate_bytes {} exceeds {MAX_IMMEDIATE_BYTES}",
+                self.max_immediate_bytes
+            )));
         }
         Ok(())
     }
