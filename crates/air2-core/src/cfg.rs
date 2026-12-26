@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::air_ir::{AirFunction, AirInst, BlockId, ValueId};
+use crate::air_ir::{AirBasicBlock, AirConst, AirFunction, AirInst, AirModule, AirType, AirValue, AirValueKind, BlockId, ValueId};
 use crate::error::AirError;
 
 const MAX_STRUCTURIZE_DEPTH: usize = 48;
@@ -310,7 +310,276 @@ pub fn simplify_correlated_branches(func: &mut AirFunction) {
     }
 }
 
-fn inst_uses_any(inst: &AirInst, set: &BTreeMap<ValueId, (ValueId, ValueId)>) -> bool {
+/// Normalize short-circuit `if (c1 || c2) { T } else { F }` diamonds by inserting a tiny
+/// merge block `M` between `(A, B)` and `(T, F)` so `CfgInfo::structurize` emits `T` once
+/// instead of duplicating `T` across both branches of `A`.
+///
+/// Matches:
+/// ```text
+///   A: ...; CondBr(c1, T, B)   (or CondBr(c1, B, T))
+///   B: ...; CondBr(c2, T, F)   (or CondBr(c2, F, T))  [sole pred of B is A, no Phis in B]
+/// ```
+/// when `T` is non-trivial and no instruction defined in `B` is used directly outside `B`
+/// (except through `Phi` edges from `B` in `T` or `F`).
+pub fn merge_short_circuit_branches(air: &AirModule, func: &mut AirFunction) {
+    let mod_val_len = air.module_values.len();
+    for _pass in 0..16 {
+        let n = func.blocks.len();
+        if n < 4 {
+            return;
+        }
+        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if let Some(term) = bb.insts.last() {
+                let mut add = |dst: BlockId| {
+                    if dst < n && !preds[dst].contains(&bi) {
+                        preds[dst].push(bi);
+                    }
+                };
+                match term {
+                    AirInst::Br { dest } => add(*dest),
+                    AirInst::CondBr {
+                        true_dest,
+                        false_dest,
+                        ..
+                    } => {
+                        add(*true_dest);
+                        add(*false_dest);
+                    }
+                    AirInst::Switch {
+                        default_dest,
+                        cases,
+                        ..
+                    } => {
+                        add(*default_dest);
+                        for &(_, dst) in cases {
+                            add(dst);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut merged = false;
+        for a in 0..n {
+            let Some(&AirInst::CondBr {
+                true_dest: at,
+                false_dest: af,
+                ..
+            }) = func.blocks[a].insts.last()
+            else {
+                continue;
+            };
+            if at == af || at >= n || af >= n {
+                continue;
+            }
+            let candidates = [(at, af, true), (af, at, false)];
+            for (t, b, a_to_t_on_true) in candidates {
+                if b == a || b == t || preds[b].len() != 1 || preds[b][0] != a {
+                    continue;
+                }
+                if func.blocks[b]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, AirInst::Phi { .. }))
+                {
+                    continue;
+                }
+                let Some(&AirInst::CondBr {
+                    cond: c2,
+                    true_dest: bt,
+                    false_dest: bf,
+                }) = func.blocks[b].insts.last()
+                else {
+                    continue;
+                };
+                if bt == bf || bt >= n || bf >= n {
+                    continue;
+                }
+                let (f, b_to_t_on_true) = if bt == t {
+                    (bf, true)
+                } else if bf == t {
+                    (bt, false)
+                } else {
+                    continue;
+                };
+                if f == a || f == b || f == t {
+                    continue;
+                }
+                // Only merge when `t` is non-trivial so tiny single-op branches stay direct.
+                let t_nontrivial = func.blocks[t].insts.len() >= 8
+                    || func.blocks[t]
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i, AirInst::Call { .. } | AirInst::CondBr { .. } | AirInst::Switch { .. }));
+                if !t_nontrivial {
+                    continue;
+                }
+                let Ok(c2_val) = air.resolve_value(func, c2) else {
+                    continue;
+                };
+                let i1_ty = c2_val.ty;
+                if !matches!(air.get_type(i1_ty), Ok(AirType::Int(1))) {
+                    continue;
+                }
+
+                // Verify `t`'s PHIs have edges for both `a` and `b`, and `f`'s PHIs have no edge from `a`.
+                let mut t_phis_ok = true;
+                for inst in &func.blocks[t].insts {
+                    if let AirInst::Phi { incoming, .. } = inst {
+                        let has_a = incoming.iter().any(|&(_, p)| p == a);
+                        let has_b = incoming.iter().any(|&(_, p)| p == b);
+                        if !has_a || !has_b {
+                            t_phis_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !t_phis_ok {
+                    continue;
+                }
+                let mut f_phis_ok = true;
+                for inst in &func.blocks[f].insts {
+                    if let AirInst::Phi { incoming, .. } = inst {
+                        if incoming.iter().any(|&(_, p)| p == a) {
+                            f_phis_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !f_phis_ok {
+                    continue;
+                }
+
+                // Ensure no instruction defined in `b` is used outside `b` (except in `t`/`f` PHIs from `b`).
+                let mut b_defs: BTreeMap<ValueId, ()> = BTreeMap::new();
+                for inst in &func.blocks[b].insts {
+                    if let Some(res) = inst.result_id() {
+                        b_defs.insert(res, ());
+                    }
+                }
+                if !b_defs.is_empty() {
+                    let mut escaped = false;
+                    'escape_chk: for (bi, bb) in func.blocks.iter().enumerate() {
+                        if bi == b {
+                            continue;
+                        }
+                        for inst in &bb.insts {
+                            if let AirInst::Phi { incoming, .. } = inst {
+                                for &(v, from) in incoming {
+                                    if b_defs.contains_key(&v)
+                                        && !((bi == t || bi == f) && from == b)
+                                    {
+                                        escaped = true;
+                                        break 'escape_chk;
+                                    }
+                                }
+                            } else if inst_uses_any(inst, &b_defs) {
+                                escaped = true;
+                                break 'escape_chk;
+                            }
+                        }
+                    }
+                    if escaped {
+                        continue;
+                    }
+                }
+
+                // Perform the merge: allocate `const_take_t`, `cond_m`, and new block `m`.
+                let m = func.blocks.len();
+                let const_take_t = mod_val_len + func.local_values.len();
+                func.local_values.push(AirValue {
+                    ty: i1_ty,
+                    kind: AirValueKind::Const(AirConst::Int(if b_to_t_on_true { 1 } else { 0 })),
+                });
+                let cond_m = mod_val_len + func.local_values.len();
+                func.local_values.push(AirValue {
+                    ty: i1_ty,
+                    kind: AirValueKind::Inst,
+                });
+
+                let mut m_insts = Vec::new();
+                m_insts.push(AirInst::Phi {
+                    result: cond_m,
+                    ty: i1_ty,
+                    incoming: vec![(const_take_t, a), (c2, b)],
+                });
+
+                // Collapse `(a, b)` edges in `t`'s PHIs into a single edge from `m`.
+                for inst in &mut func.blocks[t].insts {
+                    if let AirInst::Phi { ty, incoming, .. } = inst {
+                        let va = incoming.iter().find(|&&(_, p)| p == a).map(|&(v, _)| v);
+                        let vb = incoming.iter().find(|&&(_, p)| p == b).map(|&(v, _)| v);
+                        if let (Some(va), Some(vb)) = (va, vb) {
+                            incoming.retain(|&(_, p)| p != a && p != b);
+                            if va == vb {
+                                incoming.push((va, m));
+                            } else {
+                                let phi_m = mod_val_len + func.local_values.len();
+                                func.local_values.push(AirValue {
+                                    ty: *ty,
+                                    kind: AirValueKind::Inst,
+                                });
+                                m_insts.push(AirInst::Phi {
+                                    result: phi_m,
+                                    ty: *ty,
+                                    incoming: vec![(va, a), (vb, b)],
+                                });
+                                incoming.push((phi_m, m));
+                            }
+                        }
+                    }
+                }
+                // Redirect `f`'s PHIs from `b` to `m`.
+                for inst in &mut func.blocks[f].insts {
+                    if let AirInst::Phi { incoming, .. } = inst {
+                        for (_, from) in incoming.iter_mut() {
+                            if *from == b {
+                                *from = m;
+                            }
+                        }
+                    }
+                }
+
+                m_insts.push(AirInst::CondBr {
+                    cond: cond_m,
+                    true_dest: if b_to_t_on_true { t } else { f },
+                    false_dest: if b_to_t_on_true { f } else { t },
+                });
+                func.blocks.push(AirBasicBlock { insts: m_insts });
+
+                // Rewrite `a` and `b` terminators.
+                if let Some(AirInst::CondBr {
+                    true_dest,
+                    false_dest,
+                    ..
+                }) = func.blocks[a].insts.last_mut()
+                {
+                    if a_to_t_on_true {
+                        *true_dest = m;
+                    } else {
+                        *false_dest = m;
+                    }
+                }
+                if let Some(term) = func.blocks[b].insts.last_mut() {
+                    *term = AirInst::Br { dest: m };
+                }
+
+                merged = true;
+                break;
+            }
+            if merged {
+                break;
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+}
+
+fn inst_uses_any<V>(inst: &AirInst, set: &BTreeMap<ValueId, V>) -> bool {
     let has = |v: ValueId| set.contains_key(&v);
     match inst {
         AirInst::BinOp { lhs, rhs, .. } | AirInst::Cmp { lhs, rhs, .. } => has(*lhs) || has(*rhs),

@@ -346,6 +346,10 @@ pub(crate) enum PtrBase {
     Local {
         local: naga::Handle<naga::LocalVariable>,
     },
+    LocalArg {
+        arg_expr: naga::Handle<naga::Expression>,
+        num_words: u32,
+    },
     Texture {
         global: naga::Handle<naga::GlobalVariable>,
         dim: TextureDim,
@@ -353,8 +357,19 @@ pub(crate) enum PtrBase {
         is_storage: bool,
         storage_format: Option<naga::StorageFormat>,
     },
+    TextureArg {
+        arg_expr: naga::Handle<naga::Expression>,
+        dim: TextureDim,
+        sample_kind: TextureSampleKind,
+        is_storage: bool,
+        storage_format: Option<naga::StorageFormat>,
+    },
     Sampler {
         global: naga::Handle<naga::GlobalVariable>,
+        comparison: bool,
+    },
+    SamplerArg {
+        arg_expr: naga::Handle<naga::Expression>,
         comparison: bool,
     },
     AccelStruct {
@@ -410,7 +425,7 @@ pub(super) struct PtrPhiVar {
 pub(crate) struct LowerCtx<'a> {
     pub(crate) air: &'a AirModule,
     pub(crate) func: &'a AirFunction,
-    helpers: &'a BTreeMap<usize, AirFunction>,
+    pub(crate) helpers: &'a BTreeMap<usize, AirFunction>,
     pub(crate) entry_meta: &'a ShaderEntryMeta,
     pub(crate) fc_map: &'a BTreeMap<ValueId, FuncConstMeta>,
     pub(crate) options: &'a CompileOptions,
@@ -810,6 +825,13 @@ impl<'a> LowerCtx<'a> {
         self.naga_fn.body = body;
         let opt_passes = crate::opt::OptPasses::resolve(self.options.opt_passes);
         crate::opt::optimize_function(&self.module, &mut self.naga_fn, opt_passes);
+        if helper_fn::reroll_chained_helper_calls(
+            &mut self.module,
+            &mut self.naga_fn,
+            self.ty_u32,
+        ) {
+            crate::opt::optimize_function(&self.module, &mut self.naga_fn, opt_passes);
+        }
         self.compact_unused_local_vars();
 
         // 7. Attach entry point to Naga module.

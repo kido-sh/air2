@@ -38,11 +38,13 @@ pub(super) fn prepare_program(
 
     let mut entry = inline_helpers_excluding(air, root, &preserved)?;
     air2_core::cfg::simplify_correlated_branches(&mut entry);
+    air2_core::cfg::merge_short_circuit_branches(air, &mut entry);
 
     let mut helpers = BTreeMap::new();
     for &fi in &preserved {
         let mut h = inline_helpers_excluding(air, &air.functions[fi], &preserved)?;
         air2_core::cfg::simplify_correlated_branches(&mut h);
+        air2_core::cfg::merge_short_circuit_branches(air, &mut h);
         helpers.insert(fi, h);
     }
 
@@ -121,7 +123,7 @@ fn select_outlined_helpers(
             continue;
         }
         let sig_ok = helper_signature_is_supported(air, f)
-            && helper_pointer_params_are_readonly(air, f);
+            && helper_pointer_params_are_safe(air, f);
         sig_eligible[fi] = sig_ok;
         let insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
         if sig_ok && insts >= HELPER_MIN_INSTS {
@@ -129,11 +131,14 @@ fn select_outlined_helpers(
         }
     }
 
-    // Ensure no caller passes a local/stack pointer (addr_space 0 or 5) or a pointer
-    // derived from an alloca into a candidate's buffer pointer parameter.
+    // Verify caller pointer arguments match callee parameter address spaces:
+    // - Buffer/resource params (addr_space 1..=3) must not receive local/stack pointers.
+    // - Local/thread params (addr_space 0) must receive local/stack pointers (not buffers
+    //   and not allocas that store pointer values).
     for &caller_idx in &reachable_topo {
         let caller = &air.functions[caller_idx];
         let local_derived = collect_local_derived_ptrs(air, caller);
+        let ptr_storing_locals = collect_ptr_storing_local_ptrs(air, caller, &local_derived);
         for bb in &caller.blocks {
             for inst in &bb.insts {
                 if let AirInst::Call { callee, args, .. } = inst {
@@ -147,25 +152,34 @@ fn select_outlined_helpers(
                         }
                         let cf = &air.functions[*ci];
                         for (ai, &pty) in cf.param_tys.iter().enumerate() {
-                            if matches!(air.get_type(pty), Ok(AirType::Pointer { .. })) {
+                            if let Ok(AirType::Pointer { addr_space, .. }) = air.get_type(pty) {
                                 let Some(&arg_v) = args.get(ai) else {
                                     candidate[*ci] = false;
                                     break;
                                 };
-                                if local_derived.contains(&arg_v) {
-                                    candidate[*ci] = false;
-                                    break;
-                                }
-                                if let Ok(v) = air.resolve_value(caller, arg_v) {
-                                    if matches!(
-                                        air.get_type(v.ty),
-                                        Ok(AirType::Pointer {
-                                            addr_space: 0 | 5,
-                                            ..
-                                        })
-                                    ) {
+                                if *addr_space == 0 {
+                                    if !local_derived.contains(&arg_v)
+                                        || ptr_storing_locals.contains(&arg_v)
+                                    {
                                         candidate[*ci] = false;
                                         break;
+                                    }
+                                } else {
+                                    if local_derived.contains(&arg_v) {
+                                        candidate[*ci] = false;
+                                        break;
+                                    }
+                                    if let Ok(v) = air.resolve_value(caller, arg_v) {
+                                        if matches!(
+                                            air.get_type(v.ty),
+                                            Ok(AirType::Pointer {
+                                                addr_space: 0 | 5,
+                                                ..
+                                            })
+                                        ) {
+                                            candidate[*ci] = false;
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -230,18 +244,15 @@ fn dfs_call_graph(
     postorder.push(u);
 }
 
-fn is_opaque_resource_pointee(air: &AirModule, pointee: Option<TypeId>) -> bool {
+fn is_unsupported_helper_pointee(air: &AirModule, pointee: Option<TypeId>) -> bool {
     let Some(pty) = pointee else {
         return false;
     };
     match air.get_type(pty) {
-        Ok(AirType::Opaque) => true,
         Ok(AirType::Struct {
             name: Some(name), ..
         }) => {
-            name.contains("texture")
-                || name.contains("sampler")
-                || name.contains("acceleration_structure")
+            name.contains("acceleration_structure")
                 || name.contains("intersection_query")
                 || name.contains("intersector")
                 || name.contains("simdgroup_matrix")
@@ -250,6 +261,18 @@ fn is_opaque_resource_pointee(air: &AirModule, pointee: Option<TypeId>) -> bool 
         }
         _ => false,
     }
+}
+
+fn is_texture_or_sampler_pointee(air: &AirModule, pointee: Option<TypeId>) -> bool {
+    let Some(pty) = pointee else {
+        return false;
+    };
+    matches!(
+        air.get_type(pty),
+        Ok(AirType::Struct {
+            name: Some(name), ..
+        }) if name.contains("texture") || name.contains("sampler")
+    )
 }
 
 fn is_helper_value_type(air: &AirModule, ty_id: TypeId, depth: u32) -> bool {
@@ -290,12 +313,19 @@ fn is_helper_value_type(air: &AirModule, ty_id: TypeId, depth: u32) -> bool {
     }
 }
 
-fn is_helper_buffer_ptr_type(air: &AirModule, ty_id: TypeId) -> bool {
+fn is_helper_ptr_type(air: &AirModule, ty_id: TypeId) -> bool {
     match air.get_type(ty_id) {
         Ok(AirType::Pointer {
             pointee,
             addr_space: 1..=3,
-        }) => !is_opaque_resource_pointee(air, *pointee),
+        }) => !is_unsupported_helper_pointee(air, *pointee),
+        Ok(AirType::Pointer {
+            pointee,
+            addr_space: 0,
+        }) => {
+            !is_unsupported_helper_pointee(air, *pointee)
+                && !is_texture_or_sampler_pointee(air, *pointee)
+        }
         _ => false,
     }
 }
@@ -308,7 +338,19 @@ fn helper_signature_is_supported(air: &AirModule, f: &AirFunction) -> bool {
     }
     f.param_tys
         .iter()
-        .all(|&pt| is_helper_value_type(air, pt, 0) || is_helper_buffer_ptr_type(air, pt))
+        .all(|&pt| is_helper_value_type(air, pt, 0) || is_helper_ptr_type(air, pt))
+}
+
+fn is_readonly_texture_intrinsic(name: &str) -> bool {
+    name.starts_with("air.sample_")
+        || name.starts_with("air.gather_")
+        || name.starts_with("air.read_")
+        || name.starts_with("air.get_width_")
+        || name.starts_with("air.get_height_")
+        || name.starts_with("air.get_depth_")
+        || name.starts_with("air.get_num_")
+        || name.starts_with("air.get_array_size_")
+        || name.starts_with("air.calculate_")
 }
 
 fn is_stage_or_sync_intrinsic(name: &str) -> bool {
@@ -321,15 +363,8 @@ fn is_stage_or_sync_intrinsic(name: &str) -> bool {
         || name == "air.get_simdgroup_size"
         || name.starts_with("air.get_simdgroup_size.")
         || name.starts_with("air.atomic.")
-        || name.starts_with("air.sample_")
-        || name.starts_with("air.gather_")
-        || name.starts_with("air.read_")
         || name.starts_with("air.write_")
-        || name.starts_with("air.get_")
-        || name.starts_with("air.calculate_")
-        || name.starts_with("air.dfdx")
-        || name.starts_with("air.dfdy")
-        || name.starts_with("air.fwidth")
+        || (name.starts_with("air.get_") && !is_readonly_texture_intrinsic(name))
         || name.starts_with("air.discard_fragment")
         || name.starts_with("air.interpolate_")
         || is_raytracing_intrinsic(name)
@@ -368,22 +403,30 @@ fn helper_body_is_supported(
     true
 }
 
-/// Verify that every buffer pointer parameter of `f` is strictly read-only (never stored to,
-/// never passed to a writing memop, never stored into an alloca, and never cast via `PtrToInt`).
-fn helper_pointer_params_are_readonly(air: &AirModule, f: &AirFunction) -> bool {
-    let mut ptr_param_vals: BTreeSet<ValueId> = BTreeSet::new();
+/// Verify pointer parameter safety:
+/// - `addr_space 1..=3` buffer/resource parameters must be strictly read-only (no stores,
+///   no escaping into memory, no `PtrToInt`; texture/sampler handles may only flow into
+///   read-only texture sampling/query intrinsics or other defined helpers).
+/// - `addr_space 0` function-local pointer parameters may be loaded and stored with non-pointer
+///   values, but must never load/store pointer-typed values, escape into memory, or `PtrToInt`.
+fn helper_pointer_params_are_safe(air: &AirModule, f: &AirFunction) -> bool {
+    let mut ro_derived: BTreeSet<ValueId> = BTreeSet::new();
+    let mut local_derived: BTreeSet<ValueId> = BTreeSet::new();
     for (ai, &pty) in f.param_tys.iter().enumerate() {
-        if matches!(air.get_type(pty), Ok(AirType::Pointer { .. })) {
-            ptr_param_vals.insert(f.arg_value_base + ai);
+        if let Ok(AirType::Pointer { addr_space, .. }) = air.get_type(pty) {
+            let vid = f.arg_value_base + ai;
+            if *addr_space == 0 {
+                local_derived.insert(vid);
+            } else {
+                ro_derived.insert(vid);
+            }
         }
     }
-    if ptr_param_vals.is_empty() {
+    if ro_derived.is_empty() && local_derived.is_empty() {
         return true;
     }
 
-    // Propagate pointer-param taint through GEP, BitCast, AddrSpaceCast, PHI, Select.
-    let mut derived = ptr_param_vals;
-    loop {
+    let propagate = |derived: &mut BTreeSet<ValueId>| loop {
         let mut changed = false;
         for bb in &f.blocks {
             for inst in &bb.insts {
@@ -431,15 +474,33 @@ fn helper_pointer_params_are_readonly(air: &AirModule, f: &AirFunction) -> bool 
         if !changed {
             break;
         }
-    }
+    };
+    propagate(&mut ro_derived);
+    propagate(&mut local_derived);
 
     for bb in &f.blocks {
         for inst in &bb.insts {
             match inst {
-                AirInst::Store { ptr, val, .. } => {
-                    // Reject stores into the buffer parameter OR escaping the pointer into memory.
-                    if derived.contains(ptr) || derived.contains(val) {
+                AirInst::Load { ty, ptr, .. } => {
+                    if local_derived.contains(ptr)
+                        && matches!(air.get_type(*ty), Ok(AirType::Pointer { .. }))
+                    {
                         return false;
+                    }
+                }
+                AirInst::Store { ptr, val, .. } => {
+                    if ro_derived.contains(ptr)
+                        || ro_derived.contains(val)
+                        || local_derived.contains(val)
+                    {
+                        return false;
+                    }
+                    if local_derived.contains(ptr) {
+                        if let Ok(v) = air.resolve_value(f, *val) {
+                            if matches!(air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
+                                return false;
+                            }
+                        }
                     }
                 }
                 AirInst::Cast {
@@ -447,13 +508,14 @@ fn helper_pointer_params_are_readonly(air: &AirModule, f: &AirFunction) -> bool 
                     operand,
                     ..
                 } => {
-                    if derived.contains(operand) {
+                    if ro_derived.contains(operand) || local_derived.contains(operand) {
                         return false;
                     }
                 }
                 AirInst::Call { callee, args, .. } => {
-                    let touches = args.iter().any(|a| derived.contains(a));
-                    if !touches {
+                    let touches_ro = args.iter().any(|a| ro_derived.contains(a));
+                    let touches_local = args.iter().any(|a| local_derived.contains(a));
+                    if !touches_ro && !touches_local {
                         continue;
                     }
                     let Ok(AirValue {
@@ -465,16 +527,18 @@ fn helper_pointer_params_are_readonly(air: &AirModule, f: &AirFunction) -> bool 
                     };
                     let cf = &air.functions[*ci];
                     if cf.is_proto || cf.blocks.is_empty() {
-                        // Allow read-only memcpy source (args[1]), reject dst (args[0]) or memset.
-                        if (cf.name.starts_with("llvm.memcpy.")
-                            || cf.name.starts_with("llvm.memmove."))
-                            && args.first().is_some_and(|a| !derived.contains(a))
-                        {
-                            continue;
-                        }
                         if cf.name.starts_with("llvm.lifetime.")
                             || cf.name.starts_with("llvm.dbg.")
                             || cf.name.starts_with("llvm.invariant.")
+                        {
+                            continue;
+                        }
+                        if is_readonly_texture_intrinsic(&cf.name) && !touches_local {
+                            continue;
+                        }
+                        if (cf.name.starts_with("llvm.memcpy.")
+                            || cf.name.starts_with("llvm.memmove."))
+                            && args.first().is_some_and(|a| !ro_derived.contains(a))
                         {
                             continue;
                         }
@@ -486,6 +550,67 @@ fn helper_pointer_params_are_readonly(air: &AirModule, f: &AirFunction) -> bool 
         }
     }
     true
+}
+
+/// Collect local pointer `ValueId`s whose backing alloca ever stores or loads a pointer-typed value.
+fn collect_ptr_storing_local_ptrs(
+    air: &AirModule,
+    f: &AirFunction,
+    local_derived: &BTreeSet<ValueId>,
+) -> BTreeSet<ValueId> {
+    let mut bad = BTreeSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                AirInst::Store { ptr, val, .. } if local_derived.contains(ptr) => {
+                    if let Ok(v) = air.resolve_value(f, *val) {
+                        if matches!(air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
+                            bad.insert(*ptr);
+                        }
+                    }
+                }
+                AirInst::Load { ty, ptr, .. } if local_derived.contains(ptr) => {
+                    if matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                        bad.insert(*ptr);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if bad.is_empty() {
+        return bad;
+    }
+    // Propagate badness back to parent allocas and forward to derived pointers.
+    loop {
+        let mut changed = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                let pair = match inst {
+                    AirInst::Gep { result, base, .. } => Some((*result, *base)),
+                    AirInst::Cast {
+                        result,
+                        op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                        operand,
+                        ..
+                    } => Some((*result, *operand)),
+                    _ => None,
+                };
+                if let Some((res, base)) = pair {
+                    if bad.contains(&res) && bad.insert(base) {
+                        changed = true;
+                    }
+                    if bad.contains(&base) && bad.insert(res) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    bad
 }
 
 /// Collect all pointer `ValueId`s in `f` that may derive from a local `Alloca`.

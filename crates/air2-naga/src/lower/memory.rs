@@ -1300,9 +1300,12 @@ impl<'a> LowerCtx<'a> {
                 self.add_pre_emit(naga::Expression::GlobalVariable(global))
             }
             PtrBase::Local { local } => self.add_pre_emit(naga::Expression::LocalVariable(local)),
+            PtrBase::LocalArg { arg_expr, .. } => arg_expr,
             PtrBase::Immediate { .. }
             | PtrBase::Texture { .. }
+            | PtrBase::TextureArg { .. }
             | PtrBase::Sampler { .. }
+            | PtrBase::SamplerArg { .. }
             | PtrBase::AccelStruct { .. }
             | PtrBase::RayQuery { .. }
             | PtrBase::FuncConst(_)
