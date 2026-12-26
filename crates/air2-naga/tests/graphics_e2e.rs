@@ -1378,3 +1378,256 @@ fn real_graphics_fragment_constant_struct_lowers_to_immediate_when_opted_in() {
         "round-tripped SPIR-V must contain an Immediate (PushConstant) global"
     );
 }
+
+const COMPOSITOR_METALLIB: &[u8] = include_bytes!("fixtures/real_compositor_shaders.metallib");
+
+fn maybe_run_spirv_val(words: &[u32], label: &str) {
+    let Ok(status) = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    else {
+        return;
+    };
+    if !status.success() {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let path = std::env::temp_dir().join(format!(
+        "air2_compositor_{}_{}.spv",
+        std::process::id(),
+        label
+    ));
+    std::fs::write(&path, &bytes).expect("write temp spv");
+    let out = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&path)
+        .output()
+        .expect("run spirv-val");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "spirv-val failed for {label}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn spv_has_capability(words: &[u32], cap: u32) -> bool {
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let wc = (words[pos] >> 16) as usize;
+        let op = (words[pos] & 0xFFFF) as u16;
+        if op == 17 && wc == 2 && words[pos + 1] == cap {
+            return true;
+        }
+        pos += wc;
+    }
+    false
+}
+
+fn spv_has_decoration(words: &[u32], dec: u32, operand: Option<u32>) -> bool {
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let wc = (words[pos] >> 16) as usize;
+        let op = (words[pos] & 0xFFFF) as u16;
+        if op == 71 && wc >= 3 && words[pos + 2] == dec {
+            match operand {
+                None => return true,
+                Some(v) if wc >= 4 && words[pos + 3] == v => return true,
+                _ => {}
+            }
+        }
+        pos += wc;
+    }
+    false
+}
+
+fn spv_has_opcode(words: &[u32], opcode: u16) -> bool {
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let wc = (words[pos] >> 16) as usize;
+        let op = (words[pos] & 0xFFFF) as u16;
+        if op == opcode {
+            return true;
+        }
+        pos += wc;
+    }
+    false
+}
+
+fn spv_has_exec_mode(words: &[u32], mode: u32) -> bool {
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let wc = (words[pos] >> 16) as usize;
+        let op = (words[pos] & 0xFFFF) as u16;
+        if op == 16 && wc >= 3 && words[pos + 2] == mode {
+            return true;
+        }
+        pos += wc;
+    }
+    false
+}
+
+fn spv_has_subpass_data_image(words: &[u32]) -> bool {
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let wc = (words[pos] >> 16) as usize;
+        let op = (words[pos] & 0xFFFF) as u16;
+        // OpTypeImage: word[3] = Dim (SubpassData=6), word[7] = Sampled (2)
+        if op == 25 && wc >= 9 && words[pos + 3] == 6 && words[pos + 7] == 2 {
+            return true;
+        }
+        pos += wc;
+    }
+    false
+}
+
+#[test]
+fn compositor_framebuffer_fetch_layered_clip_stencil_and_sample_id_spirv() {
+    let archive = MetallibArchive::parse(COMPOSITOR_METALLIB).expect("parse compositor metallib");
+    assert!(archive.functions.len() >= 10);
+
+    let opts = CompileOptions::default();
+
+    // 1. Framebuffer fetch [[color(0)]]
+    let fb0 = compile_metallib_shader_to_spirv(
+        COMPOSITOR_METALLIB,
+        "fbfetch_invert_fs",
+        Some(ShaderStageKind::Fragment),
+        &opts,
+    )
+    .expect("fbfetch_invert_fs SPIR-V");
+    assert_eq!(fb0.graphics.color_input_mask(), 0x1);
+    assert_eq!(fb0.graphics.color_output_mask(), 0x1);
+    assert_eq!(fb0.graphics.color_inputs[0].binding, air2_naga::INPUT_ATT_BINDING_BASE);
+    assert!(spv_has_capability(&fb0.words, 40), "missing Capability InputAttachment");
+    assert!(spv_has_subpass_data_image(&fb0.words), "missing SubpassData OpTypeImage");
+    assert!(spv_has_decoration(&fb0.words, 43, Some(0)), "missing InputAttachmentIndex 0");
+    assert!(spv_has_decoration(&fb0.words, 33, Some(64)), "missing Binding 64");
+    assert!(spv_has_opcode(&fb0.words, 98), "missing OpImageRead for SubpassData");
+    assert!(!spv_has_opcode(&fb0.words, 95), "OpImageFetch should be rewritten to OpImageRead");
+    maybe_run_spirv_val(&fb0.words, "fbfetch_invert_fs");
+
+    // 2. Multi-RT framebuffer fetch [[color(0)]], [[color(1)]]
+    let fb_dual = compile_metallib_shader_to_spirv(
+        COMPOSITOR_METALLIB,
+        "fbfetch_dual_fs",
+        Some(ShaderStageKind::Fragment),
+        &opts,
+    )
+    .expect("fbfetch_dual_fs SPIR-V");
+    assert_eq!(fb_dual.graphics.color_input_mask(), 0x3);
+    assert_eq!(fb_dual.graphics.color_output_mask(), 0x3);
+    assert!(spv_has_decoration(&fb_dual.words, 43, Some(0)));
+    assert!(spv_has_decoration(&fb_dual.words, 43, Some(1)));
+    assert!(spv_has_decoration(&fb_dual.words, 33, Some(64)));
+    assert!(spv_has_decoration(&fb_dual.words, 33, Some(65)));
+    maybe_run_spirv_val(&fb_dual.words, "fbfetch_dual_fs");
+
+    // 3. Layered rendering [[render_target_array_index]] in VS and FS
+    let lvs = compile_metallib_shader_to_spirv(
+        COMPOSITOR_METALLIB,
+        "layered_vs",
+        Some(ShaderStageKind::Vertex),
+        &opts,
+    )
+    .expect("layered_vs SPIR-V");
+    assert!(lvs.graphics.uses_layer);
+    assert!(spv_has_capability(&lvs.words, 69), "missing Capability ShaderLayer");
+    assert!(spv_has_decoration(&lvs.words, 11, Some(9)), "missing BuiltIn Layer");
+    maybe_run_spirv_val(&lvs.words, "layered_vs");
+
+    let lfs = compile_metallib_shader_to_spirv(
+        COMPOSITOR_METALLIB,
+        "layered_fs",
+        Some(ShaderStageKind::Fragment),
+        &opts,
+    )
+    .expect("layered_fs SPIR-V");
+    assert!(lfs.graphics.uses_layer);
+    assert!(spv_has_capability(&lfs.words, 69), "missing Capability ShaderLayer");
+    assert!(spv_has_decoration(&lfs.words, 11, Some(9)), "missing BuiltIn Layer");
+    maybe_run_spirv_val(&lfs.words, "layered_fs");
+
+    // 4. [[clip_distance]] array and scalar
+    let cvs = compile_metallib_shader_to_spirv(
+        COMPOSITOR_METALLIB,
+        "clip_halfplane_vs",
+        Some(ShaderStageKind::Vertex),
+        &opts,
+    )
+    .expect("clip_halfplane_vs SPIR-V");
+    assert_eq!(cvs.graphics.clip_distance_count, 2);
+    assert!(spv_has_capability(&cvs.words, 32), "missing Capability ClipDistance");
+    assert!(spv_has_decoration(&cvs.words, 11, Some(3)), "missing BuiltIn ClipDistance");
+    maybe_run_spirv_val(&cvs.words, "clip_halfplane_vs");
+
+    let csvs = compile_metallib_shader_to_spirv(
+        COMPOSITOR_METALLIB,
+        "clip_scalar_vs",
+        Some(ShaderStageKind::Vertex),
+        &opts,
+    )
+    .expect("clip_scalar_vs SPIR-V");
+    assert_eq!(csvs.graphics.clip_distance_count, 1);
+    assert!(spv_has_capability(&csvs.words, 32));
+    assert!(spv_has_decoration(&csvs.words, 11, Some(3)));
+    maybe_run_spirv_val(&csvs.words, "clip_scalar_vs");
+
+    // 5. Fragment [[stencil]] export: fail-closed when disabled, valid SPV_EXT_shader_stencil_export when enabled
+    let st_err = compile_metallib_shader_to_spirv(
+        COMPOSITOR_METALLIB,
+        "stencil_export_fs",
+        Some(ShaderStageKind::Fragment),
+        &opts,
+    );
+    assert!(st_err.is_err(), "stencil export must fail closed when allow_stencil_export=false");
+
+    let st_opts = CompileOptions {
+        allow_stencil_export: true,
+        ..Default::default()
+    };
+    let st_ok = compile_metallib_shader_to_spirv(
+        COMPOSITOR_METALLIB,
+        "stencil_export_fs",
+        Some(ShaderStageKind::Fragment),
+        &st_opts,
+    )
+    .expect("stencil_export_fs SPIR-V");
+    assert!(st_ok.graphics.writes_stencil);
+    assert!(spv_has_capability(&st_ok.words, 5013), "missing Capability StencilExportEXT");
+    assert!(spv_has_decoration(&st_ok.words, 11, Some(5014)), "missing BuiltIn FragStencilRefEXT");
+    assert!(spv_has_exec_mode(&st_ok.words, 5027), "missing StencilRefReplacingEXT");
+    maybe_run_spirv_val(&st_ok.words, "stencil_export_fs");
+
+    // 6. MSAA [[sample_id]]
+    let sid = compile_metallib_shader_to_spirv(
+        COMPOSITOR_METALLIB,
+        "sample_id_fs",
+        Some(ShaderStageKind::Fragment),
+        &opts,
+    )
+    .expect("sample_id_fs SPIR-V");
+    assert!(spv_has_capability(&sid.words, 35), "missing Capability SampleRateShading");
+    assert!(spv_has_decoration(&sid.words, 11, Some(18)), "missing BuiltIn SampleId");
+    maybe_run_spirv_val(&sid.words, "sample_id_fs");
+
+    // 7. WGSL backward compatibility (non-stencil compositor shaders compile cleanly to WGSL)
+    for (name, stage) in [
+        ("fs_quad_vs", ShaderStageKind::Vertex),
+        ("fbfetch_invert_fs", ShaderStageKind::Fragment),
+        ("layered_vs", ShaderStageKind::Vertex),
+        ("layered_fs", ShaderStageKind::Fragment),
+        ("clip_halfplane_vs", ShaderStageKind::Vertex),
+        ("sample_id_fs", ShaderStageKind::Fragment),
+        ("sample_tex2d_fs", ShaderStageKind::Fragment),
+    ] {
+        let w = compile_metallib_shader_to_wgsl(COMPOSITOR_METALLIB, name, Some(stage), &opts)
+            .unwrap_or_else(|e| panic!("WGSL compile failed for {name}: {e}"));
+        assert!(!w.wgsl.is_empty());
+    }
+}

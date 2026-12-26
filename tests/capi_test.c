@@ -18,7 +18,8 @@ typedef char chk_tex_bind[(AIR2_TEX_BIND_BASE == 32u &&
                               ? 1
                               : -1];
 typedef char chk_samp_bind[(AIR2_SAMP_BIND_BASE == 48u &&
-                            AIR2_SAMPLER_BINDING_BASE == AIR2_SAMP_BIND_BASE)
+                            AIR2_SAMPLER_BINDING_BASE == AIR2_SAMP_BIND_BASE &&
+                            AIR2_INPUT_ATT_BIND_BASE == 64u)
                                ? 1
                                : -1];
 typedef char chk_ls_base[(AIR2_LOCAL_SIZE_ID_BASE == 65536u &&

@@ -22,9 +22,9 @@ use air2_core::{
     detect_air_entry_stage, extract_native_binary, parse_air_entry, unwrap_bitcode_slice, AirError,
     AirPayload, ArchiveError, Backend, CompiledOutput, CompilerContext, Frontend, GpuArch,
     MetallibArchive, ShaderArgKind, ShaderStageKind, TargetCaps, TargetProfile, G18_LOCAL_SIZE_ID,
-    INPUT_AIR_BITCODE, INPUT_METALLIB, INPUT_MSL_SOURCE, LOCAL_SIZE_ID_BASE, MAX_FC_SPEC_ID,
-    MAX_IMMEDIATE_BYTES, PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG, SAMP_BIND_BASE,
-    TARGET_GLSL, TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
+    INPUT_AIR_BITCODE, INPUT_ATT_BIND_BASE, INPUT_METALLIB, INPUT_MSL_SOURCE, LOCAL_SIZE_ID_BASE,
+    MAX_FC_SPEC_ID, MAX_IMMEDIATE_BYTES, PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG,
+    SAMP_BIND_BASE, TARGET_GLSL, TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
 };
 #[cfg(any(feature = "llvm", test))]
 use air2_core::METALLIB_FN_COMPUTE;
@@ -39,6 +39,7 @@ const ERR_BUF_CAP: usize = 512;
 const _: () = {
     assert!(TEX_BIND_BASE == 32);
     assert!(SAMP_BIND_BASE == 48);
+    assert!(INPUT_ATT_BIND_BASE == 64);
     assert!(LOCAL_SIZE_ID_BASE == 65536);
     assert!(G18_LOCAL_SIZE_ID == 1000);
     assert!(MAX_FC_SPEC_ID == 65535);
@@ -86,7 +87,7 @@ pub struct Air2TargetCaps {
     pub has_coop_matrix_fp32_8x8: bool,
     pub has_ray_query: bool,
     pub has_subgroup_extended_types: bool,
-    pub _pad: [u8; 1],
+    pub has_stencil_export: bool,
     pub max_immediate_bytes: u32,
     pub reserved: [u32; 7],
 }
@@ -143,11 +144,13 @@ pub struct Air2GraphicsInfo {
     pub varying_count: u32,
     pub writes_depth: bool,
     pub early_fragment_tests: bool,
-    pub _pad2: [u8; 2],
+    pub writes_stencil: bool,
+    pub uses_layer: bool,
     pub immediate_slot: u32,
     pub immediate_size: u32,
     pub accel_struct_mask: u32,
-    pub reserved: [u32; 5],
+    pub color_input_mask: u32,
+    pub reserved: [u32; 4],
 }
 
 fn graphics_info_table() -> &'static Mutex<HashMap<usize, Air2GraphicsInfo>> {
@@ -176,11 +179,13 @@ fn graphics_info_from_reflection(
         varying_count: g.varyings.len() as u32,
         writes_depth: g.writes_depth,
         early_fragment_tests: g.early_fragment_tests,
-        _pad2: [0; 2],
+        writes_stencil: g.writes_stencil,
+        uses_layer: g.uses_layer,
         immediate_slot,
         immediate_size,
         accel_struct_mask: g.accel_struct_mask(),
-        reserved: [0; 5],
+        color_input_mask: g.color_input_mask(),
+        reserved: [0; 4],
     }
 }
 
@@ -199,11 +204,13 @@ fn default_compute_graphics_info() -> Air2GraphicsInfo {
         varying_count: 0,
         writes_depth: false,
         early_fragment_tests: false,
-        _pad2: [0; 2],
+        writes_stencil: false,
+        uses_layer: false,
         immediate_slot: 0,
         immediate_size: 0,
         accel_struct_mask: 0,
-        reserved: [0; 5],
+        color_input_mask: 0,
+        reserved: [0; 4],
     }
 }
 
@@ -439,6 +446,7 @@ fn parse_caps(
         has_coop_matrix_fp32_8x8: raw.has_coop_matrix_fp32_8x8,
         has_ray_query: raw.has_ray_query,
         has_subgroup_extended_types: raw.has_subgroup_extended_types,
+        has_stencil_export: raw.has_stencil_export,
         max_workgroup_memory: raw.max_workgroup_memory,
         subgroup_ops: raw.subgroup_ops,
         subgroup_size: raw.subgroup_size,
@@ -669,6 +677,7 @@ fn compile_spirv_impl(
             },
             matrix_tier,
             max_immediate_bytes: caps.max_immediate_bytes,
+            allow_stencil_export: caps.has_stencil_export,
             ..Default::default()
         };
         if caps.max_workgroup_memory > 0 {
@@ -743,6 +752,7 @@ fn compile_spirv_impl(
         let mut opts = CompileOptions {
             local_size_spec_id_base: caps.effective_local_size_spec_id_base(),
             max_immediate_bytes: caps.max_immediate_bytes,
+            allow_stencil_export: caps.has_stencil_export,
             ..Default::default()
         };
         if caps.max_workgroup_memory > 0 {
@@ -881,7 +891,7 @@ pub unsafe extern "C" fn air2_caps_init_preset(caps: *mut Air2TargetCaps, profil
                 has_coop_matrix_fp32_8x8: tc.has_coop_matrix_fp32_8x8,
                 has_ray_query: tc.has_ray_query,
                 has_subgroup_extended_types: tc.has_subgroup_extended_types,
-                _pad: [0; 1],
+                has_stencil_export: tc.has_stencil_export,
                 max_immediate_bytes: tc.max_immediate_bytes,
                 reserved: [0; 7],
             };

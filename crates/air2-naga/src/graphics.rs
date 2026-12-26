@@ -33,12 +33,20 @@ use crate::raytracing::AccelStructBindingInfo;
 pub const TEXTURE_BINDING_BASE: u32 = air2_core::TEX_BIND_BASE;
 /// Base binding offset for Metal `[[sampler(i)]]` inside a stage bind group.
 pub const SAMPLER_BINDING_BASE: u32 = air2_core::SAMP_BIND_BASE;
+/// Base binding offset for Metal fragment `[[color(i)]]` input attachments inside bind group 1.
+pub const INPUT_ATT_BINDING_BASE: u32 = air2_core::INPUT_ATT_BIND_BASE;
+
+/// Internal sentinel locations patched into SPIR-V `BuiltIn` decorations by `spv_patch`.
+pub(crate) const SENTINEL_LOC_LAYER: u32 = 0x00FF_FF01;
+pub(crate) const SENTINEL_LOC_STENCIL: u32 = 0x00FF_FF02;
 
 const MAX_MASK_SLOT: u32 = 31;
+const MAX_COLOR_ATTACHMENTS: u32 = 8;
 
 const _: () = {
     assert!(TEXTURE_BINDING_BASE == 32);
     assert!(SAMPLER_BINDING_BASE == 48);
+    assert!(INPUT_ATT_BINDING_BASE == 64);
 };
 
 /// Reflected texture binding metadata emitted by `air2-naga`.
@@ -95,6 +103,16 @@ pub struct ColorOutputInfo {
     pub type_name: String,
 }
 
+/// Reflected fragment color attachment input (`[[color(index)]]`, framebuffer fetch) metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorInputInfo {
+    pub index: u32,
+    pub group: u32,
+    pub binding: u32,
+    pub name: String,
+    pub type_name: String,
+}
+
 /// Complete graphics & texture/sampler reflection metadata for a lowered shader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphicsReflection {
@@ -106,7 +124,11 @@ pub struct GraphicsReflection {
     pub vertex_inputs: Vec<VertexInputInfo>,
     pub varyings: Vec<VaryingInfo>,
     pub color_outputs: Vec<ColorOutputInfo>,
+    pub color_inputs: Vec<ColorInputInfo>,
     pub writes_depth: bool,
+    pub writes_stencil: bool,
+    pub uses_layer: bool,
+    pub clip_distance_count: u32,
     pub early_fragment_tests: bool,
 }
 
@@ -121,7 +143,11 @@ impl Default for GraphicsReflection {
             vertex_inputs: Vec::new(),
             varyings: Vec::new(),
             color_outputs: Vec::new(),
+            color_inputs: Vec::new(),
             writes_depth: false,
+            writes_stencil: false,
+            uses_layer: false,
+            clip_distance_count: 0,
             early_fragment_tests: false,
         }
     }
@@ -183,6 +209,17 @@ impl GraphicsReflection {
         mask
     }
 
+    /// Bitmask of fragment color attachment inputs (`0..8`, bit `i` => `[[color(i)]]` at binding `64 + i`).
+    pub fn color_input_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for ci in &self.color_inputs {
+            if ci.index < MAX_COLOR_ATTACHMENTS {
+                mask |= 1u32 << ci.index;
+            }
+        }
+        mask
+    }
+
     /// Build a lookup map from varying tag/name to assigned `@location(N)`.
     /// Pass this into `CompileOptions::varying_locations` when compiling a paired
     /// fragment shader whose inputs subset or reorder the vertex shader's outputs.
@@ -204,8 +241,18 @@ impl GraphicsReflection {
 pub(crate) struct StageOutputFieldPlan {
     pub air_field_idx: usize,
     pub air_field_ty: TypeId,
+    pub naga_out_ty: naga::Handle<naga::Type>,
     pub is_signed_int: bool,
     pub is_bool_to_u32: bool,
+    pub wrap_scalar_array: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingColorInput {
+    pub arg_val_id: ValueId,
+    pub param_ty: TypeId,
+    pub global: naga::Handle<naga::GlobalVariable>,
+    pub is_signed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -894,7 +941,78 @@ impl<'a> LowerCtx<'a> {
                     self.arg_values.insert(arg_val_id, expr);
                     self.scope_stack[0].insert(arg_val_id, expr);
                 }
-                ShaderArgKind::RenderTargetInput { .. } | ShaderArgKind::Unused => {
+                ShaderArgKind::RenderTargetInput {
+                    index,
+                    arg_type_name,
+                    arg_name,
+                } => {
+                    if *index >= MAX_COLOR_ATTACHMENTS {
+                        return Err(AirError::Lower(format!(
+                            "fragment color input attachment index {index} out of range (max {MAX_COLOR_ATTACHMENTS})"
+                        )));
+                    }
+                    let binding = INPUT_ATT_BINDING_BASE + *index;
+                    self.graphics.color_inputs.push(ColorInputInfo {
+                        index: *index,
+                        group: bind_group,
+                        binding,
+                        name: arg_name.clone(),
+                        type_name: arg_type_name.clone(),
+                    });
+                    if self.options.allow_non_wgsl_builtins
+                        && self.entry_meta.stage == ShaderStageKind::Fragment
+                    {
+                        let is_int_ty = self.is_air_int_scalar_or_vec(param_ty);
+                        let is_signed = is_int_ty && is_signed_metal_type_name(arg_type_name);
+                        let kind = if is_signed {
+                            naga::ScalarKind::Sint
+                        } else if is_int_ty {
+                            naga::ScalarKind::Uint
+                        } else {
+                            naga::ScalarKind::Float
+                        };
+                        let img_ty = add_type(
+                            &mut self.module,
+                            naga::TypeInner::Image {
+                                dim: naga::ImageDimension::D2,
+                                arrayed: false,
+                                class: naga::ImageClass::Sampled { kind, multi: false },
+                            },
+                            None,
+                        );
+                        let gv_name = if arg_name.is_empty() {
+                            format!("input_att_{index}")
+                        } else {
+                            format!("input_att_{index}_{}", sanitize_ident(arg_name))
+                        };
+                        let gv = self.module.global_variables.append(
+                            naga::GlobalVariable {
+                                name: Some(gv_name),
+                                space: naga::AddressSpace::Handle,
+                                binding: Some(naga::ResourceBinding {
+                                    group: bind_group,
+                                    binding,
+                                }),
+                                ty: img_ty,
+                                init: None,
+                                memory_decorations: naga::MemoryDecorations::empty(),
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                        self.pending_color_inputs.push(PendingColorInput {
+                            arg_val_id,
+                            param_ty,
+                            global: gv,
+                            is_signed,
+                        });
+                    } else {
+                        let nty = self.lower_value_type(param_ty)?;
+                        let z = self.add_pre_emit(naga::Expression::ZeroValue(nty));
+                        self.arg_values.insert(arg_val_id, z);
+                        self.scope_stack[0].insert(arg_val_id, z);
+                    }
+                }
+                ShaderArgKind::Unused => {
                     if matches!(self.air.get_type(param_ty), Ok(AirType::Pointer { .. })) {
                         self.bind_disabled_ptr(arg_val_id);
                     } else {
@@ -1057,8 +1175,10 @@ impl<'a> LowerCtx<'a> {
                         plan: StageOutputFieldPlan {
                             air_field_idx: om.field_index,
                             air_field_ty: fty,
+                            naga_out_ty: ty,
                             is_signed_int: false,
                             is_bool_to_u32: false,
+                            wrap_scalar_array: false,
                         },
                     });
                 }
@@ -1073,8 +1193,75 @@ impl<'a> LowerCtx<'a> {
                         plan: StageOutputFieldPlan {
                             air_field_idx: om.field_index,
                             air_field_ty: fty,
+                            naga_out_ty: self.ty_f32,
                             is_signed_int: false,
                             is_bool_to_u32: false,
+                            wrap_scalar_array: false,
+                        },
+                    });
+                }
+                StageOutputKind::Layer => {
+                    self.graphics.uses_layer = true;
+                    if !self.options.allow_non_wgsl_builtins {
+                        continue;
+                    }
+                    prepared.push(PreparedOut {
+                        name: "layer".to_string(),
+                        ty: self.ty_u32,
+                        binding: naga::Binding::Location {
+                            location: SENTINEL_LOC_LAYER,
+                            interpolation: Some(naga::Interpolation::Flat),
+                            sampling: None,
+                            blend_src: None,
+                            per_primitive: false,
+                        },
+                        plan: StageOutputFieldPlan {
+                            air_field_idx: om.field_index,
+                            air_field_ty: fty,
+                            naga_out_ty: self.ty_u32,
+                            is_signed_int: false,
+                            is_bool_to_u32: false,
+                            wrap_scalar_array: false,
+                        },
+                    });
+                }
+                StageOutputKind::ClipDistance { count } => {
+                    if !self.options.allow_non_wgsl_builtins {
+                        continue;
+                    }
+                    let air_fty = self.air.get_type(fty)?.clone();
+                    let (eff_count, is_scalar) = match air_fty {
+                        AirType::Array { len, .. } => (len as u32, false),
+                        _ => ((*count).max(1), true),
+                    };
+                    if eff_count == 0 || eff_count > 8 {
+                        return Err(AirError::Lower(format!(
+                            "clip_distance count {eff_count} out of Vulkan range 1..=8"
+                        )));
+                    }
+                    self.graphics.clip_distance_count = eff_count;
+                    self.used_capabilities |= naga::valid::Capabilities::CLIP_DISTANCES;
+                    let nz = std::num::NonZeroU32::new(eff_count).expect("eff_count in 1..=8");
+                    let arr_ty = add_type(
+                        &mut self.module,
+                        naga::TypeInner::Array {
+                            base: self.ty_f32,
+                            size: naga::ArraySize::Constant(nz),
+                            stride: 4,
+                        },
+                        None,
+                    );
+                    prepared.push(PreparedOut {
+                        name: "clip_distance".to_string(),
+                        ty: arr_ty,
+                        binding: naga::Binding::BuiltIn(naga::BuiltIn::ClipDistances),
+                        plan: StageOutputFieldPlan {
+                            air_field_idx: om.field_index,
+                            air_field_ty: fty,
+                            naga_out_ty: arr_ty,
+                            is_signed_int: false,
+                            is_bool_to_u32: false,
+                            wrap_scalar_array: is_scalar,
                         },
                     });
                 }
@@ -1117,8 +1304,10 @@ impl<'a> LowerCtx<'a> {
                         plan: StageOutputFieldPlan {
                             air_field_idx: om.field_index,
                             air_field_ty: fty,
+                            naga_out_ty: ty,
                             is_signed_int: is_signed,
                             is_bool_to_u32: is_bool,
+                            wrap_scalar_array: false,
                         },
                     });
                 }
@@ -1160,8 +1349,10 @@ impl<'a> LowerCtx<'a> {
                         plan: StageOutputFieldPlan {
                             air_field_idx: om.field_index,
                             air_field_ty: fty,
+                            naga_out_ty: ty,
                             is_signed_int: is_signed,
                             is_bool_to_u32: is_bool,
+                            wrap_scalar_array: false,
                         },
                     });
                 }
@@ -1174,8 +1365,38 @@ impl<'a> LowerCtx<'a> {
                         plan: StageOutputFieldPlan {
                             air_field_idx: om.field_index,
                             air_field_ty: fty,
+                            naga_out_ty: self.ty_f32,
                             is_signed_int: false,
                             is_bool_to_u32: false,
+                            wrap_scalar_array: false,
+                        },
+                    });
+                }
+                StageOutputKind::FragStencil => {
+                    self.graphics.writes_stencil = true;
+                    if !self.options.allow_stencil_export {
+                        return Err(AirError::Unsupported(
+                            "fragment [[stencil]] export requires SPV_EXT_shader_stencil_export"
+                                .to_string(),
+                        ));
+                    }
+                    prepared.push(PreparedOut {
+                        name: "frag_stencil".to_string(),
+                        ty: self.ty_u32,
+                        binding: naga::Binding::Location {
+                            location: SENTINEL_LOC_STENCIL,
+                            interpolation: None,
+                            sampling: None,
+                            blend_src: None,
+                            per_primitive: false,
+                        },
+                        plan: StageOutputFieldPlan {
+                            air_field_idx: om.field_index,
+                            air_field_ty: fty,
+                            naga_out_ty: self.ty_u32,
+                            is_signed_int: false,
+                            is_bool_to_u32: false,
+                            wrap_scalar_array: false,
                         },
                     });
                 }
@@ -1404,6 +1625,15 @@ impl<'a> LowerCtx<'a> {
             }
             if f.is_signed_int {
                 v = ctx.bitcast_kind(v, naga::ScalarKind::Sint, out);
+            }
+            if f.wrap_scalar_array {
+                v = ctx.emit_expr(
+                    out,
+                    naga::Expression::Compose {
+                        ty: f.naga_out_ty,
+                        components: vec![v],
+                    },
+                );
             }
             Ok(v)
         };
@@ -2240,6 +2470,29 @@ impl<'a> LowerCtx<'a> {
                     return Ok(Some(v));
                 }
                 (naga::BuiltIn::PointCoord, self.ty_vec2_f32, "point_coord")
+            }
+            AirBuiltin::RenderTargetArrayIndex => {
+                self.graphics.uses_layer = true;
+                if !self.options.allow_non_wgsl_builtins {
+                    let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                    self.builtin_args.insert(builtin, z);
+                    return Ok(Some(z));
+                }
+                let arg_idx = self.naga_fn.arguments.len() as u32;
+                self.naga_fn.arguments.push(naga::FunctionArgument {
+                    name: Some("layer".to_string()),
+                    ty: self.ty_u32,
+                    binding: Some(naga::Binding::Location {
+                        location: SENTINEL_LOC_LAYER,
+                        interpolation: Some(naga::Interpolation::Flat),
+                        sampling: None,
+                        blend_src: None,
+                        per_primitive: false,
+                    }),
+                });
+                let expr = self.add_pre_emit(naga::Expression::FunctionArgument(arg_idx));
+                self.builtin_args.insert(builtin, expr);
+                return Ok(Some(expr));
             }
             _ => return Ok(None),
         };

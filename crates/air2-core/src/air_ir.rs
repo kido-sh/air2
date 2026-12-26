@@ -420,6 +420,7 @@ pub enum AirBuiltin {
     FrontFacing,
     SampleId,
     PointCoord,
+    RenderTargetArrayIndex,
 }
 
 /// Concrete specialization value for a Metal `[[function_constant(N)]]`.
@@ -1055,6 +1056,7 @@ pub(crate) fn parse_builtin_tag(s: &str) -> Option<AirBuiltin> {
         "air.front_facing" => Some(AirBuiltin::FrontFacing),
         "air.sample_id" => Some(AirBuiltin::SampleId),
         "air.point_coord" => Some(AirBuiltin::PointCoord),
+        "air.render_target_array_index" => Some(AirBuiltin::RenderTargetArrayIndex),
         _ => None,
     }
 }

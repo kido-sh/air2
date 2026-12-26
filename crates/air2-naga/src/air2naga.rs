@@ -23,7 +23,7 @@ use air2_core::graphics_ir::{
     TextureSampleKind,
 };
 
-use crate::graphics::{to_naga_stage, GraphicsReflection, StageReturnPlan};
+use crate::graphics::{to_naga_stage, GraphicsReflection, PendingColorInput, StageReturnPlan};
 
 const MAX_WORKGROUP_BYTES: u32 = 32 * 1024;
 /// Maximum byte size supported for Naga `AddressSpace::Immediate` (`64 * 4` bytes).
@@ -98,6 +98,9 @@ pub struct CompileOptions {
     /// Allow SPIR-V-only builtins (`BaseVertex`, `BaseInstance`, `PointSize`, `PointCoord`).
     /// Disabled by default for WebGPU WGSL compatibility; enabled for SPIR-V targets.
     pub allow_non_wgsl_builtins: bool,
+    /// Allow SPIR-V `SPV_EXT_shader_stencil_export` (`[[stencil]]` fragment output).
+    /// Disabled by default until enabled by a host GPU advertising `VK_EXT_shader_stencil_export`.
+    pub allow_stencil_export: bool,
     /// Adaptive lowering tier for Apple `simdgroup_matrix_8x8` intrinsics.
     /// `Auto` defaults to Tier 1 (`Subgroups`) when compiling without explicit `TargetCaps`.
     pub matrix_tier: SubgroupMatrixTier,
@@ -136,6 +139,7 @@ impl Default for CompileOptions {
             varying_locations: BTreeMap::new(),
             storage_texture_formats: BTreeMap::new(),
             allow_non_wgsl_builtins: false,
+            allow_stencil_export: false,
             matrix_tier: SubgroupMatrixTier::Auto,
             grid_size: None,
             local_size_spec_id_base: 0,
@@ -769,6 +773,7 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) stage_return_plan: Option<StageReturnPlan>,
     pub(crate) signed_stage_in_args: BTreeSet<ValueId>,
     pub(crate) bool_stage_in_args: BTreeSet<ValueId>,
+    pub(crate) pending_color_inputs: Vec<PendingColorInput>,
     pub(crate) used_fc_ids: BTreeSet<u32>,
 
     // Cached common Naga types.
@@ -989,6 +994,7 @@ impl<'a> LowerCtx<'a> {
             stage_return_plan: None,
             signed_stage_in_args: BTreeSet::new(),
             bool_stage_in_args: BTreeSet::new(),
+            pending_color_inputs: Vec::new(),
             used_fc_ids: BTreeSet::new(),
             ty_u32,
             ty_f32,
@@ -3415,7 +3421,8 @@ impl<'a> LowerCtx<'a> {
                         | AirBuiltin::Position
                         | AirBuiltin::FrontFacing
                         | AirBuiltin::SampleId
-                        | AirBuiltin::PointCoord,
+                        | AirBuiltin::PointCoord
+                        | AirBuiltin::RenderTargetArrayIndex,
                     ),
                 ) => false,
             },
@@ -4801,6 +4808,79 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn emit_entry_arg_adapters(&mut self, out: &mut naga::Block) -> Result<(), AirError> {
+        let pending_colors = std::mem::take(&mut self.pending_color_inputs);
+        if !pending_colors.is_empty() {
+            let ty_i32 = add_type(
+                &mut self.module,
+                naga::TypeInner::Scalar(naga::Scalar::I32),
+                None,
+            );
+            let ty_vec2_i32 = add_type(
+                &mut self.module,
+                naga::TypeInner::Vector {
+                    size: naga::VectorSize::Bi,
+                    scalar: naga::Scalar::I32,
+                },
+                None,
+            );
+            let zero_i32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::I32(0)));
+            let coord_zero = self.add_pre_emit(naga::Expression::ZeroValue(ty_vec2_i32));
+            let _ = ty_i32;
+            for pci in pending_colors {
+                let img = self.add_pre_emit(naga::Expression::GlobalVariable(pci.global));
+                let loaded = self.emit_expr(
+                    out,
+                    naga::Expression::ImageLoad {
+                        image: img,
+                        coordinate: coord_zero,
+                        array_index: None,
+                        sample: None,
+                        level: Some(zero_i32),
+                    },
+                );
+                let mut val = match self.air.get_type(pci.param_ty)? {
+                    AirType::Vector { len: 4, .. } => loaded,
+                    AirType::Vector { len: 3, .. } => self.emit_expr(
+                        out,
+                        naga::Expression::Swizzle {
+                            size: naga::VectorSize::Tri,
+                            vector: loaded,
+                            pattern: [
+                                naga::SwizzleComponent::X,
+                                naga::SwizzleComponent::Y,
+                                naga::SwizzleComponent::Z,
+                                naga::SwizzleComponent::W,
+                            ],
+                        },
+                    ),
+                    AirType::Vector { len: 2, .. } => self.emit_expr(
+                        out,
+                        naga::Expression::Swizzle {
+                            size: naga::VectorSize::Bi,
+                            vector: loaded,
+                            pattern: [
+                                naga::SwizzleComponent::X,
+                                naga::SwizzleComponent::Y,
+                                naga::SwizzleComponent::Z,
+                                naga::SwizzleComponent::W,
+                            ],
+                        },
+                    ),
+                    _ => self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: loaded,
+                            index: 0,
+                        },
+                    ),
+                };
+                if pci.is_signed {
+                    val = self.bitcast_kind(val, naga::ScalarKind::Uint, out);
+                }
+                self.arg_values.insert(pci.arg_val_id, val);
+                self.scope_stack[0].insert(pci.arg_val_id, val);
+            }
+        }
         let args_meta = self.entry_meta.args.clone();
         for (i, arg_kind) in args_meta.iter().enumerate() {
             let arg_val_id = self.func.arg_value_base + i;

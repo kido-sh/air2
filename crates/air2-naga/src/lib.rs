@@ -18,9 +18,9 @@ pub use air2_core::{
     extract_metallib_subset, extract_metallib_subset_with_spec, unwrap_bitcode_slice, AirError,
     Backend, CompiledOutput, FunctionConstantValue, InterpolationMode, MetallibArchive,
     MetallibFunc, SamplingMode, ShaderStageKind, SubgroupMatrixTier, SubsetReport, SubsetSpec,
-    TargetCaps, TextureAccess, TextureDim, TextureSampleKind, INPUT_AIR_BITCODE, INPUT_METALLIB,
-    METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX, SAMP_BIND_BASE, TARGET_SPIRV,
-    TARGET_WGSL, TEX_BIND_BASE,
+    TargetCaps, TextureAccess, TextureDim, TextureSampleKind, INPUT_AIR_BITCODE,
+    INPUT_ATT_BIND_BASE, INPUT_METALLIB, METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT,
+    METALLIB_FN_VERTEX, SAMP_BIND_BASE, TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
 };
 pub use air2naga::{
     lower_kernel, lower_shader, BufferBindingInfo, CompileOptions, ImmediateBufferInfo,
@@ -28,8 +28,9 @@ pub use air2naga::{
 };
 pub use opt::OptPasses;
 pub use graphics::{
-    ColorOutputInfo, GraphicsReflection, SamplerBindingInfo, TextureBindingInfo, VaryingInfo,
-    VertexInputInfo, SAMPLER_BINDING_BASE, TEXTURE_BINDING_BASE,
+    ColorInputInfo, ColorOutputInfo, GraphicsReflection, SamplerBindingInfo, TextureBindingInfo,
+    VaryingInfo, VertexInputInfo, INPUT_ATT_BINDING_BASE, SAMPLER_BINDING_BASE,
+    TEXTURE_BINDING_BASE,
 };
 pub use raytracing::AccelStructBindingInfo;
 
@@ -527,7 +528,14 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
     };
     let words = naga::back::spv::write_vec(&module, &info, &spv_opts, Some(&pipe_opts))
         .map_err(|e| AirError::Backend(format!("spirv emit failed: {e}")))?;
-    spv_patch::strip_non_explicit_array_strides(&words)
+    let words = spv_patch::strip_non_explicit_array_strides(&words)?;
+    let patch_info = spv_patch::GraphicsPatchInfo {
+        fragment_bind_group: lowered.graphics.bind_group,
+        color_input_mask: lowered.graphics.color_input_mask(),
+        uses_layer: lowered.graphics.uses_layer,
+        writes_stencil: lowered.graphics.writes_stencil,
+    };
+    spv_patch::patch_graphics_spirv(&words, &patch_info)
 }
 
 /// Emit validated Vulkan 1.3 SPIR-V words, rewriting compute `OpExecutionMode LocalSize`
@@ -755,6 +763,7 @@ impl Backend for NagaSpirvBackend {
         if opts.max_immediate_bytes == 0 && caps.max_immediate_bytes > 0 {
             opts.max_immediate_bytes = caps.max_immediate_bytes;
         }
+        opts.allow_stencil_export = caps.has_stencil_export;
         let compiled = match input_format {
             INPUT_AIR_BITCODE => compile_bitcode_shader_to_spirv(air, kernel_name, None, &opts)?,
             INPUT_METALLIB => compile_metallib_shader_to_spirv(air, kernel_name, None, &opts)?,
@@ -819,6 +828,7 @@ impl Backend for WgslBackend {
         if opts.max_immediate_bytes == 0 && caps.max_immediate_bytes > 0 {
             opts.max_immediate_bytes = caps.max_immediate_bytes;
         }
+        opts.allow_stencil_export = caps.has_stencil_export;
         let compiled = match input_format {
             INPUT_AIR_BITCODE => compile_bitcode_kernel_to_wgsl(air, kernel_name, &opts)?,
             INPUT_METALLIB => compile_metallib_kernel_to_wgsl(air, kernel_name, &opts)?,

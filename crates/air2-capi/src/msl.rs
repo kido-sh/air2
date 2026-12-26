@@ -292,11 +292,13 @@ pub fn compile_msl_to_glsl(
         varying_count: raw_res.varying_count,
         writes_depth: raw_res.writes_depth,
         early_fragment_tests: false,
-        _pad2: [0; 2],
+        writes_stencil: false,
+        uses_layer: false,
         immediate_slot: 0,
         immediate_size: 0,
         accel_struct_mask: 0,
-        reserved: [0; 5],
+        color_input_mask: 0,
+        reserved: [0; 4],
     };
 
     Ok((

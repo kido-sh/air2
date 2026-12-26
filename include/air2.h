@@ -51,6 +51,7 @@ extern "C" {
 /* Deterministic graphics binding bases inside each stage's bind group / descriptor set. */
 #define AIR2_TEX_BIND_BASE        32u
 #define AIR2_SAMP_BIND_BASE       48u
+#define AIR2_INPUT_ATT_BIND_BASE  64u
 #define AIR2_TEXTURE_BINDING_BASE AIR2_TEX_BIND_BASE
 #define AIR2_SAMPLER_BINDING_BASE AIR2_SAMP_BIND_BASE
 
@@ -121,7 +122,7 @@ typedef struct air2_target_caps {
   bool has_coop_matrix_fp32_8x8;
   bool has_ray_query;
   bool has_subgroup_extended_types;
-  uint8_t _pad[1];
+  bool has_stencil_export;
   uint32_t max_immediate_bytes; /* Opt-in <= 256B small constant buffer PushConstant cap (0 = off). */
   uint32_t reserved[7];
 } air2_target_caps_t;
@@ -165,11 +166,13 @@ typedef struct air2_graphics_info {
   uint32_t varying_count;     /* number of inter-stage varyings */
   bool writes_depth;          /* fragment writes [[depth(...)]] */
   bool early_fragment_tests;
-  uint8_t _pad2[2];
+  bool writes_stencil;        /* fragment writes [[stencil]] (SPV_EXT_shader_stencil_export) */
+  bool uses_layer;            /* shader writes/reads [[render_target_array_index]] */
   uint32_t immediate_slot;    /* Promoted Metal [[buffer(N)]] slot when immediate_size > 0 */
   uint32_t immediate_size;    /* Promoted PushConstant byte size (<= 256, 4B-aligned; 0 = none) */
   uint32_t accel_struct_mask; /* bit i => Metal [[buffer(i)]] is acceleration_structure */
-  uint32_t reserved[5];
+  uint32_t color_input_mask;  /* bit i => fragment [[color(i)]] input at binding 64 + i */
+  uint32_t reserved[4];
 } air2_graphics_info_t;
 
 typedef struct air2_native_binary {

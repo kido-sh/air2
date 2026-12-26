@@ -11,6 +11,9 @@ pub const TEX_BIND_BASE: u32 = 32;
 /// Deterministic graphics binding base for Metal `[[sampler(i)]]` (`AIR2_SAMP_BIND_BASE`).
 pub const SAMP_BIND_BASE: u32 = 48;
 
+/// Deterministic fragment binding base for Metal `[[color(i)]]` input attachments (`AIR2_INPUT_ATT_BIND_BASE`).
+pub const INPUT_ATT_BIND_BASE: u32 = 64;
+
 /// Default SPIR-V Specialization Constant base ID for compute workgroup size
 /// `(LocalSizeId X, Y, Z)` (`AIR2_LOCAL_SIZE_ID_BASE`). Outside Metal's `0..=65535` range.
 pub const LOCAL_SIZE_ID_BASE: u32 = 65536;
@@ -46,6 +49,7 @@ const WEBGPU_SSBO_ALIGN: u32 = 256;
 
 const _: () = {
     assert!(TEX_BIND_BASE < SAMP_BIND_BASE);
+    assert!(SAMP_BIND_BASE < INPUT_ATT_BIND_BASE);
     assert!(LOCAL_SIZE_ID_BASE > MAX_FC_SPEC_ID);
     assert!((PTR_TAG_BYTES & PTR_TAG_TG) == 0);
     assert!((PTR_TAG_BYTES & PTR_TAG_FN) == 0);
@@ -212,6 +216,8 @@ pub struct TargetCaps {
     pub has_ray_query: bool,
     /// Probe-gated Vulkan 1.2 `shaderSubgroupExtendedTypes` support (`f16`/`i8`/`i16`/`i64` subgroup ops).
     pub has_subgroup_extended_types: bool,
+    /// Probe-gated `SPV_EXT_shader_stencil_export` (`VK_EXT_shader_stencil_export`) support.
+    pub has_stencil_export: bool,
     /// Maximum threadgroup / workgroup shared memory in bytes.
     pub max_workgroup_memory: u32,
     /// Bitmask of supported subgroup operations (`SUBGROUP_*`).
@@ -255,6 +261,7 @@ impl TargetCaps {
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
+                has_stencil_export: false,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
@@ -275,6 +282,7 @@ impl TargetCaps {
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
+                has_stencil_export: false,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
@@ -295,6 +303,7 @@ impl TargetCaps {
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
+                has_stencil_export: false,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
@@ -315,6 +324,7 @@ impl TargetCaps {
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
+                has_stencil_export: false,
                 max_workgroup_memory: V3D_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
@@ -335,6 +345,7 @@ impl TargetCaps {
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
+                has_stencil_export: false,
                 max_workgroup_memory: WEBGPU_MIN_WG_MEM,
                 subgroup_ops: 0,
                 subgroup_size: DEF_SUBGROUP_SIZE,

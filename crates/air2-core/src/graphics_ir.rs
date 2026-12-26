@@ -160,6 +160,10 @@ pub struct VaryingMeta {
 pub enum StageOutputKind {
     Position,
     PointSize,
+    Layer,
+    ClipDistance {
+        count: u32,
+    },
     VertexVarying(VaryingMeta),
     RenderTarget {
         index: u32,
@@ -168,6 +172,7 @@ pub enum StageOutputKind {
         arg_name: String,
     },
     FragDepth,
+    FragStencil,
     Other(String),
 }
 
@@ -364,7 +369,24 @@ fn parse_stage_outputs(
                 let kind = match tag {
                     "air.position" => StageOutputKind::Position,
                     "air.point_size" => StageOutputKind::PointSize,
+                    "air.render_target_array_index" => StageOutputKind::Layer,
+                    "air.clip_distance" => {
+                        let mut count = 1u32;
+                        for j in (tag_idx + 1)..entry.len() {
+                            if let Some("air.clip_distance_array_size") =
+                                entry[j].and_then(|id| air.md_str(id))
+                            {
+                                if let Some(n) =
+                                    entry.get(j + 1).and_then(|o| *o).and_then(|id| air.md_u32(id))
+                                {
+                                    count = n;
+                                }
+                            }
+                        }
+                        StageOutputKind::ClipDistance { count }
+                    }
                     "air.depth" | "air.depth_output" => StageOutputKind::FragDepth,
+                    "air.stencil" | "air.stencil_output" => StageOutputKind::FragStencil,
                     "air.vertex_output" => {
                         let varying = parse_varying_md(air, entry, tag_idx + 1);
                         StageOutputKind::VertexVarying(varying)
