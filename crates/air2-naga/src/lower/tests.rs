@@ -3054,3 +3054,579 @@ fn repeated_pure_and_readonly_buffer_helpers_emit_naga_functions_and_spirv_opfun
         );
     }
 }
+
+#[test]
+fn rerolls_chained_air_helper_calls_end_to_end() {
+    let mut m = empty_air_module();
+    let ty_void = 0;
+    let ty_i32 = 1;
+    let ty_f32 = 2;
+    let ty_ptr_out = 3;
+    let ty_fn_kernel = 4;
+    let ty_fn_helper = 5;
+    m.types = vec![
+        AirType::Void,
+        AirType::Int(32),
+        AirType::Float,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_out],
+            vararg: false,
+        },
+        AirType::Function {
+            ret: ty_f32,
+            params: vec![ty_f32, ty_f32],
+            vararg: false,
+        },
+    ];
+
+    // Module values:
+    // 0: kernel, 1: large_accum_helper, 2: i32 0 (slot 0),
+    // 3..7: varying f32 weights (1.0, 2.0, 3.0, 4.0)
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn_kernel,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_fn_helper,
+            kind: AirValueKind::Function(1),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Const(AirConst::Float32(1.0)),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Const(AirConst::Float32(2.0)),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Const(AirConst::Float32(3.0)),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Const(AirConst::Float32(4.0)),
+        },
+    ];
+    let base = m.module_values.len();
+
+    // Build fn[1]: large_accum_helper(acc, weight) with 144 shallow arithmetic ops across 8
+    // independent lanes (keeps expression depth small while exceeding REROLL_MIN_CALLEE_EXPRS).
+    let mut h_locals = vec![
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Arg(0),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Arg(1),
+        },
+    ];
+    let mut h_insts = Vec::new();
+    let mut next_vid = base + 2;
+    let mut lanes = [base; 8];
+    for round in 0..18usize {
+        for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+            let res = next_vid;
+            next_vid += 1;
+            h_locals.push(AirValue {
+                ty: ty_f32,
+                kind: AirValueKind::Inst,
+            });
+            h_insts.push(AirInst::BinOp {
+                result: res,
+                ty: ty_f32,
+                op: if (round + lane_idx) % 2 == 0 {
+                    BinOp::FAdd
+                } else {
+                    BinOp::FMul
+                },
+                lhs: *lane,
+                rhs: base + 1,
+            });
+            *lane = res;
+        }
+    }
+    let mut sum = lanes[0];
+    for &lane in &lanes[1..] {
+        let res = next_vid;
+        next_vid += 1;
+        h_locals.push(AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Inst,
+        });
+        h_insts.push(AirInst::BinOp {
+            result: res,
+            ty: ty_f32,
+            op: BinOp::FAdd,
+            lhs: sum,
+            rhs: lane,
+        });
+        sum = res;
+    }
+    h_insts.push(AirInst::Ret { val: Some(sum) });
+
+    // Build fn[0]: entry kernel calling large_accum_helper 4 times in a direct accumulator chain.
+    let v_out = base;
+    let v_init = base + 1;
+    let v_c0 = base + 2;
+    let v_c1 = base + 3;
+    let v_c2 = base + 4;
+    let v_c3 = base + 5;
+
+    m.functions = vec![
+        AirFunction {
+            name: "chained_helper_reroll_kernel".to_string(),
+            value_id: 0,
+            func_ty: ty_fn_kernel,
+            ret_ty: ty_void,
+            param_tys: vec![ty_ptr_out],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: vec![
+                AirValue {
+                    ty: ty_ptr_out,
+                    kind: AirValueKind::Arg(0),
+                },
+                AirValue {
+                    ty: ty_f32,
+                    kind: AirValueKind::Inst,
+                },
+                AirValue {
+                    ty: ty_f32,
+                    kind: AirValueKind::Inst,
+                },
+                AirValue {
+                    ty: ty_f32,
+                    kind: AirValueKind::Inst,
+                },
+                AirValue {
+                    ty: ty_f32,
+                    kind: AirValueKind::Inst,
+                },
+                AirValue {
+                    ty: ty_f32,
+                    kind: AirValueKind::Inst,
+                },
+            ],
+            blocks: vec![AirBasicBlock {
+                insts: vec![
+                    AirInst::Load {
+                        result: v_init,
+                        ty: ty_f32,
+                        ptr: v_out,
+                        align: 4,
+                    },
+                    AirInst::Call {
+                        result: Some(v_c0),
+                        ty: ty_f32,
+                        callee: 1,
+                        args: vec![v_init, 3],
+                    },
+                    AirInst::Call {
+                        result: Some(v_c1),
+                        ty: ty_f32,
+                        callee: 1,
+                        args: vec![v_c0, 4],
+                    },
+                    AirInst::Call {
+                        result: Some(v_c2),
+                        ty: ty_f32,
+                        callee: 1,
+                        args: vec![v_c1, 5],
+                    },
+                    AirInst::Call {
+                        result: Some(v_c3),
+                        ty: ty_f32,
+                        callee: 1,
+                        args: vec![v_c2, 6],
+                    },
+                    AirInst::Store {
+                        ptr: v_out,
+                        val: v_c3,
+                        align: 4,
+                    },
+                    AirInst::Ret { val: None },
+                ],
+            }],
+        },
+        AirFunction {
+            name: "large_accum_helper".to_string(),
+            value_id: 1,
+            func_ty: ty_fn_helper,
+            ret_ty: ty_f32,
+            param_tys: vec![ty_f32, ty_f32],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: h_locals,
+            blocks: vec![AirBasicBlock { insts: h_insts }],
+        },
+    ];
+
+    m.metadata = vec![
+        AirMd::Value {
+            ty: ty_fn_kernel,
+            val: 0,
+        },
+        AirMd::String("air.buffer".to_string()),
+        AirMd::String("air.location_index".to_string()),
+        AirMd::Value { ty: ty_i32, val: 2 },
+        AirMd::Node(vec![Some(3), Some(1), Some(2), Some(3)]),
+        AirMd::Node(vec![Some(4)]),
+        AirMd::Node(vec![Some(0), None, Some(5)]),
+    ];
+    m.named_metadata.insert("air.kernel".to_string(), vec![6]);
+
+    let lowered = lower_kernel(&m, "chained_helper_reroll_kernel", &CompileOptions::default())
+        .expect("chained helper kernel should lower cleanly");
+    assert_eq!(lowered.module.functions.len(), 1);
+
+    let ep_body = &lowered.module.entry_points[0].function.body;
+    let mut call_count = 0usize;
+    let mut loop_count = 0usize;
+    for stmt in ep_body.iter() {
+        if let naga::Statement::Loop { body, .. } = stmt {
+            loop_count += 1;
+            for inner in body.iter() {
+                if matches!(inner, naga::Statement::Call { .. }) {
+                    call_count += 1;
+                }
+            }
+        } else if matches!(stmt, naga::Statement::Call { .. }) {
+            call_count += 1;
+        }
+    }
+    assert_eq!(loop_count, 1, "expected rerolled Statement::Loop");
+    assert_eq!(call_count, 1, "expected single call site inside loop");
+
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        "chained_helper_reroll_kernel",
+    );
+    assert!(wgsl.contains("loop {"), "expected loop in WGSL:\n{wgsl}");
+}
+
+#[test]
+fn merge_short_circuit_branches_collapses_duplicated_branch_and_preserves_cfg() {
+    use air2_core::cfg::{merge_short_circuit_branches, CfgInfo, StructuredNode};
+
+    fn count_block_refs(nodes: &[StructuredNode], target: usize) -> usize {
+        let mut total = 0;
+        for node in nodes {
+            match node {
+                StructuredNode::BasicBlock(b) if *b == target => total += 1,
+                StructuredNode::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    total += count_block_refs(then_body, target);
+                    total += count_block_refs(else_body, target);
+                }
+                StructuredNode::Switch {
+                    cases,
+                    default_body,
+                    ..
+                } => {
+                    for (_, body) in cases {
+                        total += count_block_refs(body, target);
+                    }
+                    total += count_block_refs(default_body, target);
+                }
+                StructuredNode::Loop { body, .. } => {
+                    total += count_block_refs(body, target);
+                }
+                StructuredNode::StateMachine { blocks, .. } => {
+                    total += blocks.iter().filter(|&&b| b == target).count();
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    let mut m = empty_air_module();
+    let ty_void = 0;
+    let ty_i1 = 1;
+    let ty_i32 = 2;
+    let ty_f32 = 3;
+    let ty_ptr_f32 = 4;
+    let ty_fn = 5;
+    m.types = vec![
+        AirType::Void,
+        AirType::Int(1),
+        AirType::Int(32),
+        AirType::Float,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_f32],
+            vararg: false,
+        },
+    ];
+
+    // Module values: 0 = fn, 1 = i32 0, 2 = f32 0.0, 3 = f32 1.0, 4 = f32 2.0, 5 = f32 5.0
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Const(AirConst::Float32(0.0)),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Const(AirConst::Float32(1.0)),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Const(AirConst::Float32(2.0)),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Const(AirConst::Float32(5.0)),
+        },
+    ];
+    let base = m.module_values.len();
+
+    let v_ptr = base;
+    let v_x = base + 1;
+    let v_c1 = base + 2;
+    let v_c2 = base + 3;
+    let v_phi_t = base + 4;
+    let v_phi_f = base + 5;
+    let mut local_values = vec![
+        AirValue {
+            ty: ty_ptr_f32,
+            kind: AirValueKind::Arg(0),
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Inst,
+        },
+        AirValue {
+            ty: ty_i1,
+            kind: AirValueKind::Inst,
+        },
+        AirValue {
+            ty: ty_i1,
+            kind: AirValueKind::Inst,
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Inst,
+        },
+        AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Inst,
+        },
+    ];
+
+    // Block 2 (`T`, non-trivial >= 8 insts): merges values from A (block 0) and B (block 1).
+    let mut t_insts = vec![AirInst::Phi {
+        result: v_phi_t,
+        ty: ty_f32,
+        incoming: vec![(3, 0), (4, 1)],
+    }];
+    let mut cur = v_phi_t;
+    for i in 0..8usize {
+        let res = base + 6 + i;
+        local_values.push(AirValue {
+            ty: ty_f32,
+            kind: AirValueKind::Inst,
+        });
+        t_insts.push(AirInst::BinOp {
+            result: res,
+            ty: ty_f32,
+            op: BinOp::FAdd,
+            lhs: cur,
+            rhs: v_x,
+        });
+        cur = res;
+    }
+    t_insts.push(AirInst::Store {
+        ptr: v_ptr,
+        val: cur,
+        align: 4,
+    });
+    t_insts.push(AirInst::Ret { val: None });
+
+    // Short-circuit CFG:
+    //   0 (A): if (x > 0.0) goto 2 (T) else goto 1 (B)
+    //   1 (B): if (x < 5.0) goto 2 (T) else goto 3 (F)
+    //   2 (T): heavy shared target with Phi(1.0 from A, 2.0 from B)
+    //   3 (F): alternate target with Phi(5.0 from B)
+    let func = AirFunction {
+        name: "short_circuit_merge_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_f32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks: vec![
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Load {
+                        result: v_x,
+                        ty: ty_f32,
+                        ptr: v_ptr,
+                        align: 4,
+                    },
+                    AirInst::Cmp {
+                        result: v_c1,
+                        ty: ty_i1,
+                        pred: CmpPred::FOgt,
+                        lhs: v_x,
+                        rhs: 2,
+                    },
+                    AirInst::CondBr {
+                        cond: v_c1,
+                        true_dest: 2,
+                        false_dest: 1,
+                    },
+                ],
+            },
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Cmp {
+                        result: v_c2,
+                        ty: ty_i1,
+                        pred: CmpPred::FOlt,
+                        lhs: v_x,
+                        rhs: 5,
+                    },
+                    AirInst::CondBr {
+                        cond: v_c2,
+                        true_dest: 2,
+                        false_dest: 3,
+                    },
+                ],
+            },
+            AirBasicBlock { insts: t_insts },
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Phi {
+                        result: v_phi_f,
+                        ty: ty_f32,
+                        incoming: vec![(5, 1)],
+                    },
+                    AirInst::Store {
+                        ptr: v_ptr,
+                        val: v_phi_f,
+                        align: 4,
+                    },
+                    AirInst::Ret { val: None },
+                ],
+            },
+        ],
+    };
+
+    // Before merging, structurization must duplicate non-trivial block 2 across both branches.
+    let before_cfg = CfgInfo::analyze(&func).expect("CFG analysis before merge should succeed");
+    let before_tree = before_cfg.structurize(&func);
+    assert_eq!(
+        count_block_refs(&before_tree, 2),
+        2,
+        "expected duplicated block 2 before short-circuit merge"
+    );
+
+    let mut merged_fn = func.clone();
+    merge_short_circuit_branches(&m, &mut merged_fn);
+
+    // Block 4 (`M`) should be inserted as the single merge point routing into 2 (`T`) or 3 (`F`).
+    assert_eq!(merged_fn.blocks.len(), 5, "expected synthetic merge block 4");
+    assert!(matches!(
+        merged_fn.blocks[0].insts.last(),
+        Some(AirInst::CondBr {
+            true_dest: 4,
+            false_dest: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        merged_fn.blocks[1].insts.last(),
+        Some(AirInst::Br { dest: 4 })
+    ));
+    assert!(matches!(
+        merged_fn.blocks[4].insts.last(),
+        Some(AirInst::CondBr {
+            true_dest: 2,
+            false_dest: 3,
+            ..
+        })
+    ));
+    // Block 2's PHI should now have a single edge from block 4, and block 3's PHI from block 4.
+    match &merged_fn.blocks[2].insts[0] {
+        AirInst::Phi { incoming, .. } => {
+            assert_eq!(incoming.len(), 1);
+            assert_eq!(incoming[0].1, 4);
+        }
+        other => panic!("expected Phi in block 2, got {other:?}"),
+    }
+    match &merged_fn.blocks[3].insts[0] {
+        AirInst::Phi { incoming, .. } => {
+            assert_eq!(incoming.as_slice(), &[(5, 4)]);
+        }
+        other => panic!("expected Phi in block 3, got {other:?}"),
+    }
+
+    let after_cfg = CfgInfo::analyze(&merged_fn).expect("CFG analysis after merge should succeed");
+    let after_tree = after_cfg.structurize(&merged_fn);
+    assert_eq!(
+        count_block_refs(&after_tree, 2),
+        1,
+        "expected block 2 to appear exactly once after short-circuit merge"
+    );
+    assert_eq!(
+        count_block_refs(&after_tree, 3),
+        1,
+        "expected block 3 to appear exactly once after short-circuit merge"
+    );
+
+    // End-to-end lowering (which invokes merge_short_circuit_branches automatically) must validate.
+    m.functions = vec![func];
+    m.metadata = vec![
+        AirMd::Value { ty: ty_fn, val: 0 },
+        AirMd::String("air.buffer".to_string()),
+        AirMd::String("air.location_index".to_string()),
+        AirMd::Value { ty: ty_i32, val: 1 },
+        AirMd::Node(vec![Some(3), Some(1), Some(2), Some(3)]),
+        AirMd::Node(vec![Some(4)]),
+        AirMd::Node(vec![Some(0), None, Some(5)]),
+    ];
+    m.named_metadata.insert("air.kernel".to_string(), vec![6]);
+
+    let lowered = lower_kernel(&m, "short_circuit_merge_kernel", &CompileOptions::default())
+        .expect("short-circuit merged kernel should lower cleanly");
+    assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        "short_circuit_merge_kernel",
+    );
+}

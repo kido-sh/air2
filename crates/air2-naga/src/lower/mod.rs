@@ -13,6 +13,7 @@ mod helper_fn;
 mod inline;
 mod intrinsics;
 mod memory;
+mod reroll;
 mod setup;
 mod simdgroup_matrix;
 mod subgroups;
@@ -825,7 +826,7 @@ impl<'a> LowerCtx<'a> {
         self.naga_fn.body = body;
         let opt_passes = crate::opt::OptPasses::resolve(self.options.opt_passes);
         crate::opt::optimize_function(&self.module, &mut self.naga_fn, opt_passes);
-        if helper_fn::reroll_chained_helper_calls(
+        if reroll::reroll_chained_helper_calls(
             &mut self.module,
             &mut self.naga_fn,
             self.ty_u32,
