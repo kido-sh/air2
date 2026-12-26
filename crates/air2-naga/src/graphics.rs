@@ -1576,6 +1576,14 @@ impl<'a> LowerCtx<'a> {
         ret_val: Option<ValueId>,
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
+        if let Some((ret_air_ty, ret_naga_ty)) = self.helper_ret_naga_ty {
+            let val = self.eval_helper_return_value(ret_air_ty, ret_naga_ty, ret_val, out)?;
+            out.push(
+                naga::Statement::Return { value: Some(val) },
+                naga::Span::UNDEFINED,
+            );
+            return Ok(());
+        }
         let Some(plan) = self.stage_return_plan.clone() else {
             out.push(
                 naga::Statement::Return { value: None },

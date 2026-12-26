@@ -1,19 +1,575 @@
 // Copyright (c) 2026 The air2 authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bounded helper function inlining and AIR instruction/constant remapping.
+//! Call-graph analysis, helper outlining policy, bounded helper inlining, and AIR remapping.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use air2_core::air_ir::{
-    AirBasicBlock, AirFunction, AirInst, AirModule, AirValue, AirValueKind, BlockId, ValueId,
+    AirBasicBlock, AirConst, AirFunction, AirInst, AirModule, AirType, AirValue, AirValueKind,
+    BlockId, CastOp, TypeId, ValueId,
 };
 use air2_core::error::AirError;
 
-use super::{PendingInlineCall, MAX_INLINED_INSTS, MAX_INLINE_CALLS};
+use crate::raytracing::is_raytracing_intrinsic;
 
-/// Inline non-declaration helper functions called by the kernel (bounded and cycle-safe).
-pub(super) fn inline_helpers(air: &AirModule, root: &AirFunction) -> Result<AirFunction, AirError> {
+use super::{
+    PendingInlineCall, MAX_INLINED_INSTS, MAX_INLINE_CALLS, MAX_RECURSION_DEPTH,
+};
+
+/// Minimum AIR instruction count before outlining a repeatedly-called helper as a Naga function.
+/// Tiny leaf helpers below this threshold are inlined directly for zero call overhead.
+pub(super) const HELPER_MIN_INSTS: usize = 24;
+
+/// Prepared entry function and outlined helper functions ready for Naga lowering.
+pub(super) struct PreparedProgram {
+    pub(super) entry: AirFunction,
+    pub(super) helpers: BTreeMap<usize, AirFunction>,
+}
+
+/// Analyze the module call graph, choose which repeated helpers should be emitted as Naga
+/// `module.functions` (`OpFunction` + `OpFunctionCall`), and selectively inline all other callees.
+pub(super) fn prepare_program(
+    air: &AirModule,
+    root_idx: usize,
+) -> Result<PreparedProgram, AirError> {
+    let root = &air.functions[root_idx];
+    let preserved = select_outlined_helpers(air, root_idx)?;
+
+    let mut entry = inline_helpers_excluding(air, root, &preserved)?;
+    air2_core::cfg::simplify_correlated_branches(&mut entry);
+
+    let mut helpers = BTreeMap::new();
+    for &fi in &preserved {
+        let mut h = inline_helpers_excluding(air, &air.functions[fi], &preserved)?;
+        air2_core::cfg::simplify_correlated_branches(&mut h);
+        helpers.insert(fi, h);
+    }
+
+    Ok(PreparedProgram { entry, helpers })
+}
+
+/// Select defined helper function indices reachable from `root_idx` that should be preserved
+/// as Naga functions rather than eagerly inlined into every call site.
+fn select_outlined_helpers(
+    air: &AirModule,
+    root_idx: usize,
+) -> Result<BTreeSet<usize>, AirError> {
+    let n_fns = air.functions.len();
+    let mut direct_callees: Vec<BTreeMap<usize, usize>> = vec![BTreeMap::new(); n_fns];
+    for (fi, f) in air.functions.iter().enumerate() {
+        if f.is_proto || f.blocks.is_empty() {
+            continue;
+        }
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let AirInst::Call { callee, .. } = inst {
+                    if let Ok(AirValue {
+                        kind: AirValueKind::Function(ci),
+                        ..
+                    }) = air.resolve_value(f, *callee)
+                    {
+                        let cf = &air.functions[*ci];
+                        if !cf.is_proto && !cf.blocks.is_empty() {
+                            *direct_callees[fi].entry(*ci).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3-color DFS from `root_idx` to collect reachable functions, topological order, and cycles.
+    // state: 0 = unvisited, 1 = visiting (on stack), 2 = finished.
+    let mut state = vec![0u8; n_fns];
+    let mut cyclic = BTreeSet::new();
+    let mut postorder = Vec::new();
+    let mut stack_path = Vec::new();
+    dfs_call_graph(
+        root_idx,
+        &direct_callees,
+        &mut state,
+        &mut stack_path,
+        &mut cyclic,
+        &mut postorder,
+    );
+
+    if cyclic.contains(&root_idx) {
+        return Err(AirError::Lower(
+            "recursive call to shader entry point is unsupported".to_string(),
+        ));
+    }
+
+    // Topological order from root (callers before callees).
+    postorder.reverse();
+    let reachable_topo = postorder;
+
+    // Compute intrinsic and signature eligibility bottom-up so any helper that inlines
+    // an unsupported leaf callee is also marked ineligible.
+    let mut body_supported = vec![false; n_fns];
+    let mut sig_eligible = vec![false; n_fns];
+    let mut candidate = vec![false; n_fns];
+
+    for &fi in reachable_topo.iter().rev() {
+        if fi == root_idx || cyclic.contains(&fi) {
+            continue;
+        }
+        let f = &air.functions[fi];
+        let supported = helper_body_is_supported(air, f, &body_supported);
+        body_supported[fi] = supported;
+        if !supported {
+            continue;
+        }
+        let sig_ok = helper_signature_is_supported(air, f)
+            && helper_pointer_params_are_readonly(air, f);
+        sig_eligible[fi] = sig_ok;
+        let insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+        if sig_ok && insts >= HELPER_MIN_INSTS {
+            candidate[fi] = true;
+        }
+    }
+
+    // Ensure no caller passes a local/stack pointer (addr_space 0 or 5) or a pointer
+    // derived from an alloca into a candidate's buffer pointer parameter.
+    for &caller_idx in &reachable_topo {
+        let caller = &air.functions[caller_idx];
+        let local_derived = collect_local_derived_ptrs(air, caller);
+        for bb in &caller.blocks {
+            for inst in &bb.insts {
+                if let AirInst::Call { callee, args, .. } = inst {
+                    if let Ok(AirValue {
+                        kind: AirValueKind::Function(ci),
+                        ..
+                    }) = air.resolve_value(caller, *callee)
+                    {
+                        if !candidate[*ci] {
+                            continue;
+                        }
+                        let cf = &air.functions[*ci];
+                        for (ai, &pty) in cf.param_tys.iter().enumerate() {
+                            if matches!(air.get_type(pty), Ok(AirType::Pointer { .. })) {
+                                let Some(&arg_v) = args.get(ai) else {
+                                    candidate[*ci] = false;
+                                    break;
+                                };
+                                if local_derived.contains(&arg_v) {
+                                    candidate[*ci] = false;
+                                    break;
+                                }
+                                if let Ok(v) = air.resolve_value(caller, arg_v) {
+                                    if matches!(
+                                        air.get_type(v.ty),
+                                        Ok(AirType::Pointer {
+                                            addr_space: 0 | 5,
+                                            ..
+                                        })
+                                    ) {
+                                        candidate[*ci] = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Count effective call sites top-down in topological order.
+    // A preserved helper is emitted once (multiplier = 1 for its own callees);
+    // an inlined function multiplies its callees by its own effective call count.
+    let mut eff_calls: HashMap<usize, usize> = HashMap::new();
+    eff_calls.insert(root_idx, 1);
+    let mut preserved = BTreeSet::new();
+
+    for &fi in &reachable_topo {
+        let mult = eff_calls.get(&fi).copied().unwrap_or(0);
+        if mult == 0 {
+            continue;
+        }
+        let is_preserved = fi != root_idx && candidate[fi] && mult >= 2;
+        if is_preserved {
+            preserved.insert(fi);
+        }
+        let child_mult = if is_preserved { 1 } else { mult };
+        for (&callee_idx, &cnt) in &direct_callees[fi] {
+            let entry = eff_calls.entry(callee_idx).or_insert(0);
+            *entry = entry.saturating_add(child_mult.saturating_mul(cnt));
+        }
+    }
+
+    Ok(preserved)
+}
+
+fn dfs_call_graph(
+    u: usize,
+    adj: &[BTreeMap<usize, usize>],
+    state: &mut [u8],
+    path: &mut Vec<usize>,
+    cyclic: &mut BTreeSet<usize>,
+    postorder: &mut Vec<usize>,
+) {
+    state[u] = 1;
+    path.push(u);
+    for &v in adj[u].keys() {
+        match state[v] {
+            0 => dfs_call_graph(v, adj, state, path, cyclic, postorder),
+            1 => {
+                if let Some(pos) = path.iter().position(|&x| x == v) {
+                    for &c in &path[pos..] {
+                        cyclic.insert(c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    path.pop();
+    state[u] = 2;
+    postorder.push(u);
+}
+
+fn is_opaque_resource_pointee(air: &AirModule, pointee: Option<TypeId>) -> bool {
+    let Some(pty) = pointee else {
+        return false;
+    };
+    match air.get_type(pty) {
+        Ok(AirType::Opaque) => true,
+        Ok(AirType::Struct {
+            name: Some(name), ..
+        }) => {
+            name.contains("texture")
+                || name.contains("sampler")
+                || name.contains("acceleration_structure")
+                || name.contains("intersection_query")
+                || name.contains("intersector")
+                || name.contains("simdgroup_matrix")
+                || name.contains("visible_function_table")
+                || name.contains("intersection_function_table")
+        }
+        _ => false,
+    }
+}
+
+fn is_helper_value_type(air: &AirModule, ty_id: TypeId, depth: u32) -> bool {
+    if depth > MAX_RECURSION_DEPTH {
+        return false;
+    }
+    match air.get_type(ty_id) {
+        Ok(
+            AirType::Int(_)
+            | AirType::Half
+            | AirType::Float
+            | AirType::Double
+            | AirType::BFloat,
+        ) => true,
+        Ok(AirType::Vector { elem, len }) => {
+            *len >= 2 && *len <= 4 && is_helper_value_type(air, *elem, depth + 1)
+        }
+        Ok(AirType::Array { elem, len }) => {
+            *len > 0 && *len <= 1024 && is_helper_value_type(air, *elem, depth + 1)
+        }
+        Ok(AirType::Struct { name, fields, .. }) => {
+            if let Some(n) = name {
+                if n.contains("simdgroup_matrix")
+                    || n.contains("texture")
+                    || n.contains("sampler")
+                    || n.contains("acceleration_structure")
+                    || n.contains("intersection_query")
+                {
+                    return false;
+                }
+            }
+            !fields.is_empty()
+                && fields
+                    .iter()
+                    .all(|&ft| is_helper_value_type(air, ft, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn is_helper_buffer_ptr_type(air: &AirModule, ty_id: TypeId) -> bool {
+    match air.get_type(ty_id) {
+        Ok(AirType::Pointer {
+            pointee,
+            addr_space: 1..=3,
+        }) => !is_opaque_resource_pointee(air, *pointee),
+        _ => false,
+    }
+}
+
+fn helper_signature_is_supported(air: &AirModule, f: &AirFunction) -> bool {
+    let ret_ok = matches!(air.get_type(f.ret_ty), Ok(AirType::Void))
+        || is_helper_value_type(air, f.ret_ty, 0);
+    if !ret_ok {
+        return false;
+    }
+    f.param_tys
+        .iter()
+        .all(|&pt| is_helper_value_type(air, pt, 0) || is_helper_buffer_ptr_type(air, pt))
+}
+
+fn is_stage_or_sync_intrinsic(name: &str) -> bool {
+    name == "air.wg.barrier"
+        || name.starts_with("air.wg.barrier.")
+        || name.starts_with("air.simdgroup.barrier")
+        || name.starts_with("air.simdgroup_matrix_8x8_")
+        || name.starts_with("air.simd_")
+        || name.starts_with("air.quad_")
+        || name == "air.get_simdgroup_size"
+        || name.starts_with("air.get_simdgroup_size.")
+        || name.starts_with("air.atomic.")
+        || name.starts_with("air.sample_")
+        || name.starts_with("air.gather_")
+        || name.starts_with("air.read_")
+        || name.starts_with("air.write_")
+        || name.starts_with("air.get_")
+        || name.starts_with("air.calculate_")
+        || name.starts_with("air.dfdx")
+        || name.starts_with("air.dfdy")
+        || name.starts_with("air.fwidth")
+        || name.starts_with("air.discard_fragment")
+        || name.starts_with("air.interpolate_")
+        || is_raytracing_intrinsic(name)
+}
+
+fn helper_body_is_supported(
+    air: &AirModule,
+    f: &AirFunction,
+    callee_body_supported: &[bool],
+) -> bool {
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                AirInst::AtomicRmw { .. } | AirInst::Fence => return false,
+                AirInst::Call { callee, .. } => {
+                    let Ok(AirValue {
+                        kind: AirValueKind::Function(ci),
+                        ..
+                    }) = air.resolve_value(f, *callee)
+                    else {
+                        return false;
+                    };
+                    let cf = &air.functions[*ci];
+                    if !cf.is_proto && !cf.blocks.is_empty() {
+                        if !callee_body_supported[*ci] {
+                            return false;
+                        }
+                    } else if is_stage_or_sync_intrinsic(&cf.name) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Verify that every buffer pointer parameter of `f` is strictly read-only (never stored to,
+/// never passed to a writing memop, never stored into an alloca, and never cast via `PtrToInt`).
+fn helper_pointer_params_are_readonly(air: &AirModule, f: &AirFunction) -> bool {
+    let mut ptr_param_vals: BTreeSet<ValueId> = BTreeSet::new();
+    for (ai, &pty) in f.param_tys.iter().enumerate() {
+        if matches!(air.get_type(pty), Ok(AirType::Pointer { .. })) {
+            ptr_param_vals.insert(f.arg_value_base + ai);
+        }
+    }
+    if ptr_param_vals.is_empty() {
+        return true;
+    }
+
+    // Propagate pointer-param taint through GEP, BitCast, AddrSpaceCast, PHI, Select.
+    let mut derived = ptr_param_vals;
+    loop {
+        let mut changed = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    AirInst::Gep { result, base, .. } => {
+                        if derived.contains(base) && derived.insert(*result) {
+                            changed = true;
+                        }
+                    }
+                    AirInst::Cast {
+                        result,
+                        op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                        operand,
+                        ..
+                    } => {
+                        if derived.contains(operand) && derived.insert(*result) {
+                            changed = true;
+                        }
+                    }
+                    AirInst::Phi {
+                        result, incoming, ..
+                    } => {
+                        if incoming.iter().any(|(v, _)| derived.contains(v))
+                            && derived.insert(*result)
+                        {
+                            changed = true;
+                        }
+                    }
+                    AirInst::Select {
+                        result,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        if (derived.contains(true_val) || derived.contains(false_val))
+                            && derived.insert(*result)
+                        {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                AirInst::Store { ptr, val, .. } => {
+                    // Reject stores into the buffer parameter OR escaping the pointer into memory.
+                    if derived.contains(ptr) || derived.contains(val) {
+                        return false;
+                    }
+                }
+                AirInst::Cast {
+                    op: CastOp::PtrToInt,
+                    operand,
+                    ..
+                } => {
+                    if derived.contains(operand) {
+                        return false;
+                    }
+                }
+                AirInst::Call { callee, args, .. } => {
+                    let touches = args.iter().any(|a| derived.contains(a));
+                    if !touches {
+                        continue;
+                    }
+                    let Ok(AirValue {
+                        kind: AirValueKind::Function(ci),
+                        ..
+                    }) = air.resolve_value(f, *callee)
+                    else {
+                        return false;
+                    };
+                    let cf = &air.functions[*ci];
+                    if cf.is_proto || cf.blocks.is_empty() {
+                        // Allow read-only memcpy source (args[1]), reject dst (args[0]) or memset.
+                        if (cf.name.starts_with("llvm.memcpy.")
+                            || cf.name.starts_with("llvm.memmove."))
+                            && args.first().is_some_and(|a| !derived.contains(a))
+                        {
+                            continue;
+                        }
+                        if cf.name.starts_with("llvm.lifetime.")
+                            || cf.name.starts_with("llvm.dbg.")
+                            || cf.name.starts_with("llvm.invariant.")
+                        {
+                            continue;
+                        }
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Collect all pointer `ValueId`s in `f` that may derive from a local `Alloca`.
+fn collect_local_derived_ptrs(air: &AirModule, f: &AirFunction) -> BTreeSet<ValueId> {
+    let mut local = BTreeSet::new();
+    for (ai, &pty) in f.param_tys.iter().enumerate() {
+        if matches!(
+            air.get_type(pty),
+            Ok(AirType::Pointer {
+                addr_space: 0 | 5,
+                ..
+            })
+        ) {
+            local.insert(f.arg_value_base + ai);
+        }
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let AirInst::Alloca { result, .. } = inst {
+                local.insert(*result);
+            }
+        }
+    }
+    if local.is_empty() {
+        return local;
+    }
+    loop {
+        let mut changed = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    AirInst::Gep { result, base, .. } => {
+                        if local.contains(base) && local.insert(*result) {
+                            changed = true;
+                        }
+                    }
+                    AirInst::Cast {
+                        result,
+                        op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                        operand,
+                        ..
+                    } => {
+                        if local.contains(operand) && local.insert(*result) {
+                            changed = true;
+                        }
+                    }
+                    AirInst::Phi {
+                        result, incoming, ..
+                    } => {
+                        if incoming.iter().any(|(v, _)| local.contains(v)) && local.insert(*result)
+                        {
+                            changed = true;
+                        }
+                    }
+                    AirInst::Select {
+                        result,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        if (local.contains(true_val) || local.contains(false_val))
+                            && local.insert(*result)
+                        {
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    local
+}
+
+/// Inline non-declaration helper functions called by `root`, skipping any function in `preserved`
+/// (which will be lowered as a standalone Naga function and invoked via `Statement::Call`).
+pub(super) fn inline_helpers_excluding(
+    air: &AirModule,
+    root: &AirFunction,
+    preserved: &BTreeSet<usize>,
+) -> Result<AirFunction, AirError> {
     let mut func = root.clone();
     let mut total_insts: usize = func.blocks.iter().map(|b| b.insts.len()).sum();
     let mut inlined_count_per_fn: HashMap<usize, usize> = HashMap::new();
@@ -34,6 +590,9 @@ pub(super) fn inline_helpers(air: &AirModule, root: &AirFunction) -> Result<AirF
                         ..
                     }) = air.resolve_value(&func, *callee)
                     {
+                        if preserved.contains(callee_idx) {
+                            continue;
+                        }
                         let cf = &air.functions[*callee_idx];
                         if !cf.is_proto && !cf.blocks.is_empty() {
                             if cf.value_id == func.value_id {
@@ -42,7 +601,7 @@ pub(super) fn inline_helpers(air: &AirModule, root: &AirFunction) -> Result<AirF
                                 ));
                             }
                             let c_uses = inlined_count_per_fn.entry(*callee_idx).or_insert(0);
-                            if *c_uses >= 16 {
+                            if *c_uses >= 64 {
                                 return Err(AirError::Lower(format!(
                                     "recursive or excessive helper inlining for '{}'",
                                     cf.name
@@ -97,18 +656,24 @@ pub(super) fn inline_helpers(air: &AirModule, root: &AirFunction) -> Result<AirF
                 val_map.insert(callee.arg_value_base + ai, arg_v);
             }
         }
-        let local_base = air.module_values.len() + func.local_values.len();
+        let local_start = func.local_values.len();
+        let local_base = air.module_values.len() + local_start;
         for (li, lv) in callee.local_values.iter().enumerate() {
             let old_id = air.module_values.len() + li;
             if val_map.contains_key(&old_id) {
                 continue;
             }
-            let new_id = local_base + (func.local_values.len() - (local_base - air.module_values.len()));
+            let new_id = local_base + (func.local_values.len() - local_start);
             func.local_values.push(lv.clone());
             val_map.insert(old_id, new_id);
         }
 
         let remap_val = |v: ValueId| -> ValueId { val_map.get(&v).copied().unwrap_or(v) };
+        for lv in &mut func.local_values[local_start..] {
+            if let AirValueKind::Const(ref mut c) = lv.kind {
+                remap_const(c, &remap_val);
+            }
+        }
         let remap_blk = |b: BlockId| -> BlockId { callee_block_base + b };
 
         let mut ret_incoming: Vec<(ValueId, BlockId)> = Vec::new();
@@ -149,6 +714,30 @@ pub(super) fn inline_helpers(air: &AirModule, root: &AirFunction) -> Result<AirF
         }
     }
     Ok(func)
+}
+
+fn remap_const(c: &mut AirConst, rv: &impl Fn(ValueId) -> ValueId) {
+    match c {
+        AirConst::Aggregate(items) => {
+            for id in items.iter_mut() {
+                *id = rv(*id);
+            }
+        }
+        AirConst::ConstGep { base, indices, .. } => {
+            *base = rv(*base);
+            for id in indices.iter_mut() {
+                *id = rv(*id);
+            }
+        }
+        AirConst::ConstCast { val, .. } => {
+            *val = rv(*val);
+        }
+        AirConst::ConstBinOp { lhs, rhs, .. } => {
+            *lhs = rv(*lhs);
+            *rhs = rv(*rhs);
+        }
+        _ => {}
+    }
 }
 
 fn remap_inst(
@@ -245,7 +834,7 @@ fn remap_inst(
             ty: *ty,
             source_elem_ty: *source_elem_ty,
             base: rv(*base),
-            indices: indices.iter().map(|&x| rv(x)).collect(),
+            indices: indices.iter().map(|&i| rv(i)).collect(),
         },
         AirInst::Alloca {
             result,
@@ -276,7 +865,7 @@ fn remap_inst(
             result: result.map(rv),
             ty: *ty,
             callee: rv(*callee),
-            args: args.iter().map(|&x| rv(x)).collect(),
+            args: args.iter().map(|&a| rv(a)).collect(),
         },
         AirInst::ExtractElement {
             result,
@@ -339,11 +928,6 @@ fn remap_inst(
             elem: rv(*elem),
             indices: indices.clone(),
         },
-        AirInst::Freeze { result, ty, val } => AirInst::Freeze {
-            result: rv(*result),
-            ty: *ty,
-            val: rv(*val),
-        },
         AirInst::AtomicRmw {
             result,
             ty,
@@ -358,6 +942,11 @@ fn remap_inst(
             val: rv(*val),
         },
         AirInst::Fence => AirInst::Fence,
+        AirInst::Freeze { result, ty, val } => AirInst::Freeze {
+            result: rv(*result),
+            ty: *ty,
+            val: rv(*val),
+        },
         AirInst::Ret { val } => AirInst::Ret { val: val.map(rv) },
         AirInst::Br { dest } => AirInst::Br { dest: rb(*dest) },
         AirInst::CondBr {
@@ -376,9 +965,8 @@ fn remap_inst(
         } => AirInst::Switch {
             cond: rv(*cond),
             default_dest: rb(*default_dest),
-            cases: cases.iter().map(|&(c, d)| (c, rb(d))).collect(),
+            cases: cases.iter().map(|&(k, b)| (k, rb(b))).collect(),
         },
         AirInst::Unreachable => AirInst::Unreachable,
     }
 }
-

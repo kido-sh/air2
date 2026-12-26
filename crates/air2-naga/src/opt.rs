@@ -369,6 +369,10 @@ fn compute_expr_shape_cached(
             let arg = func.arguments.get(idx as usize)?;
             type_scalar_shape(module, arg.ty)
         }
+        Expression::CallResult(fn_h) => {
+            let res = module.functions[fn_h].result.as_ref()?;
+            type_scalar_shape(module, res.ty)
+        }
         Expression::Splat { size, value } => {
             let (_, scalar) = get(value)?;
             Some((Some(size), scalar))

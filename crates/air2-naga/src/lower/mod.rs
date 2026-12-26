@@ -9,6 +9,7 @@
 
 mod cfg;
 mod expr;
+mod helper_fn;
 mod inline;
 mod intrinsics;
 mod memory;
@@ -36,7 +37,8 @@ use air2_core::graphics_ir::{
 use crate::graphics::{to_naga_stage, GraphicsReflection, PendingColorInput, StageReturnPlan};
 
 pub(crate) use self::types::{add_type, for_each_inst_operand, sanitize_ident, to_vec_size};
-use self::inline::inline_helpers;
+use self::helper_fn::HelperKey;
+use self::inline::prepare_program;
 
 pub(super) const MAX_WORKGROUP_BYTES: u32 = 32 * 1024;
 /// Maximum byte size supported for Naga `AddressSpace::Immediate` (`64 * 4` bytes).
@@ -46,8 +48,8 @@ pub(super) const MAX_TOTAL_ALLOCA_BYTES: u32 = 64 * 1024;
 pub(super) const MAX_TOTAL_CONST_GLOBAL_WORDS: usize = 65_536;
 pub(super) const MAX_NAGA_EXPRS: usize = 131_072;
 pub(super) const MAX_UNROLLED_AGG_ELEMS: usize = 4096;
-pub(super) const MAX_INLINE_CALLS: usize = 64;
-pub(super) const MAX_INLINED_INSTS: usize = 32_768;
+pub(super) const MAX_INLINE_CALLS: usize = 512;
+pub(super) const MAX_INLINED_INSTS: usize = 131_072;
 pub(super) const MAX_MEMOP_UNROLL_BYTES: u32 = 4096;
 pub(super) const MAX_RECURSION_DEPTH: u32 = 24;
 pub(super) const MAX_ARRAY_LEN: u32 = 65_536;
@@ -244,13 +246,19 @@ pub fn lower_shader(
         )));
     }
 
-    // Inline any helper function calls inside the module (bounded) and simplify
-    // correlated loop-cleanup diamonds before CFG structurization.
-    let mut func = inline_helpers(air, raw_func)?;
-    air2_core::cfg::simplify_correlated_branches(&mut func);
+    // Analyze the call graph, outline eligible repeated helpers for Naga `OpFunction` emission,
+    // inline all other callees, and simplify correlated branches before CFG structurization.
+    let prepared = prepare_program(air, entry_meta.fn_idx)?;
     let fc_map = air.parse_function_constants()?;
 
-    let mut ctx = LowerCtx::new(air, &func, &entry_meta, &fc_map, options)?;
+    let mut ctx = LowerCtx::new(
+        air,
+        &prepared.entry,
+        &prepared.helpers,
+        &entry_meta,
+        &fc_map,
+        options,
+    )?;
     ctx.build_module()?;
 
     // Validate the constructed Naga IR.
@@ -402,6 +410,7 @@ pub(super) struct PtrPhiVar {
 pub(crate) struct LowerCtx<'a> {
     pub(crate) air: &'a AirModule,
     pub(crate) func: &'a AirFunction,
+    helpers: &'a BTreeMap<usize, AirFunction>,
     pub(crate) entry_meta: &'a ShaderEntryMeta,
     pub(crate) fc_map: &'a BTreeMap<ValueId, FuncConstMeta>,
     pub(crate) options: &'a CompileOptions,
@@ -415,6 +424,10 @@ pub(crate) struct LowerCtx<'a> {
     immediate_candidates: HashMap<ValueId, u32>,
     pub(crate) graphics: GraphicsReflection,
     pub(crate) stage_return_plan: Option<StageReturnPlan>,
+    pub(crate) helper_ret_naga_ty: Option<(TypeId, naga::Handle<naga::Type>)>,
+    is_helper_fn: bool,
+    emitted_helpers: HashMap<HelperKey, naga::Handle<naga::Function>>,
+    helper_seq: usize,
     pub(crate) signed_stage_in_args: BTreeSet<ValueId>,
     pub(crate) bool_stage_in_args: BTreeSet<ValueId>,
     pub(crate) pending_color_inputs: Vec<PendingColorInput>,
@@ -514,6 +527,7 @@ impl<'a> LowerCtx<'a> {
     pub(super) fn new(
         air: &'a AirModule,
         func: &'a AirFunction,
+        helpers: &'a BTreeMap<usize, AirFunction>,
         entry_meta: &'a ShaderEntryMeta,
         fc_map: &'a BTreeMap<ValueId, FuncConstMeta>,
         options: &'a CompileOptions,
@@ -624,6 +638,7 @@ impl<'a> LowerCtx<'a> {
         Ok(Self {
             air,
             func,
+            helpers,
             entry_meta,
             fc_map,
             options,
@@ -636,6 +651,10 @@ impl<'a> LowerCtx<'a> {
             immediate_candidates: HashMap::new(),
             graphics: GraphicsReflection::default(),
             stage_return_plan: None,
+            helper_ret_naga_ty: None,
+            is_helper_fn: false,
+            emitted_helpers: HashMap::new(),
+            helper_seq: 0,
             signed_stage_in_args: BTreeSet::new(),
             bool_stage_in_args: BTreeSet::new(),
             pending_color_inputs: Vec::new(),

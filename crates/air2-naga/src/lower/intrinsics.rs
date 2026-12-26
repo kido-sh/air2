@@ -3,11 +3,11 @@
 
 //! AIR/LLVM call dispatch and math, relational, pack/unpack, barrier, and memory intrinsic lowering.
 
-use air2_core::air_ir::{AirBuiltin, AirType, AtomicRmwOp, TypeId, ValueId};
+use air2_core::air_ir::{AirBuiltin, AirType, AirValue, AirValueKind, AtomicRmwOp, TypeId, ValueId};
 use air2_core::error::AirError;
 
 use super::{
-    ByteOffset, LowerCtx, PtrInfo, BYTE_SPLAT_MUL, F32_ABS_MASK, F32_SIGN_MASK,
+    ByteOffset, LowerCtx, PtrInfo, BYTE_SPLAT_MUL, F32_ABS_MASK, F32_EXP_MASK, F32_SIGN_MASK,
     MAX_MEMOP_UNROLL_BYTES,
 };
 
@@ -20,6 +20,15 @@ impl<'a> LowerCtx<'a> {
         args: &[ValueId],
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
+        if let Ok(AirValue {
+            kind: AirValueKind::Function(callee_idx),
+            ..
+        }) = self.air.resolve_value(self.func, callee)
+        {
+            if self.helpers.contains_key(callee_idx) {
+                return self.emit_helper_call(*callee_idx, result, args, out);
+            }
+        }
         let name = self
             .callee_name(callee)
             .ok_or_else(|| AirError::Lower("indirect function calls are not supported".to_string()))?
@@ -624,7 +633,19 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
 
-        Err(AirError::Lower(format!("unsupported intrinsic/call '{name}'")))
+        let fn_diag = match self.air.resolve_value(self.func, callee).ok() {
+            Some(AirValue {
+                kind: AirValueKind::Function(idx),
+                ..
+            }) => {
+                let cf = &self.air.functions[*idx];
+                format!(" (proto={}, blocks={})", cf.is_proto, cf.blocks.len())
+            }
+            _ => String::new(),
+        };
+        Err(AirError::Lower(format!(
+            "unsupported intrinsic/call '{name}'{fn_diag}"
+        )))
     }
 
     pub(super) fn try_emit_math_intrinsic(
@@ -868,8 +889,268 @@ impl<'a> LowerCtx<'a> {
             return Ok(Some(shifted));
         }
 
-        // `air.is_nan` / `air.is_inf`
-        if base == "isnan" && !args.is_empty() {
+        // 3-operand min/max/median (`air.[fast_]fmin3`, `fmax3`, `fmedian3`, `min3.{s,u}`, `max3.{s,u}`, `median3.{s,u}`)
+        if matches!(
+            base,
+            "fmin3" | "min3" | "fmax3" | "max3" | "fmedian3" | "median3"
+        ) && args.len() >= 3
+        {
+            let is_signed = stem.contains(".s.");
+            let a0_raw = self.eval_value(args[0], out)?;
+            let a1_raw = self.eval_value(args[1], out)?;
+            let a2_raw = self.eval_value(args[2], out)?;
+            let (a0, a1, a2) = if is_signed {
+                (
+                    self.as_signed(a0_raw, ret_ty, out)?,
+                    self.as_signed(a1_raw, ret_ty, out)?,
+                    self.as_signed(a2_raw, ret_ty, out)?,
+                )
+            } else {
+                (a0_raw, a1_raw, a2_raw)
+            };
+            let res = match base {
+                "fmin3" | "min3" => {
+                    let m01 = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Min,
+                            arg: a0,
+                            arg1: Some(a1),
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Min,
+                            arg: m01,
+                            arg1: Some(a2),
+                            arg2: None,
+                            arg3: None,
+                        },
+                    )
+                }
+                "fmax3" | "max3" => {
+                    let m01 = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Max,
+                            arg: a0,
+                            arg1: Some(a1),
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Max,
+                            arg: m01,
+                            arg1: Some(a2),
+                            arg2: None,
+                            arg3: None,
+                        },
+                    )
+                }
+                _ => {
+                    // median3(a, b, c) = max(min(a, b), min(max(a, b), c))
+                    let lo = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Min,
+                            arg: a0,
+                            arg1: Some(a1),
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    let hi = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Max,
+                            arg: a0,
+                            arg1: Some(a1),
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    let hi_c = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Min,
+                            arg: hi,
+                            arg1: Some(a2),
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Max,
+                            arg: lo,
+                            arg1: Some(hi_c),
+                            arg2: None,
+                            arg3: None,
+                        },
+                    )
+                }
+            };
+            if is_signed {
+                let u = self.bitcast_kind(res, naga::ScalarKind::Uint, out);
+                return Ok(Some(self.mask_narrow_uint(u, ret_ty, out)?));
+            }
+            return Ok(Some(res));
+        }
+
+        // `air.unpack.*` / `air.pack.*` normalized vector pack/unpack intrinsics
+        if (base == "unpack" || base == "pack") && !args.is_empty() {
+            let a0 = self.eval_value(args[0], out)?;
+            let kind = stem.split('.').nth(1).unwrap_or("");
+            let fun = match (base, kind) {
+                ("unpack", "unorm4x8") => Some(naga::MathFunction::Unpack4x8unorm),
+                ("unpack", "snorm4x8") => Some(naga::MathFunction::Unpack4x8snorm),
+                ("unpack", "unorm2x16") => Some(naga::MathFunction::Unpack2x16unorm),
+                ("unpack", "snorm2x16") => Some(naga::MathFunction::Unpack2x16snorm),
+                ("unpack", "float2x16" | "half2x16") => Some(naga::MathFunction::Unpack2x16float),
+                ("pack", "unorm4x8") => Some(naga::MathFunction::Pack4x8unorm),
+                ("pack", "snorm4x8") => Some(naga::MathFunction::Pack4x8snorm),
+                ("pack", "unorm2x16") => Some(naga::MathFunction::Pack2x16unorm),
+                ("pack", "snorm2x16") => Some(naga::MathFunction::Pack2x16snorm),
+                ("pack", "float2x16" | "half2x16") => Some(naga::MathFunction::Pack2x16float),
+                _ => None,
+            };
+            if let Some(fun) = fun {
+                return Ok(Some(self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun,
+                        arg: a0,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    },
+                )));
+            }
+            // `air.unpack.unorm4x8_srgb.*`: unpack unorm4x8 then apply sRGB->linear to RGB.
+            if base == "unpack" && kind == "unorm4x8_srgb" {
+                let u = self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun: naga::MathFunction::Unpack4x8unorm,
+                        arg: a0,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    },
+                );
+                let mut comps = Vec::with_capacity(4);
+                let c_thresh =
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.04045)));
+                let c_inv1292 =
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(1.0 / 12.92)));
+                let c_a = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.055)));
+                let c_inv1055 =
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(1.0 / 1.055)));
+                let c_gamma = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(2.4)));
+                for idx in 0..3u32 {
+                    let ch = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: u,
+                            index: idx,
+                        },
+                    );
+                    let lin = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Multiply,
+                            left: ch,
+                            right: c_inv1292,
+                        },
+                    );
+                    let plus = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: ch,
+                            right: c_a,
+                        },
+                    );
+                    let scaled = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Multiply,
+                            left: plus,
+                            right: c_inv1055,
+                        },
+                    );
+                    let powv = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Pow,
+                            arg: scaled,
+                            arg1: Some(c_gamma),
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    let cond = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::LessEqual,
+                            left: ch,
+                            right: c_thresh,
+                        },
+                    );
+                    comps.push(self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: cond,
+                            accept: lin,
+                            reject: powv,
+                        },
+                    ));
+                }
+                comps.push(self.emit_expr(
+                    out,
+                    naga::Expression::AccessIndex { base: u, index: 3 },
+                ));
+                let vec4_ty = self.lower_value_type(ret_ty)?;
+                return Ok(Some(self.emit_expr(
+                    out,
+                    naga::Expression::Compose {
+                        ty: vec4_ty,
+                        components: comps,
+                    },
+                )));
+            }
+        }
+
+        // `air.any` / `air.all` boolean vector reductions
+        if (base == "any" || base == "all") && !args.is_empty() {
+            let a0 = self.eval_value(args[0], out)?;
+            let b0 = self.coerce_to_bool_like(a0, out);
+            let is_vec = self
+                .expr_scalar_shape(b0, 0)
+                .is_some_and(|(vsize, _)| vsize.is_some());
+            if !is_vec {
+                return Ok(Some(b0));
+            }
+            let fun = if base == "any" {
+                naga::RelationalFunction::Any
+            } else {
+                naga::RelationalFunction::All
+            };
+            return Ok(Some(self.emit_expr(
+                out,
+                naga::Expression::Relational { fun, argument: b0 },
+            )));
+        }
+
+        // `air.is_nan` / `air.isnan` / `air.is_inf` / `air.isinf` / `air.is_finite` / `air.isfinite`
+        if (base == "isnan" || base == "is_nan") && !args.is_empty() {
             let a0 = self.eval_value(args[0], out)?;
             return Ok(Some(self.emit_expr(
                 out,
@@ -877,6 +1158,49 @@ impl<'a> LowerCtx<'a> {
                     op: naga::BinaryOperator::NotEqual,
                     left: a0,
                     right: a0,
+                },
+            )));
+        }
+        if (base == "isinf" || base == "is_inf") && !args.is_empty() {
+            let a0 = self.eval_value(args[0], out)?;
+            let bits = self.bitcast_kind(a0, naga::ScalarKind::Uint, out);
+            let abs_mask = self.splat_u32_like(ret_ty, F32_ABS_MASK, out)?;
+            let exp_mask = self.splat_u32_like(ret_ty, F32_EXP_MASK, out)?;
+            let mag = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: bits,
+                    right: abs_mask,
+                },
+            );
+            return Ok(Some(self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: mag,
+                    right: exp_mask,
+                },
+            )));
+        }
+        if (base == "isfinite" || base == "is_finite") && !args.is_empty() {
+            let a0 = self.eval_value(args[0], out)?;
+            let bits = self.bitcast_kind(a0, naga::ScalarKind::Uint, out);
+            let exp_mask = self.splat_u32_like(ret_ty, F32_EXP_MASK, out)?;
+            let exp = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: bits,
+                    right: exp_mask,
+                },
+            );
+            return Ok(Some(self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::NotEqual,
+                    left: exp,
+                    right: exp_mask,
                 },
             )));
         }

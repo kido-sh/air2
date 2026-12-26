@@ -199,6 +199,9 @@ impl<'a> LowerCtx<'a> {
             naga::Expression::FunctionArgument(idx) => {
                 self.naga_fn.arguments.get(idx as usize).map(|a| a.ty)
             }
+            naga::Expression::CallResult(fn_h) => {
+                self.module.functions[fn_h].result.as_ref().map(|r| r.ty)
+            }
             naga::Expression::Load { pointer } => self.ptr_pointee_naga_type(pointer, depth + 1),
             naga::Expression::Select { accept, .. } => self.expr_naga_type(accept, depth + 1),
             naga::Expression::Access { base, .. } => {
@@ -269,6 +272,10 @@ impl<'a> LowerCtx<'a> {
             naga::Expression::FunctionArgument(idx) => {
                 let arg = self.naga_fn.arguments.get(idx as usize)?;
                 self.naga_type_scalar_shape(arg.ty)
+            }
+            naga::Expression::CallResult(fn_h) => {
+                let res = self.module.functions[fn_h].result.as_ref()?;
+                self.naga_type_scalar_shape(res.ty)
             }
             naga::Expression::Splat { size, value } => {
                 let (_, scalar) = self.expr_scalar_shape(value, depth + 1)?;

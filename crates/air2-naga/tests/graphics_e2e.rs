@@ -301,6 +301,61 @@ fn real_apple_system_graphics_metallibs_wgsl_and_spirv_roundtrip() {
     }
 }
 
+#[test]
+fn quartzcore_glass_sdf_shaders_emit_outlined_helpers_and_validate() {
+    let p = Path::new(
+        "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib",
+    );
+    if !p.exists() {
+        return;
+    }
+    let data = std::fs::read(p).expect("read QuartzCore default.metallib");
+    let archive = MetallibArchive::parse(&data).expect("parse QuartzCore default.metallib");
+    let opts = CompileOptions::default();
+
+    for name in [
+        "glass_background_sdf_minimal_lpf",
+        "glass_background_sdf_all_lpf",
+        "glass_background_sdf_all_lph",
+        "glass_foreground_sdf_lpf",
+    ] {
+        let Some(mf) = archive.find_function(name) else {
+            continue;
+        };
+        let stage = ShaderStageKind::from_fn_type(mf.fn_type).expect("known stage");
+        let wgsl = compile_metallib_shader_to_wgsl(&data, name, Some(stage), &opts)
+            .unwrap_or_else(|e| panic!("WGSL failed for QuartzCore::{name}: {e}"));
+        assert!(
+            wgsl.wgsl.contains("fn air_fn_"),
+            "expected outlined Naga helper function in WGSL for QuartzCore::{name}"
+        );
+
+        let spv = compile_metallib_shader_to_spirv(&data, name, Some(stage), &opts)
+            .unwrap_or_else(|e| panic!("SPIR-V failed for QuartzCore::{name}: {e}"));
+        let mut op_fn = 0usize;
+        let mut op_call = 0usize;
+        let mut pos = 5usize;
+        while pos < spv.words.len() {
+            let wc = (spv.words[pos] >> 16) as usize;
+            let op = (spv.words[pos] & 0xFFFF) as u16;
+            if wc == 0 || pos + wc > spv.words.len() {
+                break;
+            }
+            if op == 54 {
+                op_fn += 1;
+            } else if op == 57 {
+                op_call += 1;
+            }
+            pos += wc;
+        }
+        assert!(
+            op_fn >= 2 && op_call >= 4,
+            "expected OpFunction>=2 and OpFunctionCall>=4 for QuartzCore::{name}, got fn={op_fn} call={op_call}"
+        );
+        roundtrip_validate_spirv(&spv.words, naga::ShaderStage::Fragment, &spv.entry_point);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_tests {
     use super::*;

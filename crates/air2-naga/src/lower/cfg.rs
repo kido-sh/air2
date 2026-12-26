@@ -577,7 +577,11 @@ impl<'a> LowerCtx<'a> {
         };
         match val.kind {
             AirValueKind::Const(_) | AirValueKind::Global(_) | AirValueKind::Function(_) => true,
-            AirValueKind::Arg(arg_idx) => match self.entry_meta.args.get(arg_idx) {
+            AirValueKind::Arg(arg_idx) => {
+                if self.is_helper_fn {
+                    return false;
+                }
+                match self.entry_meta.args.get(arg_idx) {
                 Some(ShaderArgKind::Builtin(
                     AirBuiltin::WorkgroupId
                     | AirBuiltin::NumWorkgroups
@@ -619,7 +623,8 @@ impl<'a> LowerCtx<'a> {
                         | AirBuiltin::RenderTargetArrayIndex,
                     ),
                 ) => false,
-            },
+                }
+            }
             AirValueKind::Inst => {
                 let Some(&(bi, ii)) = self.val_def_inst.get(&vid) else {
                     return false;
@@ -911,7 +916,9 @@ impl<'a> LowerCtx<'a> {
                 }
                 StructuredNode::StateMachine { blocks, .. } => {
                     // Inside a state machine each block executes in an isolated switch arm, so
-                    // any cross-block value used inside the state machine must be spilled.
+                    // any cross-block value used inside the state machine or on any outgoing
+                    // PHI edge (including edges to exit blocks outside `blocks`) must be spilled.
+                    let mut sm_succs: Vec<(BlockId, BlockId)> = Vec::new();
                     for &bi in blocks {
                         for inst in &self.func.blocks[bi].insts {
                             if let AirInst::Phi { incoming, .. } = inst {
@@ -928,6 +935,43 @@ impl<'a> LowerCtx<'a> {
                                         }
                                     }
                                 });
+                            }
+                        }
+                        match self.func.blocks[bi].insts.last() {
+                            Some(AirInst::Br { dest }) => sm_succs.push((bi, *dest)),
+                            Some(AirInst::CondBr {
+                                true_dest,
+                                false_dest,
+                                ..
+                            }) => {
+                                sm_succs.push((bi, *true_dest));
+                                sm_succs.push((bi, *false_dest));
+                            }
+                            Some(AirInst::Switch {
+                                default_dest,
+                                cases,
+                                ..
+                            }) => {
+                                sm_succs.push((bi, *default_dest));
+                                for &(_, dst) in cases {
+                                    sm_succs.push((bi, dst));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for (from_bb, to_bb) in sm_succs {
+                        if let Some(phis) = self.block_phis.get(&to_bb) {
+                            for (_, _, incoming) in phis {
+                                for &(v, inc_from) in incoming {
+                                    if inc_from == from_bb {
+                                        if let Some(&db) = def_block.get(&v) {
+                                            if db != from_bb {
+                                                self.cross_block_vals.insert(v);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1528,11 +1572,16 @@ impl<'a> LowerCtx<'a> {
             },
             naga::Span::UNDEFINED,
         );
-        let ret_var = self.stage_return_plan.as_ref().map(|plan| {
+        let sm_ret_ty = self
+            .stage_return_plan
+            .as_ref()
+            .map(|plan| plan.ret_ty)
+            .or_else(|| self.helper_ret_naga_ty.map(|(_, ty)| ty));
+        let ret_var = sm_ret_ty.map(|ty| {
             self.naga_fn.local_variables.append(
                 naga::LocalVariable {
                     name: Some("_air_ret".to_string()),
-                    ty: plan.ret_ty,
+                    ty,
                     init: None,
                 },
                 naga::Span::UNDEFINED,
@@ -1702,15 +1751,31 @@ impl<'a> LowerCtx<'a> {
                     );
                 }
                 Some(AirInst::Ret { val }) => {
-                    if let (Some(rp), Some(plan)) = (ret_ptr, self.stage_return_plan.clone()) {
-                        let packed = self.pack_stage_return_value(&plan, *val, &mut cblk)?;
-                        cblk.push(
-                            naga::Statement::Store {
-                                pointer: rp,
-                                value: packed,
-                            },
-                            naga::Span::UNDEFINED,
-                        );
+                    if let Some(rp) = ret_ptr {
+                        if let Some(plan) = self.stage_return_plan.clone() {
+                            let packed = self.pack_stage_return_value(&plan, *val, &mut cblk)?;
+                            cblk.push(
+                                naga::Statement::Store {
+                                    pointer: rp,
+                                    value: packed,
+                                },
+                                naga::Span::UNDEFINED,
+                            );
+                        } else if let Some((ret_air_ty, ret_naga_ty)) = self.helper_ret_naga_ty {
+                            let packed = self.eval_helper_return_value(
+                                ret_air_ty,
+                                ret_naga_ty,
+                                *val,
+                                &mut cblk,
+                            )?;
+                            cblk.push(
+                                naga::Statement::Store {
+                                    pointer: rp,
+                                    value: packed,
+                                },
+                                naga::Span::UNDEFINED,
+                            );
+                        }
                     }
                     let t = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(true)));
                     cblk.push(

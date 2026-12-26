@@ -370,10 +370,23 @@ impl<'a> LowerCtx<'a> {
         let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
         let mut ptr_parent: HashMap<ValueId, ValueId> = HashMap::new();
 
-        // Roots guaranteed 4-byte aligned (all start at byte offset 0 of u32-array backing).
+        // Roots guaranteed 4-byte aligned (entry buffer args start at byte offset 0;
+        // helper pointer params inherit alignment from their specialized PtrInfo offset).
         for (i, &pty) in self.func.param_tys.iter().enumerate() {
             if matches!(self.air.get_type(pty), Ok(AirType::Pointer { .. })) {
-                state.insert(self.func.arg_value_base + i, Some(true));
+                let vid = self.func.arg_value_base + i;
+                let aligned = if self.is_helper_fn {
+                    matches!(
+                        self.ptr_info.get(&vid).map(|p| p.offset),
+                        Some(ByteOffset::Const(c)) if (c & 3) == 0
+                    ) || matches!(
+                        self.ptr_info.get(&vid).map(|p| p.offset),
+                        Some(ByteOffset::WordDynamic(_))
+                    )
+                } else {
+                    true
+                };
+                state.insert(vid, Some(aligned));
             }
         }
         for gv in &self.air.globals {
@@ -1458,58 +1471,69 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn collect_referenced_module_values(&self) -> BTreeSet<ValueId> {
-        let mut refs = BTreeSet::new();
-        let mut work = Vec::new();
-        let mut push_val = |v: ValueId| {
-            if refs.insert(v) {
-                work.push(v);
+        let mut all_refs = BTreeSet::new();
+        let collect_for = |func: &air2_core::air_ir::AirFunction, out: &mut BTreeSet<ValueId>| {
+            let mut refs = BTreeSet::new();
+            let mut work = Vec::new();
+            let mut push_val = |v: ValueId| {
+                if refs.insert(v) {
+                    work.push(v);
+                }
+            };
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    for_each_inst_operand(inst, &mut push_val);
+                }
+            }
+            while let Some(v) = work.pop() {
+                let Ok(air_val) = self.air.resolve_value(func, v) else {
+                    continue;
+                };
+                match &air_val.kind {
+                    AirValueKind::Const(AirConst::Aggregate(items)) => {
+                        for &x in items {
+                            if refs.insert(x) {
+                                work.push(x);
+                            }
+                        }
+                    }
+                    AirValueKind::Const(AirConst::ConstGep { base, indices, .. }) => {
+                        if refs.insert(*base) {
+                            work.push(*base);
+                        }
+                        for &idx in indices {
+                            if refs.insert(idx) {
+                                work.push(idx);
+                            }
+                        }
+                    }
+                    AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
+                        if refs.insert(*val) {
+                            work.push(*val);
+                        }
+                    }
+                    AirValueKind::Const(AirConst::ConstBinOp { lhs, rhs, .. }) => {
+                        if refs.insert(*lhs) {
+                            work.push(*lhs);
+                        }
+                        if refs.insert(*rhs) {
+                            work.push(*rhs);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for v in refs {
+                if v < self.air.module_values.len() {
+                    out.insert(v);
+                }
             }
         };
-        for bb in &self.func.blocks {
-            for inst in &bb.insts {
-                for_each_inst_operand(inst, &mut push_val);
-            }
+        collect_for(self.func, &mut all_refs);
+        for helper in self.helpers.values() {
+            collect_for(helper, &mut all_refs);
         }
-        while let Some(v) = work.pop() {
-            let Ok(air_val) = self.air.resolve_value(self.func, v) else {
-                continue;
-            };
-            match &air_val.kind {
-                AirValueKind::Const(AirConst::Aggregate(items)) => {
-                    for &x in items {
-                        if refs.insert(x) {
-                            work.push(x);
-                        }
-                    }
-                }
-                AirValueKind::Const(AirConst::ConstGep { base, indices, .. }) => {
-                    if refs.insert(*base) {
-                        work.push(*base);
-                    }
-                    for &idx in indices {
-                        if refs.insert(idx) {
-                            work.push(idx);
-                        }
-                    }
-                }
-                AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
-                    if refs.insert(*val) {
-                        work.push(*val);
-                    }
-                }
-                AirValueKind::Const(AirConst::ConstBinOp { lhs, rhs, .. }) => {
-                    if refs.insert(*lhs) {
-                        work.push(*lhs);
-                    }
-                    if refs.insert(*rhs) {
-                        work.push(*rhs);
-                    }
-                }
-                _ => {}
-            }
-        }
-        refs.retain(|&v| v < self.air.module_values.len());
-        refs
+        all_refs
     }
 
     pub(super) fn serialize_const_bytes(
