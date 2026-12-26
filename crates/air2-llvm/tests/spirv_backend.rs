@@ -6,7 +6,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use air2_core::{
-    CompilerContext, TargetCaps, TargetProfile, INPUT_METALLIB, TARGET_SPIRV,
+    CompilerContext, TargetCaps, TargetProfile, INPUT_METALLIB, SUBGROUP_ALL, SUBGROUP_CLUSTERED,
+    TARGET_SPIRV,
 };
 use air2_llvm::{compile_bitcode_to_spirv, compile_metallib_to_spirv, SpirvBackend};
 
@@ -17,19 +18,28 @@ const SPV_MAGIC: u32 = 0x0723_0203;
 const OP_CAPABILITY: u16 = 17;
 const OP_EXTENSION: u16 = 10;
 const OP_MEMORY_MODEL: u16 = 14;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_VARIABLE: u16 = 59;
 const OP_DECORATE: u16 = 71;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_CONTROL_BARRIER: u16 = 224;
 const OP_ATOMIC_IADD: u16 = 234;
 const OP_PHI: u16 = 245;
+const OP_GROUP_NON_UNIFORM_BROADCAST: u16 = 337;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_UP: u16 = 347;
+const OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN: u16 = 348;
 const OP_TYPE_COOP_MATRIX_KHR: u16 = 4456;
 const OP_COOP_MATRIX_LOAD_KHR: u16 = 4457;
 const OP_COOP_MATRIX_STORE_KHR: u16 = 4458;
 const OP_COOP_MATRIX_MUL_ADD_KHR: u16 = 4459;
 
 const CAP_INT64: u32 = 11;
+const CAP_GROUP_NON_UNIFORM_CLUSTERED: u32 = 67;
 const CAP_VULKAN_MEMORY_MODEL: u32 = 5345;
 const CAP_COOP_MATRIX_KHR: u32 = 6022;
 const DEC_SPEC_ID: u32 = 1;
@@ -912,6 +922,257 @@ fn real_metal40_and_metal41_compute_kernels_compile_to_spirv() {
             let info_v3d = inspect_spirv(&spv_v3d.words);
             assert!(info_v3d.spec_ids.contains(&65536));
             assert!(!info_v3d.capabilities.contains(&CAP_INT64));
+        }
+    }
+}
+
+fn find_extended_type_group_ops(words: &[u32]) -> Vec<(u16, u32)> {
+    use std::collections::HashSet;
+    let mut ext_types: HashSet<u32> = HashSet::new();
+    let mut hits = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let header = words[i];
+        let wc = (header >> 16) as usize;
+        let op = (header & 0xFFFF) as u16;
+        let ops = &words[i + 1..i + wc];
+        match op {
+            OP_TYPE_FLOAT if ops.len() >= 2 && ops[1] == 16 => {
+                ext_types.insert(ops[0]);
+            }
+            OP_TYPE_INT if ops.len() >= 2 && matches!(ops[1], 8 | 16 | 64) => {
+                ext_types.insert(ops[0]);
+            }
+            OP_TYPE_VECTOR if ops.len() >= 3 && ext_types.contains(&ops[1]) => {
+                ext_types.insert(ops[0]);
+            }
+            333..=366 if ops.len() >= 2 => {
+                if ext_types.contains(&ops[0]) {
+                    hits.push((op, ops[0]));
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    hits
+}
+
+#[test]
+fn subgroup_emulation_16_32_64_128_builtins_shuffle_ballot_reduce_prefix() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+declare i64 @air.simd_ballot.i64(i1)
+declare i32 @air.simd_shuffle.u.i32(i32, i16)
+declare i32 @air.simd_shuffle_xor.u.i32(i32, i16)
+declare i32 @air.simd_shuffle_down.u.i32(i32, i16)
+declare i32 @air.simd_shuffle_up.u.i32(i32, i16)
+declare i32 @air.simd_broadcast.u.i32(i32, i16)
+declare i32 @air.simd_sum.u.i32(i32)
+declare i32 @air.simd_product.u.i32(i32)
+declare i32 @air.simd_prefix_exclusive_sum.u.i32(i32)
+declare i32 @air.simd_prefix_inclusive_sum.u.i32(i32)
+declare i32 @air.simd_max.u.i32(i32)
+declare i32 @air.simd_min.u.i32(i32)
+declare i32 @air.simd_max.s.i32(i32)
+declare i32 @air.simd_min.s.i32(i32)
+declare i32 @air.simd_and.u.i32(i32)
+declare i32 @air.simd_or.u.i32(i32)
+declare i32 @air.simd_xor.u.i32(i32)
+declare i1 @air.simd_any.i1(i1)
+declare i1 @air.simd_all.i1(i1)
+
+define void @sg_all_ops(ptr addrspace(1) writeonly %out,
+                        i32 %tid,
+                        i32 %sg_size,
+                        i32 %sg_lane,
+                        i32 %sg_id,
+                        i32 %sg_cnt) {
+entry:
+  %base = add i32 %tid, %sg_size
+  %v0 = add i32 %base, %sg_lane
+  %v1 = add i32 %v0, %sg_id
+  %v = add i32 %v1, %sg_cnt
+  %s0 = call i32 @air.simd_shuffle.u.i32(i32 %v, i16 0)
+  %sx = call i32 @air.simd_shuffle_xor.u.i32(i32 %s0, i16 16)
+  %sd = call i32 @air.simd_shuffle_down.u.i32(i32 %sx, i16 1)
+  %su = call i32 @air.simd_shuffle_up.u.i32(i32 %sd, i16 1)
+  %sb = call i32 @air.simd_broadcast.u.i32(i32 %su, i16 3)
+  %pred = icmp eq i32 %sg_lane, 0
+  %bal64 = call i64 @air.simd_ballot.i64(i1 %pred)
+  %bal32 = trunc i64 %bal64 to i32
+  %sum = call i32 @air.simd_sum.u.i32(i32 %sb)
+  %prod = call i32 @air.simd_product.u.i32(i32 %v)
+  %pex = call i32 @air.simd_prefix_exclusive_sum.u.i32(i32 %v)
+  %pin = call i32 @air.simd_prefix_inclusive_sum.u.i32(i32 %v)
+  %umx = call i32 @air.simd_max.u.i32(i32 %v)
+  %umn = call i32 @air.simd_min.u.i32(i32 %v)
+  %smx = call i32 @air.simd_max.s.i32(i32 %v)
+  %smn = call i32 @air.simd_min.s.i32(i32 %v)
+  %band = call i32 @air.simd_and.u.i32(i32 %v)
+  %bor = call i32 @air.simd_or.u.i32(i32 %v)
+  %bxor = call i32 @air.simd_xor.u.i32(i32 %v)
+  %anyv = call i1 @air.simd_any.i1(i1 %pred)
+  %allv = call i1 @air.simd_all.i1(i1 %pred)
+  %va = zext i1 %anyv to i32
+  %vl = zext i1 %allv to i32
+  %a0 = add i32 %bal32, %sum
+  %a1 = add i32 %a0, %prod
+  %a2 = add i32 %a1, %pex
+  %a3 = add i32 %a2, %pin
+  %a4 = add i32 %a3, %umx
+  %a5 = add i32 %a4, %umn
+  %a6 = add i32 %a5, %smx
+  %a7 = add i32 %a6, %smn
+  %a8 = add i32 %a7, %band
+  %a9 = add i32 %a8, %bor
+  %a10 = add i32 %a9, %bxor
+  %a11 = add i32 %a10, %va
+  %res = add i32 %a11, %vl
+  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %tid
+  store i32 %res, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @sg_all_ops, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7, !8}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.write", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.thread_index_in_threadgroup"}
+!5 = !{i32 2, !"air.threads_per_simdgroup"}
+!6 = !{i32 3, !"air.thread_index_in_simdgroup"}
+!7 = !{i32 4, !"air.simdgroup_index_in_threadgroup"}
+!8 = !{i32 5, !"air.simdgroups_per_threadgroup"}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+
+    for sg_size in [16u32, 32, 64, 128] {
+        for clustered in [false, true] {
+            if sg_size <= 32 && clustered {
+                continue;
+            }
+            let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+            caps.subgroup_size = sg_size;
+            caps.subgroup_ops = if clustered {
+                SUBGROUP_ALL | SUBGROUP_CLUSTERED
+            } else {
+                SUBGROUP_ALL
+            };
+            let spv = compile_bitcode_to_spirv(&bc, "sg_all_ops", &caps).unwrap_or_else(|e| {
+                panic!("sg_all_ops failed (sg={sg_size}, clustered={clustered}): {e}")
+            });
+            let info = inspect_spirv(&spv.words);
+            if sg_size == 16 {
+                assert!(info.opcodes.contains(&OP_CONTROL_BARRIER));
+                assert!(!info.capabilities.contains(&CAP_GROUP_NON_UNIFORM_CLUSTERED));
+            } else if sg_size > 32 {
+                assert!(
+                    !info.opcodes.contains(&OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN),
+                    "sg={sg_size} must not emit raw ShuffleDown across 32-lane boundary"
+                );
+                assert!(
+                    !info.opcodes.contains(&OP_GROUP_NON_UNIFORM_SHUFFLE_UP),
+                    "sg={sg_size} must not emit raw ShuffleUp across 32-lane boundary"
+                );
+                assert!(
+                    !info.opcodes.contains(&OP_GROUP_NON_UNIFORM_BROADCAST),
+                    "sg={sg_size} must isolate broadcast via Shuffle"
+                );
+                assert!(info.opcodes.contains(&OP_GROUP_NON_UNIFORM_SHUFFLE));
+                assert!(info.opcodes.contains(&OP_GROUP_NON_UNIFORM_SHUFFLE_XOR));
+                assert_eq!(
+                    info.capabilities.contains(&CAP_GROUP_NON_UNIFORM_CLUSTERED),
+                    clustered
+                );
+            }
+        }
+    }
+
+    // Verify no-Int64 ballot narrowing works on sg=64/128 as well as sg=16/32.
+    for sg_size in [16u32, 32, 64, 128] {
+        let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+        caps.has_int64 = false;
+        caps.subgroup_size = sg_size;
+        caps.subgroup_ops = SUBGROUP_ALL | SUBGROUP_CLUSTERED;
+        let spv = compile_bitcode_to_spirv(&bc, "sg_all_ops", &caps)
+            .unwrap_or_else(|e| panic!("sg_all_ops no-int64 failed (sg={sg_size}): {e}"));
+        let info = inspect_spirv(&spv.words);
+        assert!(!info.capabilities.contains(&CAP_INT64));
+    }
+}
+
+#[test]
+fn subgroup_extended_types_widens_fp16_when_disabled_and_uses_native_when_enabled() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+declare <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float)
+declare <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p1f16(ptr addrspace(1), <2 x i64>, <2 x i64>, <2 x i64>)
+declare <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half>, <64 x half>, <64 x float>)
+declare void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float>, ptr addrspace(1), <2 x i64>, <2 x i64>, <2 x i64>)
+declare half @air.simd_shuffle.f16(half, i16)
+
+define void @mma_and_f16_shuf(ptr addrspace(1) readonly %a,
+                              ptr addrspace(1) readonly %b,
+                              ptr addrspace(1) writeonly %c,
+                              i32 %tid) {
+entry:
+  %ma = call <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p1f16(ptr addrspace(1) %a, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer)
+  %mb = call <64 x half> @air.simdgroup_matrix_8x8_load.v64f16.p1f16(ptr addrspace(1) %b, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer)
+  %acc = call <64 x float> @air.simdgroup_matrix_8x8_init_filled.v64f32.f32(float 0.000000e+00)
+  %mc = call <64 x float> @air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32(<64 x half> %ma, <64 x half> %mb, <64 x float> %acc)
+  call void @air.simdgroup_matrix_8x8_store.v64f32.p1f32(<64 x float> %mc, ptr addrspace(1) %c, <2 x i64> <i64 8, i64 8>, <2 x i64> <i64 1, i64 8>, <2 x i64> zeroinitializer)
+  %pa = getelementptr inbounds half, ptr addrspace(1) %a, i32 %tid
+  %hv = load half, ptr addrspace(1) %pa, align 2
+  %sh = call half @air.simd_shuffle.f16(half %hv, i16 1)
+  %fv = fpext half %sh to float
+  %pc = getelementptr inbounds float, ptr addrspace(1) %c, i32 %tid
+  store float %fv, ptr addrspace(1) %pc, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @mma_and_f16_shuf, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.thread_index_in_threadgroup"}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+
+    for sg_size in [16u32, 32, 64, 128] {
+        let mut caps_no_ext = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+        caps_no_ext.subgroup_size = sg_size;
+        caps_no_ext.has_subgroup_extended_types = false;
+        let spv_no_ext = compile_bitcode_to_spirv(&bc, "mma_and_f16_shuf", &caps_no_ext)
+            .unwrap_or_else(|e| panic!("mma_and_f16_shuf no-ext failed (sg={sg_size}): {e}"));
+        let _ = inspect_spirv(&spv_no_ext.words);
+        let ext_hits = find_extended_type_group_ops(&spv_no_ext.words);
+        assert!(
+            ext_hits.is_empty(),
+            "sg={sg_size} without shaderSubgroupExtendedTypes must widen all f16/i16/i8 group ops, got {ext_hits:?}"
+        );
+
+        let mut caps_ext = caps_no_ext;
+        caps_ext.has_subgroup_extended_types = true;
+        let spv_ext = compile_bitcode_to_spirv(&bc, "mma_and_f16_shuf", &caps_ext)
+            .unwrap_or_else(|e| panic!("mma_and_f16_shuf ext failed (sg={sg_size}): {e}"));
+        let _ = inspect_spirv(&spv_ext.words);
+        let native_hits = find_extended_type_group_ops(&spv_ext.words);
+        if sg_size >= 32 {
+            assert!(
+                !native_hits.is_empty(),
+                "sg={sg_size} with shaderSubgroupExtendedTypes=true should emit native f16 shuffle"
+            );
+        } else {
+            assert!(
+                native_hits.is_empty(),
+                "sg=16 uses f32 workgroup scratch and never emits f16 group ops"
+            );
         }
     }
 }

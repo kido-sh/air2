@@ -62,6 +62,7 @@ pub const SUBGROUP_ARITHMETIC: u32 = 1 << 2;
 pub const SUBGROUP_BALLOT: u32 = 1 << 3;
 pub const SUBGROUP_SHUFFLE: u32 = 1 << 4;
 pub const SUBGROUP_SHUFFLE_RELATIVE: u32 = 1 << 5;
+pub const SUBGROUP_CLUSTERED: u32 = 1 << 6;
 pub const SUBGROUP_ALL: u32 = SUBGROUP_BASIC
     | SUBGROUP_VOTE
     | SUBGROUP_ARITHMETIC
@@ -209,6 +210,8 @@ pub struct TargetCaps {
     pub has_coop_matrix_fp32_8x8: bool,
     /// Probe-gated `SPV_KHR_ray_query` (`VK_KHR_ray_query` + `VK_KHR_acceleration_structure`) support.
     pub has_ray_query: bool,
+    /// Probe-gated Vulkan 1.2 `shaderSubgroupExtendedTypes` support (`f16`/`i8`/`i16`/`i64` subgroup ops).
+    pub has_subgroup_extended_types: bool,
     /// Maximum threadgroup / workgroup shared memory in bytes.
     pub max_workgroup_memory: u32,
     /// Bitmask of supported subgroup operations (`SUBGROUP_*`).
@@ -251,6 +254,7 @@ impl TargetCaps {
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
+                has_subgroup_extended_types: false,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
@@ -270,6 +274,7 @@ impl TargetCaps {
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
+                has_subgroup_extended_types: false,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
@@ -289,6 +294,7 @@ impl TargetCaps {
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
+                has_subgroup_extended_types: false,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
@@ -308,6 +314,7 @@ impl TargetCaps {
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
+                has_subgroup_extended_types: false,
                 max_workgroup_memory: V3D_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
@@ -327,6 +334,7 @@ impl TargetCaps {
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
                 has_ray_query: false,
+                has_subgroup_extended_types: false,
                 max_workgroup_memory: WEBGPU_MIN_WG_MEM,
                 subgroup_ops: 0,
                 subgroup_size: DEF_SUBGROUP_SIZE,

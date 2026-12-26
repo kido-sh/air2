@@ -67,6 +67,7 @@ static_assert(AIR2SPV_SUBGROUP_BALLOT == AIR2_SUBGROUP_BALLOT, "subgroup bit mis
 static_assert(AIR2SPV_SUBGROUP_SHUFFLE == AIR2_SUBGROUP_SHUFFLE, "subgroup bit mismatch");
 static_assert(AIR2SPV_SUBGROUP_SHUFFLE_RELATIVE == AIR2_SUBGROUP_SHUFFLE_RELATIVE,
               "subgroup bit mismatch");
+static_assert(AIR2SPV_SUBGROUP_CLUSTERED == AIR2_SUBGROUP_CLUSTERED, "subgroup bit mismatch");
 static_assert(AIR2_TEX_BIND_BASE == 32u && AIR2_SAMP_BIND_BASE == 48u, "graphics bind base mismatch");
 static_assert(AIR2_LOCAL_SIZE_ID_BASE > AIR2_MAX_FC_SPEC_ID, "LocalSizeId overlaps FC range");
 
@@ -1938,7 +1939,41 @@ struct Compiler {
       }
     }
     if (!dyn_wg_args.empty()) {
-      uint32_t rem = (max_wg > wg_bytes_used) ? (max_wg - wg_bytes_used) : 0u;
+      uint32_t sg32_reserve = 0u;
+      if (spv.hw_caps.subgroup_size == 16u) {
+        bool need_u32_scratch = false;
+        bool need_shuf_fp = false;
+        bool need_shuf_int = false;
+        for (llvm::BasicBlock &bb : fn) {
+          for (llvm::Instruction &inst : bb) {
+            auto *ci = llvm::dyn_cast<llvm::CallInst>(&inst);
+            if (!ci) continue;
+            llvm::Function *callee = ci->getCalledFunction();
+            if (!callee) continue;
+            llvm::StringRef cn = callee->getName();
+            if (cn.starts_with("air.simd_ballot") || cn.starts_with("air.simd_any") ||
+                cn.starts_with("air.simd_all") || cn.starts_with("air.simd_sum") ||
+                cn.starts_with("air.simd_product") || cn.starts_with("air.simd_min") ||
+                cn.starts_with("air.simd_max") || cn.starts_with("air.simd_and") ||
+                cn.starts_with("air.simd_or") || cn.starts_with("air.simd_xor") ||
+                cn.starts_with("air.simd_prefix_")) {
+              need_u32_scratch = true;
+            } else if (cn.starts_with("air.simd_shuffle") || cn.starts_with("air.simd_broadcast")) {
+              llvm::Type *rt = ci->getType();
+              if (rt->isFloatTy() || rt->isHalfTy()) need_shuf_fp = true;
+              else need_shuf_int = true;
+            } else if (cn.starts_with("air.simdgroup_matrix_8x8_multiply")) {
+              need_shuf_fp = true;
+            }
+          }
+        }
+        if (need_u32_scratch) sg32_reserve += 64u * 4u;
+        if (need_shuf_fp) sg32_reserve += 1024u * 4u;
+        if (need_shuf_int) sg32_reserve += 1024u * 4u;
+      }
+      uint32_t rem = (max_wg > wg_bytes_used + sg32_reserve)
+                         ? (max_wg - wg_bytes_used - sg32_reserve)
+                         : 0u;
       uint32_t per_arg = (rem / static_cast<uint32_t>(dyn_wg_args.size())) & ~15u;
       uint32_t sz = std::min(kDefaultDynWgBytes, per_arg);
       if (sz < 16u || sz > max_wg - wg_bytes_used) {
@@ -2503,6 +2538,52 @@ struct Compiler {
         is_vec3 = false;
         break;
       }
+      if (spv.hw_caps.subgroup_size > 32u) {
+        /* Partition wide hardware subgroups (64/128 lanes) into isolated 32-lane virtual SIMD groups. */
+        if (bk == BuiltinKind::SubgroupSize) {
+          raw_id = spv.get_const_u32(32u);
+        } else if (bk == BuiltinKind::NumSubgroups) {
+          uint32_t lx_ly = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpIMul, {u32, lx_ly, spv.spec_lx, spv.spec_ly});
+          uint32_t total = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpIMul, {u32, total, lx_ly, spv.spec_lz});
+          uint32_t plus31 = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpIAdd, {u32, plus31, total, spv.get_const_u32(31u)});
+          raw_id = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpShiftRightLogical, {u32, raw_id, plus31, spv.get_const_u32(5u)});
+        } else if (bk == BuiltinKind::SubgroupLocalInvocationId) {
+          uint32_t svar = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
+          if (!svar) return 0;
+          uint32_t hw_lane = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpLoad, {u32, hw_lane, svar});
+          raw_id = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, raw_id, hw_lane, spv.get_const_u32(31u)});
+        } else {
+          /* SubgroupId: hw_sg * (runtime_hw_sg_size >> 5) + (hw_lane >> 5). Works dynamically for 32/64/128. */
+          uint32_t sg_var = get_or_create_builtin_var(BuiltinKind::SubgroupId);
+          uint32_t sz_var = get_or_create_builtin_var(BuiltinKind::SubgroupSize);
+          uint32_t ln_var = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
+          if (!sg_var || !sz_var || !ln_var) return 0;
+          uint32_t hw_sg = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpLoad, {u32, hw_sg, sg_var});
+          uint32_t hw_sz = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpLoad, {u32, hw_sz, sz_var});
+          uint32_t hw_lane = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpLoad, {u32, hw_lane, ln_var});
+          uint32_t vgroups_per_hw = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpShiftRightLogical,
+                      {u32, vgroups_per_hw, hw_sz, spv.get_const_u32(5u)});
+          uint32_t sg_base = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpIMul, {u32, sg_base, hw_sg, vgroups_per_hw});
+          uint32_t sub_idx = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpShiftRightLogical,
+                      {u32, sub_idx, hw_lane, spv.get_const_u32(5u)});
+          raw_id = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpIAdd, {u32, raw_id, sg_base, sub_idx});
+        }
+        is_vec3 = false;
+        break;
+      }
       uint32_t var = get_or_create_builtin_var(bk);
       if (!var) return 0;
       raw_id = spv.alloc_id();
@@ -2700,7 +2781,7 @@ struct Compiler {
             ok = true;
           }
         }
-        if (!spv.hw_caps.has_int64 && spv.hw_caps.subgroup_size <= 32u) {
+        if (!spv.hw_caps.has_int64) {
           if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&inst)) {
             if (llvm::Function *callee = ci->getCalledFunction()) {
               llvm::StringRef cn = callee->getName();
@@ -4743,7 +4824,8 @@ struct Compiler {
       ma.is_coop = false;
       ma.coop_use = 0;
     }
-    if (!spv.hw_caps.has_coop_matrix_fp16_8x8 && !spv.hw_caps.has_coop_matrix_fp32_8x8) {
+    if ((!spv.hw_caps.has_coop_matrix_fp16_8x8 && !spv.hw_caps.has_coop_matrix_fp32_8x8) ||
+        spv.hw_caps.subgroup_size != 32u) {
       return;
     }
     std::unordered_set<const llvm::BasicBlock *> reachable(order.begin(), order.end());
@@ -5267,9 +5349,14 @@ struct Compiler {
     }
     uint32_t svar = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
     if (!svar) return 0;
-    uint32_t lane = spv.alloc_id();
-    spv.emit_op(cur_body, spv::OpLoad, {u32, lane, svar});
-    return lane;
+    uint32_t hw_lane = spv.alloc_id();
+    spv.emit_op(cur_body, spv::OpLoad, {u32, hw_lane, svar});
+    if (spv.hw_caps.subgroup_size > 32u) {
+      uint32_t lane = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, lane, hw_lane, spv.get_const_u32(31u)});
+      return lane;
+    }
+    return hw_lane;
   }
 
   uint32_t emit_mat_fallback_shuffle(uint32_t val_id, llvm::Type *elem_ty, uint32_t lane_id) {
@@ -5340,10 +5427,36 @@ struct Compiler {
     }
     spv.caps.insert(spv::CapabilityGroupNonUniform);
     spv.caps.insert(spv::CapabilityGroupNonUniformShuffle);
+    uint32_t target_lane = lane_id;
+    if (spv.hw_caps.subgroup_size > 32u) {
+      uint32_t u32 = spv.get_int(32);
+      uint32_t svar = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
+      if (!svar) return 0;
+      uint32_t hw_lane = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpLoad, {u32, hw_lane, svar});
+      uint32_t base = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, base, hw_lane, spv.get_const_u32(~31u)});
+      uint32_t t32 = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, t32, lane_id, spv.get_const_u32(31u)});
+      target_lane = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, target_lane, base, t32});
+    }
+    if (elem_ty->isHalfTy() && !spv.hw_caps.has_subgroup_extended_types) {
+      uint32_t f32 = spv.get_float(32);
+      uint32_t wf = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpFConvert, {f32, wf, val_id});
+      uint32_t shuf = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpGroupNonUniformShuffle,
+                  {f32, shuf, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
+                   wf, target_lane});
+      uint32_t h = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpFConvert, {elem_spv, h, shuf});
+      return h;
+    }
     uint32_t id = spv.alloc_id();
     spv.emit_op(cur_body, spv::OpGroupNonUniformShuffle,
                 {elem_spv, id, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
-                 val_id, lane_id});
+                 val_id, target_lane});
     return id;
   }
 
@@ -6364,54 +6477,51 @@ struct Compiler {
     uint32_t max_wg_budget = spv.hw_caps.max_workgroup_memory
                                  ? std::min(spv.hw_caps.max_workgroup_memory, kMaxWorkgroupBytes)
                                  : kMaxWorkgroupBytes;
-    auto emit_subgroup_arith = [&](spv::Op fp_op, spv::Op int_op, spv::GroupOperation gop) -> bool {
-      if (ci->arg_size() < 1) return spv.fail("missing subgroup arith arg");
-      uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_ARITHMETIC;
-      if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
-        return spv.fail("subgroup arithmetic capability unsupported by GPU");
+    auto make_i32_llvm_ty = [&](llvm::Type *orig_ty) -> llvm::Type * {
+      llvm::Type *i32_ty = llvm::Type::getInt32Ty(mod.getContext());
+      if (auto *vt = llvm::dyn_cast<llvm::FixedVectorType>(orig_ty)) {
+        return llvm::FixedVectorType::get(i32_ty, vt->getNumElements());
       }
-      if ((!rty->isFPOrFPVectorTy() && !is_nonbool_int(rty)) ||
-          ci->getArgOperand(0)->getType() != rty) {
-        return spv.fail("subgroup arithmetic operand type mismatch");
+      return i32_ty;
+    };
+    auto emit_select_like = [&](uint32_t val_spv_ty, llvm::Type *val_llvm_ty, uint32_t cond_b,
+                                uint32_t t_val, uint32_t f_val) -> uint32_t {
+      uint32_t cond = cond_b;
+      uint32_t lanes = vec_lanes(val_llvm_ty);
+      if (lanes > 1u) {
+        uint32_t bvec = spv.get_vec(spv.get_bool(), lanes);
+        cond = spv.alloc_id();
+        std::vector<uint32_t> args = {bvec, cond};
+        for (uint32_t i = 0; i < lanes; i++) args.push_back(cond_b);
+        spv.emit_op_vec(cur_body, spv::OpCompositeConstruct, args);
+      }
+      uint32_t res = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpSelect, {val_spv_ty, res, cond, t_val, f_val});
+      return res;
+    };
+    auto emit_sg_ballot_u32 = [&](uint32_t pred) -> uint32_t {
+      uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_BALLOT;
+      if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
+        spv.fail("subgroup ballot capability unsupported by GPU");
+        return 0;
       }
       spv.caps.insert(spv::CapabilityGroupNonUniform);
-      spv.caps.insert(spv::CapabilityGroupNonUniformArithmetic);
-      uint32_t a = get_val(ci->getArgOperand(0));
-      if (!a) return false;
-
-      bool is_bf16 = rty->getScalarType()->isBFloatTy();
-      bool is_half_emul = (spv.hw_caps.subgroup_size == 16u && rty->isHalfTy());
-      if (spv.hw_caps.subgroup_size == 16u &&
-          !(rty->isFloatTy() || rty->isIntegerTy(32) || rty->isHalfTy() || rty->isBFloatTy())) {
-        return spv.fail("unsupported type for 32-lane simdgroup arithmetic emulation on 16-lane GPU");
-      }
-
-      uint32_t work_a = a;
-      uint32_t work_spv_ty = spv_rty;
-      bool work_is_fp = rty->isFPOrFPVectorTy();
-      if (is_bf16) {
-        llvm::Type *f32_llvm = make_f32_llvm_ty(rty);
-        work_spv_ty = spv.map_llvm_type(f32_llvm);
-        work_a = emit_bf16_to_f32(a, rty);
-        if (!work_spv_ty || !work_a) return false;
-      } else if (is_half_emul) {
-        work_spv_ty = spv.get_float(32);
-        uint32_t af = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpFConvert, {work_spv_ty, af, a});
-        work_a = af;
-      }
-
-      uint32_t id = spv.alloc_id();
-      spv.emit_op(cur_body, work_is_fp ? fp_op : int_op,
-                  {work_spv_ty, id, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
-                   static_cast<uint32_t>(gop), work_a});
-
+      spv.caps.insert(spv::CapabilityGroupNonUniformBallot);
+      uint32_t u32 = spv.get_int(32);
+      uint32_t bty = spv.get_bool();
+      uint32_t uvec4 = spv.get_vec(u32, 4);
+      uint32_t bvec = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpGroupNonUniformBallot,
+                  {uvec4, bvec, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)), pred});
       if (spv.hw_caps.subgroup_size == 16u) {
-        /* Pair adjacent 16-lane halves via 256B workgroup u32 scratch (atomic store avoids races). */
-        uint32_t u32 = spv.get_int(32);
-        uint32_t bty = spv.get_bool();
+        /* Pair adjacent 16-lane halves into a 32-lane virtual SIMD-group mask via 256B WG scratch. */
+        uint32_t b0 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, b0, bvec, 0u});
+        uint32_t half_mask = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, half_mask, b0, spv.get_const_u32(0xFFFFu)});
+
         uint32_t lvar = get_or_create_builtin_var(BuiltinKind::LocalInvocationIndex);
-        if (!lvar) return false;
+        if (!lvar) return 0;
         uint32_t raw_lid = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpLoad, {u32, raw_lid, lvar});
         uint32_t hw_sg = spv.alloc_id();
@@ -6420,9 +6530,9 @@ struct Compiler {
         spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, sg_idx, hw_sg, spv.get_const_u32(63u)});
 
         uint32_t wg_xy = spv.alloc_id();
-      spv.emit_op(cur_body, spv::OpIMul, {u32, wg_xy, spv.spec_lx, spv.spec_ly});
-      uint32_t wg_tot = spv.alloc_id();
-      spv.emit_op(cur_body, spv::OpIMul, {u32, wg_tot, wg_xy, spv.spec_lz});
+        spv.emit_op(cur_body, spv::OpIMul, {u32, wg_xy, spv.spec_lx, spv.spec_ly});
+        uint32_t wg_tot = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIMul, {u32, wg_tot, wg_xy, spv.spec_lz});
         uint32_t plus15 = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpIAdd, {u32, plus15, wg_tot, spv.get_const_u32(15u)});
         uint32_t hw_nsg = spv.alloc_id();
@@ -6430,26 +6540,13 @@ struct Compiler {
 
         uint32_t ptr_ty = 0;
         uint32_t scratch_var = spv.get_sg32_scratch_u32(wg_bytes_used, max_wg_budget, &ptr_ty);
-        if (!scratch_var) return false;
+        if (!scratch_var) return 0;
 
-        uint32_t pub_val = id;
-        if (gop != spv::GroupOperationReduce) {
-          pub_val = spv.alloc_id();
-          spv.emit_op(cur_body, work_is_fp ? fp_op : int_op,
-                      {work_spv_ty, pub_val,
-                       spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
-                       static_cast<uint32_t>(spv::GroupOperationReduce), work_a});
-        }
-        uint32_t pub_u32 = pub_val;
-        if (work_is_fp) {
-          pub_u32 = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpBitcast, {u32, pub_u32, pub_val});
-        }
         uint32_t st_ptr = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpAccessChain, {ptr_ty, st_ptr, scratch_var, sg_idx});
         spv.emit_op(cur_body, spv::OpAtomicStore,
                     {st_ptr, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeWorkgroup)),
-                     spv.get_const_u32(0u), pub_u32});
+                     spv.get_const_u32(0u), half_mask});
         uint32_t sem = static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) |
                        static_cast<uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
         spv.emit_op(cur_body, spv::OpControlBarrier,
@@ -6457,90 +6554,448 @@ struct Compiler {
                      spv.get_const_u32(static_cast<uint32_t>(spv::ScopeWorkgroup)),
                      spv.get_const_u32(sem)});
 
-        if (gop == spv::GroupOperationReduce) {
-          uint32_t partner = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpBitwiseXor, {u32, partner, hw_sg, spv.get_const_u32(1u)});
-          uint32_t has_partner = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpULessThan, {bty, has_partner, partner, hw_nsg});
-          uint32_t partner_idx = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, partner_idx, partner, spv.get_const_u32(63u)});
-          uint32_t safe_partner = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpSelect, {u32, safe_partner, has_partner, partner_idx, sg_idx});
-          uint32_t ld_ptr = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpAccessChain, {ptr_ty, ld_ptr, scratch_var, safe_partner});
-          uint32_t pval_u32 = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpLoad, {u32, pval_u32, ld_ptr});
-          uint32_t pval = pval_u32;
-          if (work_is_fp) {
-            pval = spv.alloc_id();
-            spv.emit_op(cur_body, spv::OpBitcast, {work_spv_ty, pval, pval_u32});
-          }
-          uint32_t comb = 0;
-          if (work_is_fp) {
-            if (fp_op == spv::OpGroupNonUniformFAdd) {
-              comb = spv.alloc_id();
-              spv.emit_op(cur_body, spv::OpFAdd, {work_spv_ty, comb, id, pval});
-            } else if (fp_op == spv::OpGroupNonUniformFMax) {
-              comb = emit_glsl_ext(work_spv_ty, GLSLstd450FMax, {id, pval});
-            } else {
-              comb = emit_glsl_ext(work_spv_ty, GLSLstd450FMin, {id, pval});
-            }
-          } else {
-            if (int_op == spv::OpGroupNonUniformIAdd) {
-              comb = spv.alloc_id();
-              spv.emit_op(cur_body, spv::OpIAdd, {work_spv_ty, comb, id, pval});
-            } else if (int_op == spv::OpGroupNonUniformSMax) {
-              comb = emit_glsl_ext(work_spv_ty, GLSLstd450SMax, {id, pval});
-            } else {
-              comb = emit_glsl_ext(work_spv_ty, GLSLstd450SMin, {id, pval});
-            }
-          }
-          uint32_t res = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpSelect, {work_spv_ty, res, has_partner, comb, id});
-          id = res;
-        } else {
-          /* 32-lane ExclusiveScan / InclusiveScan: odd half adds even half's 16-lane total. */
-          uint32_t even_idx = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, even_idx, sg_idx, spv.get_const_u32(~1u & 63u)});
-          uint32_t odd_bit = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, odd_bit, sg_idx, spv.get_const_u32(1u)});
-          uint32_t is_odd = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpINotEqual, {bty, is_odd, odd_bit, spv.get_const_u32(0u)});
-          uint32_t ld_ptr = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpAccessChain, {ptr_ty, ld_ptr, scratch_var, even_idx});
-          uint32_t eval_u32 = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpLoad, {u32, eval_u32, ld_ptr});
-          uint32_t eval = eval_u32;
-          if (work_is_fp) {
-            eval = spv.alloc_id();
-            spv.emit_op(cur_body, spv::OpBitcast, {work_spv_ty, eval, eval_u32});
-          }
-          uint32_t shifted = spv.alloc_id();
-          spv.emit_op(cur_body, work_is_fp ? spv::OpFAdd : spv::OpIAdd,
-                      {work_spv_ty, shifted, id, eval});
-          uint32_t res = spv.alloc_id();
-          spv.emit_op(cur_body, spv::OpSelect, {work_spv_ty, res, is_odd, shifted, id});
-          id = res;
-        }
+        uint32_t even_sg = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, even_sg, hw_sg, spv.get_const_u32(~1u)});
+        uint32_t odd_sg = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, odd_sg, even_sg, spv.get_const_u32(1u)});
+        uint32_t even_idx = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, even_idx, even_sg, spv.get_const_u32(63u)});
+        uint32_t odd_idx = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, odd_idx, odd_sg, spv.get_const_u32(63u)});
+        uint32_t has_odd = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpULessThan, {bty, has_odd, odd_sg, hw_nsg});
+        uint32_t safe_odd_idx = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSelect, {u32, safe_odd_idx, has_odd, odd_idx, even_idx});
+
+        uint32_t lo_ptr = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpAccessChain, {ptr_ty, lo_ptr, scratch_var, even_idx});
+        uint32_t lo16 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpLoad, {u32, lo16, lo_ptr});
+
+        uint32_t hi_ptr = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpAccessChain, {ptr_ty, hi_ptr, scratch_var, safe_odd_idx});
+        uint32_t raw_hi16 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpLoad, {u32, raw_hi16, hi_ptr});
+        uint32_t hi16 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSelect, {u32, hi16, has_odd, raw_hi16, spv.get_const_u32(0u)});
+        uint32_t hi_sh = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpShiftLeftLogical, {u32, hi_sh, hi16, spv.get_const_u32(16u)});
+        uint32_t mask32 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, mask32, lo16, hi_sh});
+
         spv.emit_op(cur_body, spv::OpControlBarrier,
                     {spv.get_const_u32(static_cast<uint32_t>(spv::ScopeWorkgroup)),
                      spv.get_const_u32(static_cast<uint32_t>(spv::ScopeWorkgroup)),
                      spv.get_const_u32(sem)});
+        return mask32;
+      }
+      if (spv.hw_caps.subgroup_size > 32u) {
+        /* Extract the 32-bit ballot word belonging to this lane's virtual 32-lane SIMD-group. */
+        uint32_t svar = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
+        if (!svar) return 0;
+        uint32_t hw_lane = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpLoad, {u32, hw_lane, svar});
+        uint32_t widx = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpShiftRightLogical, {u32, widx, hw_lane, spv.get_const_u32(5u)});
+        uint32_t w0 = spv.alloc_id(), w1 = spv.alloc_id(), w2 = spv.alloc_id(), w3 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, w0, bvec, 0u});
+        spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, w1, bvec, 1u});
+        spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, w2, bvec, 2u});
+        spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, w3, bvec, 3u});
+        uint32_t bit0 = spv.alloc_id(), bit1 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, bit0, widx, spv.get_const_u32(1u)});
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, bit1, widx, spv.get_const_u32(2u)});
+        uint32_t c0 = spv.alloc_id(), c1 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpINotEqual, {bty, c0, bit0, spv.get_const_u32(0u)});
+        spv.emit_op(cur_body, spv::OpINotEqual, {bty, c1, bit1, spv.get_const_u32(0u)});
+        uint32_t w01 = spv.alloc_id(), w23 = spv.alloc_id(), mask32 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSelect, {u32, w01, c0, w1, w0});
+        spv.emit_op(cur_body, spv::OpSelect, {u32, w23, c0, w3, w2});
+        spv.emit_op(cur_body, spv::OpSelect, {u32, mask32, c1, w23, w01});
+        return mask32;
+      }
+      uint32_t lo = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, lo, bvec, 0u});
+      return lo;
+    };
+    auto emit_combine_op = [&](uint32_t work_spv_ty, bool work_is_fp, spv::Op fp_op, spv::Op int_op,
+                               uint32_t lhs, uint32_t rhs) -> uint32_t {
+      if (work_is_fp) {
+        if (fp_op == spv::OpGroupNonUniformFAdd) {
+          uint32_t r = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpFAdd, {work_spv_ty, r, lhs, rhs});
+          return r;
+        }
+        if (fp_op == spv::OpGroupNonUniformFMul) {
+          uint32_t r = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpFMul, {work_spv_ty, r, lhs, rhs});
+          return r;
+        }
+        if (fp_op == spv::OpGroupNonUniformFMax) {
+          return emit_glsl_ext(work_spv_ty, GLSLstd450FMax, {lhs, rhs});
+        }
+        return emit_glsl_ext(work_spv_ty, GLSLstd450FMin, {lhs, rhs});
+      }
+      if (int_op == spv::OpGroupNonUniformIAdd) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIAdd, {work_spv_ty, r, lhs, rhs});
+        return r;
+      }
+      if (int_op == spv::OpGroupNonUniformIMul) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpIMul, {work_spv_ty, r, lhs, rhs});
+        return r;
+      }
+      if (int_op == spv::OpGroupNonUniformBitwiseAnd) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {work_spv_ty, r, lhs, rhs});
+        return r;
+      }
+      if (int_op == spv::OpGroupNonUniformBitwiseOr) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseOr, {work_spv_ty, r, lhs, rhs});
+        return r;
+      }
+      if (int_op == spv::OpGroupNonUniformBitwiseXor) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseXor, {work_spv_ty, r, lhs, rhs});
+        return r;
+      }
+      if (int_op == spv::OpGroupNonUniformSMax) {
+        return emit_glsl_ext(work_spv_ty, GLSLstd450SMax, {lhs, rhs});
+      }
+      if (int_op == spv::OpGroupNonUniformUMax) {
+        return emit_glsl_ext(work_spv_ty, GLSLstd450UMax, {lhs, rhs});
+      }
+      if (int_op == spv::OpGroupNonUniformSMin) {
+        return emit_glsl_ext(work_spv_ty, GLSLstd450SMin, {lhs, rhs});
+      }
+      return emit_glsl_ext(work_spv_ty, GLSLstd450UMin, {lhs, rhs});
+    };
+    auto emit_scan_identity = [&](uint32_t work_spv_ty, llvm::Type *work_llvm_ty,
+                                  bool is_mul) -> uint32_t {
+      llvm::Type *sc = work_llvm_ty->getScalarType();
+      uint32_t c_sc = 0;
+      if (sc->isFloatTy()) {
+        c_sc = spv.get_const_f32(is_mul ? 1.0f : 0.0f);
+      } else if (sc->isHalfTy()) {
+        c_sc = spv.get_const_fp_bits(16u, is_mul ? kF16OneBits : 0u);
+      } else if (sc->isIntegerTy()) {
+        c_sc = spv.get_const_int(sc->getIntegerBitWidth(), is_mul ? 1u : 0u);
+      } else {
+        return 0;
+      }
+      uint32_t lanes = vec_lanes(work_llvm_ty);
+      if (lanes == 1u) return c_sc;
+      uint32_t vec_id = spv.alloc_id();
+      std::vector<uint32_t> args = {work_spv_ty, vec_id};
+      for (uint32_t i = 0; i < lanes; i++) args.push_back(c_sc);
+      spv.emit_op_vec(cur_body, spv::OpCompositeConstruct, args);
+      return vec_id;
+    };
+    auto emit_sg_widen = [&](uint32_t val, llvm::Type *orig_ty, bool for_arith, bool signed_int,
+                             bool force_32, uint32_t &out_spv_ty,
+                             llvm::Type *&out_llvm_ty) -> uint32_t {
+      llvm::Type *sc = orig_ty->getScalarType();
+      bool ext_needed = force_32 || !spv.hw_caps.has_subgroup_extended_types;
+      if (sc->isBFloatTy()) {
+        if (for_arith) {
+          out_llvm_ty = make_f32_llvm_ty(orig_ty);
+          out_spv_ty = spv.map_llvm_type(out_llvm_ty);
+          return (out_spv_ty ? emit_bf16_to_f32(val, orig_ty) : 0u);
+        }
+        if (ext_needed) {
+          out_llvm_ty = make_i32_llvm_ty(orig_ty);
+          out_spv_ty = spv.map_llvm_type(out_llvm_ty);
+          if (!out_spv_ty) return 0u;
+          uint32_t w = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpUConvert, {out_spv_ty, w, val});
+          return w;
+        }
+      } else if (sc->isHalfTy() && ext_needed) {
+        out_llvm_ty = make_f32_llvm_ty(orig_ty);
+        out_spv_ty = spv.map_llvm_type(out_llvm_ty);
+        if (!out_spv_ty) return 0u;
+        uint32_t w = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpFConvert, {out_spv_ty, w, val});
+        return w;
+      } else if ((sc->isIntegerTy(8) || sc->isIntegerTy(16)) && ext_needed) {
+        out_llvm_ty = make_i32_llvm_ty(orig_ty);
+        out_spv_ty = spv.map_llvm_type(out_llvm_ty);
+        if (!out_spv_ty) return 0u;
+        uint32_t w = spv.alloc_id();
+        spv.emit_op(cur_body, signed_int ? spv::OpSConvert : spv::OpUConvert, {out_spv_ty, w, val});
+        return w;
+      }
+      out_llvm_ty = orig_ty;
+      out_spv_ty = spv.map_llvm_type(orig_ty);
+      return val;
+    };
+    auto emit_sg_narrow = [&](uint32_t val, llvm::Type *orig_ty, llvm::Type *work_llvm_ty,
+                              bool for_arith, uint32_t orig_spv_ty) -> uint32_t {
+      if (orig_ty == work_llvm_ty) return val;
+      llvm::Type *sc = orig_ty->getScalarType();
+      if (sc->isBFloatTy()) {
+        if (for_arith) return emit_f32_to_bf16(val, work_llvm_ty);
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpUConvert, {orig_spv_ty, r, val});
+        return r;
+      }
+      if (sc->isHalfTy()) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpFConvert, {orig_spv_ty, r, val});
+        return r;
+      }
+      uint32_t r = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpUConvert, {orig_spv_ty, r, val});
+      return r;
+    };
+    auto emit_subgroup_arith = [&](spv::Op fp_op, spv::Op int_op, spv::GroupOperation gop) -> bool {
+      if (ci->arg_size() < 1) return spv.fail("missing subgroup arith arg");
+      if ((!rty->isFPOrFPVectorTy() && !is_nonbool_int(rty)) ||
+          ci->getArgOperand(0)->getType() != rty) {
+        return spv.fail("subgroup arithmetic operand type mismatch");
+      }
+      bool work_is_fp = rty->isFPOrFPVectorTy();
+      if (work_is_fp && fp_op == spv::OpNop) {
+        return spv.fail("bitwise subgroup op requires integer operand");
+      }
+      uint32_t a = get_val(ci->getArgOperand(0));
+      if (!a) return false;
+
+      if (spv.hw_caps.subgroup_size == 16u &&
+          !(rty->isFloatTy() || rty->isIntegerTy(32) || rty->isHalfTy() || rty->isBFloatTy() ||
+            rty->isIntegerTy(16) || rty->isIntegerTy(8))) {
+        return spv.fail("unsupported type for 32-lane simdgroup arithmetic emulation on 16-lane GPU");
+      }
+      if (!spv.hw_caps.has_subgroup_extended_types && rty->getScalarType()->isIntegerTy(64)) {
+        return spv.fail("64-bit subgroup arithmetic requires shaderSubgroupExtendedTypes");
       }
 
-      if (is_bf16) {
-        id = emit_f32_to_bf16(id, make_f32_llvm_ty(rty));
-        if (!id) return false;
-      } else if (is_half_emul) {
-        uint32_t h = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpFConvert, {spv_rty, h, id});
-        id = h;
+      bool signed_widen = (int_op == spv::OpGroupNonUniformSMax || int_op == spv::OpGroupNonUniformSMin);
+      bool force_32 = (spv.hw_caps.subgroup_size == 16u);
+      uint32_t work_spv_ty = 0;
+      llvm::Type *work_llvm_ty = nullptr;
+      uint32_t work_a =
+          emit_sg_widen(a, rty, true, signed_widen, force_32, work_spv_ty, work_llvm_ty);
+      if (!work_a || !work_spv_ty) return false;
+
+      uint32_t id = 0;
+      if (spv.hw_caps.subgroup_size > 32u) {
+        bool can_clustered = (gop == spv::GroupOperationReduce) &&
+                             ((spv.hw_caps.subgroup_ops &
+                               (AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_ARITHMETIC |
+                                AIR2SPV_SUBGROUP_CLUSTERED)) ==
+                              (AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_ARITHMETIC |
+                               AIR2SPV_SUBGROUP_CLUSTERED));
+        if (can_clustered) {
+          spv.caps.insert(spv::CapabilityGroupNonUniform);
+          spv.caps.insert(spv::CapabilityGroupNonUniformArithmetic);
+          spv.caps.insert(spv::CapabilityGroupNonUniformClustered);
+          id = spv.alloc_id();
+          spv.emit_op(cur_body, work_is_fp ? fp_op : int_op,
+                      {work_spv_ty, id,
+                       spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
+                       static_cast<uint32_t>(spv::GroupOperationClusteredReduce), work_a,
+                       spv.get_const_u32(32u)});
+        } else {
+          /* Universal 5-step Hillis-Steele shuffle tree isolated to each 32-lane virtual SIMD-group. */
+          uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_SHUFFLE;
+          if (gop == spv::GroupOperationReduce) req_ops |= AIR2SPV_SUBGROUP_BALLOT;
+          if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
+            return spv.fail("subgroup shuffle/ballot capability unsupported by GPU");
+          }
+          spv.caps.insert(spv::CapabilityGroupNonUniform);
+          spv.caps.insert(spv::CapabilityGroupNonUniformShuffle);
+          uint32_t u32 = spv.get_int(32);
+          uint32_t bty = spv.get_bool();
+          uint32_t sg_scope = spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup));
+          uint32_t svar = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
+          if (!svar) return false;
+          uint32_t hw_lane = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpLoad, {u32, hw_lane, svar});
+          uint32_t base = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, base, hw_lane, spv.get_const_u32(~31u)});
+          uint32_t v_lane = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, v_lane, hw_lane, spv.get_const_u32(31u)});
+
+          uint32_t acc = work_a;
+          for (uint32_t stride = 1u; stride < 32u; stride <<= 1u) {
+            uint32_t c_str = spv.get_const_u32(stride);
+            uint32_t has_src = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpUGreaterThanEqual, {bty, has_src, v_lane, c_str});
+            uint32_t diff = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpISub, {u32, diff, v_lane, c_str});
+            uint32_t src_v = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpSelect, {u32, src_v, has_src, diff, v_lane});
+            uint32_t target = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, target, base, src_v});
+            uint32_t other = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpGroupNonUniformShuffle,
+                        {work_spv_ty, other, sg_scope, acc, target});
+            uint32_t comb = emit_combine_op(work_spv_ty, work_is_fp, fp_op, int_op, other, acc);
+            acc = emit_select_like(work_spv_ty, work_llvm_ty, has_src, comb, acc);
+          }
+
+          if (gop == spv::GroupOperationInclusiveScan) {
+            id = acc;
+          } else if (gop == spv::GroupOperationExclusiveScan) {
+            uint32_t is_zero = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpIEqual, {bty, is_zero, v_lane, spv.get_const_u32(0u)});
+            uint32_t prev_raw = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpISub, {u32, prev_raw, v_lane, spv.get_const_u32(1u)});
+            uint32_t prev_v = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpSelect, {u32, prev_v, is_zero, v_lane, prev_raw});
+            uint32_t prev_t = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, prev_t, base, prev_v});
+            uint32_t shifted = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpGroupNonUniformShuffle,
+                        {work_spv_ty, shifted, sg_scope, acc, prev_t});
+            bool is_mul = (fp_op == spv::OpGroupNonUniformFMul || int_op == spv::OpGroupNonUniformIMul);
+            uint32_t ident = emit_scan_identity(work_spv_ty, work_llvm_ty, is_mul);
+            if (!ident) return spv.fail("unsupported scan identity type");
+            id = emit_select_like(work_spv_ty, work_llvm_ty, is_zero, ident, shifted);
+          } else {
+            uint32_t active_mask = emit_sg_ballot_u32(spv.get_const_bool(true));
+            if (!active_mask) return false;
+            uint32_t last_v = emit_glsl_ext(u32, GLSLstd450FindUMsb, {active_mask});
+            uint32_t last_t = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, last_t, base, last_v});
+            id = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpGroupNonUniformShuffle,
+                        {work_spv_ty, id, sg_scope, acc, last_t});
+          }
+        }
+      } else {
+        uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_ARITHMETIC;
+        if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
+          return spv.fail("subgroup arithmetic capability unsupported by GPU");
+        }
+        spv.caps.insert(spv::CapabilityGroupNonUniform);
+        spv.caps.insert(spv::CapabilityGroupNonUniformArithmetic);
+        id = spv.alloc_id();
+        spv.emit_op(cur_body, work_is_fp ? fp_op : int_op,
+                    {work_spv_ty, id,
+                     spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
+                     static_cast<uint32_t>(gop), work_a});
+
+        if (spv.hw_caps.subgroup_size == 16u) {
+          /* Pair adjacent 16-lane halves via 256B workgroup u32 scratch (atomic store avoids races). */
+          uint32_t u32 = spv.get_int(32);
+          uint32_t bty = spv.get_bool();
+          uint32_t lvar = get_or_create_builtin_var(BuiltinKind::LocalInvocationIndex);
+          if (!lvar) return false;
+          uint32_t raw_lid = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpLoad, {u32, raw_lid, lvar});
+          uint32_t hw_sg = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpShiftRightLogical,
+                      {u32, hw_sg, raw_lid, spv.get_const_u32(4u)});
+          uint32_t sg_idx = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, sg_idx, hw_sg, spv.get_const_u32(63u)});
+
+          uint32_t wg_xy = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpIMul, {u32, wg_xy, spv.spec_lx, spv.spec_ly});
+          uint32_t wg_tot = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpIMul, {u32, wg_tot, wg_xy, spv.spec_lz});
+          uint32_t plus15 = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpIAdd, {u32, plus15, wg_tot, spv.get_const_u32(15u)});
+          uint32_t hw_nsg = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpShiftRightLogical,
+                      {u32, hw_nsg, plus15, spv.get_const_u32(4u)});
+
+          uint32_t ptr_ty = 0;
+          uint32_t scratch_var = spv.get_sg32_scratch_u32(wg_bytes_used, max_wg_budget, &ptr_ty);
+          if (!scratch_var) return false;
+
+          uint32_t pub_val = id;
+          if (gop != spv::GroupOperationReduce) {
+            pub_val = spv.alloc_id();
+            spv.emit_op(cur_body, work_is_fp ? fp_op : int_op,
+                        {work_spv_ty, pub_val,
+                         spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
+                         static_cast<uint32_t>(spv::GroupOperationReduce), work_a});
+          }
+          uint32_t pub_u32 = pub_val;
+          if (work_is_fp) {
+            pub_u32 = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpBitcast, {u32, pub_u32, pub_val});
+          }
+          uint32_t st_ptr = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpAccessChain, {ptr_ty, st_ptr, scratch_var, sg_idx});
+          spv.emit_op(cur_body, spv::OpAtomicStore,
+                      {st_ptr, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeWorkgroup)),
+                       spv.get_const_u32(0u), pub_u32});
+          uint32_t sem = static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) |
+                         static_cast<uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask);
+          spv.emit_op(cur_body, spv::OpControlBarrier,
+                      {spv.get_const_u32(static_cast<uint32_t>(spv::ScopeWorkgroup)),
+                       spv.get_const_u32(static_cast<uint32_t>(spv::ScopeWorkgroup)),
+                       spv.get_const_u32(sem)});
+
+          if (gop == spv::GroupOperationReduce) {
+            uint32_t partner = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpBitwiseXor, {u32, partner, hw_sg, spv.get_const_u32(1u)});
+            uint32_t has_partner = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpULessThan, {bty, has_partner, partner, hw_nsg});
+            uint32_t partner_idx = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpBitwiseAnd,
+                        {u32, partner_idx, partner, spv.get_const_u32(63u)});
+            uint32_t safe_partner = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpSelect,
+                        {u32, safe_partner, has_partner, partner_idx, sg_idx});
+            uint32_t ld_ptr = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpAccessChain, {ptr_ty, ld_ptr, scratch_var, safe_partner});
+            uint32_t pval_u32 = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpLoad, {u32, pval_u32, ld_ptr});
+            uint32_t pval = pval_u32;
+            if (work_is_fp) {
+              pval = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpBitcast, {work_spv_ty, pval, pval_u32});
+            }
+            uint32_t comb = emit_combine_op(work_spv_ty, work_is_fp, fp_op, int_op, id, pval);
+            uint32_t res = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpSelect, {work_spv_ty, res, has_partner, comb, id});
+            id = res;
+          } else {
+            /* 32-lane ExclusiveScan / InclusiveScan: odd half combines even half's 16-lane total. */
+            uint32_t even_idx = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpBitwiseAnd,
+                        {u32, even_idx, sg_idx, spv.get_const_u32(~1u & 63u)});
+            uint32_t odd_bit = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, odd_bit, sg_idx, spv.get_const_u32(1u)});
+            uint32_t is_odd = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpINotEqual, {bty, is_odd, odd_bit, spv.get_const_u32(0u)});
+            uint32_t ld_ptr = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpAccessChain, {ptr_ty, ld_ptr, scratch_var, even_idx});
+            uint32_t eval_u32 = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpLoad, {u32, eval_u32, ld_ptr});
+            uint32_t eval = eval_u32;
+            if (work_is_fp) {
+              eval = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpBitcast, {work_spv_ty, eval, eval_u32});
+            }
+            uint32_t shifted = emit_combine_op(work_spv_ty, work_is_fp, fp_op, int_op, eval, id);
+            uint32_t res = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpSelect, {work_spv_ty, res, is_odd, shifted, id});
+            id = res;
+          }
+          spv.emit_op(cur_body, spv::OpControlBarrier,
+                      {spv.get_const_u32(static_cast<uint32_t>(spv::ScopeWorkgroup)),
+                       spv.get_const_u32(static_cast<uint32_t>(spv::ScopeWorkgroup)),
+                       spv.get_const_u32(sem)});
+        }
       }
+
+      id = emit_sg_narrow(id, rty, work_llvm_ty, true, spv_rty);
+      if (!id) return false;
       val_map[ci] = id;
       return spv.error.empty();
     };
     if (match_math("air.simd_sum"))
       return emit_subgroup_arith(spv::OpGroupNonUniformFAdd, spv::OpGroupNonUniformIAdd,
+                                 spv::GroupOperationReduce);
+    if (match_math("air.simd_product"))
+      return emit_subgroup_arith(spv::OpGroupNonUniformFMul, spv::OpGroupNonUniformIMul,
                                  spv::GroupOperationReduce);
     if (match_math("air.simd_prefix_exclusive_sum"))
       return emit_subgroup_arith(spv::OpGroupNonUniformFAdd, spv::OpGroupNonUniformIAdd,
@@ -6548,16 +7003,72 @@ struct Compiler {
     if (match_math("air.simd_prefix_inclusive_sum"))
       return emit_subgroup_arith(spv::OpGroupNonUniformFAdd, spv::OpGroupNonUniformIAdd,
                                  spv::GroupOperationInclusiveScan);
-    if (match_math("air.simd_max"))
-      return emit_subgroup_arith(spv::OpGroupNonUniformFMax, spv::OpGroupNonUniformSMax,
+    if (match_math("air.simd_prefix_exclusive_product"))
+      return emit_subgroup_arith(spv::OpGroupNonUniformFMul, spv::OpGroupNonUniformIMul,
+                                 spv::GroupOperationExclusiveScan);
+    if (match_math("air.simd_prefix_inclusive_product"))
+      return emit_subgroup_arith(spv::OpGroupNonUniformFMul, spv::OpGroupNonUniformIMul,
+                                 spv::GroupOperationInclusiveScan);
+    if (match_math("air.simd_max")) {
+      bool is_u = name.contains(".u.");
+      return emit_subgroup_arith(spv::OpGroupNonUniformFMax,
+                                 is_u ? spv::OpGroupNonUniformUMax : spv::OpGroupNonUniformSMax,
                                  spv::GroupOperationReduce);
-    if (match_math("air.simd_min"))
-      return emit_subgroup_arith(spv::OpGroupNonUniformFMin, spv::OpGroupNonUniformSMin,
+    }
+    if (match_math("air.simd_min")) {
+      bool is_u = name.contains(".u.");
+      return emit_subgroup_arith(spv::OpGroupNonUniformFMin,
+                                 is_u ? spv::OpGroupNonUniformUMin : spv::OpGroupNonUniformSMin,
                                  spv::GroupOperationReduce);
+    }
+    if (match_math("air.simd_and"))
+      return emit_subgroup_arith(spv::OpNop, spv::OpGroupNonUniformBitwiseAnd,
+                                 spv::GroupOperationReduce);
+    if (match_math("air.simd_or"))
+      return emit_subgroup_arith(spv::OpNop, spv::OpGroupNonUniformBitwiseOr,
+                                 spv::GroupOperationReduce);
+    if (match_math("air.simd_xor"))
+      return emit_subgroup_arith(spv::OpNop, spv::OpGroupNonUniformBitwiseXor,
+                                 spv::GroupOperationReduce);
+    if (match_math("air.simd_any") || match_math("air.simd_all")) {
+      if (ci->arg_size() < 1) return spv.fail("missing subgroup vote arg");
+      if (!rty->isIntegerTy(1) || !ci->getArgOperand(0)->getType()->isIntegerTy(1)) {
+        return spv.fail("subgroup vote requires bool operand and result");
+      }
+      uint32_t pred = get_val(ci->getArgOperand(0));
+      if (!pred) return false;
+      bool is_all = match_math("air.simd_all");
+      uint32_t bty = spv.get_bool();
+      if (spv.hw_caps.subgroup_size == 32u) {
+        uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_VOTE;
+        if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
+          return spv.fail("subgroup vote capability unsupported by GPU");
+        }
+        spv.caps.insert(spv::CapabilityGroupNonUniform);
+        spv.caps.insert(spv::CapabilityGroupNonUniformVote);
+        uint32_t id = spv.alloc_id();
+        spv.emit_op(cur_body, is_all ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
+                    {bty, id, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)), pred});
+        val_map[ci] = id;
+        return spv.error.empty();
+      }
+      uint32_t ballot_pred = pred;
+      if (is_all) {
+        ballot_pred = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpLogicalNot, {bty, ballot_pred, pred});
+      }
+      uint32_t mask32 = emit_sg_ballot_u32(ballot_pred);
+      if (!mask32) return false;
+      uint32_t res = spv.alloc_id();
+      spv.emit_op(cur_body, is_all ? spv::OpIEqual : spv::OpINotEqual,
+                  {bty, res, mask32, spv.get_const_u32(0u)});
+      val_map[ci] = res;
+      return spv.error.empty();
+    }
     auto emit_sg32_shuffle_emu = [&](uint32_t val, uint32_t arg, int mode) -> bool {
       /* mode: 0=down, 1=up, 2=xor, 3=index/broadcast */
       if (!(rty->isFloatTy() || rty->isIntegerTy(32) || rty->isHalfTy() || rty->isBFloatTy() ||
-            rty->isIntegerTy(16))) {
+            rty->isIntegerTy(16) || rty->isIntegerTy(8))) {
         return spv.fail("unsupported type for 32-lane simdgroup shuffle emulation on 16-lane GPU");
       }
       bool is_fp = rty->isFloatTy() || rty->isHalfTy();
@@ -6569,7 +7080,7 @@ struct Compiler {
       if (rty->isHalfTy()) {
         work_val = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpFConvert, {f32, work_val, val});
-      } else if (rty->isBFloatTy() || rty->isIntegerTy(16)) {
+      } else if (rty->isBFloatTy() || rty->isIntegerTy(16) || rty->isIntegerTy(8)) {
         work_val = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpUConvert, {u32, work_val, val});
       }
@@ -6656,12 +7167,52 @@ struct Compiler {
         uint32_t h = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpFConvert, {spv_rty, h, res});
         res = h;
-      } else if (rty->isBFloatTy() || rty->isIntegerTy(16)) {
+      } else if (rty->isBFloatTy() || rty->isIntegerTy(16) || rty->isIntegerTy(8)) {
         uint32_t u16v = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpUConvert, {spv_rty, u16v, res});
         res = u16v;
       }
       val_map[ci] = res;
+      return spv.error.empty();
+    };
+    auto emit_sg_shuffle_op = [&](spv::Op op, uint32_t val, uint32_t op_arg) -> bool {
+      uint32_t sg_scope = spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup));
+      if (!spv.hw_caps.has_subgroup_extended_types && rty->isIntegerTy(64)) {
+        /* Split scalar i64 into two u32 halves when shaderSubgroupExtendedTypes is absent. */
+        uint32_t u32 = spv.get_int(32);
+        uint32_t lo = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpUConvert, {u32, lo, val});
+        uint32_t hi_sh = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpShiftRightLogical,
+                    {spv_rty, hi_sh, val, spv.get_const_u32(32u)});
+        uint32_t hi = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpUConvert, {u32, hi, hi_sh});
+        uint32_t lo_r = spv.alloc_id(), hi_r = spv.alloc_id();
+        spv.emit_op(cur_body, op, {u32, lo_r, sg_scope, lo, op_arg});
+        spv.emit_op(cur_body, op, {u32, hi_r, sg_scope, hi, op_arg});
+        uint32_t lo64 = spv.alloc_id(), hi64 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpUConvert, {spv_rty, lo64, lo_r});
+        spv.emit_op(cur_body, spv::OpUConvert, {spv_rty, hi64, hi_r});
+        uint32_t hi64_sh = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpShiftLeftLogical,
+                    {spv_rty, hi64_sh, hi64, spv.get_const_u32(32u)});
+        uint32_t res = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseOr, {spv_rty, res, lo64, hi64_sh});
+        val_map[ci] = res;
+        return spv.error.empty();
+      }
+      if (!spv.hw_caps.has_subgroup_extended_types && rty->getScalarType()->isIntegerTy(64)) {
+        return spv.fail("vector i64 subgroup shuffle requires shaderSubgroupExtendedTypes");
+      }
+      uint32_t work_spv_ty = 0;
+      llvm::Type *work_llvm_ty = nullptr;
+      uint32_t work_val = emit_sg_widen(val, rty, false, false, false, work_spv_ty, work_llvm_ty);
+      if (!work_val || !work_spv_ty) return false;
+      uint32_t id = spv.alloc_id();
+      spv.emit_op(cur_body, op, {work_spv_ty, id, sg_scope, work_val, op_arg});
+      id = emit_sg_narrow(id, rty, work_llvm_ty, false, spv_rty);
+      if (!id) return false;
+      val_map[ci] = id;
       return spv.error.empty();
     };
     if (match_math("air.simd_shuffle_down") || match_math("air.simd_shuffle_up") ||
@@ -6681,6 +7232,56 @@ struct Compiler {
         else if (match_math("air.simd_shuffle_xor")) mode = 2;
         return emit_sg32_shuffle_emu(val, delta, mode);
       }
+      if (spv.hw_caps.subgroup_size > 32u) {
+        /* Isolate shuffles to the active lane's 32-lane virtual SIMD-group [base, base + 31]. */
+        uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_SHUFFLE;
+        if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
+          return spv.fail("subgroup shuffle capability unsupported by GPU");
+        }
+        spv.caps.insert(spv::CapabilityGroupNonUniform);
+        spv.caps.insert(spv::CapabilityGroupNonUniformShuffle);
+        uint32_t u32 = spv.get_int(32);
+        uint32_t bty = spv.get_bool();
+        if (match_math("air.simd_shuffle_xor")) {
+          uint32_t m = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, m, delta, spv.get_const_u32(31u)});
+          return emit_sg_shuffle_op(spv::OpGroupNonUniformShuffleXor, val, m);
+        }
+        uint32_t svar = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
+        if (!svar) return false;
+        uint32_t hw_lane = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpLoad, {u32, hw_lane, svar});
+        uint32_t base = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, base, hw_lane, spv.get_const_u32(~31u)});
+        uint32_t v_lane = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, v_lane, hw_lane, spv.get_const_u32(31u)});
+        uint32_t target_v = v_lane;
+        if (match_math("air.simd_shuffle_down")) {
+          uint32_t d_ok = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpULessThan, {bty, d_ok, delta, spv.get_const_u32(32u)});
+          uint32_t sum = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpIAdd, {u32, sum, v_lane, delta});
+          uint32_t s_ok = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpULessThan, {bty, s_ok, sum, spv.get_const_u32(32u)});
+          uint32_t ok = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpLogicalAnd, {bty, ok, d_ok, s_ok});
+          target_v = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpSelect, {u32, target_v, ok, sum, v_lane});
+        } else if (match_math("air.simd_shuffle_up")) {
+          uint32_t ok = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpUGreaterThanEqual, {bty, ok, v_lane, delta});
+          uint32_t diff = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpISub, {u32, diff, v_lane, delta});
+          target_v = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpSelect, {u32, target_v, ok, diff, v_lane});
+        } else {
+          target_v = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, target_v, delta, spv.get_const_u32(31u)});
+        }
+        uint32_t tlane = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, tlane, base, target_v});
+        return emit_sg_shuffle_op(spv::OpGroupNonUniformShuffle, val, tlane);
+      }
       bool is_rel = match_math("air.simd_shuffle_down") || match_math("air.simd_shuffle_up");
       uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC |
                          (is_rel ? AIR2SPV_SUBGROUP_SHUFFLE_RELATIVE : AIR2SPV_SUBGROUP_SHUFFLE);
@@ -6694,44 +7295,21 @@ struct Compiler {
       if (match_math("air.simd_shuffle_down")) op = spv::OpGroupNonUniformShuffleDown;
       else if (match_math("air.simd_shuffle_up")) op = spv::OpGroupNonUniformShuffleUp;
       else if (match_math("air.simd_shuffle_xor")) op = spv::OpGroupNonUniformShuffleXor;
-      uint32_t id = spv.alloc_id();
-      spv.emit_op(cur_body, op,
-                  {spv_rty, id, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
-                   val, delta});
-      val_map[ci] = id;
-      return spv.error.empty();
+      return emit_sg_shuffle_op(op, val, delta);
     }
     if (match_math("air.simd_ballot")) {
       if (ci->arg_size() < 1) return spv.fail("missing simd_ballot arg");
-      uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_BALLOT;
-      if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
-        return spv.fail("subgroup ballot capability unsupported by GPU");
-      }
       uint32_t pred = get_val(ci->getArgOperand(0));
       if (!pred) return false;
-      spv.caps.insert(spv::CapabilityGroupNonUniform);
-      spv.caps.insert(spv::CapabilityGroupNonUniformBallot);
+      uint32_t mask32 = emit_sg_ballot_u32(pred);
+      if (!mask32) return false;
       uint32_t u32 = spv.get_int(32);
-      uint32_t uvec4 = spv.get_vec(u32, 4);
-      uint32_t bvec = spv.alloc_id();
-      spv.emit_op(cur_body, spv::OpGroupNonUniformBallot,
-                  {uvec4, bvec, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)), pred});
-      uint32_t lo = spv.alloc_id();
-      spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, lo, bvec, 0u});
       if (rty->isIntegerTy(64) && spv_rty != u32) {
-        uint32_t hi = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpCompositeExtract, {u32, hi, bvec, 1u});
-        uint32_t lo64 = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpUConvert, {spv_rty, lo64, lo});
-        uint32_t hi64 = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpUConvert, {spv_rty, hi64, hi});
-        uint32_t sh = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpShiftLeftLogical, {spv_rty, sh, hi64, spv.get_const_u32(32u)});
         uint32_t mask64 = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpBitwiseOr, {spv_rty, mask64, lo64, sh});
+        spv.emit_op(cur_body, spv::OpUConvert, {spv_rty, mask64, mask32});
         val_map[ci] = mask64;
       } else {
-        val_map[ci] = lo;
+        val_map[ci] = mask32;
       }
       return spv.error.empty();
     }
@@ -6753,14 +7331,10 @@ struct Compiler {
       spv.caps.insert(spv::CapabilityGroupNonUniform);
       spv.caps.insert(spv::CapabilityGroupNonUniformShuffle);
       uint32_t u32 = spv.get_int(32);
-      uint32_t sg_scope = spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup));
       if (match_math("air.quad_shuffle_xor")) {
         uint32_t m = spv.alloc_id();
         spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, m, arg, spv.get_const_u32(3u)});
-        uint32_t id = spv.alloc_id();
-        spv.emit_op(cur_body, spv::OpGroupNonUniformShuffleXor, {spv_rty, id, sg_scope, val, m});
-        val_map[ci] = id;
-        return spv.error.empty();
+        return emit_sg_shuffle_op(spv::OpGroupNonUniformShuffleXor, val, m);
       }
       uint32_t lane_var = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
       if (!lane_var) return false;
@@ -6787,10 +7361,7 @@ struct Compiler {
       }
       uint32_t tlane = spv.alloc_id();
       spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, tlane, qbase, tql});
-      uint32_t id = spv.alloc_id();
-      spv.emit_op(cur_body, spv::OpGroupNonUniformShuffle, {spv_rty, id, sg_scope, val, tlane});
-      val_map[ci] = id;
-      return spv.error.empty();
+      return emit_sg_shuffle_op(spv::OpGroupNonUniformShuffle, val, tlane);
     }
     if (match_math("air.simd_broadcast")) {
       if (ci->arg_size() < 2) return spv.fail("missing subgroup broadcast args");
@@ -6804,18 +7375,34 @@ struct Compiler {
       if (spv.hw_caps.subgroup_size == 16u) {
         return emit_sg32_shuffle_emu(val, lane, 3);
       }
+      if (spv.hw_caps.subgroup_size > 32u) {
+        /* Per-virtual-32-lane broadcast: target lane differs across virtual groups, so use Shuffle. */
+        uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_SHUFFLE;
+        if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
+          return spv.fail("subgroup shuffle capability unsupported by GPU");
+        }
+        spv.caps.insert(spv::CapabilityGroupNonUniform);
+        spv.caps.insert(spv::CapabilityGroupNonUniformShuffle);
+        uint32_t u32 = spv.get_int(32);
+        uint32_t svar = get_or_create_builtin_var(BuiltinKind::SubgroupLocalInvocationId);
+        if (!svar) return false;
+        uint32_t hw_lane = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpLoad, {u32, hw_lane, svar});
+        uint32_t base = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, base, hw_lane, spv.get_const_u32(~31u)});
+        uint32_t l32 = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseAnd, {u32, l32, lane, spv.get_const_u32(31u)});
+        uint32_t tlane = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitwiseOr, {u32, tlane, base, l32});
+        return emit_sg_shuffle_op(spv::OpGroupNonUniformShuffle, val, tlane);
+      }
       uint32_t req_ops = AIR2SPV_SUBGROUP_BASIC | AIR2SPV_SUBGROUP_BALLOT;
       if ((spv.hw_caps.subgroup_ops & req_ops) != req_ops) {
         return spv.fail("subgroup broadcast capability unsupported by GPU");
       }
       spv.caps.insert(spv::CapabilityGroupNonUniform);
       spv.caps.insert(spv::CapabilityGroupNonUniformBallot);
-      uint32_t id = spv.alloc_id();
-      spv.emit_op(cur_body, spv::OpGroupNonUniformBroadcast,
-                  {spv_rty, id, spv.get_const_u32(static_cast<uint32_t>(spv::ScopeSubgroup)),
-                   val, lane});
-      val_map[ci] = id;
-      return spv.error.empty();
+      return emit_sg_shuffle_op(spv::OpGroupNonUniformBroadcast, val, lane);
     }
 
     /* Apple AIR type conversion intrinsics: air.convert.* */
@@ -9397,6 +9984,7 @@ extern "C" bool air2spv_compile_bitcode(const uint8_t *bc,
   air2spv_caps_t eff_caps{};
   if (caps) {
     eff_caps = *caps;
+    if (eff_caps.subgroup_size == 0u) eff_caps.subgroup_size = kDefSubgroupSize;
   } else {
     eff_caps.has_float16 = true;
     eff_caps.has_bfloat16 = false;

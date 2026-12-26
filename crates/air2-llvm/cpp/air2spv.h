@@ -18,6 +18,7 @@ extern "C" {
 #define AIR2SPV_SUBGROUP_BALLOT (1u << 3)
 #define AIR2SPV_SUBGROUP_SHUFFLE (1u << 4)
 #define AIR2SPV_SUBGROUP_SHUFFLE_RELATIVE (1u << 5)
+#define AIR2SPV_SUBGROUP_CLUSTERED (1u << 6)
 
 typedef struct {
   bool has_float16;
@@ -29,6 +30,7 @@ typedef struct {
   bool has_int64;
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
+  bool has_subgroup_extended_types;
   uint32_t local_size_spec_id_base; /* 0 defaults to 65536; Hikari G18 uses 1000. */
   uint32_t max_workgroup_memory;
   uint32_t subgroup_ops; /* Bitmask of AIR2SPV_SUBGROUP_* (matches VkSubgroupFeatureFlagBits). */

@@ -85,7 +85,8 @@ pub struct Air2TargetCaps {
     pub has_coop_matrix_fp16_8x8: bool,
     pub has_coop_matrix_fp32_8x8: bool,
     pub has_ray_query: bool,
-    pub _pad: [u8; 2],
+    pub has_subgroup_extended_types: bool,
+    pub _pad: [u8; 1],
     pub max_immediate_bytes: u32,
     pub reserved: [u32; 7],
 }
@@ -437,6 +438,7 @@ fn parse_caps(
         has_coop_matrix_fp16_8x8: raw.has_coop_matrix_fp16_8x8,
         has_coop_matrix_fp32_8x8: raw.has_coop_matrix_fp32_8x8,
         has_ray_query: raw.has_ray_query,
+        has_subgroup_extended_types: raw.has_subgroup_extended_types,
         max_workgroup_memory: raw.max_workgroup_memory,
         subgroup_ops: raw.subgroup_ops,
         subgroup_size: raw.subgroup_size,
@@ -878,7 +880,8 @@ pub unsafe extern "C" fn air2_caps_init_preset(caps: *mut Air2TargetCaps, profil
                 has_coop_matrix_fp16_8x8: tc.has_coop_matrix_fp16_8x8,
                 has_coop_matrix_fp32_8x8: tc.has_coop_matrix_fp32_8x8,
                 has_ray_query: tc.has_ray_query,
-                _pad: [0; 2],
+                has_subgroup_extended_types: tc.has_subgroup_extended_types,
+                _pad: [0; 1],
                 max_immediate_bytes: tc.max_immediate_bytes,
                 reserved: [0; 7],
             };
