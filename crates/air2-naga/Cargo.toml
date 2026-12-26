@@ -17,5 +17,9 @@ naga = { version = "31.0.0", default-features = false, features = ["wgsl-out"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 naga = { version = "31.0.0", default-features = false, features = ["wgsl-out", "spv-out", "spv-in"] }
-wgpu = "31.0.0"
+wgpu = "31.0"
 pollster = "1.0"
+
+[[test]]
+name = "graphics_e2e"
+required-features = ["spv"]
