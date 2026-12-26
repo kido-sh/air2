@@ -8,7 +8,13 @@ use air2_core::air_ir::{
 use air2_core::graphics_ir::ShaderStageKind;
 
 use super::*;
-use air2_core::air_ir::AirMd;
+use air2_core::air_ir::{AirMd, MdId};
+
+fn push_ty(m: &mut AirModule, ty: AirType) -> TypeId {
+    let id = m.types.len();
+    m.types.push(ty);
+    id
+}
 
 fn empty_air_module() -> AirModule {
     AirModule {
@@ -3629,4 +3635,1113 @@ fn merge_short_circuit_branches_collapses_duplicated_branch_and_preserves_cfg() 
         naga::ShaderStage::Compute,
         "short_circuit_merge_kernel",
     );
+}
+
+#[test]
+fn cross_lane_vector_and_scalar_bitcasts_validate_wgsl_and_spirv() {
+    let mut m = AirModule {
+        types: Vec::new(),
+        globals: Vec::new(),
+        functions: Vec::new(),
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx27.0.0".to_string(),
+        data_layout: String::new(),
+    };
+
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i8 = push_ty(&mut m, AirType::Int(8));
+    let ty_i16 = push_ty(&mut m, AirType::Int(16));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f16 = push_ty(&mut m, AirType::Half);
+    let ty_bf16 = push_ty(&mut m, AirType::BFloat);
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_v2i8 = push_ty(&mut m, AirType::Vector { elem: ty_i8, len: 2 });
+    let ty_v4i8 = push_ty(&mut m, AirType::Vector { elem: ty_i8, len: 4 });
+    let ty_v2i16 = push_ty(&mut m, AirType::Vector { elem: ty_i16, len: 2 });
+    let ty_v4i16 = push_ty(&mut m, AirType::Vector { elem: ty_i16, len: 4 });
+    let ty_v4f16 = push_ty(&mut m, AirType::Vector { elem: ty_f16, len: 4 });
+    let ty_v4bf16 = push_ty(&mut m, AirType::Vector { elem: ty_bf16, len: 4 });
+    let ty_v2i32 = push_ty(&mut m, AirType::Vector { elem: ty_i32, len: 2 });
+    let ty_v2f32 = push_ty(&mut m, AirType::Vector { elem: ty_f32, len: 2 });
+    let ty_ptr_v2i32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_v2i32),
+            addr_space: 1,
+        },
+    );
+    let ty_ptr_i32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_v2i32, ty_ptr_i32],
+            vararg: false,
+        },
+    );
+
+    // Module values: 0=kernel, 1=i32 0, 2=i32 1
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(1)),
+        },
+    ];
+    let base = m.module_values.len();
+    let v_buf_v2 = base;
+    let v_buf_u1 = base + 1;
+
+    let mut local_values = vec![
+        AirValue {
+            ty: ty_ptr_v2i32,
+            kind: AirValueKind::Arg(0),
+        },
+        AirValue {
+            ty: ty_ptr_i32,
+            kind: AirValueKind::Arg(1),
+        },
+    ];
+    let mut alloc_val = |ty: TypeId| -> ValueId {
+        let id = base + local_values.len();
+        local_values.push(AirValue {
+            ty,
+            kind: AirValueKind::Inst,
+        });
+        id
+    };
+
+    let v_raw_v2 = alloc_val(ty_v2i32);
+    let v_h4 = alloc_val(ty_v4f16);
+    let v_f2 = alloc_val(ty_v2f32);
+    let v_h4_b = alloc_val(ty_v4f16);
+    let v_u2_from_h4 = alloc_val(ty_v2i32);
+    let v_s4 = alloc_val(ty_v4i16);
+    let v_u2_from_s4 = alloc_val(ty_v2i32);
+    let v_bf4 = alloc_val(ty_v4bf16);
+    let v_u2_from_bf4 = alloc_val(ty_v2i32);
+
+    let v_raw_u1 = alloc_val(ty_i32);
+    let v_b4 = alloc_val(ty_v4i8);
+    let v_s2_from_b4 = alloc_val(ty_v2i16);
+    let v_b4_from_s2 = alloc_val(ty_v4i8);
+    let v_u1_from_b4 = alloc_val(ty_i32);
+    let v_s2_from_u1 = alloc_val(ty_v2i16);
+    let v_u1_from_s2 = alloc_val(ty_i32);
+    let v_s0 = alloc_val(ty_i16);
+    let v_b2 = alloc_val(ty_v2i8);
+    let v_s0_rt = alloc_val(ty_i16);
+    let v_s0_zext = alloc_val(ty_i32);
+    let v_u1_sum = alloc_val(ty_i32);
+
+    let insts = vec![
+        AirInst::Load {
+            result: v_raw_v2,
+            ty: ty_v2i32,
+            ptr: v_buf_v2,
+            align: 8,
+        },
+        AirInst::Cast {
+            result: v_h4,
+            ty: ty_v4f16,
+            op: CastOp::BitCast,
+            operand: v_raw_v2,
+        },
+        AirInst::Cast {
+            result: v_f2,
+            ty: ty_v2f32,
+            op: CastOp::BitCast,
+            operand: v_h4,
+        },
+        AirInst::Cast {
+            result: v_h4_b,
+            ty: ty_v4f16,
+            op: CastOp::BitCast,
+            operand: v_f2,
+        },
+        AirInst::Cast {
+            result: v_u2_from_h4,
+            ty: ty_v2i32,
+            op: CastOp::BitCast,
+            operand: v_h4_b,
+        },
+        AirInst::Cast {
+            result: v_s4,
+            ty: ty_v4i16,
+            op: CastOp::BitCast,
+            operand: v_u2_from_h4,
+        },
+        AirInst::Cast {
+            result: v_u2_from_s4,
+            ty: ty_v2i32,
+            op: CastOp::BitCast,
+            operand: v_s4,
+        },
+        AirInst::Cast {
+            result: v_bf4,
+            ty: ty_v4bf16,
+            op: CastOp::BitCast,
+            operand: v_u2_from_s4,
+        },
+        AirInst::Cast {
+            result: v_u2_from_bf4,
+            ty: ty_v2i32,
+            op: CastOp::BitCast,
+            operand: v_bf4,
+        },
+        AirInst::Store {
+            ptr: v_buf_v2,
+            val: v_u2_from_bf4,
+            align: 8,
+        },
+        AirInst::Load {
+            result: v_raw_u1,
+            ty: ty_i32,
+            ptr: v_buf_u1,
+            align: 4,
+        },
+        AirInst::Cast {
+            result: v_b4,
+            ty: ty_v4i8,
+            op: CastOp::BitCast,
+            operand: v_raw_u1,
+        },
+        AirInst::Cast {
+            result: v_s2_from_b4,
+            ty: ty_v2i16,
+            op: CastOp::BitCast,
+            operand: v_b4,
+        },
+        AirInst::Cast {
+            result: v_b4_from_s2,
+            ty: ty_v4i8,
+            op: CastOp::BitCast,
+            operand: v_s2_from_b4,
+        },
+        AirInst::Cast {
+            result: v_u1_from_b4,
+            ty: ty_i32,
+            op: CastOp::BitCast,
+            operand: v_b4_from_s2,
+        },
+        AirInst::Cast {
+            result: v_s2_from_u1,
+            ty: ty_v2i16,
+            op: CastOp::BitCast,
+            operand: v_u1_from_b4,
+        },
+        AirInst::Cast {
+            result: v_u1_from_s2,
+            ty: ty_i32,
+            op: CastOp::BitCast,
+            operand: v_s2_from_u1,
+        },
+        AirInst::ExtractElement {
+            result: v_s0,
+            ty: ty_i16,
+            vec: v_s2_from_u1,
+            index: 1,
+        },
+        AirInst::Cast {
+            result: v_b2,
+            ty: ty_v2i8,
+            op: CastOp::BitCast,
+            operand: v_s0,
+        },
+        AirInst::Cast {
+            result: v_s0_rt,
+            ty: ty_i16,
+            op: CastOp::BitCast,
+            operand: v_b2,
+        },
+        AirInst::Cast {
+            result: v_s0_zext,
+            ty: ty_i32,
+            op: CastOp::ZExt,
+            operand: v_s0_rt,
+        },
+        AirInst::BinOp {
+            result: v_u1_sum,
+            ty: ty_i32,
+            op: BinOp::Add,
+            lhs: v_u1_from_s2,
+            rhs: v_s0_zext,
+        },
+        AirInst::Store {
+            ptr: v_buf_u1,
+            val: v_u1_sum,
+            align: 4,
+        },
+        AirInst::Ret { val: None },
+    ];
+
+    m.functions = vec![AirFunction {
+        name: "cross_lane_bitcasts".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_v2i32, ty_ptr_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks: vec![AirBasicBlock { insts }],
+    }];
+
+    m.metadata = vec![
+        AirMd::Value { ty: ty_fn, val: 0 },
+        AirMd::String("air.buffer".to_string()),
+        AirMd::String("air.location_index".to_string()),
+        AirMd::Value { ty: ty_i32, val: 1 },
+        AirMd::Value { ty: ty_i32, val: 2 },
+        AirMd::Node(vec![Some(3), Some(1), Some(2), Some(3)]),
+        AirMd::Node(vec![Some(4), Some(1), Some(2), Some(4)]),
+        AirMd::Node(vec![Some(5), Some(6)]),
+        AirMd::Node(vec![Some(0), None, Some(7)]),
+    ];
+    m.named_metadata.insert("air.kernel".to_string(), vec![8]);
+
+    let lowered = lower_kernel(&m, "cross_lane_bitcasts", &CompileOptions::default())
+        .expect("cross-lane vector bitcasts should lower cleanly");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        "cross_lane_bitcasts",
+    );
+    assert!(wgsl.contains("pack2x16float("));
+    assert!(wgsl.contains("unpack2x16float("));
+}
+
+#[test]
+fn pointer_bearing_aggregate_insert_extract_and_phi_validate_wgsl_and_spirv() {
+    let mut m = AirModule {
+        types: Vec::new(),
+        globals: Vec::new(),
+        functions: Vec::new(),
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx27.0.0".to_string(),
+        data_layout: String::new(),
+    };
+
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i8 = push_ty(&mut m, AirType::Int(8));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_v2i32 = push_ty(&mut m, AirType::Vector { elem: ty_i32, len: 2 });
+    let ty_v2f32 = push_ty(&mut m, AirType::Vector { elem: ty_f32, len: 2 });
+    let ty_v4f32 = push_ty(&mut m, AirType::Vector { elem: ty_f32, len: 4 });
+    let ty_ptr_tex = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: None,
+            addr_space: 1,
+        },
+    );
+    let ty_ptr_samp = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: None,
+            addr_space: 2,
+        },
+    );
+    let ty_ptr_const_f4 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_v4f32),
+            addr_space: 2,
+        },
+    );
+    let ty_tex_wrap = push_ty(
+        &mut m,
+        AirType::Struct {
+            name: Some("struct.metal::texture2d".to_string()),
+            fields: vec![ty_ptr_tex],
+            packed: false,
+        },
+    );
+    let ty_samp_wrap = push_ty(
+        &mut m,
+        AirType::Struct {
+            name: Some("struct.metal::sampler".to_string()),
+            fields: vec![ty_ptr_samp],
+            packed: false,
+        },
+    );
+    let ty_sampler_bundle = push_ty(
+        &mut m,
+        AirType::Struct {
+            name: Some("struct.image_sampler_bundle".to_string()),
+            fields: vec![ty_tex_wrap, ty_samp_wrap, ty_ptr_const_f4, ty_v2f32],
+            packed: false,
+        },
+    );
+    let ty_writer_bundle = push_ty(
+        &mut m,
+        AirType::Struct {
+            name: Some("struct.texture_writer".to_string()),
+            fields: vec![ty_tex_wrap],
+            packed: false,
+        },
+    );
+    let ty_sample_ret = push_ty(
+        &mut m,
+        AirType::Struct {
+            name: None,
+            fields: vec![ty_v4f32, ty_i8],
+            packed: false,
+        },
+    );
+    let ty_fn_sample = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_sample_ret,
+            params: vec![
+                ty_ptr_tex, ty_ptr_samp, ty_v2f32, ty_i1, ty_v2i32, ty_i1, ty_f32, ty_f32, ty_i32,
+            ],
+            vararg: false,
+        },
+    );
+    let ty_fn_write = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_tex, ty_v2i32, ty_v4f32, ty_i32, ty_i32],
+            vararg: false,
+        },
+    );
+    let ty_fn_helper = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_v4f32,
+            params: vec![ty_sampler_bundle],
+            vararg: false,
+        },
+    );
+    let ty_fn_kernel = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_tex, ty_ptr_samp, ty_ptr_const_f4, ty_ptr_tex, ty_v2i32],
+            vararg: false,
+        },
+    );
+
+    // Module values:
+    // 0=kernel, 1=helper, 2=air.sample_texture_2d.v4f32, 3=air.write_texture_2d.i32.v4f32
+    // 4=i32 0, 5=i32 1, 6=i32 2, 7=i32 3, 8=i32 4, 9=i1 true, 10=i1 false, 11=f32 0.0,
+    // 12=v2i32 zero, 13=v2f32 zero, 14=poison sampler_bundle, 15=poison writer_bundle
+    m.module_values = vec![
+        AirValue { ty: ty_fn_kernel, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_fn_helper, kind: AirValueKind::Function(1) },
+        AirValue { ty: ty_fn_sample, kind: AirValueKind::Function(2) },
+        AirValue { ty: ty_fn_write, kind: AirValueKind::Function(3) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(3)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(4)) },
+        AirValue { ty: ty_i1, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i1, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_f32, kind: AirValueKind::Const(AirConst::Null) },
+        AirValue { ty: ty_v2i32, kind: AirValueKind::Const(AirConst::Null) },
+        AirValue { ty: ty_v2f32, kind: AirValueKind::Const(AirConst::Null) },
+        AirValue { ty: ty_sampler_bundle, kind: AirValueKind::Const(AirConst::Poison) },
+        AirValue { ty: ty_writer_bundle, kind: AirValueKind::Const(AirConst::Poison) },
+    ];
+    let base = m.module_values.len();
+
+    // Helper: extracts sub-struct + nested pointers from `sampler_bundle`, samples texture,
+    // loads scale from constant buffer pointer, and returns product.
+    let h_arg = base;
+    let h_tex_wrap = base + 1;
+    let h_tex_ptr = base + 2;
+    let h_samp_ptr = base + 3;
+    let h_buf_ptr = base + 4;
+    let h_uv = base + 5;
+    let h_samp_res = base + 6;
+    let h_px = base + 7;
+    let h_scale = base + 8;
+    let h_out = base + 9;
+
+    let helper_fn = AirFunction {
+        name: "sample_from_bundle".to_string(),
+        value_id: 1,
+        func_ty: ty_fn_helper,
+        ret_ty: ty_v4f32,
+        param_tys: vec![ty_sampler_bundle],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_sampler_bundle, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_tex_wrap, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_tex, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_samp, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_const_f4, kind: AirValueKind::Inst },
+            AirValue { ty: ty_v2f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_sample_ret, kind: AirValueKind::Inst },
+            AirValue { ty: ty_v4f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_v4f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_v4f32, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::ExtractValue {
+                    result: h_tex_wrap,
+                    ty: ty_tex_wrap,
+                    agg: h_arg,
+                    indices: vec![0],
+                },
+                AirInst::ExtractValue {
+                    result: h_tex_ptr,
+                    ty: ty_ptr_tex,
+                    agg: h_tex_wrap,
+                    indices: vec![0],
+                },
+                AirInst::ExtractValue {
+                    result: h_samp_ptr,
+                    ty: ty_ptr_samp,
+                    agg: h_arg,
+                    indices: vec![1, 0],
+                },
+                AirInst::ExtractValue {
+                    result: h_buf_ptr,
+                    ty: ty_ptr_const_f4,
+                    agg: h_arg,
+                    indices: vec![2],
+                },
+                AirInst::ExtractValue {
+                    result: h_uv,
+                    ty: ty_v2f32,
+                    agg: h_arg,
+                    indices: vec![3],
+                },
+                AirInst::Call {
+                    result: Some(h_samp_res),
+                    ty: ty_sample_ret,
+                    callee: 2,
+                    args: vec![h_tex_ptr, h_samp_ptr, h_uv, 9, 12, 10, 11, 11, 4],
+                },
+                AirInst::ExtractValue {
+                    result: h_px,
+                    ty: ty_v4f32,
+                    agg: h_samp_res,
+                    indices: vec![0],
+                },
+                AirInst::Load {
+                    result: h_scale,
+                    ty: ty_v4f32,
+                    ptr: h_buf_ptr,
+                    align: 16,
+                },
+                AirInst::BinOp {
+                    result: h_out,
+                    ty: ty_v4f32,
+                    op: BinOp::FMul,
+                    lhs: h_px,
+                    rhs: h_scale,
+                },
+                AirInst::Ret { val: Some(h_out) },
+            ],
+        }],
+    };
+
+    // Entry kernel packs texture, sampler, and constant buffer pointers via InsertValue,
+    // routes the writer bundle across a CFG diamond PHI, calls helper, and extracts the
+    // write texture pointer after the PHI.
+    let k_src_tex = base;
+    let k_samp = base + 1;
+    let k_buf = base + 2;
+    let k_dst_tex = base + 3;
+    let k_gid = base + 4;
+    let k_s0 = base + 5;
+    let k_s1 = base + 6;
+    let k_s2 = base + 7;
+    let k_s3 = base + 8;
+    let k_w_a = base + 9;
+    let k_w_b = base + 10;
+    let k_gx = base + 11;
+    let k_cond = base + 12;
+    let k_w_phi = base + 13;
+    let k_color = base + 14;
+    let k_dst_ptr = base + 15;
+
+    let kernel_fn = AirFunction {
+        name: "ptr_aggregate_sampler_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn_kernel,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_tex, ty_ptr_samp, ty_ptr_const_f4, ty_ptr_tex, ty_v2i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_ptr_tex, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr_samp, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_ptr_const_f4, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_ptr_tex, kind: AirValueKind::Arg(3) },
+            AirValue { ty: ty_v2i32, kind: AirValueKind::Arg(4) },
+            AirValue { ty: ty_sampler_bundle, kind: AirValueKind::Inst },
+            AirValue { ty: ty_sampler_bundle, kind: AirValueKind::Inst },
+            AirValue { ty: ty_sampler_bundle, kind: AirValueKind::Inst },
+            AirValue { ty: ty_sampler_bundle, kind: AirValueKind::Inst },
+            AirValue { ty: ty_writer_bundle, kind: AirValueKind::Inst },
+            AirValue { ty: ty_writer_bundle, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_writer_bundle, kind: AirValueKind::Inst },
+            AirValue { ty: ty_v4f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_tex, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::InsertValue {
+                        result: k_s0,
+                        ty: ty_sampler_bundle,
+                        agg: 14,
+                        elem: k_src_tex,
+                        indices: vec![0, 0],
+                    },
+                    AirInst::InsertValue {
+                        result: k_s1,
+                        ty: ty_sampler_bundle,
+                        agg: k_s0,
+                        elem: k_samp,
+                        indices: vec![1, 0],
+                    },
+                    AirInst::InsertValue {
+                        result: k_s2,
+                        ty: ty_sampler_bundle,
+                        agg: k_s1,
+                        elem: k_buf,
+                        indices: vec![2],
+                    },
+                    AirInst::InsertValue {
+                        result: k_s3,
+                        ty: ty_sampler_bundle,
+                        agg: k_s2,
+                        elem: 13,
+                        indices: vec![3],
+                    },
+                    AirInst::ExtractElement {
+                        result: k_gx,
+                        ty: ty_i32,
+                        vec: k_gid,
+                        index: 4,
+                    },
+                    AirInst::Cmp {
+                        result: k_cond,
+                        ty: ty_i1,
+                        pred: CmpPred::IEq,
+                        lhs: k_gx,
+                        rhs: 4,
+                    },
+                    AirInst::CondBr {
+                        cond: k_cond,
+                        true_dest: 1,
+                        false_dest: 2,
+                    },
+                ],
+            },
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::InsertValue {
+                        result: k_w_a,
+                        ty: ty_writer_bundle,
+                        agg: 15,
+                        elem: k_dst_tex,
+                        indices: vec![0, 0],
+                    },
+                    AirInst::Br { dest: 3 },
+                ],
+            },
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::InsertValue {
+                        result: k_w_b,
+                        ty: ty_writer_bundle,
+                        agg: 15,
+                        elem: k_dst_tex,
+                        indices: vec![0, 0],
+                    },
+                    AirInst::Br { dest: 3 },
+                ],
+            },
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Phi {
+                        result: k_w_phi,
+                        ty: ty_writer_bundle,
+                        incoming: vec![(k_w_a, 1), (k_w_b, 2)],
+                    },
+                    AirInst::Call {
+                        result: Some(k_color),
+                        ty: ty_v4f32,
+                        callee: 1,
+                        args: vec![k_s3],
+                    },
+                    AirInst::ExtractValue {
+                        result: k_dst_ptr,
+                        ty: ty_ptr_tex,
+                        agg: k_w_phi,
+                        indices: vec![0, 0],
+                    },
+                    AirInst::Call {
+                        result: None,
+                        ty: ty_void,
+                        callee: 3,
+                        args: vec![k_dst_ptr, k_gid, k_color, 4, 4],
+                    },
+                    AirInst::Ret { val: None },
+                ],
+            },
+        ],
+    };
+
+    let sample_proto = AirFunction {
+        name: "air.sample_texture_2d.v4f32".to_string(),
+        value_id: 2,
+        func_ty: ty_fn_sample,
+        ret_ty: ty_sample_ret,
+        param_tys: vec![
+            ty_ptr_tex, ty_ptr_samp, ty_v2f32, ty_i1, ty_v2i32, ty_i1, ty_f32, ty_f32, ty_i32,
+        ],
+        is_proto: true,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: Vec::new(),
+        blocks: Vec::new(),
+    };
+    let write_proto = AirFunction {
+        name: "air.write_texture_2d.i32.v4f32".to_string(),
+        value_id: 3,
+        func_ty: ty_fn_write,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_tex, ty_v2i32, ty_v4f32, ty_i32, ty_i32],
+        is_proto: true,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: Vec::new(),
+        blocks: Vec::new(),
+    };
+    m.functions = vec![kernel_fn, helper_fn, sample_proto, write_proto];
+
+    // Metadata for 5 kernel args:
+    // arg 0: texture(0) read/sample
+    // arg 1: sampler(0)
+    // arg 2: buffer(0) read constant
+    // arg 3: texture(1) write
+    // arg 4: thread_position_in_grid
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn_kernel, val: 0 });
+    let m_s_tex = add_md(AirMd::String("air.texture".to_string()));
+    let m_s_samp = add_md(AirMd::String("air.sampler".to_string()));
+    let m_s_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_s_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_s_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_s_sample = add_md(AirMd::String("air.sample".to_string()));
+    let m_s_write = add_md(AirMd::String("air.write".to_string()));
+    let m_s_read = add_md(AirMd::String("air.read".to_string()));
+    let m_s_tn = add_md(AirMd::String("air.arg_type_name".to_string()));
+    let m_s_t2d_s = add_md(AirMd::String("texture2d<float, sample>".to_string()));
+    let m_s_t2d_w = add_md(AirMd::String("texture2d<float, write>".to_string()));
+    let m_s_gid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 5 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 6 });
+    let m_3 = add_md(AirMd::Value { ty: ty_i32, val: 7 });
+    let m_4 = add_md(AirMd::Value { ty: ty_i32, val: 8 });
+
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_s_tex), Some(m_s_loc), Some(m_0), Some(m_s_sample), Some(m_s_tn), Some(m_s_t2d_s),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_s_samp), Some(m_s_loc), Some(m_0),
+    ]));
+    let a2 = add_md(AirMd::Node(vec![
+        Some(m_2), Some(m_s_buf), Some(m_s_loc), Some(m_0), Some(m_s_read), Some(m_s_as), Some(m_2),
+    ]));
+    let a3 = add_md(AirMd::Node(vec![
+        Some(m_3), Some(m_s_tex), Some(m_s_loc), Some(m_1), Some(m_s_write), Some(m_s_tn), Some(m_s_t2d_w),
+    ]));
+    let a4 = add_md(AirMd::Node(vec![Some(m_4), Some(m_s_gid)]));
+    let args_node = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2), Some(a3), Some(a4)]));
+    let root_node = add_md(AirMd::Node(vec![Some(m_fn), None, Some(args_node)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root_node]);
+
+    let lowered = lower_kernel(&m, "ptr_aggregate_sampler_kernel", &CompileOptions::default())
+        .expect("pointer-bearing aggregate kernel should lower cleanly");
+    assert_eq!(lowered.graphics.textures.len(), 2);
+    assert_eq!(lowered.graphics.samplers.len(), 1);
+    assert_eq!(lowered.bindings.len(), 1);
+    assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        "ptr_aggregate_sampler_kernel",
+    );
+}
+
+#[test]
+fn virtual_simdgroup_builtins_align_with_mma_scratchpad_and_preserve_native_paths() {
+    let mut m = AirModule {
+        types: Vec::new(),
+        globals: Vec::new(),
+        functions: Vec::new(),
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx27.0.0".to_string(),
+        data_layout: String::new(),
+    };
+
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_i64 = push_ty(&mut m, AirType::Int(64));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_ptr_f32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+    );
+    let ty_ptr_u32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_v64f32 = push_ty(&mut m, AirType::Vector { elem: ty_f32, len: 64 });
+    let ty_v2i64 = push_ty(&mut m, AirType::Vector { elem: ty_i64, len: 2 });
+    let ty_fn_kernel = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_f32, ty_ptr_u32, ty_i32, ty_i32, ty_i32, ty_i32],
+            vararg: false,
+        },
+    );
+    let ty_fn_load = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_v64f32,
+            params: vec![ty_ptr_f32, ty_i64, ty_v2i64, ty_i1],
+            vararg: false,
+        },
+    );
+    let ty_fn_mac = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_v64f32,
+            params: vec![ty_v64f32, ty_v64f32, ty_v64f32],
+            vararg: false,
+        },
+    );
+    let ty_fn_store = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_v64f32, ty_ptr_f32, ty_i64, ty_v2i64, ty_i1],
+            vararg: false,
+        },
+    );
+
+    // Module values:
+    // 0=kernel, 1=load, 2=mac, 3=store, 4..9=i32 0..5, 10=i64 8, 11=v2i64 zero, 12=i1 false
+    m.module_values = vec![
+        AirValue { ty: ty_fn_kernel, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_fn_load, kind: AirValueKind::Function(1) },
+        AirValue { ty: ty_fn_mac, kind: AirValueKind::Function(2) },
+        AirValue { ty: ty_fn_store, kind: AirValueKind::Function(3) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(3)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(4)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(5)) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(8)) },
+        AirValue { ty: ty_v2i64, kind: AirValueKind::Const(AirConst::Null) },
+        AirValue { ty: ty_i1, kind: AirValueKind::Const(AirConst::Int(0)) },
+    ];
+    let base = m.module_values.len();
+    let v_mat_buf = base;
+    let v_meta_buf = base + 1;
+    let v_sg_id = base + 2;
+    let v_sg_lane = base + 3;
+    let v_sg_size = base + 4;
+    let v_num_sgs = base + 5;
+    let v_m = base + 6;
+    let v_d = base + 7;
+    let v_sum0 = base + 8;
+    let v_sum1 = base + 9;
+    let v_sum2 = base + 10;
+
+    m.functions = vec![
+        AirFunction {
+            name: "mma_sg_builtins_kernel".to_string(),
+            value_id: 0,
+            func_ty: ty_fn_kernel,
+            ret_ty: ty_void,
+            param_tys: vec![ty_ptr_f32, ty_ptr_u32, ty_i32, ty_i32, ty_i32, ty_i32],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: vec![
+                AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(0) },
+                AirValue { ty: ty_ptr_u32, kind: AirValueKind::Arg(1) },
+                AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+                AirValue { ty: ty_i32, kind: AirValueKind::Arg(3) },
+                AirValue { ty: ty_i32, kind: AirValueKind::Arg(4) },
+                AirValue { ty: ty_i32, kind: AirValueKind::Arg(5) },
+                AirValue { ty: ty_v64f32, kind: AirValueKind::Inst },
+                AirValue { ty: ty_v64f32, kind: AirValueKind::Inst },
+                AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+                AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+                AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            ],
+            blocks: vec![AirBasicBlock {
+                insts: vec![
+                    AirInst::Call {
+                        result: Some(v_m),
+                        ty: ty_v64f32,
+                        callee: 1,
+                        args: vec![v_mat_buf, 10, 11, 12],
+                    },
+                    AirInst::Call {
+                        result: Some(v_d),
+                        ty: ty_v64f32,
+                        callee: 2,
+                        args: vec![v_m, v_m, v_m],
+                    },
+                    AirInst::Call {
+                        result: None,
+                        ty: ty_void,
+                        callee: 3,
+                        args: vec![v_d, v_mat_buf, 10, 11, 12],
+                    },
+                    AirInst::BinOp {
+                        result: v_sum0,
+                        ty: ty_i32,
+                        op: BinOp::Add,
+                        lhs: v_sg_id,
+                        rhs: v_sg_lane,
+                    },
+                    AirInst::BinOp {
+                        result: v_sum1,
+                        ty: ty_i32,
+                        op: BinOp::Add,
+                        lhs: v_sum0,
+                        rhs: v_sg_size,
+                    },
+                    AirInst::BinOp {
+                        result: v_sum2,
+                        ty: ty_i32,
+                        op: BinOp::Add,
+                        lhs: v_sum1,
+                        rhs: v_num_sgs,
+                    },
+                    AirInst::Store {
+                        ptr: v_meta_buf,
+                        val: v_sum2,
+                        align: 4,
+                    },
+                    AirInst::Ret { val: None },
+                ],
+            }],
+        },
+        AirFunction {
+            name: "air.simdgroup_matrix_8x8_load.v64f32.p1f32".to_string(),
+            value_id: 1,
+            func_ty: ty_fn_load,
+            ret_ty: ty_v64f32,
+            param_tys: vec![ty_ptr_f32, ty_i64, ty_v2i64, ty_i1],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+        AirFunction {
+            name: "air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f32.v64f32.v64f32"
+                .to_string(),
+            value_id: 2,
+            func_ty: ty_fn_mac,
+            ret_ty: ty_v64f32,
+            param_tys: vec![ty_v64f32, ty_v64f32, ty_v64f32],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+        AirFunction {
+            name: "air.simdgroup_matrix_8x8_store.v64f32.p1f32".to_string(),
+            value_id: 3,
+            func_ty: ty_fn_store,
+            ret_ty: ty_void,
+            param_tys: vec![ty_v64f32, ty_ptr_f32, ty_i64, ty_v2i64, ty_i1],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+    ];
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn_kernel, val: 0 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_sg_id = add_md(AirMd::String("air.simdgroup_index_in_threadgroup".to_string()));
+    let m_sg_lane = add_md(AirMd::String("air.thread_index_in_simdgroup".to_string()));
+    let m_sg_size = add_md(AirMd::String("air.threads_per_simdgroup".to_string()));
+    let m_num_sgs = add_md(AirMd::String("air.simdgroups_per_threadgroup".to_string()));
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 5 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 6 });
+    let m_3 = add_md(AirMd::Value { ty: ty_i32, val: 7 });
+    let m_4 = add_md(AirMd::Value { ty: ty_i32, val: 8 });
+    let m_5 = add_md(AirMd::Value { ty: ty_i32, val: 9 });
+
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_sg_id)]));
+    let a3 = add_md(AirMd::Node(vec![Some(m_3), Some(m_sg_lane)]));
+    let a4 = add_md(AirMd::Node(vec![Some(m_4), Some(m_sg_size)]));
+    let a5 = add_md(AirMd::Node(vec![Some(m_5), Some(m_num_sgs)]));
+    let args_node = add_md(AirMd::Node(vec![
+        Some(a0), Some(a1), Some(a2), Some(a3), Some(a4), Some(a5),
+    ]));
+    let root_node = add_md(AirMd::Node(vec![Some(m_fn), None, Some(args_node)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root_node]);
+
+    // 1. Static WGSL Subgroups mode using `_air2_mma_scratch`: virtualize all 4 simdgroup builtins.
+    {
+        let opts = CompileOptions {
+            workgroup_size: [32, 2, 1],
+            matrix_tier: SubgroupMatrixTier::Subgroups,
+            ..Default::default()
+        };
+        let lowered = lower_kernel(&m, "mma_sg_builtins_kernel", &opts)
+            .expect("Subgroups scratchpad path should lower cleanly");
+        assert!(!lowered.uses_subgroups);
+        let wgsl = assert_valid_wgsl_and_spirv(
+            &lowered,
+            naga::ShaderStage::Compute,
+            "mma_sg_builtins_kernel",
+        );
+        assert!(wgsl.contains("_air2_mma_scratch"));
+        assert!(!wgsl.contains("@builtin(subgroup_id)"));
+        assert!(!wgsl.contains("@builtin(subgroup_invocation_id)"));
+        assert!(!wgsl.contains("@builtin(subgroup_size)"));
+        assert!(!wgsl.contains("@builtin(num_subgroups)"));
+    }
+
+    // 2. Large workgroup exceeding 16 KiB scratchpad budget: falls back to `subgroupShuffle`
+    //    and keeps native hardware `@builtin(subgroup_*)`.
+    {
+        let opts = CompileOptions {
+            workgroup_size: [32, 32, 1],
+            matrix_tier: SubgroupMatrixTier::Subgroups,
+            ..Default::default()
+        };
+        let lowered = lower_kernel(&m, "mma_sg_builtins_kernel", &opts)
+            .expect("Subgroups shuffle fallback should lower cleanly");
+        assert!(lowered.uses_subgroups);
+        let wgsl = crate::to_wgsl(&lowered).expect("WGSL emit should succeed");
+        assert!(wgsl.contains("subgroupShuffle("));
+        assert!(wgsl.contains("@builtin(subgroup_id)"));
+        assert!(wgsl.contains("@builtin(subgroup_invocation_id)"));
+        assert!(!wgsl.contains("_air2_mma_scratch"));
+    }
+
+    // 3. Hardware SubgroupMatrix mode keeps native `@builtin(subgroup_id)`.
+    {
+        let opts = CompileOptions {
+            workgroup_size: [32, 2, 1],
+            matrix_tier: SubgroupMatrixTier::SubgroupMatrix,
+            ..Default::default()
+        };
+        let lowered = lower_kernel(&m, "mma_sg_builtins_kernel", &opts)
+            .expect("SubgroupMatrix path should lower cleanly");
+        assert!(lowered.uses_subgroup_matrix);
+        let wgsl = crate::to_wgsl(&lowered).expect("WGSL emit should succeed");
+        assert!(wgsl.contains("@builtin(subgroup_id)"));
+        assert!(wgsl.contains("subgroupMatrixMultiplyAccumulate("));
+    }
+
+    // 4. Vulkan LocalSizeId SPIR-V keeps native subgroup builtins & shuffle (no `_air2_mma_scratch`).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let opts = CompileOptions {
+            workgroup_size: [64, 1, 1],
+            local_size_spec_id_base: 65536,
+            matrix_tier: SubgroupMatrixTier::Subgroups,
+            ..Default::default()
+        };
+        let lowered = lower_kernel(&m, "mma_sg_builtins_kernel", &opts)
+            .expect("LocalSizeId SPIR-V MMA path should lower cleanly");
+        assert!(lowered.uses_subgroups);
+        assert!(
+            !lowered
+                .module
+                .global_variables
+                .iter()
+                .any(|(_, gv)| gv.name.as_deref() == Some("_air2_mma_scratch")),
+            "LocalSizeId SPIR-V must not allocate _air2_mma_scratch"
+        );
+        let words = crate::to_spirv(&lowered).expect("SPIR-V emit should succeed");
+        assert!(!words.is_empty());
+    }
 }

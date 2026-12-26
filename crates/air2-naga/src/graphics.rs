@@ -417,6 +417,8 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
+        Self::propagate_agg_and_alloca_ptr_parents(self.air, self.func, &mut parent);
+
         let find_roots = |start: ValueId| -> Vec<ValueId> {
             let mut roots = Vec::new();
             let mut seen = BTreeSet::new();

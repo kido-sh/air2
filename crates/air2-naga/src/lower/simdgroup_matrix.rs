@@ -228,17 +228,7 @@ impl<'a> LowerCtx<'a> {
     /// or DualTile 2-barrier) fits inside WebGPU's 16 KiB minimum workgroup storage budget
     /// and the workgroup size is statically fixed (not specialized via Vulkan `LocalSizeId`).
     pub(super) fn can_use_fast_mma_scratchpad(&self) -> bool {
-        if self.options.local_size_spec_id_base != 0 {
-            return false;
-        }
-        if self.mma_scratch_var.is_some() {
-            return true;
-        }
-        let max_sgs = self.workgroup_max_simdgroups();
-        let Some(dual_bytes) = max_sgs.checked_mul(MMA_DUAL_VEC2S * MMA_VEC2_BYTES) else {
-            return false;
-        };
-        self.total_workgroup_bytes.saturating_add(dual_bytes) <= WEBGPU_MIN_WG_MEM
+        self.use_fast_mma_scratchpad
     }
 
     /// Lazily allocate the compact bank-conflict-free `vec2<f32>` workgroup scratchpad for MMA.

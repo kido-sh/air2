@@ -74,6 +74,7 @@ struct SavedFnState<'a> {
     ptr_align4: BTreeSet<ValueId>,
     ray_intersect_results: HashMap<ValueId, RayIntersectResult>,
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
+    agg_ptr_bases: HashMap<(ValueId, Vec<u32>), PtrBase>,
     arg_values: HashMap<ValueId, naga::Handle<naga::Expression>>,
     nonfinite_tmp_var: Option<naga::Handle<naga::LocalVariable>>,
     spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
@@ -83,6 +84,7 @@ struct SavedFnState<'a> {
     block_phis: BTreeMap<BlockId, Vec<PhiBlockEntry>>,
     scope_stack: Vec<HashMap<ValueId, naga::Handle<naga::Expression>>>,
     ptr_scope_stack: Vec<HashMap<ValueId, PtrInfo>>,
+    agg_ptr_scope_stack: Vec<HashMap<(ValueId, Vec<u32>), PtrInfo>>,
     cross_block_vals: BTreeSet<ValueId>,
     in_state_machine: bool,
     has_simdgroup_matrix: bool,
@@ -699,6 +701,7 @@ impl<'a> LowerCtx<'a> {
             ptr_align4: std::mem::take(&mut self.ptr_align4),
             ray_intersect_results: std::mem::take(&mut self.ray_intersect_results),
             alloca_stored_ptr_base: std::mem::take(&mut self.alloca_stored_ptr_base),
+            agg_ptr_bases: std::mem::take(&mut self.agg_ptr_bases),
             arg_values: std::mem::replace(&mut self.arg_values, new_arg_values.clone()),
             nonfinite_tmp_var: self.nonfinite_tmp_var.take(),
             spill_vars: std::mem::take(&mut self.spill_vars),
@@ -708,6 +711,10 @@ impl<'a> LowerCtx<'a> {
             block_phis: std::mem::take(&mut self.block_phis),
             scope_stack: std::mem::replace(&mut self.scope_stack, vec![new_arg_values]),
             ptr_scope_stack: std::mem::replace(&mut self.ptr_scope_stack, vec![HashMap::new()]),
+            agg_ptr_scope_stack: std::mem::replace(
+                &mut self.agg_ptr_scope_stack,
+                vec![HashMap::new()],
+            ),
             cross_block_vals: std::mem::take(&mut self.cross_block_vals),
             in_state_machine: std::mem::replace(&mut self.in_state_machine, false),
             has_simdgroup_matrix: std::mem::replace(&mut self.has_simdgroup_matrix, false),
@@ -732,6 +739,7 @@ impl<'a> LowerCtx<'a> {
         self.ptr_align4 = saved.ptr_align4;
         self.ray_intersect_results = saved.ray_intersect_results;
         self.alloca_stored_ptr_base = saved.alloca_stored_ptr_base;
+        self.agg_ptr_bases = saved.agg_ptr_bases;
         self.arg_values = saved.arg_values;
         self.nonfinite_tmp_var = saved.nonfinite_tmp_var;
         self.spill_vars = saved.spill_vars;
@@ -741,6 +749,7 @@ impl<'a> LowerCtx<'a> {
         self.block_phis = saved.block_phis;
         self.scope_stack = saved.scope_stack;
         self.ptr_scope_stack = saved.ptr_scope_stack;
+        self.agg_ptr_scope_stack = saved.agg_ptr_scope_stack;
         self.cross_block_vals = saved.cross_block_vals;
         self.in_state_machine = saved.in_state_machine;
         self.has_simdgroup_matrix = saved.has_simdgroup_matrix;

@@ -1287,8 +1287,8 @@ fn three_tier_simdgroup_matrix_8x8_and_is_uniform_numerical_e2e() {
         }
 
         // Subgroups mode: prefers fast 1-barrier ping-pong vec2<f32> workgroup scratchpad
-        // when it fits within WebGPU's 16 KiB minimum budget (2.5-3.5x faster than subgroupShuffle
-        // on Apple Silicon), while keeping `enable subgroups;` for subgroup builtins & reductions.
+        // when it fits within WebGPU's 16 KiB minimum budget, virtualizing `SubgroupId`
+        // (`local_idx >> 5u`) so `<32`-lane GPUs (SIMD8/16) stay aligned with `_air2_mma_scratch`.
         {
             let opts = CompileOptions {
                 workgroup_size: [32, 2, 1],
@@ -1296,12 +1296,15 @@ fn three_tier_simdgroup_matrix_8x8_and_is_uniform_numerical_e2e() {
                 ..Default::default()
             };
             let lowered = air2_naga::lower_kernel(&air, "mma_8x8_test", &opts)
-                .expect("Tier 1 lowering failed");
-            assert!(lowered.uses_subgroups);
+                .expect("Subgroups scratchpad lowering failed");
+            assert!(!lowered.uses_subgroups);
             assert!(!lowered.uses_subgroup_matrix);
             assert_eq!(lowered.workgroup_size, [64, 1, 1]);
-            let wgsl = to_wgsl(&lowered).expect("Tier 1 WGSL emit failed");
-            assert!(wgsl.contains("enable subgroups;"));
+            let wgsl = to_wgsl(&lowered).expect("Subgroups scratchpad WGSL emit failed");
+            assert!(
+                !wgsl.contains("@builtin(subgroup_id)"),
+                "scratchpad MMA must virtualize SubgroupId from local_invocation_index:\n{wgsl}"
+            );
             assert!(wgsl.contains("_air2_mma_scratch: array<vec2<f32>, 288>"));
 
             #[cfg(not(target_arch = "wasm32"))]

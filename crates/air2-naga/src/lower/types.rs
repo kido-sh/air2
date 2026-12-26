@@ -2010,11 +2010,13 @@ impl<'a> LowerCtx<'a> {
     pub(super) fn push_scope(&mut self) {
         self.scope_stack.push(HashMap::new());
         self.ptr_scope_stack.push(HashMap::new());
+        self.agg_ptr_scope_stack.push(HashMap::new());
     }
 
     pub(super) fn pop_scope(&mut self) {
         self.scope_stack.pop();
         self.ptr_scope_stack.pop();
+        self.agg_ptr_scope_stack.pop();
     }
 }
 

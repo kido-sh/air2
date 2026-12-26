@@ -1054,6 +1054,7 @@ impl<'a> LowerCtx<'a> {
                     },
                 ))
             }
+            AirType::Pointer { .. } => self.load_u32_word(pinfo.base, pinfo.offset, out),
             other => Err(AirError::Lower(format!(
                 "unsupported load type {other:?}"
             ))),
@@ -1258,6 +1259,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 Ok(())
             }
+            AirType::Pointer { .. } => self.store_u32_word(pinfo.base, pinfo.offset, val, out),
             other => Err(AirError::Lower(format!(
                 "unsupported store type {other:?}"
             ))),

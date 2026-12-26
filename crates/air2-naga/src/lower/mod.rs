@@ -472,6 +472,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) ray_intersect_results: HashMap<ValueId, crate::raytracing::RayIntersectResult>,
     /// Keyed by `(local_var, const_byte_offset)` (None = dynamic offset slot).
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
+    /// Static pointer provenance for fields of pointer-bearing aggregates (`InsertValue`/`ExtractValue`).
+    agg_ptr_bases: HashMap<(ValueId, Vec<u32>), PtrBase>,
 
     // Function constant Naga expressions (in `naga_fn.expressions` or `module.overrides`).
     fc_overrides: HashMap<u32, naga::Handle<naga::Override>>,
@@ -499,6 +501,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) scope_stack: Vec<HashMap<ValueId, naga::Handle<naga::Expression>>>,
     /// Pointer offset expressions cached per lexical scope.
     ptr_scope_stack: Vec<HashMap<ValueId, PtrInfo>>,
+    /// Lexical runtime `PtrInfo` for fields of pointer-bearing aggregates.
+    agg_ptr_scope_stack: Vec<HashMap<(ValueId, Vec<u32>), PtrInfo>>,
 
     /// Set of values defined in a block and read in another block (or PHI).
     cross_block_vals: BTreeSet<ValueId>,
@@ -507,6 +511,9 @@ pub(crate) struct LowerCtx<'a> {
 
     /// True if the kernel references any `air.simdgroup_matrix_8x8_*` intrinsic.
     has_simdgroup_matrix: bool,
+    /// True when static-workgroup `simdgroup_matrix` lowering uses the fast
+    /// `local_invocation_index`-indexed `_air2_mma_scratch` workgroup scratchpad.
+    use_fast_mma_scratchpad: bool,
     /// True if the kernel invokes any barrier intrinsic (or emulated Baseline subgroup ops).
     has_barriers: bool,
     /// True if the kernel uses hardware WGSL subgroup operations or builtins (T0/T1).
@@ -690,6 +697,7 @@ impl<'a> LowerCtx<'a> {
             ptr_align4: BTreeSet::new(),
             ray_intersect_results: HashMap::new(),
             alloca_stored_ptr_base: HashMap::new(),
+            agg_ptr_bases: HashMap::new(),
             fc_overrides: HashMap::new(),
             builtin_args: HashMap::new(),
             arg_values: HashMap::new(),
@@ -701,9 +709,11 @@ impl<'a> LowerCtx<'a> {
             block_phis: BTreeMap::new(),
             scope_stack: vec![HashMap::new()],
             ptr_scope_stack: vec![HashMap::new()],
+            agg_ptr_scope_stack: vec![HashMap::new()],
             cross_block_vals: BTreeSet::new(),
             in_state_machine: false,
             has_simdgroup_matrix,
+            use_fast_mma_scratchpad: false,
             has_barriers,
             will_use_subgroups,
             has_emulated_subgroups,
@@ -746,6 +756,11 @@ impl<'a> LowerCtx<'a> {
         self.immediate_candidates =
             self.analyze_immediate_candidates(&accessed_roots, &written_roots, &atomic_roots);
         let gscan = self.prescan_graphics_resources();
+
+        // 1b. Decide once whether static-workgroup MMA will use `_air2_mma_scratch`
+        // so builtin lowering (`SubgroupId`/`SubgroupLocalInvocationId`/`SubgroupSize`/
+        // `NumSubgroups`) and MMA load/store/multiply agree unconditionally.
+        self.use_fast_mma_scratchpad = self.compute_use_fast_mma_scratchpad();
 
         // 2. Declare storage buffers, dynamic threadgroup buffers, textures, samplers, stage inputs, and builtins.
         self.setup_shader_args(&accessed_roots, &written_roots, &atomic_roots, &gscan)?;

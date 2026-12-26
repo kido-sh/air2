@@ -6,7 +6,6 @@
 use air2_core::air_ir::{
     AirBuiltin, AirInst, AirType, BinOp, CastOp, CmpPred, TypeId, UnOp, ValueId,
 };
-use air2_core::caps::SubgroupMatrixTier;
 use air2_core::error::AirError;
 use air2_core::graphics_ir::ShaderArgKind;
 
@@ -14,6 +13,8 @@ use super::{
     add_type, to_vec_size, ByteOffset, LowerCtx, PtrBase, PtrInfo, F32_ABS_MASK, F32_EXP_MASK,
     U16_MASK,
 };
+
+type PackedBitcastWords = (u32, Vec<naga::Handle<naga::Expression>>);
 
 impl<'a> LowerCtx<'a> {
     pub(super) fn reconstruct_local_id_from_index(
@@ -243,7 +244,7 @@ impl<'a> LowerCtx<'a> {
             };
 
             let mut expr = raw_expr;
-            let baseline = self.options.effective_matrix_tier() == SubgroupMatrixTier::Baseline;
+            let virtual_sg = self.uses_virtual_simdgroup_builtins();
             match builtin {
                 AirBuiltin::LocalInvocationId if self.flatten_workgroup_1d => {
                     expr = self.reconstruct_local_id_from_index(raw_expr, out);
@@ -307,7 +308,7 @@ impl<'a> LowerCtx<'a> {
                 AirBuiltin::NumQuadgroups if self.options.local_size_spec_id_base != 0 => {
                     expr = self.emit_wg_group_count(raw_expr, 3, 2, out);
                 }
-                AirBuiltin::SubgroupLocalInvocationId if baseline => {
+                AirBuiltin::SubgroupLocalInvocationId if virtual_sg => {
                     let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
                     expr = self.emit_expr(
                         out,
@@ -318,7 +319,7 @@ impl<'a> LowerCtx<'a> {
                         },
                     );
                 }
-                AirBuiltin::SubgroupId if baseline => {
+                AirBuiltin::SubgroupId if virtual_sg => {
                     let c5 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(5)));
                     expr = self.emit_expr(
                         out,
@@ -329,7 +330,7 @@ impl<'a> LowerCtx<'a> {
                         },
                     );
                 }
-                AirBuiltin::NumSubgroups if baseline && self.options.local_size_spec_id_base != 0 => {
+                AirBuiltin::NumSubgroups if virtual_sg && self.options.local_size_spec_id_base != 0 => {
                     expr = self.emit_wg_group_count(raw_expr, 31, 5, out);
                 }
                 _ => {}
@@ -941,11 +942,56 @@ impl<'a> LowerCtx<'a> {
             }
             AirInst::ExtractValue {
                 result,
+                ty,
                 agg,
                 indices,
-                ..
             } => {
                 if self.try_extract_ray_intersect_field(*result, *agg, indices, out)? {
+                    return Ok(());
+                }
+                if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
+                    let pinfo = if let Some(p) = self.lookup_agg_ptr(*agg, indices) {
+                        p
+                    } else {
+                        let base = self
+                            .agg_ptr_bases
+                            .get(&(*agg, indices.clone()))
+                            .copied()
+                            .or_else(|| self.ptr_bases.get(result).copied())
+                            .unwrap_or(PtrBase::Null);
+                        let offset = if matches!(
+                            base,
+                            PtrBase::Texture { .. }
+                                | PtrBase::TextureArg { .. }
+                                | PtrBase::Sampler { .. }
+                                | PtrBase::SamplerArg { .. }
+                                | PtrBase::Null
+                                | PtrBase::DisabledFc
+                                | PtrBase::FuncConst(_)
+                        ) {
+                            ByteOffset::Const(0)
+                        } else {
+                            let mut cur = self.eval_value(*agg, out)?;
+                            for &idx in indices {
+                                cur = self.emit_expr(
+                                    out,
+                                    naga::Expression::AccessIndex {
+                                        base: cur,
+                                        index: idx,
+                                    },
+                                );
+                            }
+                            if self.ptr_align4.contains(result) {
+                                ByteOffset::WordDynamic(
+                                    self.offset_to_word_u32_expr(ByteOffset::Dynamic(cur), out),
+                                )
+                            } else {
+                                ByteOffset::Dynamic(cur)
+                            }
+                        };
+                        PtrInfo { base, offset }
+                    };
+                    self.bind_ptr(*result, pinfo, out);
                     return Ok(());
                 }
                 let mut cur = self.eval_value(*agg, out)?;
@@ -959,6 +1005,7 @@ impl<'a> LowerCtx<'a> {
                     );
                 }
                 self.bind_val(*result, cur, out);
+                self.propagate_agg_ptr_on_extract(*agg, indices, *result);
             }
             AirInst::InsertValue {
                 result,
@@ -968,13 +1015,28 @@ impl<'a> LowerCtx<'a> {
                 indices,
             } => {
                 let base_val = self.eval_value(*agg, out)?;
-                let ins_val = self.eval_value(*elem, out)?;
+                let elem_ty = self.air.resolve_value(self.func, *elem)?.ty;
+                let (ins_val, inserted_ptr) =
+                    if matches!(self.air.get_type(elem_ty)?, AirType::Pointer { .. }) {
+                        let pinfo = self.eval_ptr(*elem, out)?;
+                        let off_u32 = self.offset_to_u32_expr(pinfo.offset, out);
+                        (off_u32, Some(pinfo))
+                    } else {
+                        (self.eval_value(*elem, out)?, None)
+                    };
                 let res = self.emit_insert_value(*ty, base_val, ins_val, indices, out)?;
                 self.bind_val(*result, res, out);
+                self.propagate_agg_ptr_on_insert(*agg, *elem, indices, *result, inserted_ptr);
             }
-            AirInst::Freeze { result, val, .. } => {
-                let v = self.eval_value(*val, out)?;
-                self.bind_val(*result, v, out);
+            AirInst::Freeze { result, ty, val } => {
+                if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
+                    let p = self.eval_ptr(*val, out)?;
+                    self.bind_ptr(*result, p, out);
+                } else {
+                    let v = self.eval_value(*val, out)?;
+                    self.bind_val(*result, v, out);
+                    self.propagate_agg_ptr_on_extract(*val, &[], *result);
+                }
             }
             AirInst::AtomicRmw {
                 result,
@@ -1011,6 +1073,66 @@ impl<'a> LowerCtx<'a> {
             | AirInst::Unreachable => {}
         }
         Ok(())
+    }
+
+    fn lookup_agg_ptr(&self, agg: ValueId, indices: &[u32]) -> Option<PtrInfo> {
+        for scope in self.agg_ptr_scope_stack.iter().rev() {
+            if let Some(&p) = scope.get(&(agg, indices.to_vec())) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn collect_agg_ptrs_in_scope(&self, agg: ValueId) -> Vec<(Vec<u32>, PtrInfo)> {
+        let mut merged: std::collections::BTreeMap<Vec<u32>, PtrInfo> =
+            std::collections::BTreeMap::new();
+        for scope in &self.agg_ptr_scope_stack {
+            for ((vid, path), &pinfo) in scope {
+                if *vid == agg {
+                    merged.insert(path.clone(), pinfo);
+                }
+            }
+        }
+        merged.into_iter().collect()
+    }
+
+    fn propagate_agg_ptr_on_insert(
+        &mut self,
+        agg: ValueId,
+        elem: ValueId,
+        indices: &[u32],
+        result: ValueId,
+        inserted_ptr: Option<PtrInfo>,
+    ) {
+        let inherited = self.collect_agg_ptrs_in_scope(agg);
+        let elem_subs = self.collect_agg_ptrs_in_scope(elem);
+        if let Some(top) = self.agg_ptr_scope_stack.last_mut() {
+            for (path, pinfo) in inherited {
+                if !path.starts_with(indices) {
+                    top.insert((result, path), pinfo);
+                }
+            }
+            if let Some(pinfo) = inserted_ptr {
+                top.insert((result, indices.to_vec()), pinfo);
+            }
+            for (sub, pinfo) in elem_subs {
+                let mut full = indices.to_vec();
+                full.extend_from_slice(&sub);
+                top.insert((result, full), pinfo);
+            }
+        }
+    }
+
+    fn propagate_agg_ptr_on_extract(&mut self, agg: ValueId, indices: &[u32], result: ValueId) {
+        let inherited = self.collect_agg_ptrs_in_scope(agg);
+        if let Some(top) = self.agg_ptr_scope_stack.last_mut() {
+            for (path, pinfo) in inherited {
+                if path.starts_with(indices) {
+                    top.insert((result, path[indices.len()..].to_vec()), pinfo);
+                }
+            }
+        }
     }
 
     pub(super) fn emit_insert_value(
@@ -1807,48 +1929,49 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
-    pub(super) fn emit_value_bitcast(
+    fn pack_u16_pair_to_u32(
         &mut self,
-        src: naga::Handle<naga::Expression>,
-        src_ty: TypeId,
-        dst_ty: TypeId,
+        lo: naga::Handle<naga::Expression>,
+        hi: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
-    ) -> Result<naga::Handle<naga::Expression>, AirError> {
-        let st = self.air.get_type(src_ty)?.clone();
-        let dt = self.air.get_type(dst_ty)?.clone();
-        if st == dt {
-            return Ok(src);
-        }
-        match (&st, &dt) {
-            (AirType::Int(32), AirType::Float) => Ok(self.bitcast_kind(src, naga::ScalarKind::Float, out)),
-            (AirType::Float, AirType::Int(32)) => Ok(self.bitcast_kind(src, naga::ScalarKind::Uint, out)),
-            (AirType::Int(16), AirType::Half) => {
-                // Emulated f16 via `unpack2x16float(u32_bits).x`.
-                let unpacked = self.emit_expr(
-                    out,
-                    naga::Expression::Math {
-                        fun: naga::MathFunction::Unpack2x16float,
-                        arg: src,
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    },
-                );
-                Ok(self.emit_expr(
-                    out,
-                    naga::Expression::AccessIndex {
-                        base: unpacked,
-                        index: 0,
-                    },
-                ))
-            }
-            (AirType::Half, AirType::Int(16)) => {
+    ) -> naga::Handle<naga::Expression> {
+        let lo_m = self.mask_u32_bits(lo, 16, out);
+        let hi_m = self.mask_u32_bits(hi, 16, out);
+        let c16 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
+        let hi_sh = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::ShiftLeft,
+                left: hi_m,
+                right: c16,
+            },
+        );
+        self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::InclusiveOr,
+                left: lo_m,
+                right: hi_sh,
+            },
+        )
+    }
+
+    fn pack_value_to_u32_words(
+        &mut self,
+        val: naga::Handle<naga::Expression>,
+        ty_id: TypeId,
+        out: &mut naga::Block,
+    ) -> Result<Option<PackedBitcastWords>, AirError> {
+        match self.air.get_type(ty_id)?.clone() {
+            AirType::Int(8) => Ok(Some((8, vec![self.mask_u32_bits(val, 8, out)]))),
+            AirType::Int(16) => Ok(Some((16, vec![self.mask_u32_bits(val, 16, out)]))),
+            AirType::Half => {
                 let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
                 let v2 = self.emit_expr(
                     out,
                     naga::Expression::Compose {
                         ty: self.ty_vec2_f32,
-                        components: vec![src, z],
+                        components: vec![val, z],
                     },
                 );
                 let packed = self.emit_expr(
@@ -1863,195 +1986,422 @@ impl<'a> LowerCtx<'a> {
                 );
                 let mask =
                     self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(U16_MASK)));
-                Ok(self.emit_expr(
+                let lo = self.emit_expr(
                     out,
                     naga::Expression::Binary {
                         op: naga::BinaryOperator::And,
                         left: packed,
                         right: mask,
                     },
-                ))
+                );
+                Ok(Some((16, vec![lo])))
             }
-            (AirType::Int(32), AirType::Vector { elem, len: 2 })
-                if matches!(self.air.get_type(*elem)?, AirType::Half) =>
-            {
-                Ok(self.emit_expr(
+            AirType::BFloat => Ok(Some((16, vec![self.f32_to_bf16_u16_expr(val, out)]))),
+            AirType::Int(32) => Ok(Some((32, vec![val]))),
+            AirType::Float => Ok(Some((
+                32,
+                vec![self.bitcast_kind(val, naga::ScalarKind::Uint, out)],
+            ))),
+            AirType::Vector { elem, len } => match (self.air.get_type(elem)?.clone(), len) {
+                (AirType::Int(8), 2 | 4 | 8) => {
+                    let num_words = (len as usize).div_ceil(4);
+                    let mut words = Vec::with_capacity(num_words);
+                    for wi in 0..num_words {
+                        let base_lane = (wi * 4) as u32;
+                        let lanes_in_word = (len - base_lane).min(4);
+                        let mut acc =
+                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                        for i in 0..lanes_in_word {
+                            let lane = self.emit_expr(
+                                out,
+                                naga::Expression::AccessIndex {
+                                    base: val,
+                                    index: base_lane + i,
+                                },
+                            );
+                            let b = self.mask_u32_bits(lane, 8, out);
+                            let shifted = if i == 0 {
+                                b
+                            } else {
+                                let sh = self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(i * 8),
+                                ));
+                                self.emit_expr(
+                                    out,
+                                    naga::Expression::Binary {
+                                        op: naga::BinaryOperator::ShiftLeft,
+                                        left: b,
+                                        right: sh,
+                                    },
+                                )
+                            };
+                            acc = self.emit_expr(
+                                out,
+                                naga::Expression::Binary {
+                                    op: naga::BinaryOperator::InclusiveOr,
+                                    left: acc,
+                                    right: shifted,
+                                },
+                            );
+                        }
+                        words.push(acc);
+                    }
+                    Ok(Some((len * 8, words)))
+                }
+                (AirType::Int(16), 2 | 4 | 8) => {
+                    let num_words = (len / 2) as usize;
+                    let mut words = Vec::with_capacity(num_words);
+                    for wi in 0..num_words {
+                        let lo = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: val,
+                                index: (wi * 2) as u32,
+                            },
+                        );
+                        let hi = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: val,
+                                index: (wi * 2 + 1) as u32,
+                            },
+                        );
+                        words.push(self.pack_u16_pair_to_u32(lo, hi, out));
+                    }
+                    Ok(Some((len * 16, words)))
+                }
+                (AirType::Half, 2) => {
+                    let w = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Pack2x16float,
+                            arg: val,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    Ok(Some((32, vec![w])))
+                }
+                (AirType::Half, 4 | 8) => {
+                    let num_words = (len / 2) as usize;
+                    let mut words = Vec::with_capacity(num_words);
+                    for wi in 0..num_words {
+                        let lo = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: val,
+                                index: (wi * 2) as u32,
+                            },
+                        );
+                        let hi = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: val,
+                                index: (wi * 2 + 1) as u32,
+                            },
+                        );
+                        let pair = self.emit_expr(
+                            out,
+                            naga::Expression::Compose {
+                                ty: self.ty_vec2_f32,
+                                components: vec![lo, hi],
+                            },
+                        );
+                        let w = self.emit_expr(
+                            out,
+                            naga::Expression::Math {
+                                fun: naga::MathFunction::Pack2x16float,
+                                arg: pair,
+                                arg1: None,
+                                arg2: None,
+                                arg3: None,
+                            },
+                        );
+                        words.push(w);
+                    }
+                    Ok(Some((len * 16, words)))
+                }
+                (AirType::BFloat, 2 | 4 | 8) => {
+                    let num_words = (len / 2) as usize;
+                    let mut words = Vec::with_capacity(num_words);
+                    for wi in 0..num_words {
+                        let lo = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: val,
+                                index: (wi * 2) as u32,
+                            },
+                        );
+                        let hi = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: val,
+                                index: (wi * 2 + 1) as u32,
+                            },
+                        );
+                        let lo_u16 = self.f32_to_bf16_u16_expr(lo, out);
+                        let hi_u16 = self.f32_to_bf16_u16_expr(hi, out);
+                        words.push(self.pack_u16_pair_to_u32(lo_u16, hi_u16, out));
+                    }
+                    Ok(Some((len * 16, words)))
+                }
+                (AirType::Int(32), 2..=4) => {
+                    let mut words = Vec::with_capacity(len as usize);
+                    for i in 0..len {
+                        words.push(self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: val,
+                                index: i,
+                            },
+                        ));
+                    }
+                    Ok(Some((len * 32, words)))
+                }
+                (AirType::Float, 2..=4) => {
+                    let mut words = Vec::with_capacity(len as usize);
+                    for i in 0..len {
+                        let lane = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: val,
+                                index: i,
+                            },
+                        );
+                        words.push(self.bitcast_kind(lane, naga::ScalarKind::Uint, out));
+                    }
+                    Ok(Some((len * 32, words)))
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn unpack_u32_words_to_value(
+        &mut self,
+        words: &[naga::Handle<naga::Expression>],
+        total_bits: u32,
+        dst_ty: TypeId,
+        out: &mut naga::Block,
+    ) -> Result<Option<naga::Handle<naga::Expression>>, AirError> {
+        match self.air.get_type(dst_ty)?.clone() {
+            AirType::Int(8) if total_bits == 8 => Ok(Some(self.mask_u32_bits(words[0], 8, out))),
+            AirType::Int(16) if total_bits == 16 => Ok(Some(self.mask_u32_bits(words[0], 16, out))),
+            AirType::Half if total_bits == 16 => {
+                let unpacked = self.emit_expr(
                     out,
                     naga::Expression::Math {
                         fun: naga::MathFunction::Unpack2x16float,
-                        arg: src,
+                        arg: words[0],
                         arg1: None,
                         arg2: None,
                         arg3: None,
                     },
-                ))
-            }
-            (AirType::Vector { elem, len: 2 }, AirType::Int(32))
-                if matches!(self.air.get_type(*elem)?, AirType::Half) =>
-            {
-                Ok(self.emit_expr(
-                    out,
-                    naga::Expression::Math {
-                        fun: naga::MathFunction::Pack2x16float,
-                        arg: src,
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    },
-                ))
-            }
-            (AirType::Int(16), AirType::BFloat) => Ok(self.bf16_u16_to_f32_expr(src, out)),
-            (AirType::BFloat, AirType::Int(16)) => Ok(self.f32_to_bf16_u16_expr(src, out)),
-            (AirType::Int(32), AirType::Vector { elem, len: 2 })
-                if matches!(self.air.get_type(*elem)?, AirType::BFloat) =>
-            {
-                let c16 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
-                let lo_u16 = self.mask_u32_bits(src, 16, out);
-                let hi_u16 = self.emit_expr(
-                    out,
-                    naga::Expression::Binary {
-                        op: naga::BinaryOperator::ShiftRight,
-                        left: src,
-                        right: c16,
-                    },
                 );
-                let lo = self.bf16_u16_to_f32_expr(lo_u16, out);
-                let hi = self.bf16_u16_to_f32_expr(hi_u16, out);
-                Ok(self.emit_expr(
+                Ok(Some(self.emit_expr(
                     out,
-                    naga::Expression::Compose {
-                        ty: self.ty_vec2_f32,
-                        components: vec![lo, hi],
+                    naga::Expression::AccessIndex {
+                        base: unpacked,
+                        index: 0,
                     },
-                ))
+                )))
             }
-            (AirType::Vector { elem, len: 2 }, AirType::Int(32))
-                if matches!(self.air.get_type(*elem)?, AirType::BFloat) =>
-            {
-                let c16 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
-                let x = self.emit_expr(out, naga::Expression::AccessIndex { base: src, index: 0 });
-                let y = self.emit_expr(out, naga::Expression::AccessIndex { base: src, index: 1 });
-                let lo = self.f32_to_bf16_u16_expr(x, out);
-                let hi = self.f32_to_bf16_u16_expr(y, out);
-                let hi_sh = self.emit_expr(
-                    out,
-                    naga::Expression::Binary {
-                        op: naga::BinaryOperator::ShiftLeft,
-                        left: hi,
-                        right: c16,
-                    },
-                );
-                Ok(self.emit_expr(
-                    out,
-                    naga::Expression::Binary {
-                        op: naga::BinaryOperator::InclusiveOr,
-                        left: lo,
-                        right: hi_sh,
-                    },
-                ))
+            AirType::BFloat if total_bits == 16 => {
+                Ok(Some(self.bf16_u16_to_f32_expr(words[0], out)))
             }
-            (AirType::Int(64), AirType::Vector { elem, len: 2 }) => {
-                let d_nty = self.lower_value_type(dst_ty)?;
-                match self.air.get_type(*elem)? {
-                    AirType::Int(32) => {
-                        let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
-                        Ok(self.emit_expr(
-                            out,
-                            naga::Expression::Compose {
-                                ty: d_nty,
-                                components: vec![src, z],
-                            },
-                        ))
+            AirType::Int(32) if total_bits == 32 => Ok(Some(words[0])),
+            AirType::Float if total_bits == 32 => {
+                Ok(Some(self.bitcast_kind(words[0], naga::ScalarKind::Float, out)))
+            }
+            AirType::Vector { elem, len } => match (self.air.get_type(elem)?.clone(), len) {
+                (AirType::Int(8), 2 | 4 | 8) if total_bits == len * 8 => {
+                    let d_nty = self.lower_value_type(dst_ty)?;
+                    let mut comps = Vec::with_capacity(len as usize);
+                    for i in 0..len {
+                        let w = words[(i / 4) as usize];
+                        let sh = (i % 4) * 8;
+                        let s = if sh == 0 {
+                            w
+                        } else {
+                            let sh_lit =
+                                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(sh)));
+                            self.emit_expr(
+                                out,
+                                naga::Expression::Binary {
+                                    op: naga::BinaryOperator::ShiftRight,
+                                    left: w,
+                                    right: sh_lit,
+                                },
+                            )
+                        };
+                        comps.push(self.mask_u32_bits(s, 8, out));
                     }
-                    AirType::Float => {
-                        let lo = self.bitcast_kind(src, naga::ScalarKind::Float, out);
-                        let z =
-                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
-                        Ok(self.emit_expr(
-                            out,
-                            naga::Expression::Compose {
-                                ty: d_nty,
-                                components: vec![lo, z],
-                            },
-                        ))
-                    }
-                    _ => Err(AirError::Lower(format!(
-                        "unsupported bitcast from {st:?} to {dt:?}"
-                    ))),
+                    Ok(Some(self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: d_nty,
+                            components: comps,
+                        },
+                    )))
                 }
-            }
-            (AirType::Vector { elem, len: 2 }, AirType::Int(64)) => {
-                let lo = self.emit_expr(out, naga::Expression::AccessIndex { base: src, index: 0 });
-                match self.air.get_type(*elem)? {
-                    AirType::Int(32) => Ok(lo),
-                    AirType::Float => Ok(self.bitcast_kind(lo, naga::ScalarKind::Uint, out)),
-                    _ => Err(AirError::Lower(format!(
-                        "unsupported bitcast from {st:?} to {dt:?}"
-                    ))),
-                }
-            }
-            (AirType::Int(32), AirType::Vector { elem, len: 4 })
-                if matches!(self.air.get_type(*elem)?, AirType::Int(8)) =>
-            {
-                let d_nty = self.lower_value_type(dst_ty)?;
-                let mut comps = Vec::with_capacity(4);
-                for sh in [0u32, 8, 16, 24] {
-                    let s = if sh == 0 {
-                        src
-                    } else {
-                        let sh_lit =
-                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(sh)));
-                        self.emit_expr(
+                (AirType::Int(16), 2 | 4 | 8) if total_bits == len * 16 => {
+                    let d_nty = self.lower_value_type(dst_ty)?;
+                    let c16 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
+                    let mut comps = Vec::with_capacity(len as usize);
+                    for &w in words {
+                        let lo = self.mask_u32_bits(w, 16, out);
+                        let hi = self.emit_expr(
                             out,
                             naga::Expression::Binary {
                                 op: naga::BinaryOperator::ShiftRight,
-                                left: src,
-                                right: sh_lit,
+                                left: w,
+                                right: c16,
                             },
-                        )
-                    };
-                    comps.push(self.mask_u32_bits(s, 8, out));
+                        );
+                        comps.push(lo);
+                        comps.push(hi);
+                    }
+                    Ok(Some(self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: d_nty,
+                            components: comps,
+                        },
+                    )))
                 }
-                Ok(self.emit_expr(
+                (AirType::Half, 2) if total_bits == 32 => Ok(Some(self.emit_expr(
                     out,
-                    naga::Expression::Compose {
-                        ty: d_nty,
-                        components: comps,
+                    naga::Expression::Math {
+                        fun: naga::MathFunction::Unpack2x16float,
+                        arg: words[0],
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
                     },
-                ))
-            }
-            (AirType::Vector { elem, len: 4 }, AirType::Int(32))
-                if matches!(self.air.get_type(*elem)?, AirType::Int(8)) =>
-            {
-                let mut acc = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
-                for i in 0..4u32 {
-                    let lane =
-                        self.emit_expr(out, naga::Expression::AccessIndex { base: src, index: i });
-                    let b = self.mask_u32_bits(lane, 8, out);
-                    let shifted = if i == 0 {
-                        b
-                    } else {
-                        let sh =
-                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(i * 8)));
-                        self.emit_expr(
+                ))),
+                (AirType::Half, 4 | 8) if total_bits == len * 16 => {
+                    let d_nty = self.lower_value_type(dst_ty)?;
+                    let mut comps = Vec::with_capacity(len as usize);
+                    for &w in words {
+                        let pair = self.emit_expr(
+                            out,
+                            naga::Expression::Math {
+                                fun: naga::MathFunction::Unpack2x16float,
+                                arg: w,
+                                arg1: None,
+                                arg2: None,
+                                arg3: None,
+                            },
+                        );
+                        comps.push(self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: pair,
+                                index: 0,
+                            },
+                        ));
+                        comps.push(self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: pair,
+                                index: 1,
+                            },
+                        ));
+                    }
+                    Ok(Some(self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: d_nty,
+                            components: comps,
+                        },
+                    )))
+                }
+                (AirType::BFloat, 2 | 4 | 8) if total_bits == len * 16 => {
+                    let d_nty = self.lower_value_type(dst_ty)?;
+                    let c16 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
+                    let mut comps = Vec::with_capacity(len as usize);
+                    for &w in words {
+                        let lo_u16 = self.mask_u32_bits(w, 16, out);
+                        let hi_u16 = self.emit_expr(
                             out,
                             naga::Expression::Binary {
-                                op: naga::BinaryOperator::ShiftLeft,
-                                left: b,
-                                right: sh,
+                                op: naga::BinaryOperator::ShiftRight,
+                                left: w,
+                                right: c16,
                             },
-                        )
-                    };
-                    acc = self.emit_expr(
+                        );
+                        comps.push(self.bf16_u16_to_f32_expr(lo_u16, out));
+                        comps.push(self.bf16_u16_to_f32_expr(hi_u16, out));
+                    }
+                    Ok(Some(self.emit_expr(
                         out,
-                        naga::Expression::Binary {
-                            op: naga::BinaryOperator::InclusiveOr,
-                            left: acc,
-                            right: shifted,
+                        naga::Expression::Compose {
+                            ty: d_nty,
+                            components: comps,
                         },
-                    );
+                    )))
                 }
-                Ok(acc)
+                (AirType::Int(32), 2..=4) if total_bits == len * 32 => {
+                    let d_nty = self.lower_value_type(dst_ty)?;
+                    Ok(Some(self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: d_nty,
+                            components: words.to_vec(),
+                        },
+                    )))
+                }
+                (AirType::Float, 2..=4) if total_bits == len * 32 => {
+                    let d_nty = self.lower_value_type(dst_ty)?;
+                    let comps = words
+                        .iter()
+                        .map(|&w| self.bitcast_kind(w, naga::ScalarKind::Float, out))
+                        .collect();
+                    Ok(Some(self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: d_nty,
+                            components: comps,
+                        },
+                    )))
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn emit_value_bitcast(
+        &mut self,
+        src: naga::Handle<naga::Expression>,
+        src_ty: TypeId,
+        dst_ty: TypeId,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let st = self.air.get_type(src_ty)?.clone();
+        let dt = self.air.get_type(dst_ty)?.clone();
+        if st == dt {
+            return Ok(src);
+        }
+        match (&st, &dt) {
+            (AirType::Int(32), AirType::Float) => {
+                return Ok(self.bitcast_kind(src, naga::ScalarKind::Float, out));
+            }
+            (AirType::Float, AirType::Int(32)) => {
+                return Ok(self.bitcast_kind(src, naga::ScalarKind::Uint, out));
+            }
+            (AirType::Int(64), _) => {
+                let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                if let Some(unpacked) = self.unpack_u32_words_to_value(&[src, z], 64, dst_ty, out)? {
+                    return Ok(unpacked);
+                }
+            }
+            (_, AirType::Int(64)) => {
+                if let Some((64, words)) = self.pack_value_to_u32_words(src, src_ty, out)? {
+                    return Ok(words[0]);
+                }
             }
             (AirType::Vector { elem: se, len: sl }, AirType::Vector { elem: de, len: dl })
                 if sl == dl =>
@@ -2060,17 +2410,18 @@ impl<'a> LowerCtx<'a> {
                 let dt_e = self.air.get_type(*de)?.clone();
                 match (&st_e, &dt_e) {
                     (AirType::Int(32), AirType::Float) => {
-                        Ok(self.bitcast_kind(src, naga::ScalarKind::Float, out))
+                        return Ok(self.bitcast_kind(src, naga::ScalarKind::Float, out));
                     }
                     (AirType::Float, AirType::Int(32)) => {
-                        Ok(self.bitcast_kind(src, naga::ScalarKind::Uint, out))
+                        return Ok(self.bitcast_kind(src, naga::ScalarKind::Uint, out));
                     }
                     _ => {
                         let s_nty = self.lower_value_type(src_ty)?;
                         let d_nty = self.lower_value_type(dst_ty)?;
                         if s_nty == d_nty {
-                            Ok(src)
-                        } else if *sl <= 4 {
+                            return Ok(src);
+                        }
+                        if *sl <= 4 {
                             let mut comps = Vec::with_capacity(*sl as usize);
                             for i in 0..*sl {
                                 let lane = self.emit_expr(
@@ -2082,33 +2433,35 @@ impl<'a> LowerCtx<'a> {
                                 );
                                 comps.push(self.emit_value_bitcast(lane, *se, *de, out)?);
                             }
-                            Ok(self.emit_expr(
+                            return Ok(self.emit_expr(
                                 out,
                                 naga::Expression::Compose {
                                     ty: d_nty,
                                     components: comps,
                                 },
-                            ))
-                        } else {
-                            Err(AirError::Lower(format!(
-                                "unsupported vector bitcast from {st:?} to {dt:?}"
-                            )))
+                            ));
                         }
                     }
                 }
             }
-            _ => {
-                // Fallback when Naga lowered types already match.
-                let s_nty = self.lower_value_type(src_ty)?;
-                let d_nty = self.lower_value_type(dst_ty)?;
-                if s_nty == d_nty {
-                    Ok(src)
-                } else {
-                    Err(AirError::Lower(format!(
-                        "unsupported bitcast from {st:?} to {dt:?}"
-                    )))
-                }
+            _ => {}
+        }
+
+        if let Some((bits, words)) = self.pack_value_to_u32_words(src, src_ty, out)? {
+            if let Some(unpacked) = self.unpack_u32_words_to_value(&words, bits, dst_ty, out)? {
+                return Ok(unpacked);
             }
+        }
+
+        // Fallback when Naga lowered types already match.
+        let s_nty = self.lower_value_type(src_ty)?;
+        let d_nty = self.lower_value_type(dst_ty)?;
+        if s_nty == d_nty {
+            Ok(src)
+        } else {
+            Err(AirError::Lower(format!(
+                "unsupported bitcast from {st:?} to {dt:?}"
+            )))
         }
     }
 

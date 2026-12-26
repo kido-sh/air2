@@ -7,8 +7,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
 use air2_core::air_ir::{
-    AirBuiltin, AirConst, AirInst, AirType, AirValueKind, CastOp, FunctionConstantValue,
-    KernelArgMeta, TypeId, ValueId,
+    AirBuiltin, AirConst, AirFunction, AirInst, AirModule, AirType, AirValueKind, CastOp,
+    FunctionConstantValue, KernelArgMeta, TypeId, ValueId,
 };
 use air2_core::caps::SubgroupMatrixTier;
 use air2_core::error::AirError;
@@ -677,55 +677,9 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        // Track stores of pointers into allocas so stores/atomics through loaded pointers are captured.
-        let mut alloca_parents: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-        for _ in 0..4 {
-            for bb in &self.func.blocks {
-                for inst in &bb.insts {
-                    if let AirInst::Store { ptr, val, .. } = inst {
-                        if let Ok(v) = self.air.resolve_value(self.func, *val) {
-                            if matches!(self.air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
-                                // Walk `ptr` back to its alloca root.
-                                let mut cur = *ptr;
-                                let mut seen = BTreeSet::new();
-                                while seen.insert(cur) {
-                                    if let Some(ps) = parent.get(&cur) {
-                                        if let Some(&first) = ps.first() {
-                                            cur = first;
-                                            continue;
-                                        }
-                                    }
-                                    break;
-                                }
-                                alloca_parents.entry(cur).or_default().push(*val);
-                            }
-                        }
-                    } else if let AirInst::Load { result, ty, ptr, .. } = inst {
-                        if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
-                            let mut cur = *ptr;
-                            let mut seen = BTreeSet::new();
-                            while seen.insert(cur) {
-                                if let Some(ps) = parent.get(&cur) {
-                                    if let Some(&first) = ps.first() {
-                                        cur = first;
-                                        continue;
-                                    }
-                                }
-                                break;
-                            }
-                            if let Some(vals) = alloca_parents.get(&cur) {
-                                let e = parent.entry(*result).or_default();
-                                for &v in vals {
-                                    if !e.contains(&v) {
-                                        e.push(v);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Track pointer provenance through pointer-bearing aggregates (`InsertValue`/`ExtractValue`,
+        // `Phi`, `Select`) and pointer stores/loads through allocas.
+        Self::propagate_agg_and_alloca_ptr_parents(self.air, self.func, &mut parent);
 
         let find_roots = |start: ValueId| -> Vec<ValueId> {
             let mut roots = Vec::new();
@@ -833,6 +787,185 @@ impl<'a> LowerCtx<'a> {
             }
         }
         (accessed, written, atomic)
+    }
+
+    /// Propagate pointer provenance through pointer-bearing aggregates (`InsertValue`/`ExtractValue`,
+    /// aggregate `Phi`/`Select`) and pointer/aggregate stores & loads through allocas.
+    pub(crate) fn propagate_agg_and_alloca_ptr_parents(
+        air: &AirModule,
+        func: &AirFunction,
+        parent: &mut HashMap<ValueId, Vec<ValueId>>,
+    ) {
+        let mut agg_fields: HashMap<(ValueId, Vec<u32>), Vec<ValueId>> = HashMap::new();
+        let mut alloca_parents: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+
+        let walk_to_root = |mut cur: ValueId, parent: &HashMap<ValueId, Vec<ValueId>>| -> ValueId {
+            let mut seen = BTreeSet::new();
+            while seen.insert(cur) {
+                if let Some(ps) = parent.get(&cur) {
+                    if let Some(&first) = ps.first() {
+                        cur = first;
+                        continue;
+                    }
+                }
+                break;
+            }
+            cur
+        };
+
+        let merge_vec = |dst: &mut Vec<ValueId>, src: &[ValueId]| -> bool {
+            let mut c = false;
+            for &v in src {
+                if !dst.contains(&v) {
+                    dst.push(v);
+                    c = true;
+                }
+            }
+            c
+        };
+
+        for _ in 0..8 {
+            let mut changed = false;
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        AirInst::InsertValue {
+                            result,
+                            agg,
+                            elem,
+                            indices,
+                            ..
+                        } => {
+                            let inherited: Vec<(Vec<u32>, Vec<ValueId>)> = agg_fields
+                                .iter()
+                                .filter(|((v, p), _)| *v == *agg && !p.starts_with(indices))
+                                .map(|((_, p), vals)| (p.clone(), vals.clone()))
+                                .collect();
+                            for (p, vals) in inherited {
+                                let e = agg_fields.entry((*result, p)).or_default();
+                                changed |= merge_vec(e, &vals);
+                            }
+                            if let Ok(ev) = air.resolve_value(func, *elem) {
+                                if matches!(air.get_type(ev.ty), Ok(AirType::Pointer { .. })) {
+                                    let e =
+                                        agg_fields.entry((*result, indices.clone())).or_default();
+                                    changed |= merge_vec(e, &[*elem]);
+                                }
+                            }
+                            let sub_entries: Vec<(Vec<u32>, Vec<ValueId>)> = agg_fields
+                                .iter()
+                                .filter(|((v, _), _)| *v == *elem)
+                                .map(|((_, sub), vals)| {
+                                    let mut full = indices.clone();
+                                    full.extend_from_slice(sub);
+                                    (full, vals.clone())
+                                })
+                                .collect();
+                            for (p, vals) in sub_entries {
+                                let e = agg_fields.entry((*result, p)).or_default();
+                                changed |= merge_vec(e, &vals);
+                            }
+                        }
+                        AirInst::ExtractValue {
+                            result,
+                            ty,
+                            agg,
+                            indices,
+                        } => {
+                            if matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                                if let Some(vals) = agg_fields.get(&(*agg, indices.clone())) {
+                                    let e = parent.entry(*result).or_default();
+                                    changed |= merge_vec(e, vals);
+                                }
+                            } else {
+                                let sub_entries: Vec<(Vec<u32>, Vec<ValueId>)> = agg_fields
+                                    .iter()
+                                    .filter(|((v, p), _)| *v == *agg && p.starts_with(indices))
+                                    .map(|((_, p), vals)| (p[indices.len()..].to_vec(), vals.clone()))
+                                    .collect();
+                                for (sub, vals) in sub_entries {
+                                    let e = agg_fields.entry((*result, sub)).or_default();
+                                    changed |= merge_vec(e, &vals);
+                                }
+                            }
+                        }
+                        AirInst::Phi {
+                            result,
+                            ty,
+                            incoming,
+                        } if !matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                            let incoming_entries: Vec<(Vec<u32>, Vec<ValueId>)> = incoming
+                                .iter()
+                                .flat_map(|&(inc_v, _)| {
+                                    agg_fields
+                                        .iter()
+                                        .filter(move |((v, _), _)| *v == inc_v)
+                                        .map(|((_, p), vals)| (p.clone(), vals.clone()))
+                                })
+                                .collect();
+                            for (p, vals) in incoming_entries {
+                                let e = agg_fields.entry((*result, p)).or_default();
+                                changed |= merge_vec(e, &vals);
+                            }
+                        }
+                        AirInst::Select {
+                            result,
+                            ty,
+                            true_val,
+                            false_val,
+                            ..
+                        } if !matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                            let entries: Vec<(Vec<u32>, Vec<ValueId>)> = [*true_val, *false_val]
+                                .into_iter()
+                                .flat_map(|src_v| {
+                                    agg_fields
+                                        .iter()
+                                        .filter(move |((v, _), _)| *v == src_v)
+                                        .map(|((_, p), vals)| (p.clone(), vals.clone()))
+                                })
+                                .collect();
+                            for (p, vals) in entries {
+                                let e = agg_fields.entry((*result, p)).or_default();
+                                changed |= merge_vec(e, &vals);
+                            }
+                        }
+                        AirInst::Store { ptr, val, .. } => {
+                            if let Ok(v) = air.resolve_value(func, *val) {
+                                if matches!(air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
+                                    let root = walk_to_root(*ptr, parent);
+                                    let e = alloca_parents.entry(root).or_default();
+                                    changed |= merge_vec(e, &[*val]);
+                                } else {
+                                    let stored_ptrs: Vec<ValueId> = agg_fields
+                                        .iter()
+                                        .filter(|((vid, _), _)| *vid == *val)
+                                        .flat_map(|(_, vals)| vals.iter().copied())
+                                        .collect();
+                                    if !stored_ptrs.is_empty() {
+                                        let root = walk_to_root(*ptr, parent);
+                                        let e = alloca_parents.entry(root).or_default();
+                                        changed |= merge_vec(e, &stored_ptrs);
+                                    }
+                                }
+                            }
+                        }
+                        AirInst::Load {
+                            result, ty, ptr, ..
+                        } if matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                            let root = walk_to_root(*ptr, parent);
+                            if let Some(vals) = alloca_parents.get(&root) {
+                                let e = parent.entry(*result).or_default();
+                                changed |= merge_vec(e, vals);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     pub(super) fn type_has_subword_stores(&self, ty_id: TypeId, depth: u32) -> bool {
@@ -1127,12 +1260,72 @@ impl<'a> LowerCtx<'a> {
         self.add_pre_emit(naga::Expression::Constant(c))
     }
 
+    pub(super) fn uses_virtual_simdgroup_builtins(&self) -> bool {
+        self.options.effective_matrix_tier() == SubgroupMatrixTier::Baseline
+            || self.use_fast_mma_scratchpad
+    }
+
+    pub(super) fn estimate_pre_mma_workgroup_bytes(&self) -> u32 {
+        let mut total = 0u32;
+        for arg_kind in &self.entry_meta.args {
+            let ShaderArgKind::Buffer(meta) = arg_kind else {
+                continue;
+            };
+            if meta.addr_space != 3 {
+                continue;
+            }
+            if let Some(pred_gv) = meta.fc_predicate_global {
+                if self.is_fc_predicate_statically_false(pred_gv) {
+                    continue;
+                }
+            }
+            let bytes = self
+                .options
+                .dynamic_threadgroup_bytes
+                .clamp(4, MAX_WORKGROUP_BYTES);
+            total = total.saturating_add(bytes);
+        }
+        let referenced = self.collect_referenced_module_values();
+        for gv in &self.air.globals {
+            if gv.addr_space != 3
+                || !referenced.contains(&gv.value_id)
+                || self.fc_map.contains_key(&gv.value_id)
+            {
+                continue;
+            }
+            if let Ok((sz, _)) = self.air.type_layout(gv.value_ty, 0) {
+                total = total.saturating_add(sz);
+            }
+        }
+        total
+    }
+
+    pub(super) fn compute_use_fast_mma_scratchpad(&self) -> bool {
+        if !self.has_simdgroup_matrix || self.options.local_size_spec_id_base != 0 {
+            return false;
+        }
+        match self.options.effective_matrix_tier() {
+            SubgroupMatrixTier::Baseline => true,
+            SubgroupMatrixTier::Subgroups | SubgroupMatrixTier::Auto => {
+                let pre_wg_bytes = self.estimate_pre_mma_workgroup_bytes();
+                let max_sgs = self.workgroup_max_simdgroups();
+                let Some(dual_bytes) =
+                    max_sgs.checked_mul(super::MMA_DUAL_VEC2S * super::MMA_VEC2_BYTES)
+                else {
+                    return false;
+                };
+                pre_wg_bytes.saturating_add(dual_bytes) <= super::WEBGPU_MIN_WG_MEM
+            }
+            SubgroupMatrixTier::SubgroupMatrix => false,
+        }
+    }
+
     pub(crate) fn get_or_add_builtin(
         &mut self,
         builtin: AirBuiltin,
         param_ty: TypeId,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
-        let baseline = self.options.effective_matrix_tier() == SubgroupMatrixTier::Baseline;
+        let virtual_sg = self.uses_virtual_simdgroup_builtins();
         let wg_total = self.options.workgroup_size[0]
             .saturating_mul(self.options.workgroup_size[1])
             .saturating_mul(self.options.workgroup_size[2]);
@@ -1175,13 +1368,13 @@ impl<'a> LowerCtx<'a> {
                     self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(nq)))
                 }
             }
-            AirBuiltin::SubgroupLocalInvocationId | AirBuiltin::SubgroupId if baseline => {
+            AirBuiltin::SubgroupLocalInvocationId | AirBuiltin::SubgroupId if virtual_sg => {
                 self.ensure_naga_builtin_arg(AirBuiltin::LocalInvocationIndex)?
             }
-            AirBuiltin::SubgroupSize if baseline => {
+            AirBuiltin::SubgroupSize if virtual_sg => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)))
             }
-            AirBuiltin::NumSubgroups if baseline => {
+            AirBuiltin::NumSubgroups if virtual_sg => {
                 if self.options.local_size_spec_id_base != 0 {
                     self.ensure_naga_builtin_arg(AirBuiltin::WorkgroupSize)?
                 } else {

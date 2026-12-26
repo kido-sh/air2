@@ -195,6 +195,78 @@ impl<'a> LowerCtx<'a> {
                                 }
                             }
                         }
+                        AirInst::InsertValue {
+                            result,
+                            agg,
+                            elem,
+                            indices,
+                            ..
+                        } => {
+                            let inherited: Vec<(Vec<u32>, PtrBase)> = self
+                                .agg_ptr_bases
+                                .iter()
+                                .filter(|((v, p), _)| *v == *agg && !p.starts_with(indices))
+                                .map(|((_, p), &b)| (p.clone(), b))
+                                .collect();
+                            for (p, b) in inherited {
+                                if self.agg_ptr_bases.insert((*result, p), b) != Some(b) {
+                                    changed = true;
+                                }
+                            }
+                            if let Some(&b) = self.ptr_bases.get(elem) {
+                                if self
+                                    .agg_ptr_bases
+                                    .insert((*result, indices.clone()), b)
+                                    != Some(b)
+                                {
+                                    changed = true;
+                                }
+                            }
+                            let sub_entries: Vec<(Vec<u32>, PtrBase)> = self
+                                .agg_ptr_bases
+                                .iter()
+                                .filter(|((v, _), _)| *v == *elem)
+                                .map(|((_, sub), &b)| {
+                                    let mut full = indices.clone();
+                                    full.extend_from_slice(sub);
+                                    (full, b)
+                                })
+                                .collect();
+                            for (p, b) in sub_entries {
+                                if self.agg_ptr_bases.insert((*result, p), b) != Some(b) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        AirInst::ExtractValue {
+                            result,
+                            ty,
+                            agg,
+                            indices,
+                        } => {
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                                if !self.ptr_bases.contains_key(result) {
+                                    if let Some(&b) =
+                                        self.agg_ptr_bases.get(&(*agg, indices.clone()))
+                                    {
+                                        self.ptr_bases.insert(*result, b);
+                                        changed = true;
+                                    }
+                                }
+                            } else {
+                                let sub_entries: Vec<(Vec<u32>, PtrBase)> = self
+                                    .agg_ptr_bases
+                                    .iter()
+                                    .filter(|((v, p), _)| *v == *agg && p.starts_with(indices))
+                                    .map(|((_, p), &b)| (p[indices.len()..].to_vec(), b))
+                                    .collect();
+                                for (sub, b) in sub_entries {
+                                    if self.agg_ptr_bases.insert((*result, sub), b) != Some(b) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
                         AirInst::Select {
                             result,
                             ty,
@@ -213,29 +285,89 @@ impl<'a> LowerCtx<'a> {
                                 }
                             }
                         }
+                        AirInst::Select {
+                            result,
+                            true_val,
+                            false_val,
+                            ..
+                        } => {
+                            let entries: Vec<(Vec<u32>, PtrBase)> = [*true_val, *false_val]
+                                .into_iter()
+                                .flat_map(|src_v| {
+                                    self.agg_ptr_bases
+                                        .iter()
+                                        .filter(move |((v, _), _)| *v == src_v)
+                                        .map(|((_, p), &b)| (p.clone(), b))
+                                })
+                                .collect();
+                            for (p, b) in entries {
+                                if b != PtrBase::Null
+                                    && !self.agg_ptr_bases.contains_key(&(*result, p.clone()))
+                                {
+                                    self.agg_ptr_bases.insert((*result, p), b);
+                                    changed = true;
+                                }
+                            }
+                        }
                         AirInst::Store { ptr, val, .. } => {
-                            if let (Some(&PtrBase::Local { local }), Some(&stored_base)) =
-                                (self.ptr_bases.get(ptr), self.ptr_bases.get(val))
-                            {
-                                if stored_base != PtrBase::Null {
-                                    let slot_off = const_gep_off.get(ptr).copied().flatten();
-                                    let key = (local, slot_off);
-                                    if let Some(&prev) = self.alloca_stored_ptr_base.get(&key) {
-                                        if prev != stored_base {
-                                            return Err(AirError::Lower(
-                                                "conflicting pointer bases stored into same alloca slot"
-                                                    .to_string(),
-                                            ));
+                            if let Some(&PtrBase::Local { local }) = self.ptr_bases.get(ptr) {
+                                if let Some(&stored_base) = self.ptr_bases.get(val) {
+                                    if stored_base != PtrBase::Null {
+                                        let slot_off = const_gep_off.get(ptr).copied().flatten();
+                                        let key = (local, slot_off);
+                                        if let Some(&prev) = self.alloca_stored_ptr_base.get(&key)
+                                        {
+                                            if prev != stored_base {
+                                                return Err(AirError::Lower(
+                                                    "conflicting pointer bases stored into same alloca slot"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                        } else {
+                                            self.alloca_stored_ptr_base.insert(key, stored_base);
+                                            changed = true;
                                         }
-                                    } else {
-                                        self.alloca_stored_ptr_base.insert(key, stored_base);
-                                        changed = true;
+                                        // Also record dynamic-slot fallback if all stores to this alloca agree.
+                                        let dyn_key = (local, None);
+                                        self.alloca_stored_ptr_base
+                                            .entry(dyn_key)
+                                            .or_insert(stored_base);
                                     }
-                                    // Also record dynamic-slot fallback if all stores to this alloca agree.
-                                    let dyn_key = (local, None);
-                                    self.alloca_stored_ptr_base
-                                        .entry(dyn_key)
-                                        .or_insert(stored_base);
+                                } else if let (Ok(val_air), Some(base_off)) = (
+                                    self.air.resolve_value(self.func, *val),
+                                    const_gep_off.get(ptr).copied().flatten(),
+                                ) {
+                                    let val_ty = val_air.ty;
+                                    let agg_entries: Vec<(Vec<u32>, PtrBase)> = self
+                                        .agg_ptr_bases
+                                        .iter()
+                                        .filter(|((vid, _), _)| *vid == *val)
+                                        .map(|((_, p), &b)| (p.clone(), b))
+                                        .collect();
+                                    for (path, stored_base) in agg_entries {
+                                        if stored_base == PtrBase::Null {
+                                            continue;
+                                        }
+                                        if let Some(field_off) =
+                                            self.agg_path_byte_offset(val_ty, &path)
+                                        {
+                                            let key = (local, Some(base_off.wrapping_add(field_off)));
+                                            if let Some(&prev) =
+                                                self.alloca_stored_ptr_base.get(&key)
+                                            {
+                                                if prev != stored_base {
+                                                    return Err(AirError::Lower(
+                                                        "conflicting pointer bases stored into same alloca slot"
+                                                            .to_string(),
+                                                    ));
+                                                }
+                                            } else {
+                                                self.alloca_stored_ptr_base
+                                                    .insert(key, stored_base);
+                                                changed = true;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -253,6 +385,36 @@ impl<'a> LowerCtx<'a> {
                                     if let Some(b) = loaded_base {
                                         self.ptr_bases.insert(*result, b);
                                         changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        AirInst::Load {
+                            result, ty, ptr, ..
+                        } if matches!(
+                            self.air.get_type(*ty),
+                            Ok(AirType::Struct { .. } | AirType::Array { .. })
+                        ) =>
+                        {
+                            if let (Some(&PtrBase::Local { local }), Some(base_off)) = (
+                                self.ptr_bases.get(ptr),
+                                const_gep_off.get(ptr).copied().flatten(),
+                            ) {
+                                let mut ptr_fields = Vec::new();
+                                self.collect_agg_ptr_field_offsets(
+                                    *ty,
+                                    &mut Vec::new(),
+                                    0,
+                                    0,
+                                    &mut ptr_fields,
+                                );
+                                for (path, field_off) in ptr_fields {
+                                    let key = (local, Some(base_off.wrapping_add(field_off)));
+                                    if let Some(&b) = self.alloca_stored_ptr_base.get(&key) {
+                                        if self.agg_ptr_bases.insert((*result, path), b) != Some(b)
+                                        {
+                                            changed = true;
+                                        }
                                     }
                                 }
                             }
@@ -284,6 +446,37 @@ impl<'a> LowerCtx<'a> {
                                 if !self.ptr_bases.contains_key(result) {
                                     self.ptr_bases.insert(*result, b);
                                     changed = true;
+                                }
+                            }
+                        }
+                        AirInst::Phi {
+                            result, incoming, ..
+                        } => {
+                            let mut paths: BTreeMap<Vec<u32>, Option<PtrBase>> = BTreeMap::new();
+                            for &(v, _) in incoming {
+                                for ((vid, p), &b) in &self.agg_ptr_bases {
+                                    if *vid != v || b == PtrBase::Null {
+                                        continue;
+                                    }
+                                    match paths.get(p).copied().flatten() {
+                                        Some(prev) if prev != b => {
+                                            return Err(AirError::Lower(
+                                                "aggregate PHI merges pointers from different buffers/spaces"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        None => {
+                                            paths.insert(p.clone(), Some(b));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            for (p, maybe_b) in paths {
+                                if let Some(b) = maybe_b {
+                                    if self.agg_ptr_bases.insert((*result, p), b) != Some(b) {
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
@@ -1619,8 +1812,10 @@ impl<'a> LowerCtx<'a> {
             // Fresh isolated scope per state-machine block (keeps only arg_values visible!).
             let saved_scopes = std::mem::take(&mut self.scope_stack);
             let saved_ptr_scopes = std::mem::take(&mut self.ptr_scope_stack);
+            let saved_agg_ptr_scopes = std::mem::take(&mut self.agg_ptr_scope_stack);
             self.scope_stack = vec![self.arg_values.clone()];
             self.ptr_scope_stack = vec![HashMap::new()];
+            self.agg_ptr_scope_stack = vec![HashMap::new()];
 
             self.emit_basic_block(bi, &mut cblk)?;
 
@@ -1800,6 +1995,7 @@ impl<'a> LowerCtx<'a> {
 
             self.scope_stack = saved_scopes;
             self.ptr_scope_stack = saved_ptr_scopes;
+            self.agg_ptr_scope_stack = saved_agg_ptr_scopes;
 
             cases.push(naga::SwitchCase {
                 value: naga::SwitchValue::U32(bi as u32),
@@ -1931,6 +2127,88 @@ impl<'a> LowerCtx<'a> {
             }
         }
         Ok(())
+    }
+
+    fn agg_path_byte_offset(&self, mut ty_id: TypeId, path: &[u32]) -> Option<u32> {
+        let mut off = 0u32;
+        for &idx in path {
+            match self.air.get_type(ty_id).ok()? {
+                AirType::Struct { .. } => {
+                    let (foff, fty) = self.air.struct_field_offset(ty_id, idx).ok()?;
+                    off = off.checked_add(foff)?;
+                    ty_id = fty;
+                }
+                AirType::Array { elem, len } => {
+                    if (idx as u64) >= *len {
+                        return None;
+                    }
+                    let elem = *elem;
+                    let (es, _) = self.air.type_layout(elem, 0).ok()?;
+                    off = off.checked_add(idx.checked_mul(es)?)?;
+                    ty_id = elem;
+                }
+                _ => return None,
+            }
+        }
+        Some(off)
+    }
+
+    fn collect_agg_ptr_field_offsets(
+        &self,
+        ty_id: TypeId,
+        prefix: &mut Vec<u32>,
+        base_off: u32,
+        depth: u32,
+        out: &mut Vec<(Vec<u32>, u32)>,
+    ) {
+        if depth > MAX_RECURSION_DEPTH || out.len() >= 64 {
+            return;
+        }
+        match self.air.get_type(ty_id) {
+            Ok(AirType::Pointer { .. }) => {
+                out.push((prefix.clone(), base_off));
+            }
+            Ok(AirType::Struct { fields, .. }) => {
+                let n = fields.len();
+                for i in 0..n {
+                    if let Ok((foff, fty)) = self.air.struct_field_offset(ty_id, i as u32) {
+                        if let Some(next_off) = base_off.checked_add(foff) {
+                            prefix.push(i as u32);
+                            self.collect_agg_ptr_field_offsets(
+                                fty,
+                                prefix,
+                                next_off,
+                                depth + 1,
+                                out,
+                            );
+                            prefix.pop();
+                        }
+                    }
+                }
+            }
+            Ok(AirType::Array { elem, len }) if *len <= 16 => {
+                let elem = *elem;
+                let len = *len as u32;
+                if let Ok((es, _)) = self.air.type_layout(elem, 0) {
+                    for i in 0..len {
+                        if let Some(delta) = i.checked_mul(es) {
+                            if let Some(next_off) = base_off.checked_add(delta) {
+                                prefix.push(i);
+                                self.collect_agg_ptr_field_offsets(
+                                    elem,
+                                    prefix,
+                                    next_off,
+                                    depth + 1,
+                                    out,
+                                );
+                                prefix.pop();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn emit_basic_block(&mut self, bi: BlockId, out: &mut naga::Block) -> Result<(), AirError> {
