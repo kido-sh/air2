@@ -9,6 +9,7 @@
 
 pub mod air2naga;
 pub mod graphics;
+pub(crate) mod lower;
 pub mod opt;
 pub mod raytracing;
 #[cfg(any(feature = "spv", test))]

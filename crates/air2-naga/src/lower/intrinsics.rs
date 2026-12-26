@@ -1,0 +1,1238 @@
+// Copyright (c) 2026 The air2 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! AIR/LLVM call dispatch and math, relational, pack/unpack, barrier, and memory intrinsic lowering.
+
+use air2_core::air_ir::{AirBuiltin, AirType, AtomicRmwOp, TypeId, ValueId};
+use air2_core::error::AirError;
+
+use super::{
+    ByteOffset, LowerCtx, PtrInfo, BYTE_SPLAT_MUL, F32_ABS_MASK, F32_SIGN_MASK,
+    MAX_MEMOP_UNROLL_BYTES,
+};
+
+impl<'a> LowerCtx<'a> {
+    pub(super) fn emit_call(
+        &mut self,
+        result: Option<ValueId>,
+        ret_ty: TypeId,
+        callee: ValueId,
+        args: &[ValueId],
+        out: &mut naga::Block,
+    ) -> Result<(), AirError> {
+        let name = self
+            .callee_name(callee)
+            .ok_or_else(|| AirError::Lower("indirect function calls are not supported".to_string()))?
+            .to_string();
+
+        // No-op metadata / lifetime / debug intrinsics.
+        if name.starts_with("llvm.lifetime.")
+            || name.starts_with("llvm.dbg.")
+            || name.starts_with("llvm.invariant.")
+            || name == "llvm.assume"
+            || name == "air.assume"
+        {
+            return Ok(());
+        }
+        if self.try_emit_graphics_call(&name, result, ret_ty, args, out)? {
+            return Ok(());
+        }
+        if self.try_emit_raytracing_call(&name, result, ret_ty, args, out)? {
+            return Ok(());
+        }
+        if name.starts_with("llvm.expect.") {
+            if let (Some(r), Some(&a0)) = (result, args.first()) {
+                let v = self.eval_value(a0, out)?;
+                self.bind_val(r, v, out);
+            }
+            return Ok(());
+        }
+        // Apple AIR uniformity hint (`air.is_uniform.*`): lower cleanly to constant `true`.
+        if name == "air.is_uniform" || name.starts_with("air.is_uniform.") {
+            if let Some(r) = result {
+                let val = if matches!(self.air.get_type(ret_ty)?, AirType::Int(1)) {
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(true)))
+                } else {
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)))
+                };
+                self.bind_val(r, val, out);
+            }
+            return Ok(());
+        }
+        // Apple AIR runtime simdgroup size query (`air.get_simdgroup_size.*`).
+        if name == "air.get_simdgroup_size" || name.starts_with("air.get_simdgroup_size.") {
+            if let Some(r) = result {
+                let raw = self.get_or_add_builtin(AirBuiltin::SubgroupSize, ret_ty)?;
+                let masked = self.mask_narrow_uint(raw, ret_ty, out)?;
+                self.bind_val(r, masked, out);
+            }
+            return Ok(());
+        }
+        // Apple AIR function-constant predicate normalizer (`air.normalize_function_constant_predicate.*`).
+        if name.starts_with("air.normalize_function_constant_predicate") {
+            if let (Some(r), Some(&a0)) = (result, args.first()) {
+                let nz = self.eval_bool(a0, out)?;
+                let norm = if matches!(self.air.get_type(ret_ty)?, AirType::Int(1)) {
+                    nz
+                } else {
+                    let zero = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                    let one = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: nz,
+                            accept: one,
+                            reject: zero,
+                        },
+                    )
+                };
+                self.bind_val(r, norm, out);
+            }
+            return Ok(());
+        }
+
+        // Barriers.
+        if name == "air.wg.barrier" || name.starts_with("air.wg.barrier.") {
+            if self.in_state_machine {
+                return Err(AirError::Lower(
+                    "workgroup barrier inside irreducible control flow is unsupported".to_string(),
+                ));
+            }
+            let has_workgroup_mem = self.has_simdgroup_matrix
+                || self
+                    .module
+                    .global_variables
+                    .iter()
+                    .any(|(_, gv)| gv.space == naga::AddressSpace::WorkGroup);
+            let barrier = match args.first().and_then(|&a| self.const_u32(a)) {
+                Some(flags) => {
+                    let mut b = naga::Barrier::empty();
+                    if (flags & 1) != 0 {
+                        b |= naga::Barrier::STORAGE;
+                    }
+                    if has_workgroup_mem && (flags == 0 || (flags & 2) != 0) {
+                        b |= naga::Barrier::WORK_GROUP;
+                    }
+                    b
+                }
+                None => {
+                    if has_workgroup_mem {
+                        naga::Barrier::WORK_GROUP | naga::Barrier::STORAGE
+                    } else {
+                        naga::Barrier::STORAGE
+                    }
+                }
+            };
+            if barrier.is_empty() {
+                return Ok(());
+            }
+            out.push(
+                naga::Statement::ControlBarrier(barrier),
+                naga::Span::UNDEFINED,
+            );
+            return Ok(());
+        }
+        if name.starts_with("air.simdgroup.barrier") {
+            // Standard W3C WebGPU WGSL does not include `subgroupBarrier()`.
+            // When `mem_flags == 0` (`mem_none`, used by MLX steel_gemm as a compiler scheduling
+            // hint), this is a no-op; when memory flags are non-zero, emit a portable
+            // `workgroupBarrier()` (plus `storageBarrier()` if device memory flag is set).
+            let flags = args.first().and_then(|&a| self.const_u32(a)).unwrap_or(0);
+            if flags == 0 {
+                return Ok(());
+            }
+            if self.in_state_machine {
+                return Err(AirError::Lower(
+                    "simdgroup barrier inside irreducible control flow is unsupported".to_string(),
+                ));
+            }
+            let mut b = naga::Barrier::WORK_GROUP;
+            if (flags & 1) != 0 {
+                b |= naga::Barrier::STORAGE;
+            }
+            out.push(naga::Statement::ControlBarrier(b), naga::Span::UNDEFINED);
+            return Ok(());
+        }
+
+        // Memory copy / fill intrinsics.
+        if name.starts_with("llvm.memset.") && args.len() >= 3 {
+            let dst = self.eval_ptr(args[0], out)?;
+            let byte_val = self.eval_value(args[1], out)?;
+            let len = self.const_u32(args[2]).ok_or_else(|| {
+                AirError::Lower("dynamic-length llvm.memset is unsupported".to_string())
+            })?;
+            if len > MAX_MEMOP_UNROLL_BYTES {
+                return Err(AirError::Lower(format!(
+                    "llvm.memset length {len} exceeds {MAX_MEMOP_UNROLL_BYTES}"
+                )));
+            }
+            let dst_aligned4 = matches!(dst.offset, ByteOffset::Const(c) if (c & 3) == 0)
+                || matches!(dst.offset, ByteOffset::WordDynamic(_))
+                || self.ptr_align4.contains(&args[0]);
+            // Fast 32-bit word fill when 4-byte aligned (static or WordDynamic).
+            if dst_aligned4 && len >= 4 {
+                let dst_w = match dst.offset {
+                    ByteOffset::Const(_) | ByteOffset::WordDynamic(_) => dst,
+                    ByteOffset::Dynamic(_) => PtrInfo {
+                        base: dst.base,
+                        offset: ByteOffset::WordDynamic(
+                            self.offset_to_word_u32_expr(dst.offset, out),
+                        ),
+                    },
+                };
+                let b = self.mask_u32_bits(byte_val, 8, out);
+                let m = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                    BYTE_SPLAT_MUL,
+                )));
+                let word = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Multiply,
+                        left: b,
+                        right: m,
+                    },
+                );
+                let words = len / 4;
+                for wi in 0..words {
+                    let dp = self.add_byte_offset(dst_w, ByteOffset::Const(wi * 4), out);
+                    self.store_u32_word(dp.base, dp.offset, word, out)?;
+                }
+                for bi in (words * 4)..len {
+                    let p = self.add_byte_offset(dst, ByteOffset::Const(bi), out);
+                    self.store_u8(p, byte_val, out)?;
+                }
+                return Ok(());
+            }
+            for off in 0..len {
+                let p = self.add_byte_offset(dst, ByteOffset::Const(off), out);
+                self.store_u8(p, byte_val, out)?;
+            }
+            return Ok(());
+        }
+        if (name.starts_with("llvm.memcpy.") || name.starts_with("llvm.memmove."))
+            && args.len() >= 3
+        {
+            let is_memmove = name.starts_with("llvm.memmove.");
+            let dst = self.eval_ptr(args[0], out)?;
+            let src = self.eval_ptr(args[1], out)?;
+            let len = self.const_u32(args[2]).ok_or_else(|| {
+                AirError::Lower("dynamic-length llvm.memcpy/memmove is unsupported".to_string())
+            })?;
+            if len > MAX_MEMOP_UNROLL_BYTES {
+                return Err(AirError::Lower(format!(
+                    "llvm.memcpy/memmove length {len} exceeds {MAX_MEMOP_UNROLL_BYTES}"
+                )));
+            }
+            let src_aligned4 = matches!(src.offset, ByteOffset::Const(s) if (s & 3) == 0)
+                || matches!(src.offset, ByteOffset::WordDynamic(_))
+                || self.ptr_align4.contains(&args[1]);
+            let dst_aligned4 = matches!(dst.offset, ByteOffset::Const(d) if (d & 3) == 0)
+                || matches!(dst.offset, ByteOffset::WordDynamic(_))
+                || self.ptr_align4.contains(&args[0]);
+            let norm_word_ptr = |this: &mut Self, p: PtrInfo, out: &mut naga::Block| -> PtrInfo {
+                match p.offset {
+                    ByteOffset::Const(_) | ByteOffset::WordDynamic(_) => p,
+                    ByteOffset::Dynamic(_) => PtrInfo {
+                        base: p.base,
+                        offset: ByteOffset::WordDynamic(this.offset_to_word_u32_expr(p.offset, out)),
+                    },
+                }
+            };
+            let both_aligned4 = src_aligned4 && dst_aligned4;
+            if is_memmove {
+                if both_aligned4 && (len & 3) == 0 {
+                    let src_w = norm_word_ptr(self, src, out);
+                    let dst_w = norm_word_ptr(self, dst, out);
+                    let words = (len / 4) as usize;
+                    let mut buf = Vec::with_capacity(words);
+                    for wi in 0..words {
+                        let sp = self.add_byte_offset(src_w, ByteOffset::Const((wi as u32) * 4), out);
+                        buf.push(self.load_u32_word(sp.base, sp.offset, out)?);
+                    }
+                    for (wi, w) in buf.into_iter().enumerate() {
+                        let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as u32) * 4), out);
+                        self.store_u32_word(dp.base, dp.offset, w, out)?;
+                    }
+                } else if dst_aligned4 && (len & 3) == 0 {
+                    let dst_w = norm_word_ptr(self, dst, out);
+                    let words = (len / 4) as usize;
+                    let mut buf = Vec::with_capacity(words);
+                    for wi in 0..words {
+                        let sp = self.add_byte_offset(src, ByteOffset::Const((wi as u32) * 4), out);
+                        buf.push(self.load_u32_packed_bytes(sp, out)?);
+                    }
+                    for (wi, w) in buf.into_iter().enumerate() {
+                        let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as u32) * 4), out);
+                        self.store_u32_word(dp.base, dp.offset, w, out)?;
+                    }
+                } else {
+                    // Buffer all bytes before writing back so overlapping src/dst never corrupts data.
+                    let mut bytes = Vec::with_capacity(len as usize);
+                    for bi in 0..len {
+                        let sp = self.add_byte_offset(src, ByteOffset::Const(bi), out);
+                        bytes.push(self.load_u8(sp, out)?);
+                    }
+                    for (bi, b) in bytes.into_iter().enumerate() {
+                        let dp = self.add_byte_offset(dst, ByteOffset::Const(bi as u32), out);
+                        self.store_u8(dp, b, out)?;
+                    }
+                }
+            } else if both_aligned4 && len >= 4 {
+                let src_w = norm_word_ptr(self, src, out);
+                let dst_w = norm_word_ptr(self, dst, out);
+                let words = len / 4;
+                for wi in 0..words {
+                    let off = ByteOffset::Const(wi * 4);
+                    let sp = self.add_byte_offset(src_w, off, out);
+                    let dp = self.add_byte_offset(dst_w, off, out);
+                    let w = self.load_u32_word(sp.base, sp.offset, out)?;
+                    self.store_u32_word(dp.base, dp.offset, w, out)?;
+                }
+                for bi in (words * 4)..len {
+                    let off = ByteOffset::Const(bi);
+                    let sp = self.add_byte_offset(src, off, out);
+                    let dp = self.add_byte_offset(dst, off, out);
+                    let b = self.load_u8(sp, out)?;
+                    self.store_u8(dp, b, out)?;
+                }
+            } else if dst_aligned4 && len >= 4 {
+                // Destination is 4-byte aligned while source may be unaligned: pack 4 bytes
+                // from source into each 32-bit word so destination still emits plain word stores
+                // (zero atomic RMW overhead on workgroup/storage tiles!).
+                let dst_w = norm_word_ptr(self, dst, out);
+                let words = len / 4;
+                for wi in 0..words {
+                    let off = ByteOffset::Const(wi * 4);
+                    let sp = self.add_byte_offset(src, off, out);
+                    let dp = self.add_byte_offset(dst_w, off, out);
+                    let w = self.load_u32_packed_bytes(sp, out)?;
+                    self.store_u32_word(dp.base, dp.offset, w, out)?;
+                }
+                for bi in (words * 4)..len {
+                    let off = ByteOffset::Const(bi);
+                    let sp = self.add_byte_offset(src, off, out);
+                    let dp = self.add_byte_offset(dst, off, out);
+                    let b = self.load_u8(sp, out)?;
+                    self.store_u8(dp, b, out)?;
+                }
+            } else {
+                for bi in 0..len {
+                    let off = ByteOffset::Const(bi);
+                    let sp = self.add_byte_offset(src, off, out);
+                    let dp = self.add_byte_offset(dst, off, out);
+                    let b = self.load_u8(sp, out)?;
+                    self.store_u8(dp, b, out)?;
+                }
+            }
+            return Ok(());
+        }
+
+        // Apple AIR atomic intrinsics: `air.atomic.global.<op>.*` / `air.atomic.local.<op>.*`.
+        if name.starts_with("air.atomic.") && !args.is_empty() {
+            let pinfo = self.eval_ptr(args[0], out)?;
+            let op_part = name.split('.').nth(3).unwrap_or("");
+            let is_fp = matches!(
+                self.air.get_type(ret_ty),
+                Ok(AirType::Float | AirType::Half | AirType::BFloat)
+            ) || args
+                .get(1)
+                .and_then(|&a| self.air.resolve_value(self.func, a).ok())
+                .is_some_and(|v| {
+                    matches!(
+                        self.air.get_type(v.ty),
+                        Ok(AirType::Float | AirType::Half | AirType::BFloat)
+                    )
+                });
+            if op_part == "load" {
+                let w = self.load_u32_word(pinfo.base, pinfo.offset, out)?;
+                let v = if is_fp {
+                    self.bitcast_kind(w, naga::ScalarKind::Float, out)
+                } else {
+                    w
+                };
+                if let Some(r) = result {
+                    self.bind_val(r, v, out);
+                }
+                return Ok(());
+            } else if op_part == "store" && args.len() >= 2 {
+                let raw = self.eval_value(args[1], out)?;
+                let v = if is_fp {
+                    self.bitcast_kind(raw, naga::ScalarKind::Uint, out)
+                } else {
+                    raw
+                };
+                self.store_u32_word(pinfo.base, pinfo.offset, v, out)?;
+                return Ok(());
+            } else if op_part == "cmpxchg" && args.len() >= 3 {
+                let exp_pinfo = self.eval_ptr(args[1], out)?;
+                let desired_raw = self.eval_value(args[2], out)?;
+                let desired = if is_fp {
+                    self.bitcast_kind(desired_raw, naga::ScalarKind::Uint, out)
+                } else {
+                    desired_raw
+                };
+                let exchanged = self.emit_atomic_cmpxchg(pinfo, exp_pinfo, desired, out)?;
+                if let Some(r) = result {
+                    self.bind_val(r, exchanged, out);
+                }
+                return Ok(());
+            } else if args.len() >= 2 {
+                let is_signed = name.contains(".s.");
+                let rmw_op = match op_part {
+                    "add" => AtomicRmwOp::Add,
+                    "sub" => AtomicRmwOp::Sub,
+                    "and" => AtomicRmwOp::And,
+                    "or" => AtomicRmwOp::Or,
+                    "xor" => AtomicRmwOp::Xor,
+                    "xchg" => AtomicRmwOp::Xchg,
+                    "min" => {
+                        if is_signed {
+                            AtomicRmwOp::Min
+                        } else {
+                            AtomicRmwOp::UMin
+                        }
+                    }
+                    "max" => {
+                        if is_signed {
+                            AtomicRmwOp::Max
+                        } else {
+                            AtomicRmwOp::UMax
+                        }
+                    }
+                    _ => {
+                        return Err(AirError::Lower(format!(
+                            "unsupported atomic intrinsic '{name}'"
+                        )));
+                    }
+                };
+                let v = self.eval_value(args[1], out)?;
+                let old = if is_fp {
+                    self.emit_atomic_fp32_rmw(pinfo, rmw_op, v, out)?
+                } else if matches!(rmw_op, AtomicRmwOp::Min | AtomicRmwOp::Max) {
+                    self.emit_atomic_i32_minmax(pinfo, matches!(rmw_op, AtomicRmwOp::Max), v, out)?
+                } else {
+                    self.emit_atomic_rmw(pinfo, rmw_op, v, out)?
+                };
+                if let Some(r) = result {
+                    self.bind_val(r, old, out);
+                }
+                return Ok(());
+            }
+        }
+
+        // Apple AIR explicit convert intrinsics: `air.convert.<dk>.<dt>.<sk>.<st>[.sat][.rt*]`.
+        if name.starts_with("air.convert.") && !args.is_empty() {
+            let parts: Vec<&str> = name.split('.').collect();
+            if parts.len() >= 6 {
+                let dst_k = parts[2];
+                let src_k = parts[4];
+                let src = self.eval_value(args[0], out)?;
+                let src_ty = self.air.resolve_value(self.func, args[0])?.ty;
+                let dst_is_bool = self.int_elem_bits(ret_ty) == Some(1);
+                let src_is_bool = self.int_elem_bits(src_ty) == Some(1);
+                let v = if dst_is_bool {
+                    if src_k == "f" {
+                        let fz = self.splat_f32_like(src_ty, 0.0, out)?;
+                        self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::NotEqual,
+                                left: src,
+                                right: fz,
+                            },
+                        )
+                    } else if src_is_bool {
+                        self.coerce_to_bool_like(src, out)
+                    } else {
+                        let m = self.mask_narrow_uint(src, src_ty, out)?;
+                        let uz = self.splat_u32_like(src_ty, 0, out)?;
+                        self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::NotEqual,
+                                left: m,
+                                right: uz,
+                            },
+                        )
+                    }
+                } else {
+                    match (dst_k, src_k) {
+                        ("f", "u") => {
+                            let m = if src_is_bool {
+                                let cond = self.coerce_to_bool_like(src, out);
+                                let one = self.splat_u32_like(src_ty, 1, out)?;
+                                let zero = self.splat_u32_like(src_ty, 0, out)?;
+                                self.emit_expr(
+                                    out,
+                                    naga::Expression::Select {
+                                        condition: cond,
+                                        accept: one,
+                                        reject: zero,
+                                    },
+                                )
+                            } else {
+                                self.mask_narrow_uint(src, src_ty, out)?
+                            };
+                            self.emit_expr(
+                                out,
+                                naga::Expression::As {
+                                    expr: m,
+                                    target: naga::Scalar::F32,
+                                },
+                            )
+                        }
+                        ("f", "s") => {
+                            let s = if src_is_bool {
+                                let cond = self.coerce_to_bool_like(src, out);
+                                let all_ones = self.splat_u32_like(src_ty, u32::MAX, out)?;
+                                let zero = self.splat_u32_like(src_ty, 0, out)?;
+                                let u = self.emit_expr(
+                                    out,
+                                    naga::Expression::Select {
+                                        condition: cond,
+                                        accept: all_ones,
+                                        reject: zero,
+                                    },
+                                );
+                                self.bitcast_kind(u, naga::ScalarKind::Sint, out)
+                            } else {
+                                self.as_signed(src, src_ty, out)?
+                            };
+                            self.emit_expr(
+                                out,
+                                naga::Expression::As {
+                                    expr: s,
+                                    target: naga::Scalar::F32,
+                                },
+                            )
+                        }
+                        ("f", "f") => src,
+                        ("u", "f") => {
+                            let u = self.emit_expr(
+                                out,
+                                naga::Expression::As {
+                                    expr: src,
+                                    target: naga::Scalar::U32,
+                                },
+                            );
+                            self.mask_narrow_uint(u, ret_ty, out)?
+                        }
+                        ("s", "f") => {
+                            let s = self.emit_expr(
+                                out,
+                                naga::Expression::As {
+                                    expr: src,
+                                    target: naga::Scalar::I32,
+                                },
+                            );
+                            let u = self.bitcast_kind(s, naga::ScalarKind::Uint, out);
+                            self.mask_narrow_uint(u, ret_ty, out)?
+                        }
+                        ("s", "s") | ("u", "s") => {
+                            let u = if src_is_bool {
+                                let cond = self.coerce_to_bool_like(src, out);
+                                let all_ones = self.splat_u32_like(ret_ty, u32::MAX, out)?;
+                                let zero = self.splat_u32_like(ret_ty, 0, out)?;
+                                self.emit_expr(
+                                    out,
+                                    naga::Expression::Select {
+                                        condition: cond,
+                                        accept: all_ones,
+                                        reject: zero,
+                                    },
+                                )
+                            } else {
+                                let s = self.as_signed(src, src_ty, out)?;
+                                self.bitcast_kind(s, naga::ScalarKind::Uint, out)
+                            };
+                            self.mask_narrow_uint(u, ret_ty, out)?
+                        }
+                        _ => {
+                            let m = if src_is_bool {
+                                let cond = self.coerce_to_bool_like(src, out);
+                                let one = self.splat_u32_like(ret_ty, 1, out)?;
+                                let zero = self.splat_u32_like(ret_ty, 0, out)?;
+                                self.emit_expr(
+                                    out,
+                                    naga::Expression::Select {
+                                        condition: cond,
+                                        accept: one,
+                                        reject: zero,
+                                    },
+                                )
+                            } else {
+                                self.mask_narrow_uint(src, src_ty, out)?
+                            };
+                            self.mask_narrow_uint(m, ret_ty, out)?
+                        }
+                    }
+                };
+                if let Some(r) = result {
+                    self.bind_val(r, v, out);
+                }
+                return Ok(());
+            }
+        }
+
+        // Apple AIR 8x8 simdgroup matrix intrinsics (`air.simdgroup_matrix_8x8_*`).
+        if name.starts_with("air.simdgroup_matrix_8x8_") {
+            if self.in_state_machine {
+                return Err(AirError::Lower(
+                    "simdgroup_matrix operation inside irreducible control flow is unsupported"
+                        .to_string(),
+                ));
+            }
+            return self.emit_simdgroup_matrix_call(&name, result, ret_ty, args, out);
+        }
+
+        // Apple AIR quadgroup collective & shuffle intrinsics (`air.quad_*`).
+        if name.starts_with("air.quad_") && !args.is_empty() {
+            if self.in_state_machine {
+                return Err(AirError::Lower(
+                    "quadgroup operation inside irreducible control flow is unsupported"
+                        .to_string(),
+                ));
+            }
+            if let Some(val) = self.try_emit_quad_intrinsic(&name, ret_ty, args, out)? {
+                if let Some(r) = result {
+                    self.bind_val(r, val, out);
+                }
+                return Ok(());
+            }
+        }
+
+        // Apple AIR subgroup / SIMD-group collective & shuffle intrinsics (`air.simd_*`).
+        if name.starts_with("air.simd_") && !args.is_empty() {
+            if self.in_state_machine {
+                return Err(AirError::Lower(
+                    "subgroup operation inside irreducible control flow is unsupported".to_string(),
+                ));
+            }
+            if let Some(val) = self.try_emit_subgroup_intrinsic(&name, ret_ty, args, out)? {
+                if let Some(r) = result {
+                    self.bind_val(r, val, out);
+                }
+                return Ok(());
+            }
+        }
+
+        // Standard math & bit intrinsics (`air.*` and `llvm.*`).
+        if let Some(val) = self.try_emit_math_intrinsic(&name, ret_ty, args, out)? {
+            if let Some(r) = result {
+                self.bind_val(r, val, out);
+            }
+            return Ok(());
+        }
+
+        Err(AirError::Lower(format!("unsupported intrinsic/call '{name}'")))
+    }
+
+    pub(super) fn try_emit_math_intrinsic(
+        &mut self,
+        name: &str,
+        ret_ty: TypeId,
+        args: &[ValueId],
+        out: &mut naga::Block,
+    ) -> Result<Option<naga::Handle<naga::Expression>>, AirError> {
+        // Normalize prefix: strip `air.fast_`, `air.`, `llvm.`.
+        let stem = if let Some(s) = name.strip_prefix("air.fast_") {
+            s
+        } else if let Some(s) = name.strip_prefix("air.") {
+            s
+        } else if let Some(s) = name.strip_prefix("llvm.") {
+            s
+        } else {
+            return Ok(None);
+        };
+        let base = stem.split('.').next().unwrap_or("");
+
+        // Special-case signed integer math intrinsics (`abs.s`, `sign.s`, `smin`/`smax`, `clamp.s`).
+        let is_signed_unary =
+            (base == "abs" && (stem.starts_with("abs.s.") || name.starts_with("llvm.abs.")))
+                || stem.starts_with("sign.s.");
+        let is_signed_binary =
+            base == "smin" || base == "smax" || stem.starts_with("min.s.") || stem.starts_with("max.s.");
+        let is_signed_clamp = stem.starts_with("clamp.s.");
+        if is_signed_unary || is_signed_binary || is_signed_clamp {
+            let needed = if is_signed_clamp {
+                3
+            } else if is_signed_binary {
+                2
+            } else {
+                1
+            };
+            if args.len() < needed {
+                return Err(AirError::Lower(format!(
+                    "intrinsic '{name}' expected {needed} arguments, got {}",
+                    args.len()
+                )));
+            }
+            let a0 = self.eval_value(args[0], out)?;
+            let s0 = self.as_signed(a0, ret_ty, out)?;
+            let sv = if is_signed_unary {
+                let fun = if base == "sign" {
+                    naga::MathFunction::Sign
+                } else {
+                    naga::MathFunction::Abs
+                };
+                self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun,
+                        arg: s0,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    },
+                )
+            } else if is_signed_binary {
+                let a1 = self.eval_value(args[1], out)?;
+                let s1 = self.as_signed(a1, ret_ty, out)?;
+                let fun = if base == "smin" || stem.starts_with("min.s.") {
+                    naga::MathFunction::Min
+                } else {
+                    naga::MathFunction::Max
+                };
+                self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun,
+                        arg: s0,
+                        arg1: Some(s1),
+                        arg2: None,
+                        arg3: None,
+                    },
+                )
+            } else {
+                let a1 = self.eval_value(args[1], out)?;
+                let a2 = self.eval_value(args[2], out)?;
+                let s1 = self.as_signed(a1, ret_ty, out)?;
+                let s2 = self.as_signed(a2, ret_ty, out)?;
+                self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun: naga::MathFunction::Clamp,
+                        arg: s0,
+                        arg1: Some(s1),
+                        arg2: Some(s2),
+                        arg3: None,
+                    },
+                )
+            };
+            let u = self.bitcast_kind(sv, naga::ScalarKind::Uint, out);
+            return Ok(Some(self.mask_narrow_uint(u, ret_ty, out)?));
+        }
+
+        // `copysign(mag, sgn)` -> `(bits(mag) & 0x7FFF_FFFFu) | (bits(sgn) & 0x8000_0000u)`
+        if base == "copysign" && args.len() >= 2 {
+            let a0 = self.eval_value(args[0], out)?;
+            let a1 = self.eval_value(args[1], out)?;
+            let b0 = self.bitcast_kind(a0, naga::ScalarKind::Uint, out);
+            let b1 = self.bitcast_kind(a1, naga::ScalarKind::Uint, out);
+            let m_mag = self.splat_u32_like(ret_ty, F32_ABS_MASK, out)?;
+            let m_sgn = self.splat_u32_like(ret_ty, F32_SIGN_MASK, out)?;
+            let p0 = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: b0,
+                    right: m_mag,
+                },
+            );
+            let p1 = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: b1,
+                    right: m_sgn,
+                },
+            );
+            let comb = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::InclusiveOr,
+                    left: p0,
+                    right: p1,
+                },
+            );
+            return Ok(Some(self.bitcast_kind(comb, naga::ScalarKind::Float, out)));
+        }
+
+        // `llvm.fshl` / `llvm.fshr` (funnel shift)
+        if (base == "fshl" || base == "fshr") && args.len() >= 3 {
+            let a = self.eval_value(args[0], out)?;
+            let b = self.eval_value(args[1], out)?;
+            let sh = self.eval_value(args[2], out)?;
+            let mask31 = self.splat_u32_like(ret_ty, 31, out)?;
+            let sh_m = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: sh,
+                    right: mask31,
+                },
+            );
+            let c32 = self.splat_u32_like(ret_ty, 32, out)?;
+            let inv = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Subtract,
+                    left: c32,
+                    right: sh_m,
+                },
+            );
+            let inv_m = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: inv,
+                    right: mask31,
+                },
+            );
+            let zero = self.splat_u32_like(ret_ty, 0, out)?;
+            let is_zero = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: sh_m,
+                    right: zero,
+                },
+            );
+            let shifted = if base == "fshl" {
+                let p1 = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: a,
+                        right: sh_m,
+                    },
+                );
+                let p2 = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftRight,
+                        left: b,
+                        right: inv_m,
+                    },
+                );
+                let combined = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::InclusiveOr,
+                        left: p1,
+                        right: p2,
+                    },
+                );
+                self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: is_zero,
+                        accept: a,
+                        reject: combined,
+                    },
+                )
+            } else {
+                let p1 = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftRight,
+                        left: b,
+                        right: sh_m,
+                    },
+                );
+                let p2 = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: a,
+                        right: inv_m,
+                    },
+                );
+                let combined = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::InclusiveOr,
+                        left: p1,
+                        right: p2,
+                    },
+                );
+                self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: is_zero,
+                        accept: b,
+                        reject: combined,
+                    },
+                )
+            };
+            return Ok(Some(shifted));
+        }
+
+        // `air.is_nan` / `air.is_inf`
+        if base == "isnan" && !args.is_empty() {
+            let a0 = self.eval_value(args[0], out)?;
+            return Ok(Some(self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::NotEqual,
+                    left: a0,
+                    right: a0,
+                },
+            )));
+        }
+
+        // `air.fmod(x, y)` -> `x - trunc(x / y) * y`
+        if base == "fmod" && args.len() >= 2 {
+            let x = self.eval_value(args[0], out)?;
+            let y = self.eval_value(args[1], out)?;
+            let q = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Divide,
+                    left: x,
+                    right: y,
+                },
+            );
+            let t = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Trunc,
+                    arg: q,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let prod = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: t,
+                    right: y,
+                },
+            );
+            return Ok(Some(self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Subtract,
+                    left: x,
+                    right: prod,
+                },
+            )));
+        }
+
+        // `air.ldexp(x, exp)` -> WGSL `ldexp(x, i32(exp))`
+        if base == "ldexp" && args.len() >= 2 {
+            let x = self.eval_value(args[0], out)?;
+            let e_raw = self.eval_value(args[1], out)?;
+            let e_ty = self.air.resolve_value(self.func, args[1])?.ty;
+            let e_signed = self.as_signed(e_raw, e_ty, out)?;
+            return Ok(Some(self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Ldexp,
+                    arg: x,
+                    arg1: Some(e_signed),
+                    arg2: None,
+                    arg3: None,
+                },
+            )));
+        }
+
+        // `air.log10(x)` -> `log2(x) * log10(2)`
+        if base == "log10" && !args.is_empty() {
+            let x = self.eval_value(args[0], out)?;
+            let l2 = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Log2,
+                    arg: x,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let scale = self.splat_f32_like(ret_ty, std::f32::consts::LOG10_2, out)?;
+            return Ok(Some(self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: l2,
+                    right: scale,
+                },
+            )));
+        }
+
+        // Direct Naga MathFunction table.
+        let (fun, arity): (naga::MathFunction, usize) = match base {
+            "fabs" | "abs" => (naga::MathFunction::Abs, 1),
+            "sqrt" => (naga::MathFunction::Sqrt, 1),
+            "rsqrt" => (naga::MathFunction::InverseSqrt, 1),
+            "exp" => (naga::MathFunction::Exp, 1),
+            "exp2" => (naga::MathFunction::Exp2, 1),
+            "log" => (naga::MathFunction::Log, 1),
+            "log2" => (naga::MathFunction::Log2, 1),
+            "sin" => (naga::MathFunction::Sin, 1),
+            "cos" => (naga::MathFunction::Cos, 1),
+            "tan" => (naga::MathFunction::Tan, 1),
+            "sinh" => (naga::MathFunction::Sinh, 1),
+            "cosh" => (naga::MathFunction::Cosh, 1),
+            "tanh" => (naga::MathFunction::Tanh, 1),
+            "asin" => (naga::MathFunction::Asin, 1),
+            "acos" => (naga::MathFunction::Acos, 1),
+            "atan" => (naga::MathFunction::Atan, 1),
+            "asinh" => (naga::MathFunction::Asinh, 1),
+            "acosh" => (naga::MathFunction::Acosh, 1),
+            "atanh" => (naga::MathFunction::Atanh, 1),
+            "floor" => (naga::MathFunction::Floor, 1),
+            "ceil" => (naga::MathFunction::Ceil, 1),
+            "trunc" => (naga::MathFunction::Trunc, 1),
+            "rint" | "round" | "roundeven" => (naga::MathFunction::Round, 1),
+            "fract" => (naga::MathFunction::Fract, 1),
+            "saturate" => (naga::MathFunction::Saturate, 1),
+            "sign" => (naga::MathFunction::Sign, 1),
+            "length" => (naga::MathFunction::Length, 1),
+            "normalize" => (naga::MathFunction::Normalize, 1),
+            "ctz" | "cttz" => (naga::MathFunction::CountTrailingZeros, 1),
+            "clz" | "ctlz" => (naga::MathFunction::CountLeadingZeros, 1),
+            "popcount" | "ctpop" => (naga::MathFunction::CountOneBits, 1),
+            "reverse_bits" | "bitreverse" => (naga::MathFunction::ReverseBits, 1),
+
+            "fmin" | "minnum" | "minimum" | "umin" | "min" => (naga::MathFunction::Min, 2),
+            "fmax" | "maxnum" | "maximum" | "umax" | "max" => (naga::MathFunction::Max, 2),
+            "pow" | "powr" => (naga::MathFunction::Pow, 2),
+            "atan2" => (naga::MathFunction::Atan2, 2),
+            "dot" => (naga::MathFunction::Dot, 2),
+            "distance" => (naga::MathFunction::Distance, 2),
+            "cross" => (naga::MathFunction::Cross, 2),
+            "step" => (naga::MathFunction::Step, 2),
+
+            "fma" | "fmuladd" => (naga::MathFunction::Fma, 3),
+            "fclamp" | "clamp" => (naga::MathFunction::Clamp, 3),
+            "mix" => (naga::MathFunction::Mix, 3),
+            "smoothstep" => (naga::MathFunction::SmoothStep, 3),
+            _ => return Ok(None),
+        };
+
+        if args.len() < arity {
+            return Err(AirError::Lower(format!(
+                "intrinsic '{name}' expected {arity} arguments, got {}",
+                args.len()
+            )));
+        }
+        let a0 = self.eval_value(args[0], out)?;
+        let a1 = if arity >= 2 {
+            Some(self.eval_value(args[1], out)?)
+        } else {
+            None
+        };
+        let a2 = if arity >= 3 {
+            Some(self.eval_value(args[2], out)?)
+        } else {
+            None
+        };
+        if base == "pow"
+            && matches!(
+                self.air.get_type(ret_ty),
+                Ok(AirType::Float | AirType::Half | AirType::BFloat)
+            )
+        {
+            // WGSL pow(x, y) is undefined / NaN for x < 0 (implemented as exp2(y * log2(x))),
+            // whereas Metal pow(x, y) supports negative bases with integer exponents and 0^0 = 1.
+            let x = a0;
+            let y = a1.unwrap();
+            let zero = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
+            let one = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(1.0)));
+            let half = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.5)));
+            let two = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(2.0)));
+            let abs_x = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Abs,
+                    arg: x,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let raw_pow = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Pow,
+                    arg: abs_x,
+                    arg1: Some(y),
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let y_is_zero = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: y,
+                    right: zero,
+                },
+            );
+            let x_is_zero = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: abs_x,
+                    right: zero,
+                },
+            );
+            let y_gt_zero = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Greater,
+                    left: y,
+                    right: zero,
+                },
+            );
+            let zero_pos = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: x_is_zero,
+                    right: y_gt_zero,
+                },
+            );
+            let mag0 = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: zero_pos,
+                    accept: zero,
+                    reject: raw_pow,
+                },
+            );
+            let mag = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: y_is_zero,
+                    accept: one,
+                    reject: mag0,
+                },
+            );
+            let is_neg_x = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Less,
+                    left: x,
+                    right: zero,
+                },
+            );
+            let trunc_y = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Trunc,
+                    arg: y,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let is_int_y = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: y,
+                    right: trunc_y,
+                },
+            );
+            let y_half = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: y,
+                    right: half,
+                },
+            );
+            let floor_half = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Floor,
+                    arg: y_half,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let even_y = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: floor_half,
+                    right: two,
+                },
+            );
+            let is_odd_y = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::NotEqual,
+                    left: even_y,
+                    right: y,
+                },
+            );
+            let neg_odd = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: is_neg_x,
+                    right: is_odd_y,
+                },
+            );
+            let neg_mag = self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::Negate,
+                    expr: mag,
+                },
+            );
+            let signed = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: neg_odd,
+                    accept: neg_mag,
+                    reject: mag,
+                },
+            );
+            let not_int_y = self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::LogicalNot,
+                    expr: is_int_y,
+                },
+            );
+            let neg_frac = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::And,
+                    left: is_neg_x,
+                    right: not_int_y,
+                },
+            );
+            let nan_val = self.emit_f32_lit(f32::NAN, out);
+            let res = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: neg_frac,
+                    accept: nan_val,
+                    reject: signed,
+                },
+            );
+            return Ok(Some(res));
+        }
+        let res = self.emit_expr(
+            out,
+            naga::Expression::Math {
+                fun,
+                arg: a0,
+                arg1: a1,
+                arg2: a2,
+                arg3: None,
+            },
+        );
+        Ok(Some(res))
+    }
+
+}

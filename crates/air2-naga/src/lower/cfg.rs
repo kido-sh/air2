@@ -1,0 +1,1888 @@
+// Copyright (c) 2026 The air2 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Structured CFG lowering, SSA/alloca prescan, predication, state machines, and PHI edges.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroU32;
+
+use air2_core::air_ir::{
+    AirBuiltin, AirConst, AirInst, AirType, AirValueKind, BlockId, CastOp, TypeId, ValueId,
+};
+use air2_core::cfg::StructuredNode;
+use air2_core::error::AirError;
+use air2_core::graphics_ir::ShaderArgKind;
+
+use super::{
+    add_type, for_each_inst_operand, ByteOffset, LowerCtx, PtrBase, PtrInfo, PtrPhiVar,
+    MAX_ALLOCA_BYTES, MAX_NAGA_EXPRS, MAX_RECURSION_DEPTH, MAX_TOTAL_ALLOCA_BYTES,
+};
+
+impl<'a> LowerCtx<'a> {
+    /// Pre-scan PHIs, cross-block SSA values, and `alloca` instructions so every
+    /// `LocalVariable` is registered in `naga_fn.local_variables` before codegen.
+    pub(super) fn prescan_ssa_and_allocas(&mut self, tree: &[StructuredNode]) -> Result<(), AirError> {
+        let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
+        let mut def_ty: HashMap<ValueId, TypeId> = HashMap::new();
+
+        for (bi, bb) in self.func.blocks.iter().enumerate() {
+            for inst in &bb.insts {
+                if let Some(res) = inst.result_id() {
+                    def_block.insert(res, bi);
+                    if let Ok(v) = self.air.resolve_value(self.func, res) {
+                        def_ty.insert(res, v.ty);
+                    }
+                }
+                match inst {
+                    AirInst::Alloca {
+                        result,
+                        alloc_ty,
+                        count,
+                        ..
+                    } => {
+                        let cnt = self.const_u32(*count).ok_or_else(|| {
+                            AirError::Lower("dynamic-size alloca is unsupported".to_string())
+                        })?;
+                        let cnt = cnt.max(1);
+                        let (elem_sz, _) = self.air.type_layout(*alloc_ty, 0)?;
+                        let bytes = elem_sz
+                            .checked_mul(cnt)
+                            .ok_or_else(|| AirError::Lower("alloca size overflow".to_string()))?;
+                        if bytes > MAX_ALLOCA_BYTES {
+                            return Err(AirError::Lower(format!(
+                                "alloca size {bytes} exceeds {MAX_ALLOCA_BYTES} bytes"
+                            )));
+                        }
+                        self.total_alloca_bytes = self
+                            .total_alloca_bytes
+                            .checked_add(bytes)
+                            .ok_or_else(|| AirError::Lower("total alloca overflow".to_string()))?;
+                        if self.total_alloca_bytes > MAX_TOTAL_ALLOCA_BYTES {
+                            return Err(AirError::Lower(
+                                "total alloca stack size exceeds 64 KiB".to_string(),
+                            ));
+                        }
+                        let words = bytes.div_ceil(4).max(1);
+                        let arr_ty = add_type(
+                            &mut self.module,
+                            naga::TypeInner::Array {
+                                base: self.ty_u32,
+                                size: naga::ArraySize::Constant(
+                                    NonZeroU32::new(words).expect("non-zero"),
+                                ),
+                                stride: 4,
+                            },
+                            None,
+                        );
+                        let lv = self.naga_fn.local_variables.append(
+                            naga::LocalVariable {
+                                name: Some(format!("alloca_{result}")),
+                                ty: arr_ty,
+                                init: None,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                        let base = PtrBase::Local { local: lv };
+                        self.ptr_bases.insert(*result, base);
+                        self.ptr_info.insert(
+                            *result,
+                            PtrInfo {
+                                base,
+                                offset: ByteOffset::Const(0),
+                            },
+                        );
+                    }
+                    AirInst::Phi {
+                        result,
+                        ty,
+                        incoming,
+                    } => {
+                        self.block_phis
+                            .entry(bi)
+                            .or_default()
+                            .push((*result, *ty, incoming.clone()));
+                        self.cross_block_vals.insert(*result);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Propagate pointer bases through module ConstGep/ConstCast, GEP, BitCast,
+        // AddrSpaceCast, Pointer PHIs, Select, and Store+Load through alloca (`LocalVariable`).
+        let mut const_gep_off: HashMap<ValueId, Option<u32>> = HashMap::new();
+        for (&vid, pinfo) in &self.ptr_info {
+            if let ByteOffset::Const(c) = pinfo.offset {
+                const_gep_off.insert(vid, Some(c));
+            }
+        }
+        let max_prop_iters = (self.func.blocks.len() * 4).clamp(16, 256);
+        for _ in 0..max_prop_iters {
+            let mut changed = false;
+            // Propagate through module-level and function-local ConstGep / ConstCast.
+            let mod_len = self.air.module_values.len();
+            for (idx, v) in self
+                .air
+                .module_values
+                .iter()
+                .enumerate()
+                .chain(self.func.local_values.iter().enumerate().map(|(i, v)| (mod_len + i, v)))
+            {
+                let vid = idx;
+                if self.ptr_bases.contains_key(&vid) {
+                    continue;
+                }
+                match &v.kind {
+                    AirValueKind::Const(AirConst::ConstGep { base, .. }) => {
+                        if let Some(&b) = self.ptr_bases.get(base) {
+                            self.ptr_bases.insert(vid, b);
+                            changed = true;
+                        }
+                    }
+                    AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
+                        if let Some(&b) = self.ptr_bases.get(val) {
+                            self.ptr_bases.insert(vid, b);
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for bb in &self.func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        AirInst::Gep {
+                            result,
+                            source_elem_ty,
+                            base,
+                            indices,
+                            ..
+                        } => {
+                            if !self.ptr_bases.contains_key(result) {
+                                if let Some(&b) = self.ptr_bases.get(base) {
+                                    self.ptr_bases.insert(*result, b);
+                                    changed = true;
+                                }
+                            }
+                            if !const_gep_off.contains_key(result) {
+                                if let Some(Some(base_off)) = const_gep_off.get(base).copied() {
+                                    if let Some(delta) =
+                                        self.try_const_gep_delta(*base, *source_elem_ty, indices)
+                                    {
+                                        const_gep_off
+                                            .insert(*result, Some(base_off.wrapping_add(delta)));
+                                    } else {
+                                        const_gep_off.insert(*result, None);
+                                    }
+                                }
+                            }
+                        }
+                        AirInst::Cast {
+                            result,
+                            op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                            operand,
+                            ..
+                        } => {
+                            if !self.ptr_bases.contains_key(result) {
+                                if let Some(&b) = self.ptr_bases.get(operand) {
+                                    self.ptr_bases.insert(*result, b);
+                                    changed = true;
+                                }
+                            }
+                            if !const_gep_off.contains_key(result) {
+                                if let Some(&off) = const_gep_off.get(operand) {
+                                    const_gep_off.insert(*result, off);
+                                }
+                            }
+                        }
+                        AirInst::Select {
+                            result,
+                            ty,
+                            true_val,
+                            false_val,
+                            ..
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                            if !self.ptr_bases.contains_key(result) {
+                                if let Some(&b) = self
+                                    .ptr_bases
+                                    .get(true_val)
+                                    .or_else(|| self.ptr_bases.get(false_val))
+                                {
+                                    self.ptr_bases.insert(*result, b);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        AirInst::Store { ptr, val, .. } => {
+                            if let (Some(&PtrBase::Local { local }), Some(&stored_base)) =
+                                (self.ptr_bases.get(ptr), self.ptr_bases.get(val))
+                            {
+                                if stored_base != PtrBase::Null {
+                                    let slot_off = const_gep_off.get(ptr).copied().flatten();
+                                    let key = (local, slot_off);
+                                    if let Some(&prev) = self.alloca_stored_ptr_base.get(&key) {
+                                        if prev != stored_base {
+                                            return Err(AirError::Lower(
+                                                "conflicting pointer bases stored into same alloca slot"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                    } else {
+                                        self.alloca_stored_ptr_base.insert(key, stored_base);
+                                        changed = true;
+                                    }
+                                    // Also record dynamic-slot fallback if all stores to this alloca agree.
+                                    let dyn_key = (local, None);
+                                    self.alloca_stored_ptr_base
+                                        .entry(dyn_key)
+                                        .or_insert(stored_base);
+                                }
+                            }
+                        }
+                        AirInst::Load {
+                            result, ty, ptr, ..
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                            if !self.ptr_bases.contains_key(result) {
+                                if let Some(&PtrBase::Local { local }) = self.ptr_bases.get(ptr) {
+                                    let slot_off = const_gep_off.get(ptr).copied().flatten();
+                                    let loaded_base = self
+                                        .alloca_stored_ptr_base
+                                        .get(&(local, slot_off))
+                                        .or_else(|| self.alloca_stored_ptr_base.get(&(local, None)))
+                                        .copied();
+                                    if let Some(b) = loaded_base {
+                                        self.ptr_bases.insert(*result, b);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        AirInst::Phi {
+                            result,
+                            ty,
+                            incoming,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                            let mut agreed: Option<PtrBase> = None;
+                            for &(v, _) in incoming {
+                                if let Some(&b) = self.ptr_bases.get(&v) {
+                                    if b == PtrBase::Null {
+                                        continue;
+                                    }
+                                    if let Some(prev) = agreed {
+                                        if prev != b {
+                                            return Err(AirError::Lower(
+                                                "pointer PHI merges pointers from different buffers/spaces"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                    } else {
+                                        agreed = Some(b);
+                                    }
+                                }
+                            }
+                            if let Some(b) = agreed {
+                                if !self.ptr_bases.contains_key(result) {
+                                    self.ptr_bases.insert(*result, b);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Identify values that escape their lexical StructuredNode scope (or cross StateMachine
+        // blocks) so we only allocate LocalVariable spill slots where actually read across scopes.
+        let mut scope_defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new()];
+        self.collect_needed_spills(tree, &def_block, &mut scope_defs);
+
+        // Allocate `LocalVariable` slots for PHIs and cross-block non-pointer values.
+        let mut all_phis: BTreeSet<ValueId> = BTreeSet::new();
+        let phi_items: Vec<(ValueId, TypeId)> = self
+            .block_phis
+            .values()
+            .flat_map(|v| v.iter().map(|&(res, ty, _)| (res, ty)))
+            .collect();
+        for (res, ty) in phi_items {
+            all_phis.insert(res);
+            if matches!(self.air.get_type(ty), Ok(AirType::Pointer { .. })) {
+                let base = self.ptr_bases.get(&res).copied().unwrap_or(PtrBase::Null);
+                let lv = self.naga_fn.local_variables.append(
+                    naga::LocalVariable {
+                        name: Some(format!("ptr_phi_{res}")),
+                        ty: self.ty_u32,
+                        init: None,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                self.ptr_phi_vars.insert(
+                    res,
+                    PtrPhiVar {
+                        base,
+                        offset_var: lv,
+                        word_aligned: self.ptr_align4.contains(&res),
+                    },
+                );
+            } else {
+                let nty = self.lower_value_type(ty)?;
+                let lv = self.naga_fn.local_variables.append(
+                    naga::LocalVariable {
+                        name: Some(format!("phi_{res}")),
+                        ty: nty,
+                        init: None,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                self.spill_vars.insert(res, lv);
+            }
+        }
+
+        let cross_vids: Vec<ValueId> = self.cross_block_vals.iter().copied().collect();
+        for vid in cross_vids {
+            if all_phis.contains(&vid)
+                || self.spill_vars.contains_key(&vid)
+                || self.is_ray_intersect_def(vid)
+            {
+                continue;
+            }
+            let Some(&ty_id) = def_ty.get(&vid) else {
+                continue;
+            };
+            if matches!(
+                self.air.get_type(ty_id),
+                Ok(AirType::Void | AirType::Label | AirType::Metadata | AirType::Opaque)
+            ) {
+                continue;
+            }
+            if matches!(self.air.get_type(ty_id), Ok(AirType::Pointer { .. })) {
+                if let Some(&base) = self.ptr_bases.get(&vid) {
+                    let lv = self.naga_fn.local_variables.append(
+                        naga::LocalVariable {
+                            name: Some(format!("ptr_v_{vid}")),
+                            ty: self.ty_u32,
+                            init: None,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    self.ptr_phi_vars.insert(
+                        vid,
+                        PtrPhiVar {
+                            base,
+                            offset_var: lv,
+                            word_aligned: self.ptr_align4.contains(&vid),
+                        },
+                    );
+                }
+                continue;
+            }
+            let nty = self.lower_value_type(ty_id)?;
+            let lv = self.naga_fn.local_variables.append(
+                naga::LocalVariable {
+                    name: Some(format!("v_{vid}")),
+                    ty: nty,
+                    init: None,
+                },
+                naga::Span::UNDEFINED,
+            );
+            self.spill_vars.insert(vid, lv);
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn is_emulated_subgroup_inst(&self, inst: &AirInst) -> bool {
+        if !self.has_emulated_subgroups {
+            return false;
+        }
+        if let AirInst::Call { callee, .. } = inst {
+            if let Some(cname) = self.callee_name(*callee) {
+                return cname.starts_with("air.simd_") || cname.starts_with("air.quad_");
+            }
+        }
+        false
+    }
+
+    pub(super) fn block_contains_emulated_subgroup(&self, bi: BlockId) -> bool {
+        if !self.has_emulated_subgroups {
+            return false;
+        }
+        self.func.blocks[bi]
+            .insts
+            .iter()
+            .any(|inst| self.is_emulated_subgroup_inst(inst))
+    }
+
+    pub(super) fn node_contains_emulated_subgroup(&self, node: &StructuredNode) -> bool {
+        if !self.has_emulated_subgroups {
+            return false;
+        }
+        match node {
+            StructuredNode::BasicBlock(bi) => self.block_contains_emulated_subgroup(*bi),
+            StructuredNode::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                self.nodes_contain_emulated_subgroup(then_body)
+                    || self.nodes_contain_emulated_subgroup(else_body)
+            }
+            StructuredNode::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                cases
+                    .iter()
+                    .any(|(_, b)| self.nodes_contain_emulated_subgroup(b))
+                    || self.nodes_contain_emulated_subgroup(default_body)
+            }
+            StructuredNode::Loop { body, .. } => self.nodes_contain_emulated_subgroup(body),
+            StructuredNode::StateMachine { blocks, .. } => blocks
+                .iter()
+                .any(|&bi| self.block_contains_emulated_subgroup(bi)),
+            StructuredNode::PhiEdge { .. }
+            | StructuredNode::Break
+            | StructuredNode::Continue
+            | StructuredNode::Return(_) => false,
+        }
+    }
+
+    pub(super) fn nodes_contain_emulated_subgroup(&self, nodes: &[StructuredNode]) -> bool {
+        self.has_emulated_subgroups
+            && nodes.iter().any(|n| self.node_contains_emulated_subgroup(n))
+    }
+
+    pub(super) fn node_contains_outer_jump(node: &StructuredNode, inside_nested_loop: bool) -> bool {
+        match node {
+            StructuredNode::Return(_) => true,
+            StructuredNode::Break | StructuredNode::Continue => !inside_nested_loop,
+            StructuredNode::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                then_body
+                    .iter()
+                    .any(|n| Self::node_contains_outer_jump(n, inside_nested_loop))
+                    || else_body
+                        .iter()
+                        .any(|n| Self::node_contains_outer_jump(n, inside_nested_loop))
+            }
+            StructuredNode::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                cases.iter().any(|(_, b)| {
+                    b.iter()
+                        .any(|n| Self::node_contains_outer_jump(n, inside_nested_loop))
+                }) || default_body
+                    .iter()
+                    .any(|n| Self::node_contains_outer_jump(n, inside_nested_loop))
+            }
+            StructuredNode::Loop { body, .. } => body
+                .iter()
+                .any(|n| Self::node_contains_outer_jump(n, true)),
+            StructuredNode::BasicBlock(_)
+            | StructuredNode::PhiEdge { .. }
+            | StructuredNode::StateMachine { .. } => false,
+        }
+    }
+
+    pub(super) fn collect_loop_headers(nodes: &[StructuredNode], out: &mut BTreeSet<BlockId>) {
+        for node in nodes {
+            match node {
+                StructuredNode::Loop { header, body } => {
+                    out.insert(*header);
+                    Self::collect_loop_headers(body, out);
+                }
+                StructuredNode::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_loop_headers(then_body, out);
+                    Self::collect_loop_headers(else_body, out);
+                }
+                StructuredNode::Switch {
+                    cases,
+                    default_body,
+                    ..
+                } => {
+                    for (_, b) in cases {
+                        Self::collect_loop_headers(b, out);
+                    }
+                    Self::collect_loop_headers(default_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn collect_node_blocks(nodes: &[StructuredNode], out: &mut BTreeSet<BlockId>) {
+        for node in nodes {
+            match node {
+                StructuredNode::BasicBlock(bi) => {
+                    out.insert(*bi);
+                }
+                StructuredNode::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    Self::collect_node_blocks(then_body, out);
+                    Self::collect_node_blocks(else_body, out);
+                }
+                StructuredNode::Switch {
+                    cases,
+                    default_body,
+                    ..
+                } => {
+                    for (_, b) in cases {
+                        Self::collect_node_blocks(b, out);
+                    }
+                    Self::collect_node_blocks(default_body, out);
+                }
+                StructuredNode::Loop { header, body } => {
+                    out.insert(*header);
+                    Self::collect_node_blocks(body, out);
+                }
+                StructuredNode::StateMachine { blocks, .. } => {
+                    for &bi in blocks {
+                        out.insert(bi);
+                    }
+                }
+                StructuredNode::PhiEdge { .. }
+                | StructuredNode::Break
+                | StructuredNode::Continue
+                | StructuredNode::Return(_) => {}
+            }
+        }
+    }
+
+    /// Conservative AIR-level workgroup uniformity check matching W3C WGSL Section 14.3:
+    /// constants, function constants, workgroup-uniform builtins, read-only non-atomic storage
+    /// loads at uniform addresses, and pure operations on uniform operands are uniform.
+    pub(super) fn is_air_value_workgroup_uniform(&self, vid: ValueId, depth: u32) -> bool {
+        if depth > MAX_RECURSION_DEPTH {
+            return false;
+        }
+        let Ok(val) = self.air.resolve_value(self.func, vid) else {
+            return false;
+        };
+        match val.kind {
+            AirValueKind::Const(_) | AirValueKind::Global(_) | AirValueKind::Function(_) => true,
+            AirValueKind::Arg(arg_idx) => match self.entry_meta.args.get(arg_idx) {
+                Some(ShaderArgKind::Builtin(
+                    AirBuiltin::WorkgroupId
+                    | AirBuiltin::NumWorkgroups
+                    | AirBuiltin::WorkgroupSize
+                    | AirBuiltin::GridSize
+                    | AirBuiltin::SubgroupSize
+                    | AirBuiltin::NumSubgroups
+                    | AirBuiltin::QuadgroupSize
+                    | AirBuiltin::NumQuadgroups
+                    | AirBuiltin::BaseVertex
+                    | AirBuiltin::BaseInstance,
+                ))
+                | Some(
+                    ShaderArgKind::Buffer(_)
+                    | ShaderArgKind::Texture(_)
+                    | ShaderArgKind::Sampler(_)
+                    | ShaderArgKind::AccelerationStructure(_)
+                    | ShaderArgKind::Unused,
+                )
+                | None => true,
+                Some(
+                    ShaderArgKind::VertexInput(_)
+                    | ShaderArgKind::FragmentInput(_)
+                    | ShaderArgKind::RenderTargetInput { .. }
+                    | ShaderArgKind::Builtin(
+                        AirBuiltin::LocalInvocationId
+                        | AirBuiltin::LocalInvocationIndex
+                        | AirBuiltin::GlobalInvocationId
+                        | AirBuiltin::SubgroupLocalInvocationId
+                        | AirBuiltin::SubgroupId
+                        | AirBuiltin::QuadgroupLocalInvocationId
+                        | AirBuiltin::QuadgroupId
+                        | AirBuiltin::VertexId
+                        | AirBuiltin::InstanceId
+                        | AirBuiltin::Position
+                        | AirBuiltin::FrontFacing
+                        | AirBuiltin::SampleId
+                        | AirBuiltin::PointCoord
+                        | AirBuiltin::RenderTargetArrayIndex,
+                    ),
+                ) => false,
+            },
+            AirValueKind::Inst => {
+                let Some(&(bi, ii)) = self.val_def_inst.get(&vid) else {
+                    return false;
+                };
+                match &self.func.blocks[bi].insts[ii] {
+                    AirInst::BinOp { lhs, rhs, .. } | AirInst::Cmp { lhs, rhs, .. } => {
+                        self.is_air_value_workgroup_uniform(*lhs, depth + 1)
+                            && self.is_air_value_workgroup_uniform(*rhs, depth + 1)
+                    }
+                    AirInst::UnOp { operand, .. } | AirInst::Cast { operand, .. } => {
+                        self.is_air_value_workgroup_uniform(*operand, depth + 1)
+                    }
+                    AirInst::Freeze { val, .. } => {
+                        self.is_air_value_workgroup_uniform(*val, depth + 1)
+                    }
+                    AirInst::Select {
+                        cond,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        self.is_air_value_workgroup_uniform(*cond, depth + 1)
+                            && self.is_air_value_workgroup_uniform(*true_val, depth + 1)
+                            && self.is_air_value_workgroup_uniform(*false_val, depth + 1)
+                    }
+                    AirInst::ExtractElement { vec, index, .. } => {
+                        self.is_air_value_workgroup_uniform(*vec, depth + 1)
+                            && self.is_air_value_workgroup_uniform(*index, depth + 1)
+                    }
+                    AirInst::InsertElement {
+                        vec, elem, index, ..
+                    } => {
+                        self.is_air_value_workgroup_uniform(*vec, depth + 1)
+                            && self.is_air_value_workgroup_uniform(*elem, depth + 1)
+                            && self.is_air_value_workgroup_uniform(*index, depth + 1)
+                    }
+                    AirInst::ShuffleVector { v1, v2, .. } => {
+                        self.is_air_value_workgroup_uniform(*v1, depth + 1)
+                            && self.is_air_value_workgroup_uniform(*v2, depth + 1)
+                    }
+                    AirInst::ExtractValue { agg, .. } => {
+                        self.is_air_value_workgroup_uniform(*agg, depth + 1)
+                    }
+                    AirInst::InsertValue { agg, elem, .. } => {
+                        self.is_air_value_workgroup_uniform(*agg, depth + 1)
+                            && self.is_air_value_workgroup_uniform(*elem, depth + 1)
+                    }
+                    AirInst::Gep { base, indices, .. } => {
+                        self.is_air_value_workgroup_uniform(*base, depth + 1)
+                            && indices
+                                .iter()
+                                .all(|&idx| self.is_air_value_workgroup_uniform(idx, depth + 1))
+                    }
+                    AirInst::Load { ptr, .. } => match self.ptr_bases.get(ptr).copied() {
+                        Some(PtrBase::Storage {
+                            read_only: true,
+                            atomic: false,
+                            ..
+                        })
+                        | Some(PtrBase::Immediate { .. })
+                        | Some(PtrBase::PrivateConst { .. }) => {
+                            self.is_air_value_workgroup_uniform(*ptr, depth + 1)
+                        }
+                        _ => false,
+                    },
+                    AirInst::Call { callee, args, .. } => {
+                        let Some(cname) = self.callee_name(*callee) else {
+                            return false;
+                        };
+                        if cname == "air.get_simdgroup_size"
+                            || cname.starts_with("air.get_simdgroup_size.")
+                        {
+                            return true;
+                        }
+                        if cname.starts_with("air.simd_")
+                            || cname.starts_with("air.quad_")
+                            || cname.starts_with("air.atomic.")
+                            || cname.starts_with("air.simdgroup_matrix_")
+                        {
+                            return false;
+                        }
+                        args.iter()
+                            .all(|&a| self.is_air_value_workgroup_uniform(a, depth + 1))
+                    }
+                    _ => false,
+                }
+            }
+            AirValueKind::ForwardRef => false,
+        }
+    }
+
+    pub(super) fn is_plain_pred_chunk_node(
+        &self,
+        node: &StructuredNode,
+        branch_blocks: &BTreeSet<BlockId>,
+        in_pred_loop: bool,
+    ) -> bool {
+        if self.node_contains_emulated_subgroup(node)
+            || Self::node_contains_outer_jump(node, false)
+        {
+            return false;
+        }
+        match node {
+            StructuredNode::PhiEdge { to, .. } => !branch_blocks.contains(to),
+            StructuredNode::BasicBlock(_) => !in_pred_loop,
+            StructuredNode::If { .. }
+            | StructuredNode::Switch { .. }
+            | StructuredNode::Loop { .. }
+            | StructuredNode::StateMachine { .. } => true,
+            StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return(_) => false,
+        }
+    }
+
+    pub(super) fn collect_needed_spills(
+        &mut self,
+        nodes: &[StructuredNode],
+        def_block: &HashMap<ValueId, BlockId>,
+        scopes: &mut Vec<BTreeSet<ValueId>>,
+    ) {
+        self.collect_needed_spills_inner(nodes, def_block, scopes, None, false);
+    }
+
+    pub(super) fn collect_needed_spills_inner(
+        &mut self,
+        nodes: &[StructuredNode],
+        def_block: &HashMap<ValueId, BlockId>,
+        scopes: &mut Vec<BTreeSet<ValueId>>,
+        pred_branch_blocks: Option<&BTreeSet<BlockId>>,
+        in_pred_loop: bool,
+    ) {
+        let is_in_scope = |v: ValueId, scopes: &[BTreeSet<ValueId>]| -> bool {
+            scopes.iter().rev().any(|s| s.contains(&v))
+        };
+        let mut idx = 0usize;
+        while idx < nodes.len() {
+            if let Some(bset) = pred_branch_blocks {
+                if self.is_plain_pred_chunk_node(&nodes[idx], bset, in_pred_loop) {
+                    let start = idx;
+                    idx += 1;
+                    while idx < nodes.len()
+                        && self.is_plain_pred_chunk_node(&nodes[idx], bset, in_pred_loop)
+                    {
+                        idx += 1;
+                    }
+                    scopes.push(BTreeSet::new());
+                    self.collect_needed_spills_inner(
+                        &nodes[start..idx],
+                        def_block,
+                        scopes,
+                        None,
+                        false,
+                    );
+                    scopes.pop();
+                    continue;
+                }
+            }
+            let node = &nodes[idx];
+            idx += 1;
+            match node {
+                StructuredNode::BasicBlock(bi) => {
+                    for inst in &self.func.blocks[*bi].insts {
+                        if let AirInst::Phi { result, .. } = inst {
+                            if let Some(top) = scopes.last_mut() {
+                                top.insert(*result);
+                            }
+                            continue;
+                        }
+                        for_each_inst_operand(inst, &mut |v| {
+                            if def_block.contains_key(&v) && !is_in_scope(v, scopes) {
+                                self.cross_block_vals.insert(v);
+                            }
+                        });
+                        if let Some(res) = inst.result_id() {
+                            if let Some(top) = scopes.last_mut() {
+                                top.insert(res);
+                            }
+                        }
+                    }
+                }
+                StructuredNode::PhiEdge { from, to } => {
+                    if let Some(phis) = self.block_phis.get(to) {
+                        for (_, _, incoming) in phis {
+                            for &(v, inc_from) in incoming {
+                                if inc_from == *from
+                                    && def_block.contains_key(&v)
+                                    && !is_in_scope(v, scopes)
+                                {
+                                    self.cross_block_vals.insert(v);
+                                }
+                            }
+                        }
+                    }
+                }
+                StructuredNode::If {
+                    cond_val,
+                    then_body,
+                    else_body,
+                } => {
+                    if def_block.contains_key(cond_val) && !is_in_scope(*cond_val, scopes) {
+                        self.cross_block_vals.insert(*cond_val);
+                    }
+                    let has_sub = self.nodes_contain_emulated_subgroup(then_body)
+                        || self.nodes_contain_emulated_subgroup(else_body);
+                    let pred_this_if =
+                        has_sub && !self.is_air_value_workgroup_uniform(*cond_val, 0);
+                    if pred_this_if {
+                        for branch in [then_body, else_body] {
+                            if branch.is_empty() {
+                                continue;
+                            }
+                            scopes.push(BTreeSet::new());
+                            if self.nodes_contain_emulated_subgroup(branch) {
+                                let mut sub_bset = BTreeSet::new();
+                                Self::collect_node_blocks(branch, &mut sub_bset);
+                                self.collect_needed_spills_inner(
+                                    branch,
+                                    def_block,
+                                    scopes,
+                                    Some(&sub_bset),
+                                    in_pred_loop,
+                                );
+                            } else {
+                                self.collect_needed_spills_inner(
+                                    branch, def_block, scopes, None, false,
+                                );
+                            }
+                            scopes.pop();
+                        }
+                    } else {
+                        scopes.push(BTreeSet::new());
+                        self.collect_needed_spills_inner(
+                            then_body,
+                            def_block,
+                            scopes,
+                            pred_branch_blocks,
+                            in_pred_loop,
+                        );
+                        scopes.pop();
+                        scopes.push(BTreeSet::new());
+                        self.collect_needed_spills_inner(
+                            else_body,
+                            def_block,
+                            scopes,
+                            pred_branch_blocks,
+                            in_pred_loop,
+                        );
+                        scopes.pop();
+                    }
+                }
+                StructuredNode::Switch {
+                    cond_val,
+                    cases,
+                    default_body,
+                } => {
+                    if def_block.contains_key(cond_val) && !is_in_scope(*cond_val, scopes) {
+                        self.cross_block_vals.insert(*cond_val);
+                    }
+                    for (_, body) in cases {
+                        scopes.push(BTreeSet::new());
+                        self.collect_needed_spills_inner(
+                            body,
+                            def_block,
+                            scopes,
+                            pred_branch_blocks,
+                            in_pred_loop,
+                        );
+                        scopes.pop();
+                    }
+                    scopes.push(BTreeSet::new());
+                    self.collect_needed_spills_inner(
+                        default_body,
+                        def_block,
+                        scopes,
+                        pred_branch_blocks,
+                        in_pred_loop,
+                    );
+                    scopes.pop();
+                }
+                StructuredNode::Loop { body, .. } => {
+                    scopes.push(BTreeSet::new());
+                    self.collect_needed_spills_inner(
+                        body,
+                        def_block,
+                        scopes,
+                        pred_branch_blocks,
+                        pred_branch_blocks.is_some(),
+                    );
+                    scopes.pop();
+                }
+                StructuredNode::StateMachine { blocks, .. } => {
+                    // Inside a state machine each block executes in an isolated switch arm, so
+                    // any cross-block value used inside the state machine must be spilled.
+                    for &bi in blocks {
+                        for inst in &self.func.blocks[bi].insts {
+                            if let AirInst::Phi { incoming, .. } = inst {
+                                for &(v, _) in incoming {
+                                    if def_block.contains_key(&v) {
+                                        self.cross_block_vals.insert(v);
+                                    }
+                                }
+                            } else {
+                                for_each_inst_operand(inst, &mut |v| {
+                                    if let Some(&db) = def_block.get(&v) {
+                                        if db != bi {
+                                            self.cross_block_vals.insert(v);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                StructuredNode::Return(Some(v)) => {
+                    if def_block.contains_key(v) && !is_in_scope(*v, scopes) {
+                        self.cross_block_vals.insert(*v);
+                    }
+                }
+                StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return(None) => {}
+            }
+        }
+    }
+
+    pub(super) fn emit_predicated_if(
+        &mut self,
+        cond: naga::Handle<naga::Expression>,
+        then_body: &[StructuredNode],
+        else_body: &[StructuredNode],
+        outer_pred: Option<naga::Handle<naga::Expression>>,
+        in_pred_loop: bool,
+        out: &mut naga::Block,
+    ) -> Result<(), AirError> {
+        self.const_spill_vals.clear();
+        let cond = self.coerce_to_bool_scalar(cond, out);
+        let then_pred = if let Some(outer) = outer_pred {
+            if then_body.is_empty() {
+                None
+            } else {
+                Some(self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: outer,
+                        right: cond,
+                    },
+                ))
+            }
+        } else if then_body.is_empty() {
+            None
+        } else {
+            Some(cond)
+        };
+        let else_pred = if else_body.is_empty() {
+            None
+        } else {
+            let not_c = self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::LogicalNot,
+                    expr: cond,
+                },
+            );
+            if let Some(outer) = outer_pred {
+                Some(self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: outer,
+                        right: not_c,
+                    },
+                ))
+            } else {
+                Some(not_c)
+            }
+        };
+
+        for (branch, branch_pred) in [(then_body, then_pred), (else_body, else_pred)] {
+            let Some(pred) = branch_pred else {
+                continue;
+            };
+            if self.nodes_contain_emulated_subgroup(branch) {
+                let mut bset = BTreeSet::new();
+                Self::collect_node_blocks(branch, &mut bset);
+                let prev_pred = self.active_pred;
+                self.active_pred = Some(pred);
+                self.push_scope();
+                self.emit_nodes_predicated(branch, pred, &bset, in_pred_loop, out)?;
+                self.pop_scope();
+                self.active_pred = prev_pred;
+            } else {
+                let mut accept = naga::Block::new();
+                self.push_scope();
+                self.emit_nodes(branch, &mut accept)?;
+                self.pop_scope();
+                if !accept.is_empty() {
+                    out.push(
+                        naga::Statement::If {
+                            condition: pred,
+                            accept,
+                            reject: naga::Block::new(),
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+            }
+        }
+        self.const_spill_vals.clear();
+        Ok(())
+    }
+
+    pub(super) fn emit_nodes_predicated(
+        &mut self,
+        nodes: &[StructuredNode],
+        pred: naga::Handle<naga::Expression>,
+        branch_blocks: &BTreeSet<BlockId>,
+        in_pred_loop: bool,
+        out: &mut naga::Block,
+    ) -> Result<(), AirError> {
+        let mut idx = 0usize;
+        while idx < nodes.len() {
+            if self.is_plain_pred_chunk_node(&nodes[idx], branch_blocks, in_pred_loop) {
+                let start = idx;
+                idx += 1;
+                while idx < nodes.len()
+                    && self.is_plain_pred_chunk_node(&nodes[idx], branch_blocks, in_pred_loop)
+                {
+                    idx += 1;
+                }
+                let mut guarded = naga::Block::new();
+                self.push_scope();
+                self.emit_nodes(&nodes[start..idx], &mut guarded)?;
+                self.pop_scope();
+                if !guarded.is_empty() {
+                    out.push(
+                        naga::Statement::If {
+                            condition: pred,
+                            accept: guarded,
+                            reject: naga::Block::new(),
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+                continue;
+            }
+            let node = &nodes[idx];
+            idx += 1;
+            match node {
+                StructuredNode::BasicBlock(bi) => {
+                    self.emit_basic_block_predicated(*bi, pred, out)?;
+                }
+                StructuredNode::PhiEdge { from, to } => {
+                    // Internal branch PHIs (such as loop induction counters) execute
+                    // unconditionally so all lanes remain workgroup-uniform through barriers.
+                    self.emit_phi_edge(*from, *to, out)?;
+                }
+                StructuredNode::If {
+                    cond_val,
+                    then_body,
+                    else_body,
+                } => {
+                    let cond = self.eval_bool(*cond_val, out)?;
+                    if let Some(const_b) = self.try_eval_const_bool_expr(cond) {
+                        let chosen = if const_b { then_body } else { else_body };
+                        self.emit_nodes_predicated(chosen, pred, branch_blocks, in_pred_loop, out)?;
+                    } else if (self.nodes_contain_emulated_subgroup(then_body)
+                        || self.nodes_contain_emulated_subgroup(else_body))
+                        && !self.is_air_value_workgroup_uniform(*cond_val, 0)
+                    {
+                        self.emit_predicated_if(
+                            cond,
+                            then_body,
+                            else_body,
+                            Some(pred),
+                            in_pred_loop,
+                            out,
+                        )?;
+                    } else {
+                        let mut accept = naga::Block::new();
+                        self.push_scope();
+                        self.emit_nodes_predicated(
+                            then_body,
+                            pred,
+                            branch_blocks,
+                            in_pred_loop,
+                            &mut accept,
+                        )?;
+                        self.pop_scope();
+
+                        let mut reject = naga::Block::new();
+                        self.push_scope();
+                        self.emit_nodes_predicated(
+                            else_body,
+                            pred,
+                            branch_blocks,
+                            in_pred_loop,
+                            &mut reject,
+                        )?;
+                        self.pop_scope();
+
+                        out.push(
+                            naga::Statement::If {
+                                condition: cond,
+                                accept,
+                                reject,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                    }
+                }
+                StructuredNode::Switch {
+                    cond_val,
+                    cases,
+                    default_body,
+                } => {
+                    let cond_ty = self.air.resolve_value(self.func, *cond_val)?.ty;
+                    let raw_sel = self.eval_value(*cond_val, out)?;
+                    let selector = self.normalize_switch_selector(raw_sel, cond_ty, out)?;
+                    let case_mask = self.switch_case_mask(cond_ty);
+                    if let Some(const_sel) = self.try_eval_const_u32_expr(selector) {
+                        let mut matched: Option<&[StructuredNode]> = None;
+                        for (vals, body_nodes) in cases {
+                            if vals.iter().any(|&v| ((v as u32) & case_mask) == const_sel) {
+                                matched = Some(body_nodes.as_slice());
+                                break;
+                            }
+                        }
+                        let chosen = matched.unwrap_or(default_body.as_slice());
+                        self.emit_nodes_predicated(
+                            chosen,
+                            pred,
+                            branch_blocks,
+                            in_pred_loop,
+                            out,
+                        )?;
+                        continue;
+                    }
+                    let mut seen_u32: BTreeSet<u32> = BTreeSet::new();
+                    let mut naga_cases = Vec::new();
+                    for (vals, body_nodes) in cases {
+                        let dedup_vals: Vec<u32> = vals
+                            .iter()
+                            .map(|&v| (v as u32) & case_mask)
+                            .filter(|v| seen_u32.insert(*v))
+                            .collect();
+                        if dedup_vals.is_empty() {
+                            continue;
+                        }
+                        for &v in &dedup_vals[..dedup_vals.len() - 1] {
+                            naga_cases.push(naga::SwitchCase {
+                                value: naga::SwitchValue::U32(v),
+                                body: naga::Block::new(),
+                                fall_through: true,
+                            });
+                        }
+                        let mut cblk = naga::Block::new();
+                        self.push_scope();
+                        self.emit_nodes_predicated(
+                            body_nodes,
+                            pred,
+                            branch_blocks,
+                            in_pred_loop,
+                            &mut cblk,
+                        )?;
+                        self.pop_scope();
+                        naga_cases.push(naga::SwitchCase {
+                            value: naga::SwitchValue::U32(dedup_vals[dedup_vals.len() - 1]),
+                            body: cblk,
+                            fall_through: false,
+                        });
+                    }
+                    let mut dblk = naga::Block::new();
+                    self.push_scope();
+                    self.emit_nodes_predicated(
+                        default_body,
+                        pred,
+                        branch_blocks,
+                        in_pred_loop,
+                        &mut dblk,
+                    )?;
+                    self.pop_scope();
+                    naga_cases.push(naga::SwitchCase {
+                        value: naga::SwitchValue::Default,
+                        body: dblk,
+                        fall_through: false,
+                    });
+                    out.push(
+                        naga::Statement::Switch {
+                            selector,
+                            cases: naga_cases,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+                StructuredNode::Loop { header: _, body } => {
+                    let mut loop_body = naga::Block::new();
+                    self.push_scope();
+                    self.emit_nodes_predicated(body, pred, branch_blocks, true, &mut loop_body)?;
+                    self.pop_scope();
+                    out.push(
+                        naga::Statement::Loop {
+                            body: loop_body,
+                            continuing: naga::Block::new(),
+                            break_if: None,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+                StructuredNode::Break => {
+                    out.push(naga::Statement::Break, naga::Span::UNDEFINED);
+                }
+                StructuredNode::Continue => {
+                    out.push(naga::Statement::Continue, naga::Span::UNDEFINED);
+                }
+                StructuredNode::Return(ret_val) => {
+                    self.emit_stage_return(*ret_val, out)?;
+                }
+                StructuredNode::StateMachine { entry, blocks } => {
+                    self.emit_state_machine(*entry, blocks, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_basic_block_predicated(
+        &mut self,
+        bi: BlockId,
+        pred: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> Result<(), AirError> {
+        let insts = self.func.blocks[bi].insts.clone();
+        for inst in &insts {
+            if inst.is_terminator() {
+                break;
+            }
+            if self.naga_fn.expressions.len() > MAX_NAGA_EXPRS {
+                return Err(AirError::Lower(
+                    "emitted Naga expression budget exceeded".to_string(),
+                ));
+            }
+            let is_void_side_effect = match inst {
+                AirInst::Store { .. } => true,
+                AirInst::Call {
+                    callee,
+                    result: None,
+                    ..
+                } => self.callee_name(*callee).is_some_and(|c| {
+                    c.starts_with("llvm.memcpy.")
+                        || c.starts_with("llvm.memmove.")
+                        || c.starts_with("llvm.memset.")
+                        || c.starts_with("air.atomic.")
+                }),
+                _ => false,
+            };
+            if is_void_side_effect {
+                let mut guarded = naga::Block::new();
+                self.emit_inst(inst, &mut guarded)?;
+                out.push(
+                    naga::Statement::If {
+                        condition: pred,
+                        accept: guarded,
+                        reject: naga::Block::new(),
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                continue;
+            }
+            let valued_atomic = match inst {
+                AirInst::AtomicRmw { result, ty, .. } => Some((*result, *ty)),
+                AirInst::Call {
+                    callee,
+                    result: Some(res),
+                    ty,
+                    ..
+                } if self
+                    .callee_name(*callee)
+                    .is_some_and(|c| c.starts_with("air.atomic.")) =>
+                {
+                    Some((*res, *ty))
+                }
+                _ => None,
+            };
+            if let Some((res_id, ty_id)) = valued_atomic {
+                let nty = self.lower_value_type(ty_id)?;
+                let tmp = self.naga_fn.local_variables.append(
+                    naga::LocalVariable {
+                        name: Some(format!("_pred_atom_{res_id}")),
+                        ty: nty,
+                        init: None,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                let tmp_ptr = self.add_pre_emit(naga::Expression::LocalVariable(tmp));
+                let mut guarded = naga::Block::new();
+                self.push_scope();
+                self.emit_inst(inst, &mut guarded)?;
+                let val_expr = self.eval_value(res_id, &mut guarded)?;
+                guarded.push(
+                    naga::Statement::Store {
+                        pointer: tmp_ptr,
+                        value: val_expr,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                self.pop_scope();
+                out.push(
+                    naga::Statement::If {
+                        condition: pred,
+                        accept: guarded,
+                        reject: naga::Block::new(),
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                let loaded = self.emit_expr(out, naga::Expression::Load { pointer: tmp_ptr });
+                self.bind_val(res_id, loaded, out);
+                continue;
+            }
+            self.emit_inst(inst, out)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_nodes(
+        &mut self,
+        nodes: &[StructuredNode],
+        out: &mut naga::Block,
+    ) -> Result<(), AirError> {
+        for node in nodes {
+            match node {
+                StructuredNode::BasicBlock(bi) => {
+                    self.emit_basic_block(*bi, out)?;
+                }
+                StructuredNode::PhiEdge { from, to } => {
+                    self.emit_phi_edge(*from, *to, out)?;
+                }
+                StructuredNode::If {
+                    cond_val,
+                    then_body,
+                    else_body,
+                } => {
+                    let cond = self.eval_bool(*cond_val, out)?;
+                    if let Some(const_b) = self.try_eval_const_bool_expr(cond) {
+                        let chosen = if const_b { then_body } else { else_body };
+                        self.emit_nodes(chosen, out)?;
+                    } else if self.has_emulated_subgroups
+                        && (self.nodes_contain_emulated_subgroup(then_body)
+                            || self.nodes_contain_emulated_subgroup(else_body))
+                        && !self.is_air_value_workgroup_uniform(*cond_val, 0)
+                    {
+                        self.emit_predicated_if(cond, then_body, else_body, None, false, out)?;
+                    } else {
+                        let saved_consts = self.const_spill_vals.clone();
+                        let mut accept = naga::Block::new();
+                        self.push_scope();
+                        self.emit_nodes(then_body, &mut accept)?;
+                        self.pop_scope();
+                        let then_consts = self.const_spill_vals.clone();
+
+                        self.const_spill_vals = saved_consts;
+                        let mut reject = naga::Block::new();
+                        self.push_scope();
+                        self.emit_nodes(else_body, &mut reject)?;
+                        self.pop_scope();
+                        let else_consts = std::mem::take(&mut self.const_spill_vals);
+                        for (lv, lit) in then_consts {
+                            if else_consts.get(&lv) == Some(&lit) {
+                                self.const_spill_vals.insert(lv, lit);
+                            }
+                        }
+
+                        out.push(
+                            naga::Statement::If {
+                                condition: cond,
+                                accept,
+                                reject,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                    }
+                }
+                StructuredNode::Switch {
+                    cond_val,
+                    cases,
+                    default_body,
+                } => {
+                    let cond_ty = self.air.resolve_value(self.func, *cond_val)?.ty;
+                    let raw_sel = self.eval_value(*cond_val, out)?;
+                    let selector = self.normalize_switch_selector(raw_sel, cond_ty, out)?;
+                    let case_mask = self.switch_case_mask(cond_ty);
+                    if let Some(const_sel) = self.try_eval_const_u32_expr(selector) {
+                        let mut matched: Option<&[StructuredNode]> = None;
+                        for (vals, body_nodes) in cases {
+                            if vals.iter().any(|&v| ((v as u32) & case_mask) == const_sel) {
+                                matched = Some(body_nodes.as_slice());
+                                break;
+                            }
+                        }
+                        let chosen = matched.unwrap_or(default_body.as_slice());
+                        self.emit_nodes(chosen, out)?;
+                        continue;
+                    }
+                    self.const_spill_vals.clear();
+                    let mut seen_u32: BTreeSet<u32> = BTreeSet::new();
+                    let mut naga_cases = Vec::new();
+                    for (vals, body_nodes) in cases {
+                        let dedup_vals: Vec<u32> = vals
+                            .iter()
+                            .map(|&v| (v as u32) & case_mask)
+                            .filter(|v| seen_u32.insert(*v))
+                            .collect();
+                        if dedup_vals.is_empty() {
+                            continue;
+                        }
+                        for &v in &dedup_vals[..dedup_vals.len() - 1] {
+                            naga_cases.push(naga::SwitchCase {
+                                value: naga::SwitchValue::U32(v),
+                                body: naga::Block::new(),
+                                fall_through: true,
+                            });
+                        }
+                        let mut cblk = naga::Block::new();
+                        self.const_spill_vals.clear();
+                        self.push_scope();
+                        self.emit_nodes(body_nodes, &mut cblk)?;
+                        self.pop_scope();
+                        naga_cases.push(naga::SwitchCase {
+                            value: naga::SwitchValue::U32(dedup_vals[dedup_vals.len() - 1]),
+                            body: cblk,
+                            fall_through: false,
+                        });
+                    }
+                    let mut dblk = naga::Block::new();
+                    self.const_spill_vals.clear();
+                    self.push_scope();
+                    self.emit_nodes(default_body, &mut dblk)?;
+                    self.pop_scope();
+                    self.const_spill_vals.clear();
+                    naga_cases.push(naga::SwitchCase {
+                        value: naga::SwitchValue::Default,
+                        body: dblk,
+                        fall_through: false,
+                    });
+                    out.push(
+                        naga::Statement::Switch {
+                            selector,
+                            cases: naga_cases,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+                StructuredNode::Loop { header: _, body } => {
+                    self.const_spill_vals.clear();
+                    let mut loop_body = naga::Block::new();
+                    self.push_scope();
+                    self.emit_nodes(body, &mut loop_body)?;
+                    self.pop_scope();
+                    self.const_spill_vals.clear();
+                    out.push(
+                        naga::Statement::Loop {
+                            body: loop_body,
+                            continuing: naga::Block::new(),
+                            break_if: None,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+                StructuredNode::Break => {
+                    out.push(naga::Statement::Break, naga::Span::UNDEFINED);
+                }
+                StructuredNode::Continue => {
+                    out.push(naga::Statement::Continue, naga::Span::UNDEFINED);
+                }
+                StructuredNode::Return(ret_val) => {
+                    self.emit_stage_return(*ret_val, out)?;
+                }
+                StructuredNode::StateMachine { entry, blocks } => {
+                    self.emit_state_machine(*entry, blocks, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_state_machine(
+        &mut self,
+        entry: BlockId,
+        blocks: &[BlockId],
+        out: &mut naga::Block,
+    ) -> Result<(), AirError> {
+        self.const_spill_vals.clear();
+        let prev_sm = self.in_state_machine;
+        self.in_state_machine = true;
+
+        let pc_var = self.naga_fn.local_variables.append(
+            naga::LocalVariable {
+                name: Some("_air_pc".to_string()),
+                ty: self.ty_u32,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let done_var = self.naga_fn.local_variables.append(
+            naga::LocalVariable {
+                name: Some("_air_done".to_string()),
+                ty: self.ty_bool,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let ret_var = self.stage_return_plan.as_ref().map(|plan| {
+            self.naga_fn.local_variables.append(
+                naga::LocalVariable {
+                    name: Some("_air_ret".to_string()),
+                    ty: plan.ret_ty,
+                    init: None,
+                },
+                naga::Span::UNDEFINED,
+            )
+        });
+
+        let pc_ptr = self.add_pre_emit(naga::Expression::LocalVariable(pc_var));
+        let done_ptr = self.add_pre_emit(naga::Expression::LocalVariable(done_var));
+        let ret_ptr = ret_var.map(|rv| self.add_pre_emit(naga::Expression::LocalVariable(rv)));
+        let init_pc = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+            entry as u32,
+        )));
+        let init_done = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(false)));
+        out.push(
+            naga::Statement::Store {
+                pointer: pc_ptr,
+                value: init_pc,
+            },
+            naga::Span::UNDEFINED,
+        );
+        out.push(
+            naga::Statement::Store {
+                pointer: done_ptr,
+                value: init_done,
+            },
+            naga::Span::UNDEFINED,
+        );
+
+        let mut loop_body = naga::Block::new();
+        let cur_pc = self.emit_expr(&mut loop_body, naga::Expression::Load { pointer: pc_ptr });
+
+        let mut cases = Vec::with_capacity(blocks.len() + 1);
+        for &bi in blocks {
+            let mut cblk = naga::Block::new();
+            // Fresh isolated scope per state-machine block (keeps only arg_values visible!).
+            let saved_scopes = std::mem::take(&mut self.scope_stack);
+            let saved_ptr_scopes = std::mem::take(&mut self.ptr_scope_stack);
+            self.scope_stack = vec![self.arg_values.clone()];
+            self.ptr_scope_stack = vec![HashMap::new()];
+
+            self.emit_basic_block(bi, &mut cblk)?;
+
+            // Emit state transition from block terminator.
+            match self.func.blocks[bi].insts.last() {
+                Some(AirInst::Br { dest }) => {
+                    self.emit_phi_edge(bi, *dest, &mut cblk)?;
+                    let next = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        *dest as u32,
+                    )));
+                    cblk.push(
+                        naga::Statement::Store {
+                            pointer: pc_ptr,
+                            value: next,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+                Some(AirInst::CondBr {
+                    cond,
+                    true_dest,
+                    false_dest,
+                }) => {
+                    let c = self.eval_bool(*cond, &mut cblk)?;
+                    let mut tb = naga::Block::new();
+                    self.emit_phi_edge(bi, *true_dest, &mut tb)?;
+                    let tv = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        *true_dest as u32,
+                    )));
+                    tb.push(
+                        naga::Statement::Store {
+                            pointer: pc_ptr,
+                            value: tv,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    let mut fb = naga::Block::new();
+                    self.emit_phi_edge(bi, *false_dest, &mut fb)?;
+                    let fv = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        *false_dest as u32,
+                    )));
+                    fb.push(
+                        naga::Statement::Store {
+                            pointer: pc_ptr,
+                            value: fv,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    cblk.push(
+                        naga::Statement::If {
+                            condition: c,
+                            accept: tb,
+                            reject: fb,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+                Some(AirInst::Switch {
+                    cond,
+                    default_dest,
+                    cases: sw_cases,
+                }) => {
+                    let cond_ty = self.air.resolve_value(self.func, *cond)?.ty;
+                    let raw_sel = self.eval_value(*cond, &mut cblk)?;
+                    let sel = self.normalize_switch_selector(raw_sel, cond_ty, &mut cblk)?;
+                    let case_mask = self.switch_case_mask(cond_ty);
+                    let mut target_vals: BTreeMap<BlockId, Vec<u32>> = BTreeMap::new();
+                    let mut seen = BTreeSet::new();
+                    for &(val, dst) in sw_cases {
+                        let masked = (val as u32) & case_mask;
+                        if seen.insert(masked) {
+                            target_vals.entry(dst).or_default().push(masked);
+                        }
+                    }
+                    let mut ncases = Vec::new();
+                    for (dst, vals) in target_vals {
+                        if dst == *default_dest || vals.is_empty() {
+                            continue;
+                        }
+                        for &v in &vals[..vals.len() - 1] {
+                            ncases.push(naga::SwitchCase {
+                                value: naga::SwitchValue::U32(v),
+                                body: naga::Block::new(),
+                                fall_through: true,
+                            });
+                        }
+                        let mut arm = naga::Block::new();
+                        self.emit_phi_edge(bi, dst, &mut arm)?;
+                        let nv = self.add_pre_emit(naga::Expression::Literal(
+                            naga::Literal::U32(dst as u32),
+                        ));
+                        arm.push(
+                            naga::Statement::Store {
+                                pointer: pc_ptr,
+                                value: nv,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                        ncases.push(naga::SwitchCase {
+                            value: naga::SwitchValue::U32(vals[vals.len() - 1]),
+                            body: arm,
+                            fall_through: false,
+                        });
+                    }
+                    let mut darm = naga::Block::new();
+                    self.emit_phi_edge(bi, *default_dest, &mut darm)?;
+                    let dv = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        *default_dest as u32,
+                    )));
+                    darm.push(
+                        naga::Statement::Store {
+                            pointer: pc_ptr,
+                            value: dv,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    ncases.push(naga::SwitchCase {
+                        value: naga::SwitchValue::Default,
+                        body: darm,
+                        fall_through: false,
+                    });
+                    cblk.push(
+                        naga::Statement::Switch {
+                            selector: sel,
+                            cases: ncases,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+                Some(AirInst::Ret { val }) => {
+                    if let (Some(rp), Some(plan)) = (ret_ptr, self.stage_return_plan.clone()) {
+                        let packed = self.pack_stage_return_value(&plan, *val, &mut cblk)?;
+                        cblk.push(
+                            naga::Statement::Store {
+                                pointer: rp,
+                                value: packed,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                    }
+                    let t = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(true)));
+                    cblk.push(
+                        naga::Statement::Store {
+                            pointer: done_ptr,
+                            value: t,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+                _ => {
+                    let t = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(true)));
+                    cblk.push(
+                        naga::Statement::Store {
+                            pointer: done_ptr,
+                            value: t,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+            }
+
+            self.scope_stack = saved_scopes;
+            self.ptr_scope_stack = saved_ptr_scopes;
+
+            cases.push(naga::SwitchCase {
+                value: naga::SwitchValue::U32(bi as u32),
+                body: cblk,
+                fall_through: false,
+            });
+        }
+        let mut def_blk = naga::Block::new();
+        let t = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(true)));
+        def_blk.push(
+            naga::Statement::Store {
+                pointer: done_ptr,
+                value: t,
+            },
+            naga::Span::UNDEFINED,
+        );
+        cases.push(naga::SwitchCase {
+            value: naga::SwitchValue::Default,
+            body: def_blk,
+            fall_through: false,
+        });
+
+        loop_body.push(
+            naga::Statement::Switch {
+                selector: cur_pc,
+                cases,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let is_done = self.emit_expr(
+            &mut loop_body,
+            naga::Expression::Load { pointer: done_ptr },
+        );
+        let mut brk_blk = naga::Block::new();
+        brk_blk.push(naga::Statement::Break, naga::Span::UNDEFINED);
+        loop_body.push(
+            naga::Statement::If {
+                condition: is_done,
+                accept: brk_blk,
+                reject: naga::Block::new(),
+            },
+            naga::Span::UNDEFINED,
+        );
+
+        out.push(
+            naga::Statement::Loop {
+                body: loop_body,
+                continuing: naga::Block::new(),
+                break_if: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        if let Some(rp) = ret_ptr {
+            let rv = self.emit_expr(out, naga::Expression::Load { pointer: rp });
+            out.push(
+                naga::Statement::Return { value: Some(rv) },
+                naga::Span::UNDEFINED,
+            );
+        }
+        self.in_state_machine = prev_sm;
+        Ok(())
+    }
+
+    pub(super) fn emit_phi_edge(
+        &mut self,
+        from: BlockId,
+        to: BlockId,
+        out: &mut naga::Block,
+    ) -> Result<(), AirError> {
+        let Some(phis) = self.block_phis.get(&to).cloned() else {
+            return Ok(());
+        };
+        // Evaluate all incoming RHS values FIRST (parallel PHI copy semantics!).
+        enum PendingPhi {
+            Value(naga::Handle<naga::LocalVariable>, naga::Handle<naga::Expression>),
+            Ptr(naga::Handle<naga::LocalVariable>, naga::Handle<naga::Expression>),
+        }
+        let mut pending = Vec::new();
+        for (res_id, ty_id, incoming) in phis {
+            let Some(&(src_val, _)) = incoming.iter().find(|&&(_, b)| b == from) else {
+                continue;
+            };
+            if matches!(self.air.get_type(ty_id), Ok(AirType::Pointer { .. })) {
+                if let Some(&ppv) = self.ptr_phi_vars.get(&res_id) {
+                    let pinfo = self.eval_ptr(src_val, out)?;
+                    let off_expr = if ppv.word_aligned {
+                        self.offset_to_word_u32_expr(pinfo.offset, out)
+                    } else {
+                        self.offset_to_u32_expr(pinfo.offset, out)
+                    };
+                    pending.push(PendingPhi::Ptr(ppv.offset_var, off_expr));
+                }
+            } else if let Some(&lv) = self.spill_vars.get(&res_id) {
+                let rhs = self.eval_value(src_val, out)?;
+                pending.push(PendingPhi::Value(lv, rhs));
+            }
+        }
+        for p in pending {
+            match p {
+                PendingPhi::Value(lv, rhs) => {
+                    let ptr = self.add_pre_emit(naga::Expression::LocalVariable(lv));
+                    out.push(
+                        naga::Statement::Store {
+                            pointer: ptr,
+                            value: rhs,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    if !self.in_state_machine && self.active_pred.is_none() {
+                        if let Some(lit) = self.try_extract_scalar_const_lit(rhs) {
+                            self.const_spill_vals.insert(lv, lit);
+                        } else {
+                            self.const_spill_vals.remove(&lv);
+                        }
+                    } else {
+                        self.const_spill_vals.remove(&lv);
+                    }
+                }
+                PendingPhi::Ptr(lv, rhs) => {
+                    let ptr = self.add_pre_emit(naga::Expression::LocalVariable(lv));
+                    out.push(
+                        naga::Statement::Store {
+                            pointer: ptr,
+                            value: rhs,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_basic_block(&mut self, bi: BlockId, out: &mut naga::Block) -> Result<(), AirError> {
+        self.cur_block = bi;
+        let insts = self.func.blocks[bi].insts.clone();
+        for inst in &insts {
+            if inst.is_terminator() {
+                break;
+            }
+            if self.naga_fn.expressions.len() > MAX_NAGA_EXPRS {
+                return Err(AirError::Lower(
+                    "emitted Naga expression budget exceeded".to_string(),
+                ));
+            }
+            self.emit_inst(inst, out)?;
+        }
+        Ok(())
+    }
+
+}
