@@ -9,6 +9,7 @@
 
 pub mod air2naga;
 pub mod graphics;
+pub mod opt;
 #[cfg(any(feature = "spv", test))]
 pub mod spv_patch;
 
@@ -24,6 +25,7 @@ pub use air2naga::{
     lower_kernel, lower_shader, BufferBindingInfo, CompileOptions, ImmediateBufferInfo,
     LoweredKernel, MAX_IMMEDIATE_BYTES,
 };
+pub use opt::OptPasses;
 pub use graphics::{
     ColorOutputInfo, GraphicsReflection, SamplerBindingInfo, TextureBindingInfo, VaryingInfo,
     VertexInputInfo, SAMPLER_BINDING_BASE, TEXTURE_BINDING_BASE,

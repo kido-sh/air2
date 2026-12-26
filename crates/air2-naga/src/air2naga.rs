@@ -119,6 +119,9 @@ pub struct CompileOptions {
     /// WebGPU backends remain unchanged. Non-zero values are capped at
     /// `MAX_IMMEDIATE_BYTES` (`256`).
     pub max_immediate_bytes: u32,
+    /// Optional explicit Naga IR optimizer pass selection. When `None`, resolves
+    /// from the `AIR2_OPT_PASSES` environment variable (native) or the default pass set.
+    pub opt_passes: Option<crate::opt::OptPasses>,
 }
 
 impl Default for CompileOptions {
@@ -137,6 +140,7 @@ impl Default for CompileOptions {
             grid_size: None,
             local_size_spec_id_base: 0,
             max_immediate_bytes: 0,
+            opt_passes: None,
         }
     }
 }
@@ -797,7 +801,7 @@ pub(crate) struct LowerCtx<'a> {
     /// Currently emitting AIR basic block id.
     cur_block: BlockId,
     /// PHI nodes indexed by target block `to`.
-    block_phis: HashMap<BlockId, Vec<PhiBlockEntry>>,
+    block_phis: BTreeMap<BlockId, Vec<PhiBlockEntry>>,
     /// Lexical expression scope stack (for zero-overhead uniform SSA preservation!).
     pub(crate) scope_stack: Vec<HashMap<ValueId, naga::Handle<naga::Expression>>>,
     /// Pointer offset expressions cached per lexical scope.
@@ -993,7 +997,7 @@ impl<'a> LowerCtx<'a> {
             const_spill_vals: HashMap::new(),
             loop_header_blocks: BTreeSet::new(),
             cur_block: 0,
-            block_phis: HashMap::new(),
+            block_phis: BTreeMap::new(),
             scope_stack: vec![HashMap::new()],
             ptr_scope_stack: vec![HashMap::new()],
             cross_block_vals: BTreeSet::new(),
@@ -1119,6 +1123,8 @@ impl<'a> LowerCtx<'a> {
             ));
         }
         self.naga_fn.body = body;
+        let opt_passes = crate::opt::OptPasses::resolve(self.options.opt_passes);
+        crate::opt::optimize_function(&self.module, &mut self.naga_fn, opt_passes);
         self.compact_unused_local_vars();
 
         // 7. Attach entry point to Naga module.
