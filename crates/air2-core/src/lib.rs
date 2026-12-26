@@ -35,9 +35,10 @@ pub use caps::{
 pub use error::{AirError, ArchiveError};
 pub use graphics_ir::{
     detect_air_entry_stage, is_signed_metal_type_name, parse_air_entry, parse_texture_type_name,
-    parse_user_locn, ConstexprSamplerMeta, InterpolationMode, SamplerArgMeta, SamplingMode,
-    ShaderArgKind, ShaderEntryMeta, ShaderStageKind, StageOutputKind, StageOutputMeta,
-    TextureAccess, TextureArgMeta, TextureDim, TextureSampleKind, VaryingMeta, VertexInputMeta,
+    parse_user_locn, AccelStructArgMeta, ConstexprSamplerMeta, InterpolationMode, SamplerArgMeta,
+    SamplingMode, ShaderArgKind, ShaderEntryMeta, ShaderStageKind, StageOutputKind,
+    StageOutputMeta, TextureAccess, TextureArgMeta, TextureDim, TextureSampleKind, VaryingMeta,
+    VertexInputMeta,
 };
 pub use metallib::{
     extract_metallib_subset, extract_metallib_subset_with_spec, fn_type_name, match_subset_pattern,

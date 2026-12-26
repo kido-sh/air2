@@ -110,6 +110,15 @@ pub struct SamplerArgMeta {
     pub fc_predicate_global: Option<ValueId>,
 }
 
+/// Parsed `air.instance_acceleration_structure` or `air.primitive_acceleration_structure` argument descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccelStructArgMeta {
+    pub slot: u32,
+    pub is_instance: bool,
+    pub arg_name: String,
+    pub fc_predicate_global: Option<ValueId>,
+}
+
 /// Inter-stage varying interpolation qualifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InterpolationMode {
@@ -176,6 +185,7 @@ pub enum ShaderArgKind {
     Buffer(KernelArgMeta),
     Texture(TextureArgMeta),
     Sampler(SamplerArgMeta),
+    AccelerationStructure(AccelStructArgMeta),
     VertexInput(VertexInputMeta),
     FragmentInput(VaryingMeta),
     Builtin(AirBuiltin),
@@ -559,6 +569,28 @@ fn parse_stage_inputs(
                 let (_, arg_name) = extract_arg_type_and_name(air, entry, tag_idx + 1);
                 ShaderArgKind::Sampler(SamplerArgMeta {
                     slot,
+                    arg_name,
+                    fc_predicate_global: fc_pred_gv,
+                })
+            }
+            "air.instance_acceleration_structure" | "air.primitive_acceleration_structure" => {
+                let is_instance = tag == "air.instance_acceleration_structure";
+                let mut slot = 0u32;
+                for j in (tag_idx + 1)..entry.len() {
+                    if let Some("air.location_index") = entry[j].and_then(|id| air.md_str(id)) {
+                        if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
+                            slot = air.md_u32(v_md).ok_or_else(|| {
+                                AirError::Lower(
+                                    "invalid acceleration structure air.location_index".to_string(),
+                                )
+                            })?;
+                        }
+                    }
+                }
+                let (_, arg_name) = extract_arg_type_and_name(air, entry, tag_idx + 1);
+                ShaderArgKind::AccelerationStructure(AccelStructArgMeta {
+                    slot,
+                    is_instance,
                     arg_name,
                     fc_predicate_global: fc_pred_gv,
                 })

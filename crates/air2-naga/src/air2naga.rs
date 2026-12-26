@@ -186,6 +186,7 @@ pub struct LoweredKernel {
     pub function_constants: Vec<u32>,
     pub uses_subgroups: bool,
     pub uses_subgroup_matrix: bool,
+    pub uses_ray_query: bool,
     pub matrix_tier: SubgroupMatrixTier,
     pub module: naga::Module,
     pub module_info: naga::valid::ModuleInfo,
@@ -270,6 +271,9 @@ pub fn lower_shader(
     let uses_subgroup_matrix = ctx
         .used_capabilities
         .contains(naga::valid::Capabilities::COOPERATIVE_MATRIX);
+    let uses_ray_query = ctx
+        .used_capabilities
+        .contains(naga::valid::Capabilities::RAY_QUERY);
     let matrix_tier = options.effective_matrix_tier();
     let workgroup_size = if entry_meta.stage == ShaderStageKind::Compute {
         ctx.emitted_workgroup_size()
@@ -287,6 +291,7 @@ pub fn lower_shader(
         function_constants: ctx.used_fc_ids.into_iter().collect(),
         uses_subgroups,
         uses_subgroup_matrix,
+        uses_ray_query,
         matrix_tier,
         module: ctx.module,
         module_info,
@@ -696,6 +701,14 @@ pub(crate) enum PtrBase {
         global: naga::Handle<naga::GlobalVariable>,
         comparison: bool,
     },
+    AccelStruct {
+        global: naga::Handle<naga::GlobalVariable>,
+        is_instance: bool,
+    },
+    RayQuery {
+        local: naga::Handle<naga::LocalVariable>,
+        flip_front_face: bool,
+    },
     FuncConst(u32),
     /// Buffer argument disabled by a `[[function_constant(P)]]` predicate evaluating to false.
     /// Speculatively hoisted loads return zero and stores are no-ops.
@@ -777,6 +790,8 @@ pub(crate) struct LowerCtx<'a> {
     ptr_phi_vars: HashMap<ValueId, PtrPhiVar>,
     /// Pointer ValueIds statically proven to be 4-byte aligned at every execution.
     ptr_align4: BTreeSet<ValueId>,
+    /// Tracked committed intersection results from `@air.intersect.*` calls.
+    pub(crate) ray_intersect_results: HashMap<ValueId, crate::raytracing::RayIntersectResult>,
     /// Keyed by `(local_var, const_byte_offset)` (None = dynamic offset slot).
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
 
@@ -839,7 +854,7 @@ pub(crate) struct LowerCtx<'a> {
     /// Active non-uniform predicate when emitting a barrier-aware predicated region.
     active_pred: Option<naga::Handle<naga::Expression>>,
     /// Map from AIR instruction result ValueId to its defining `(block_idx, inst_idx)`.
-    val_def_inst: HashMap<ValueId, (BlockId, usize)>,
+    pub(crate) val_def_inst: HashMap<ValueId, (BlockId, usize)>,
 
     total_alloca_bytes: u32,
     total_workgroup_bytes: u32,
@@ -988,6 +1003,7 @@ impl<'a> LowerCtx<'a> {
             ptr_info: HashMap::new(),
             ptr_phi_vars: HashMap::new(),
             ptr_align4: BTreeSet::new(),
+            ray_intersect_results: HashMap::new(),
             alloca_stored_ptr_base: HashMap::new(),
             fc_overrides: HashMap::new(),
             builtin_args: HashMap::new(),
@@ -3128,7 +3144,10 @@ impl<'a> LowerCtx<'a> {
 
         let cross_vids: Vec<ValueId> = self.cross_block_vals.iter().copied().collect();
         for vid in cross_vids {
-            if all_phis.contains(&vid) || self.spill_vars.contains_key(&vid) {
+            if all_phis.contains(&vid)
+                || self.spill_vars.contains_key(&vid)
+                || self.is_ray_intersect_def(vid)
+            {
                 continue;
             }
             let Some(&ty_id) = def_ty.get(&vid) else {
@@ -3375,6 +3394,7 @@ impl<'a> LowerCtx<'a> {
                     ShaderArgKind::Buffer(_)
                     | ShaderArgKind::Texture(_)
                     | ShaderArgKind::Sampler(_)
+                    | ShaderArgKind::AccelerationStructure(_)
                     | ShaderArgKind::Unused,
                 )
                 | None => true,
@@ -5520,6 +5540,9 @@ impl<'a> LowerCtx<'a> {
                 indices,
                 ..
             } => {
+                if self.try_extract_ray_intersect_field(*result, *agg, indices, out)? {
+                    return Ok(());
+                }
                 let mut cur = self.eval_value(*agg, out)?;
                 for &idx in indices {
                     cur = self.emit_expr(
@@ -6707,6 +6730,9 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
         if self.try_emit_graphics_call(&name, result, ret_ty, args, out)? {
+            return Ok(());
+        }
+        if self.try_emit_raytracing_call(&name, result, ret_ty, args, out)? {
             return Ok(());
         }
         if name.starts_with("llvm.expect.") {
@@ -12659,6 +12685,8 @@ impl<'a> LowerCtx<'a> {
             PtrBase::Immediate { .. }
             | PtrBase::Texture { .. }
             | PtrBase::Sampler { .. }
+            | PtrBase::AccelStruct { .. }
+            | PtrBase::RayQuery { .. }
             | PtrBase::FuncConst(_)
             | PtrBase::DisabledFc
             | PtrBase::Null => {

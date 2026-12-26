@@ -27,6 +27,7 @@ use air2_core::graphics_ir::{
 };
 
 use crate::air2naga::{add_type, sanitize_ident, to_vec_size, ByteOffset, LowerCtx, PtrBase, PtrInfo};
+use crate::raytracing::AccelStructBindingInfo;
 
 /// Base binding offset for Metal `[[texture(i)]]` inside a stage bind group.
 pub const TEXTURE_BINDING_BASE: u32 = air2_core::TEX_BIND_BASE;
@@ -101,6 +102,7 @@ pub struct GraphicsReflection {
     pub bind_group: u32,
     pub textures: Vec<TextureBindingInfo>,
     pub samplers: Vec<SamplerBindingInfo>,
+    pub accel_structs: Vec<AccelStructBindingInfo>,
     pub vertex_inputs: Vec<VertexInputInfo>,
     pub varyings: Vec<VaryingInfo>,
     pub color_outputs: Vec<ColorOutputInfo>,
@@ -115,6 +117,7 @@ impl Default for GraphicsReflection {
             bind_group: 0,
             textures: Vec::new(),
             samplers: Vec::new(),
+            accel_structs: Vec::new(),
             vertex_inputs: Vec::new(),
             varyings: Vec::new(),
             color_outputs: Vec::new(),
@@ -142,6 +145,17 @@ impl GraphicsReflection {
         for s in &self.samplers {
             if s.metal_slot < MAX_MASK_SLOT {
                 mask |= 1u32 << s.metal_slot;
+            }
+        }
+        mask
+    }
+
+    /// Bitmask of referenced Metal acceleration structure slots (`0..31`, bit `i` => `[[buffer(i)]]`).
+    pub fn accel_struct_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for a in &self.accel_structs {
+            if a.metal_slot < MAX_MASK_SLOT {
+                mask |= 1u32 << a.metal_slot;
             }
         }
         mask
@@ -701,6 +715,69 @@ impl<'a> LowerCtx<'a> {
                         comparison,
                         is_constexpr: false,
                         name: sm.arg_name.clone(),
+                    });
+                }
+                ShaderArgKind::AccelerationStructure(am) => {
+                    if let Some(pred_gv) = am.fc_predicate_global {
+                        if let Some(fc) = self.fc_map.get(&pred_gv) {
+                            self.used_fc_ids.insert(fc.spec_id);
+                        }
+                        if self.is_fc_predicate_statically_false(pred_gv) {
+                            self.bind_disabled_ptr(arg_val_id);
+                            continue;
+                        }
+                    }
+                    if !used_buf_slots.insert(am.slot) {
+                        return Err(AirError::Lower(format!(
+                            "duplicate buffer/acceleration_structure binding slot {}",
+                            am.slot
+                        )));
+                    }
+                    self.used_capabilities |= naga::valid::Capabilities::RAY_QUERY;
+                    let as_ty = add_type(
+                        &mut self.module,
+                        naga::TypeInner::AccelerationStructure {
+                            vertex_return: false,
+                        },
+                        None,
+                    );
+                    let gv_name = if am.arg_name.is_empty() {
+                        format!("accel_{}", am.slot)
+                    } else {
+                        format!("accel_{}_{}", am.slot, sanitize_ident(&am.arg_name))
+                    };
+                    let gv = self.module.global_variables.append(
+                        naga::GlobalVariable {
+                            name: Some(gv_name),
+                            space: naga::AddressSpace::Handle,
+                            binding: Some(naga::ResourceBinding {
+                                group: bind_group,
+                                binding: am.slot,
+                            }),
+                            ty: as_ty,
+                            init: None,
+                            memory_decorations: naga::MemoryDecorations::empty(),
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    let base = PtrBase::AccelStruct {
+                        global: gv,
+                        is_instance: am.is_instance,
+                    };
+                    self.ptr_bases.insert(arg_val_id, base);
+                    self.ptr_info.insert(
+                        arg_val_id,
+                        PtrInfo {
+                            base,
+                            offset: ByteOffset::Const(0),
+                        },
+                    );
+                    self.graphics.accel_structs.push(AccelStructBindingInfo {
+                        group: bind_group,
+                        binding: am.slot,
+                        metal_slot: am.slot,
+                        is_instance: am.is_instance,
+                        name: am.arg_name.clone(),
                     });
                 }
                 ShaderArgKind::VertexInput(vi) => {

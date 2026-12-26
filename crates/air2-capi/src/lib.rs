@@ -84,7 +84,8 @@ pub struct Air2TargetCaps {
     pub has_int64: bool,
     pub has_coop_matrix_fp16_8x8: bool,
     pub has_coop_matrix_fp32_8x8: bool,
-    pub _pad: [u8; 3],
+    pub has_ray_query: bool,
+    pub _pad: [u8; 2],
     pub max_immediate_bytes: u32,
     pub reserved: [u32; 7],
 }
@@ -144,7 +145,8 @@ pub struct Air2GraphicsInfo {
     pub _pad2: [u8; 2],
     pub immediate_slot: u32,
     pub immediate_size: u32,
-    pub reserved: [u32; 6],
+    pub accel_struct_mask: u32,
+    pub reserved: [u32; 5],
 }
 
 fn graphics_info_table() -> &'static Mutex<HashMap<usize, Air2GraphicsInfo>> {
@@ -176,7 +178,8 @@ fn graphics_info_from_reflection(
         _pad2: [0; 2],
         immediate_slot,
         immediate_size,
-        reserved: [0; 6],
+        accel_struct_mask: g.accel_struct_mask(),
+        reserved: [0; 5],
     }
 }
 
@@ -198,7 +201,8 @@ fn default_compute_graphics_info() -> Air2GraphicsInfo {
         _pad2: [0; 2],
         immediate_slot: 0,
         immediate_size: 0,
-        reserved: [0; 6],
+        accel_struct_mask: 0,
+        reserved: [0; 5],
     }
 }
 
@@ -432,6 +436,7 @@ fn parse_caps(
         has_int64: raw.has_int64,
         has_coop_matrix_fp16_8x8: raw.has_coop_matrix_fp16_8x8,
         has_coop_matrix_fp32_8x8: raw.has_coop_matrix_fp32_8x8,
+        has_ray_query: raw.has_ray_query,
         max_workgroup_memory: raw.max_workgroup_memory,
         subgroup_ops: raw.subgroup_ops,
         subgroup_size: raw.subgroup_size,
@@ -535,6 +540,7 @@ fn detect_shader_stage(input: &[u8], is_metallib: bool, name: &str) -> Option<Sh
 #[derive(Default)]
 struct ComputeRoutingHints {
     uses_texture_or_sampler: bool,
+    uses_ray_query: bool,
     uses_simdgroup_matrix: bool,
     uses_subgroup_ops: bool,
 }
@@ -566,6 +572,10 @@ fn inspect_compute_routing(input: &[u8], is_metallib: bool, name: &str) -> Compu
             .args
             .iter()
             .any(|a| matches!(a, ShaderArgKind::Texture(_) | ShaderArgKind::Sampler(_)));
+        hints.uses_ray_query = entry
+            .args
+            .iter()
+            .any(|a| matches!(a, ShaderArgKind::AccelerationStructure(_)));
         hints.uses_subgroup_ops = entry.args.iter().any(|a| {
             matches!(
                 a,
@@ -583,6 +593,11 @@ fn inspect_compute_routing(input: &[u8], is_metallib: bool, name: &str) -> Compu
             hints.uses_simdgroup_matrix = true;
         } else if f.name.starts_with("air.simd_") || f.name.starts_with("air.quad_") {
             hints.uses_subgroup_ops = true;
+        } else if f.name == "air.intersect"
+            || f.name.starts_with("air.intersect.")
+            || f.name.contains("_intersection_query")
+        {
+            hints.uses_ray_query = true;
         }
     }
     hints
@@ -617,10 +632,16 @@ fn compile_spirv_impl(
     } else {
         ComputeRoutingHints::default()
     };
+    if hints.uses_ray_query && !caps.has_ray_query {
+        return Err(AirError::Unsupported(
+            "shader uses raytracing queries but target caps.has_ray_query is false".to_string(),
+        ));
+    }
     let route_to_naga = matches!(
         stage,
         Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
-    ) || hints.uses_texture_or_sampler;
+    ) || hints.uses_texture_or_sampler
+        || hints.uses_ray_query;
 
     // Keep simdgroup_matrix and non-32-lane / no-Int64 subgroup compute kernels on the LLVM
     // SPIR-V backend when available so cooperative-matrix lowering, 16/64/128-lane emulation,
@@ -856,7 +877,8 @@ pub unsafe extern "C" fn air2_caps_init_preset(caps: *mut Air2TargetCaps, profil
                 has_int64: tc.has_int64,
                 has_coop_matrix_fp16_8x8: tc.has_coop_matrix_fp16_8x8,
                 has_coop_matrix_fp32_8x8: tc.has_coop_matrix_fp32_8x8,
-                _pad: [0; 3],
+                has_ray_query: tc.has_ray_query,
+                _pad: [0; 2],
                 max_immediate_bytes: tc.max_immediate_bytes,
                 reserved: [0; 7],
             };
@@ -2111,5 +2133,67 @@ kernel void tg_copy(
         assert_eq!(info_small16.immediate_slot, 2);
         assert_eq!(info_small16.immediate_size, 32);
         unsafe { air2_result_free(&mut res_small16) };
+    }
+
+    #[test]
+    fn capi_metal4_raytracing_spirv_and_fail_closed_caps() {
+        const RT40_MLIB: &[u8] =
+            include_bytes!("../../air2-naga/tests/fixtures/real_metal40_raytracing.metallib");
+        let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe { air2_caps_init_preset(caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32) },
+            Air2Status::Ok
+        );
+        let mut caps = unsafe { caps.assume_init() };
+        assert!(!caps.has_ray_query);
+
+        let kname = CString::new("rt_trace_instances").unwrap();
+        let mut err = [0 as c_char; 512];
+        let mut res_denied = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    RT40_MLIB.as_ptr(),
+                    RT40_MLIB.len(),
+                    kname.as_ptr(),
+                    &caps,
+                    res_denied.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::ErrUnsupported
+        );
+
+        caps.has_ray_query = true;
+        let mut res_ok = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    RT40_MLIB.as_ptr(),
+                    RT40_MLIB.len(),
+                    kname.as_ptr(),
+                    &caps,
+                    res_ok.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res_ok = unsafe { res_ok.assume_init() };
+        assert!(!res_ok.data.is_null() && res_ok.data_len >= 20);
+        assert_eq!(res_ok.binding_mask, (1 << 1) | (1 << 2));
+        assert_eq!(res_ok.readonly_mask, 1 << 1);
+
+        let mut ginfo = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res_ok, ginfo.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let ginfo = unsafe { ginfo.assume_init() };
+        assert_eq!(ginfo.fn_type, METALLIB_FN_COMPUTE);
+        assert_eq!(ginfo.accel_struct_mask, 1 << 0);
+        unsafe { air2_result_free(&mut res_ok) };
     }
 }

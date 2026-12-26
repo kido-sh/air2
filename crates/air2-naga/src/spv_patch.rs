@@ -1520,6 +1520,7 @@ mod tests {
             function_constants: Vec::new(),
             uses_subgroups: false,
             uses_subgroup_matrix: false,
+            uses_ray_query: false,
             matrix_tier: SubgroupMatrixTier::Auto,
         };
 

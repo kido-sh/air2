@@ -207,6 +207,8 @@ pub struct TargetCaps {
     pub has_coop_matrix_fp16_8x8: bool,
     /// Probe-gated `SPV_KHR_cooperative_matrix` / `chromium_experimental_subgroup_matrix` FP32 8x8 support.
     pub has_coop_matrix_fp32_8x8: bool,
+    /// Probe-gated `SPV_KHR_ray_query` (`VK_KHR_ray_query` + `VK_KHR_acceleration_structure`) support.
+    pub has_ray_query: bool,
     /// Maximum threadgroup / workgroup shared memory in bytes.
     pub max_workgroup_memory: u32,
     /// Bitmask of supported subgroup operations (`SUBGROUP_*`).
@@ -248,6 +250,7 @@ impl TargetCaps {
                 has_int64: true,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
+                has_ray_query: false,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
@@ -266,6 +269,7 @@ impl TargetCaps {
                 has_int64: true,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
+                has_ray_query: false,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
@@ -284,6 +288,7 @@ impl TargetCaps {
                 has_int64: true,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
+                has_ray_query: false,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
@@ -302,6 +307,7 @@ impl TargetCaps {
                 has_int64: false,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
+                has_ray_query: false,
                 max_workgroup_memory: V3D_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
@@ -320,6 +326,7 @@ impl TargetCaps {
                 has_int64: false,
                 has_coop_matrix_fp16_8x8: false,
                 has_coop_matrix_fp32_8x8: false,
+                has_ray_query: false,
                 max_workgroup_memory: WEBGPU_MIN_WG_MEM,
                 subgroup_ops: 0,
                 subgroup_size: DEF_SUBGROUP_SIZE,

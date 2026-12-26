@@ -10,6 +10,7 @@
 pub mod air2naga;
 pub mod graphics;
 pub mod opt;
+pub mod raytracing;
 #[cfg(any(feature = "spv", test))]
 pub mod spv_patch;
 
@@ -30,6 +31,7 @@ pub use graphics::{
     ColorOutputInfo, GraphicsReflection, SamplerBindingInfo, TextureBindingInfo, VaryingInfo,
     VertexInputInfo, SAMPLER_BINDING_BASE, TEXTURE_BINDING_BASE,
 };
+pub use raytracing::AccelStructBindingInfo;
 
 const MAX_BUF_SLOTS: u32 = 31;
 
@@ -45,6 +47,7 @@ pub struct CompiledWgsl {
     pub function_constants: Vec<u32>,
     pub uses_subgroups: bool,
     pub uses_subgroup_matrix: bool,
+    pub uses_ray_query: bool,
     pub matrix_tier: SubgroupMatrixTier,
     pub wgsl: String,
 }
@@ -81,6 +84,11 @@ impl CompiledWgsl {
     pub fn sampler_mask(&self) -> u32 {
         self.graphics.sampler_mask()
     }
+
+    /// Bitmask of referenced Metal acceleration structure slots (`0..31`).
+    pub fn accel_struct_mask(&self) -> u32 {
+        self.graphics.accel_struct_mask()
+    }
 }
 
 /// Compiled Vulkan 1.3 SPIR-V shader plus full binding and stage I/O reflection metadata.
@@ -94,6 +102,7 @@ pub struct CompiledSpirv {
     pub immediate_buffer: Option<ImmediateBufferInfo>,
     pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
+    pub uses_ray_query: bool,
     pub words: Vec<u32>,
 }
 
@@ -139,6 +148,11 @@ impl CompiledSpirv {
     pub fn sampler_mask(&self) -> u32 {
         self.graphics.sampler_mask()
     }
+
+    /// Bitmask of referenced Metal acceleration structure slots (`0..31`).
+    pub fn accel_struct_mask(&self) -> u32 {
+        self.graphics.accel_struct_mask()
+    }
 }
 
 /// List all compute kernel names present inside an Apple `.metallib` or FAT Mach-O
@@ -155,6 +169,12 @@ pub fn list_metallib_compute_kernels(data: &[u8]) -> Result<Vec<String>, AirErro
 
 /// Emit validated WebGPU WGSL source from a lowered Naga kernel.
 pub fn to_wgsl(lowered: &LoweredKernel) -> Result<String, AirError> {
+    if lowered.uses_ray_query {
+        return Err(AirError::Unsupported(
+            "WGSL backend does not support ray queries; target Vulkan SPIR-V 1.4 instead"
+                .to_string(),
+        ));
+    }
     let mut wgsl = naga::back::wgsl::write_string(
         &lowered.module,
         &lowered.module_info,
@@ -489,7 +509,11 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
     .map_err(|e| AirError::Backend(format!("spirv override processing failed: {e}")))?;
 
     let mut spv_opts = naga::back::spv::Options {
-        lang_version: (1, 5),
+        lang_version: if lowered.uses_ray_query {
+            (1, 4)
+        } else {
+            (1, 5)
+        },
         zero_initialize_workgroup_memory: naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
         ..Default::default()
     };
@@ -569,6 +593,7 @@ fn lowered_to_compiled_wgsl(lowered: LoweredKernel) -> Result<CompiledWgsl, AirE
         function_constants: lowered.function_constants,
         uses_subgroups: lowered.uses_subgroups,
         uses_subgroup_matrix: lowered.uses_subgroup_matrix,
+        uses_ray_query: lowered.uses_ray_query,
         matrix_tier: lowered.matrix_tier,
         wgsl,
     })
@@ -689,6 +714,7 @@ fn lowered_to_compiled_spirv(
         immediate_buffer: lowered.immediate_buffer,
         graphics: lowered.graphics,
         function_constants: lowered.function_constants,
+        uses_ray_query: lowered.uses_ray_query,
         words,
     })
 }

@@ -295,7 +295,8 @@ pub fn compile_msl_to_glsl(
         _pad2: [0; 2],
         immediate_slot: 0,
         immediate_size: 0,
-        reserved: [0; 6],
+        accel_struct_mask: 0,
+        reserved: [0; 5],
     };
 
     Ok((

@@ -118,7 +118,8 @@ typedef struct air2_target_caps {
   bool has_int64;
   bool has_coop_matrix_fp16_8x8;
   bool has_coop_matrix_fp32_8x8;
-  uint8_t _pad[3];
+  bool has_ray_query;
+  uint8_t _pad[2];
   uint32_t max_immediate_bytes; /* Opt-in <= 256B small constant buffer PushConstant cap (0 = off). */
   uint32_t reserved[7];
 } air2_target_caps_t;
@@ -165,7 +166,8 @@ typedef struct air2_graphics_info {
   uint8_t _pad2[2];
   uint32_t immediate_slot;    /* Promoted Metal [[buffer(N)]] slot when immediate_size > 0 */
   uint32_t immediate_size;    /* Promoted PushConstant byte size (<= 256, 4B-aligned; 0 = none) */
-  uint32_t reserved[6];
+  uint32_t accel_struct_mask; /* bit i => Metal [[buffer(i)]] is acceleration_structure */
+  uint32_t reserved[5];
 } air2_graphics_info_t;
 
 typedef struct air2_native_binary {
