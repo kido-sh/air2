@@ -885,15 +885,37 @@ fn parse_varying_md(air: &AirModule, entry: &[Option<MdId>], start: usize) -> Va
     }
 }
 
-/// Extract an explicit numeric varying location from Metal `[[user(locnN)]]` / `user(locN)` tags.
-pub fn parse_user_locn(tag: &str) -> Option<u32> {
-    let inner = tag
-        .strip_prefix("user(")
+/// Strip an optional `user(...)` wrapper from a Metal varying semantic tag.
+pub fn strip_user_tag(tag: &str) -> &str {
+    tag.strip_prefix("user(")
         .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(tag);
+        .unwrap_or(tag)
+}
+
+/// Extract an explicit numeric varying location from Metal `[[user(locnN)]]` / `user(locN)`
+/// or OpenGL GLIR semantic tags (`user(front_color)`, `user(back_color)`, `user(sec_front_color)`,
+/// `user(sec_back_color)`, `user(fog_coord)`, `user(tex_coordN)`, `user(slotN)`, `user(patchN)`).
+pub fn parse_user_locn(tag: &str) -> Option<u32> {
+    let inner = strip_user_tag(tag);
+    match inner {
+        "front_color" => return Some(0),
+        "back_color" => return Some(1),
+        "sec_front_color" => return Some(2),
+        "sec_back_color" => return Some(3),
+        "fog_coord" => return Some(4),
+        _ => {}
+    }
+    if let Some(num) = inner.strip_prefix("tex_coord") {
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            return num.parse::<u32>().ok().and_then(|n| n.checked_add(5));
+        }
+        return None;
+    }
     let num = inner
         .strip_prefix("locn")
-        .or_else(|| inner.strip_prefix("loc"))?;
+        .or_else(|| inner.strip_prefix("loc"))
+        .or_else(|| inner.strip_prefix("slot"))
+        .or_else(|| inner.strip_prefix("patch"))?;
     if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1001,6 +1023,18 @@ mod tests {
 
         assert_eq!(parse_user_locn("user(locn0)"), Some(0));
         assert_eq!(parse_user_locn("user(locn7)"), Some(7));
+        assert_eq!(parse_user_locn("user(front_color)"), Some(0));
+        assert_eq!(parse_user_locn("user(back_color)"), Some(1));
+        assert_eq!(parse_user_locn("user(sec_front_color)"), Some(2));
+        assert_eq!(parse_user_locn("user(sec_back_color)"), Some(3));
+        assert_eq!(parse_user_locn("user(fog_coord)"), Some(4));
+        assert_eq!(parse_user_locn("user(tex_coord0)"), Some(5));
+        assert_eq!(parse_user_locn("user(tex_coord2)"), Some(7));
+        assert_eq!(parse_user_locn("user(slot0)"), Some(0));
+        assert_eq!(parse_user_locn("user(slot11)"), Some(11));
+        assert_eq!(parse_user_locn("user(patch3)"), Some(3));
+        assert_eq!(strip_user_tag("user(front_color)"), "front_color");
+        assert_eq!(strip_user_tag("custom_var"), "custom_var");
         assert_eq!(parse_user_locn("user(texturecoord)"), None);
         assert_eq!(parse_user_locn("generated(11v_tex_coordDv2_f)"), None);
         assert!(is_signed_metal_type_name("int"));

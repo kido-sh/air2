@@ -7280,3 +7280,339 @@ fn simd_ballot_i64_cross_block_phi_and_bitwise_ops_validate_wgsl_and_spirv() {
         .validate(&parsed)
         .expect("SPIR-V round-trip validation must succeed");
 }
+
+#[test]
+fn glir_semantic_varying_tags_and_flat_int_signedness_match_across_stages() {
+    // Build a vertex shader emitting:
+    //   0: position (float4)
+    //   1: user(front_color) (float4) -> location 0
+    //   2: user(back_color) (float4) -> location 1 (unconsumed by FS)
+    //   3: user(slot10) (i32, NO air.arg_type_name, matching libGLVMPlugin) -> location 10, flat u32
+    //   4: user(fog_coord) (float) -> location 4 (unconsumed by FS)
+    //   5: user(custom_uv) (float2) -> mapped via CompileOptions::varying_locations
+    let mut vs_mod = empty_air_module();
+    let ty_f32 = 0;
+    let ty_f2 = 1;
+    let ty_f4 = 2;
+    let ty_i32 = 3;
+    let ty_ret = 4;
+    let ty_fn = 5;
+    vs_mod.types = vec![
+        AirType::Float,
+        AirType::Vector { elem: ty_f32, len: 2 },
+        AirType::Vector { elem: ty_f32, len: 4 },
+        AirType::Int(32),
+        AirType::Struct {
+            name: None,
+            packed: false,
+            fields: vec![ty_f4, ty_f4, ty_f4, ty_i32, ty_f32, ty_f2],
+        },
+        AirType::Function {
+            ret: ty_ret,
+            params: vec![ty_i32],
+            vararg: false,
+        },
+    ];
+    // Module values:
+    // 0: fn #main
+    // 1: i32 0
+    // 2: i32 2 (subtracted from vertex_id to yield negative flat int -2)
+    // 3: float4 zero
+    // 4: float 1.0
+    // 5: float2 zero
+    // 6: undef ret struct
+    vs_mod.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_f4, kind: AirValueKind::Const(AirConst::Null) },
+        AirValue { ty: ty_f32, kind: AirValueKind::Const(AirConst::Float32(1.0)) },
+        AirValue { ty: ty_f2, kind: AirValueKind::Const(AirConst::Null) },
+        AirValue { ty: ty_ret, kind: AirValueKind::Const(AirConst::Undef) },
+    ];
+    let base = vs_mod.module_values.len();
+    let arg_vid = base;
+    let v_sub = base + 1;
+    let s0 = base + 2;
+    let s1 = base + 3;
+    let s2 = base + 4;
+    let s3 = base + 5;
+    let s4 = base + 6;
+    let s5 = base + 7;
+    vs_mod.functions.push(AirFunction {
+        name: "#main".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_ret,
+        param_tys: vec![ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ret, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ret, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ret, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ret, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ret, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ret, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::BinOp {
+                    result: v_sub,
+                    ty: ty_i32,
+                    op: BinOp::Sub,
+                    lhs: arg_vid,
+                    rhs: 2,
+                },
+                AirInst::InsertValue { result: s0, ty: ty_ret, agg: 6, elem: 3, indices: vec![0] },
+                AirInst::InsertValue { result: s1, ty: ty_ret, agg: s0, elem: 3, indices: vec![1] },
+                AirInst::InsertValue { result: s2, ty: ty_ret, agg: s1, elem: 3, indices: vec![2] },
+                AirInst::InsertValue { result: s3, ty: ty_ret, agg: s2, elem: v_sub, indices: vec![3] },
+                AirInst::InsertValue { result: s4, ty: ty_ret, agg: s3, elem: 4, indices: vec![4] },
+                AirInst::InsertValue { result: s5, ty: ty_ret, agg: s4, elem: 5, indices: vec![5] },
+                AirInst::Ret { val: Some(s5) },
+            ],
+        }],
+    });
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_pos = add_md(AirMd::String("air.position".to_string()));
+    let m_vout = add_md(AirMd::String("air.vertex_output".to_string()));
+    let m_vid = add_md(AirMd::String("air.vertex_id".to_string()));
+    let m_fc = add_md(AirMd::String("user(front_color)".to_string()));
+    let m_bc = add_md(AirMd::String("user(back_color)".to_string()));
+    let m_s10 = add_md(AirMd::String("user(slot10)".to_string()));
+    let m_fog = add_md(AirMd::String("user(fog_coord)".to_string()));
+    let m_cuv = add_md(AirMd::String("user(custom_uv)".to_string()));
+    let o0 = add_md(AirMd::Node(vec![Some(m_pos)]));
+    let o1 = add_md(AirMd::Node(vec![Some(m_vout), Some(m_fc)]));
+    let o2 = add_md(AirMd::Node(vec![Some(m_vout), Some(m_bc)]));
+    let o3 = add_md(AirMd::Node(vec![Some(m_vout), Some(m_s10)]));
+    let o4 = add_md(AirMd::Node(vec![Some(m_vout), Some(m_fog)]));
+    let o5 = add_md(AirMd::Node(vec![Some(m_vout), Some(m_cuv)]));
+    let outs = add_md(AirMd::Node(vec![Some(o0), Some(o1), Some(o2), Some(o3), Some(o4), Some(o5)]));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_vid)]));
+    let args = add_md(AirMd::Node(vec![Some(a0)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(outs), Some(args)]));
+    vs_mod.metadata = md;
+    vs_mod.named_metadata.insert("air.vertex".to_string(), vec![root]);
+
+    let vs_lowered = lower_shader(
+        &vs_mod,
+        "#main",
+        Some(ShaderStageKind::Vertex),
+        &CompileOptions::default(),
+    )
+    .expect("GLIR vertex shader must lower cleanly");
+    assert_eq!(vs_lowered.entry_point, "_main");
+    let vs_wgsl = assert_valid_wgsl_and_spirv(
+        &vs_lowered,
+        naga::ShaderStage::Vertex,
+        &vs_lowered.entry_point,
+    );
+    let vmap = vs_lowered.graphics.varying_location_map();
+    assert_eq!(vmap.get("user(front_color)"), Some(&0));
+    assert_eq!(vmap.get("front_color"), Some(&0));
+    assert_eq!(vmap.get("user(back_color)"), Some(&1));
+    assert_eq!(vmap.get("user(slot10)"), Some(&10));
+    assert_eq!(vmap.get("user(fog_coord)"), Some(&4));
+    assert_eq!(vmap.get("user(custom_uv)"), Some(&2));
+    assert_eq!(vmap.get("custom_uv"), Some(&2));
+    assert!(
+        vs_wgsl.contains("@location(10) @interpolate(flat) var_10_: u32"),
+        "VS flat int varying must emit flat u32 at location 10:\n{vs_wgsl}"
+    );
+
+    // Build a paired fragment shader that subsets and reorders VS outputs:
+    //   arg 0: user(slot10) with air.flat + air.arg_type_name="int" (signed!)
+    //   arg 1: user(custom_uv) (float2)
+    //   arg 2: user(front_color) (float4)
+    // Converts arg 0 via sitofp to verify signed semantics are preserved after u32 normalization.
+    let mut fs_mod = empty_air_module();
+    let f_f32 = 0;
+    let f_f2 = 1;
+    let f_f4 = 2;
+    let f_i32 = 3;
+    let f_ret = 4;
+    let f_fn = 5;
+    fs_mod.types = vec![
+        AirType::Float,
+        AirType::Vector { elem: f_f32, len: 2 },
+        AirType::Vector { elem: f_f32, len: 4 },
+        AirType::Int(32),
+        AirType::Struct { name: None, packed: false, fields: vec![f_f4] },
+        AirType::Function {
+            ret: f_ret,
+            params: vec![f_i32, f_f2, f_f4],
+            vararg: false,
+        },
+    ];
+    fs_mod.module_values = vec![
+        AirValue { ty: f_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: f_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: f_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: f_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: f_ret, kind: AirValueKind::Const(AirConst::Undef) },
+    ];
+    let fbase = fs_mod.module_values.len();
+    let fa_slot10 = fbase;
+    let fa_cuv = fbase + 1;
+    let fa_fc = fbase + 2;
+    let fv_f = fbase + 3;
+    let fv_uvx = fbase + 4;
+    let fv_sum = fbase + 5;
+    let fv_c = fbase + 6;
+    let fv_ret = fbase + 7;
+    fs_mod.functions.push(AirFunction {
+        name: "#main".to_string(),
+        value_id: 0,
+        func_ty: f_fn,
+        ret_ty: f_ret,
+        param_tys: vec![f_i32, f_f2, f_f4],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: fbase,
+        local_values: vec![
+            AirValue { ty: f_i32, kind: AirValueKind::Arg(0) },
+            AirValue { ty: f_f2, kind: AirValueKind::Arg(1) },
+            AirValue { ty: f_f4, kind: AirValueKind::Arg(2) },
+            AirValue { ty: f_f32, kind: AirValueKind::Inst },
+            AirValue { ty: f_f32, kind: AirValueKind::Inst },
+            AirValue { ty: f_f32, kind: AirValueKind::Inst },
+            AirValue { ty: f_f4, kind: AirValueKind::Inst },
+            AirValue { ty: f_ret, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Cast {
+                    result: fv_f,
+                    ty: f_f32,
+                    op: CastOp::SiToFp,
+                    operand: fa_slot10,
+                },
+                AirInst::ExtractElement {
+                    result: fv_uvx,
+                    ty: f_f32,
+                    vec: fa_cuv,
+                    index: 1,
+                },
+                AirInst::BinOp {
+                    result: fv_sum,
+                    ty: f_f32,
+                    op: BinOp::FAdd,
+                    lhs: fv_f,
+                    rhs: fv_uvx,
+                },
+                AirInst::InsertElement {
+                    result: fv_c,
+                    ty: f_f4,
+                    vec: fa_fc,
+                    elem: fv_sum,
+                    index: 1,
+                },
+                AirInst::InsertValue {
+                    result: fv_ret,
+                    ty: f_ret,
+                    agg: 4,
+                    elem: fv_c,
+                    indices: vec![0],
+                },
+                AirInst::Ret { val: Some(fv_ret) },
+            ],
+        }],
+    });
+    let mut fmd = Vec::new();
+    let mut fadd_md = |x: AirMd| -> MdId {
+        let id = fmd.len();
+        fmd.push(x);
+        id
+    };
+    let fm_fn = fadd_md(AirMd::Value { ty: f_fn, val: 0 });
+    let fm_0 = fadd_md(AirMd::Value { ty: f_i32, val: 1 });
+    let fm_1 = fadd_md(AirMd::Value { ty: f_i32, val: 2 });
+    let fm_2 = fadd_md(AirMd::Value { ty: f_i32, val: 3 });
+    let fm_rt = fadd_md(AirMd::String("air.render_target".to_string()));
+    let fm_fin = fadd_md(AirMd::String("air.fragment_input".to_string()));
+    let fm_flat = fadd_md(AirMd::String("air.flat".to_string()));
+    let fm_atn = fadd_md(AirMd::String("air.arg_type_name".to_string()));
+    let fm_int = fadd_md(AirMd::String("int".to_string()));
+    let fm_f2s = fadd_md(AirMd::String("float2".to_string()));
+    let fm_f4s = fadd_md(AirMd::String("float4".to_string()));
+    let fm_s10 = fadd_md(AirMd::String("user(slot10)".to_string()));
+    let fm_cuv = fadd_md(AirMd::String("user(custom_uv)".to_string()));
+    let fm_fc = fadd_md(AirMd::String("user(front_color)".to_string()));
+    let fo0 = fadd_md(AirMd::Node(vec![Some(fm_rt), Some(fm_0), Some(fm_0)]));
+    let fouts = fadd_md(AirMd::Node(vec![Some(fo0)]));
+    let fa0 = fadd_md(AirMd::Node(vec![
+        Some(fm_0), Some(fm_fin), Some(fm_s10), Some(fm_flat), Some(fm_atn), Some(fm_int),
+    ]));
+    let fa1 = fadd_md(AirMd::Node(vec![
+        Some(fm_1), Some(fm_fin), Some(fm_cuv), Some(fm_atn), Some(fm_f2s),
+    ]));
+    let fa2 = fadd_md(AirMd::Node(vec![
+        Some(fm_2), Some(fm_fin), Some(fm_fc), Some(fm_atn), Some(fm_f4s),
+    ]));
+    let fargs = fadd_md(AirMd::Node(vec![Some(fa0), Some(fa1), Some(fa2)]));
+    let froot = fadd_md(AirMd::Node(vec![Some(fm_fn), Some(fouts), Some(fargs)]));
+    fs_mod.metadata = fmd;
+    fs_mod.named_metadata.insert("air.fragment".to_string(), vec![froot]);
+
+    // 1. Paired compilation with VS varying_location_map matches ALL varyings including custom_uv.
+    let fs_opts = CompileOptions {
+        varying_locations: vmap,
+        ..Default::default()
+    };
+    let fs_lowered = lower_shader(
+        &fs_mod,
+        "#main",
+        Some(ShaderStageKind::Fragment),
+        &fs_opts,
+    )
+    .expect("GLIR fragment shader must lower cleanly");
+    assert_eq!(fs_lowered.entry_point, "_main");
+    let fs_wgsl = assert_valid_wgsl_and_spirv(
+        &fs_lowered,
+        naga::ShaderStage::Fragment,
+        &fs_lowered.entry_point,
+    );
+    let fmap = fs_lowered.graphics.varying_location_map();
+    assert_eq!(fmap.get("user(slot10)"), Some(&10));
+    assert_eq!(fmap.get("user(custom_uv)"), Some(&2));
+    assert_eq!(fmap.get("user(front_color)"), Some(&0));
+    assert!(
+        fs_wgsl.contains("@location(10) @interpolate(flat) var_10_: u32"),
+        "FS flat int varying must normalize to flat u32 matching VS:\n{fs_wgsl}"
+    );
+    assert!(
+        fs_wgsl.contains("bitcast<i32>"),
+        "FS sitofp must still interpret normalized u32 varying as signed i32:\n{fs_wgsl}"
+    );
+
+    // 2. Bare stripped tag key in CompileOptions::varying_locations also matches user(custom_uv).
+    let mut bare_map = BTreeMap::new();
+    bare_map.insert("custom_uv".to_string(), 7u32);
+    let fs_bare = lower_shader(
+        &fs_mod,
+        "#main",
+        Some(ShaderStageKind::Fragment),
+        &CompileOptions {
+            varying_locations: bare_map,
+            ..Default::default()
+        },
+    )
+    .expect("bare varying_locations key must lower cleanly");
+    assert_eq!(fs_bare.graphics.varying_location_map().get("user(custom_uv)"), Some(&7));
+    assert_eq!(fs_bare.graphics.varying_location_map().get("user(slot10)"), Some(&10));
+    assert_eq!(fs_bare.graphics.varying_location_map().get("user(front_color)"), Some(&0));
+}

@@ -22,8 +22,8 @@ use air2_core::air_ir::{
 };
 use air2_core::error::AirError;
 use air2_core::graphics_ir::{
-    is_signed_metal_type_name, InterpolationMode, SamplingMode, ShaderArgKind, ShaderStageKind,
-    StageOutputKind, TextureAccess, TextureDim, TextureSampleKind, VaryingMeta,
+    is_signed_metal_type_name, strip_user_tag, InterpolationMode, SamplingMode, ShaderArgKind,
+    ShaderStageKind, StageOutputKind, TextureAccess, TextureDim, TextureSampleKind, VaryingMeta,
 };
 
 use crate::air2naga::{add_type, sanitize_ident, to_vec_size, ByteOffset, LowerCtx, PtrBase, PtrInfo};
@@ -228,6 +228,10 @@ impl GraphicsReflection {
         for v in &self.varyings {
             if !v.user_tag.is_empty() {
                 map.insert(v.user_tag.clone(), v.location);
+                let stripped = strip_user_tag(&v.user_tag);
+                if !stripped.is_empty() && stripped != v.user_tag {
+                    map.entry(stripped.to_string()).or_insert(v.location);
+                }
             }
             if !v.name.is_empty() {
                 map.entry(v.name.clone()).or_insert(v.location);
@@ -299,14 +303,17 @@ fn assign_varying_locations<'a>(
     let mut used: BTreeSet<u32> = BTreeSet::new();
 
     for (i, vm) in list.iter().enumerate() {
+        let stripped = strip_user_tag(&vm.user_tag);
         let explicit = overrides
             .get(&vm.user_tag)
+            .or_else(|| overrides.get(stripped))
             .or_else(|| overrides.get(&vm.arg_name))
             .copied()
             .or(vm.explicit_location);
         if let Some(loc) = explicit {
-            assigned[i] = Some(loc);
-            used.insert(loc);
+            if used.insert(loc) {
+                assigned[i] = Some(loc);
+            }
         }
     }
 
@@ -1139,7 +1146,10 @@ impl<'a> LowerCtx<'a> {
 
                     let is_int_ty = self.is_air_int_scalar_or_vec(param_ty);
                     let is_bool = self.is_air_bool_scalar_or_vec(param_ty);
-                    let is_signed = !is_bool && is_signed_metal_type_name(&vm.arg_type_name);
+                    // Normalize all inter-stage integer varyings to unsigned (u32/vecN<u32>)
+                    // so vertex outputs without air.arg_type_name and signed fragment inputs
+                    // agree on a single flat integer interface type across WGSL and SPIR-V.
+                    let is_signed = false;
                     let eff_interp = if is_int_ty || is_bool {
                         InterpolationMode::Flat
                     } else {
@@ -1537,7 +1547,9 @@ impl<'a> LowerCtx<'a> {
                     let location = v_loc_for_this.expect("varying location computed");
                     let is_int_ty = self.is_air_int_scalar_or_vec(fty);
                     let is_bool = self.is_air_bool_scalar_or_vec(fty);
-                    let is_signed = !is_bool && is_signed_metal_type_name(&vm.arg_type_name);
+                    // Normalize inter-stage integer varyings to unsigned (u32/vecN<u32>)
+                    // to match FragmentInput regardless of whether air.arg_type_name is emitted.
+                    let is_signed = false;
                     let (ty, _, _) = self.lower_stage_io_type(fty, is_signed)?;
                     let eff_interp = if is_int_ty || is_bool {
                         InterpolationMode::Flat

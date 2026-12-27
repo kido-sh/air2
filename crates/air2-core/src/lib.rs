@@ -37,7 +37,8 @@ pub use caps::{
 pub use error::{AirError, ArchiveError};
 pub use graphics_ir::{
     detect_air_entry_stage, is_signed_metal_type_name, parse_air_entry, parse_texture_type_name,
-    parse_user_locn, AccelStructArgMeta, ConstexprSamplerMeta, InterpolationMode, SamplerArgMeta,
+    parse_user_locn, strip_user_tag, AccelStructArgMeta, ConstexprSamplerMeta, InterpolationMode,
+    SamplerArgMeta,
     SamplingMode, ShaderArgKind, ShaderEntryMeta, ShaderStageKind, StageOutputKind,
     StageOutputMeta, TextureAccess, TextureArgMeta, TextureDim, TextureSampleKind, VaryingMeta,
     VertexInputMeta,
