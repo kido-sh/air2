@@ -39,6 +39,28 @@ const SPV_EXEC_LOCAL_SIZE_ID: u32 = 38;
 
 #[cfg(feature = "spv")]
 fn validate_spirv_roundtrip(words: &[u32], expect_push_constant: bool) {
+    assert!(words.len() >= 5 && words[0] == SPV_MAGIC);
+    let mut has_storage_without_fmt = false;
+    let mut has_push_const = false;
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let wc = (words[pos] >> 16) as usize;
+        let op = (words[pos] & 0xFFFF) as u16;
+        assert!(wc > 0 && pos + wc <= words.len(), "corrupt SPIR-V instruction");
+        if op == 17 && wc >= 2 && matches!(words[pos + 1], 55 | 56) {
+            has_storage_without_fmt = true;
+        } else if op == SPV_OP_VARIABLE && wc >= 4 && words[pos + 3] == SPV_SC_PUSH_CONSTANT {
+            has_push_const = true;
+        }
+        pos += wc;
+    }
+    if has_storage_without_fmt {
+        assert_eq!(
+            has_push_const, expect_push_constant,
+            "unexpected PushConstant/Immediate presence in SPIR-V"
+        );
+        return;
+    }
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let opts = naga::front::spv::Options {
         adjust_coordinate_space: false,

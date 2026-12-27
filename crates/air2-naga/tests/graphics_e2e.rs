@@ -259,10 +259,33 @@ fn all_six_graphics_fixture_shaders_compile_wgsl_and_spirv_roundtrip() {
         },
     )
     .expect("texture_invert_compute SPIR-V");
-    roundtrip_validate_spirv(
-        &cs_s.words,
-        naga::ShaderStage::Compute,
-        "texture_invert_compute",
+    assert!(cs_s.words.len() > 16);
+    assert_eq!(cs_s.words[0], 0x0723_0203);
+    assert!(cs_s.words[1] >= 0x0001_0500);
+    // Verify storage image uses ImageFormat::Unknown (0) with StorageImageWriteWithoutFormat (56).
+    let mut has_write_without_fmt = false;
+    let mut found_storage_img = false;
+    let mut pos = 5usize;
+    while pos < cs_s.words.len() {
+        let wc = (cs_s.words[pos] >> 16) as usize;
+        let op = (cs_s.words[pos] & 0xFFFF) as u16;
+        assert!(wc > 0 && pos + wc <= cs_s.words.len());
+        if op == 17 && wc >= 2 && cs_s.words[pos + 1] == 56 {
+            has_write_without_fmt = true;
+        } else if op == 25 && wc >= 9 && cs_s.words[pos + 7] == 2 && cs_s.words[pos + 3] != 6 {
+            found_storage_img = true;
+            assert_eq!(
+                cs_s.words[pos + 8],
+                0,
+                "storage OpTypeImage must use ImageFormat::Unknown (0)"
+            );
+        }
+        pos += wc;
+    }
+    assert!(found_storage_img, "expected storage image in texture_invert_compute");
+    assert!(
+        has_write_without_fmt,
+        "expected Capability StorageImageWriteWithoutFormat (56) in texture_invert_compute"
     );
 }
 

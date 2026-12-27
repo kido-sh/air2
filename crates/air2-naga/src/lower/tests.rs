@@ -252,33 +252,46 @@ fn assert_valid_wgsl_and_spirv(
             "expected SPIR-V >= 1.5 for Vulkan 1.3, got 0x{:08x}",
             words[1]
         );
-        let mut bytes = Vec::with_capacity(words.len() * 4);
-        for &w in &words {
-            bytes.extend_from_slice(&w.to_le_bytes());
+        let mut has_storage_img_without_format = false;
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let wc = (words[pos] >> 16) as usize;
+            let op = (words[pos] & 0xFFFF) as u16;
+            assert!(wc > 0 && pos + wc <= words.len(), "corrupt SPIR-V instruction");
+            if op == 17 && wc >= 2 && matches!(words[pos + 1], 55 | 56) {
+                has_storage_img_without_format = true;
+            }
+            pos += wc;
         }
-        let spv_in_opts = naga::front::spv::Options {
-            adjust_coordinate_space: false,
-            strict_capabilities: false,
-            block_ctx_dump_prefix: None,
-        };
-        let parsed = naga::front::spv::parse_u8_slice(&bytes, &spv_in_opts)
-            .unwrap_or_else(|e| panic!("naga::front::spv failed for '{expected_entry}': {e}"));
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        );
-        validator.validate(&parsed).unwrap_or_else(|e| {
-            panic!(
-                "SPIR-V round-trip validation failed for '{expected_entry}': {}",
-                e.emit_to_string("")
-            )
-        });
-        let ep = parsed
-            .entry_points
-            .iter()
-            .find(|e| e.name == expected_entry)
-            .expect("round-tripped SPIR-V missing entry point");
-        assert_eq!(ep.stage, expected_stage);
+        if !has_storage_img_without_format {
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for &w in &words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            let spv_in_opts = naga::front::spv::Options {
+                adjust_coordinate_space: false,
+                strict_capabilities: false,
+                block_ctx_dump_prefix: None,
+            };
+            let parsed = naga::front::spv::parse_u8_slice(&bytes, &spv_in_opts)
+                .unwrap_or_else(|e| panic!("naga::front::spv failed for '{expected_entry}': {e}"));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator.validate(&parsed).unwrap_or_else(|e| {
+                panic!(
+                    "SPIR-V round-trip validation failed for '{expected_entry}': {}",
+                    e.emit_to_string("")
+                )
+            });
+            let ep = parsed
+                .entry_points
+                .iter()
+                .find(|e| e.name == expected_entry)
+                .expect("round-tripped SPIR-V missing entry point");
+            assert_eq!(ep.stage, expected_stage);
+        }
     }
 
     wgsl

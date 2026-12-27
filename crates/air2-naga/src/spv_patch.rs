@@ -44,6 +44,8 @@ const OP_SPEC_COMP: u16 = 51;
 const OP_FUNCTION: u16 = 54;
 const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
 const OP_DECORATE: u16 = 71;
 const OP_MEM_DECORATE: u16 = 72;
 const OP_DEC_GROUP: u16 = 73;
@@ -52,6 +54,7 @@ const OP_GRP_MEM_DEC: u16 = 75;
 const OP_COPY_OBJECT: u16 = 83;
 const OP_IMAGE_FETCH: u16 = 95;
 const OP_IMAGE_READ: u16 = 98;
+const OP_IMAGE_WRITE: u16 = 99;
 const OP_MOD_PROCESSED: u16 = 330;
 const OP_EXEC_MODE_ID: u16 = 331;
 const OP_DECORATE_ID: u16 = 332;
@@ -59,6 +62,8 @@ const OP_DECORATE_STR: u16 = 5632;
 const OP_MEM_DEC_STR: u16 = 5633;
 
 const CAP_INPUT_ATT: u32 = 40;
+const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
+const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 const CAP_SHADER_LAYER: u32 = 69;
 const CAP_WG_EXPLICIT_LAYOUT: u32 = 4428;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
@@ -71,6 +76,8 @@ const DEC_BUFFER_BLOCK: u32 = 3;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
 const DEC_FLAT: u32 = 14;
+const DEC_NON_WRITABLE: u32 = 24;
+const DEC_NON_READABLE: u32 = 25;
 const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
@@ -928,6 +935,177 @@ pub fn patch_graphics_spirv(words: &[u32], info: &GraphicsPatchInfo) -> Result<V
             out.push(vid);
             out.push(DEC_INPUT_ATT_INDEX);
             out.push(att_idx);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Rewrite non-SubpassData storage images (`OpTypeImage ... Sampled=2`) to
+/// `ImageFormat::Unknown` (`0`) and emit the corresponding
+/// `StorageImageWriteWithoutFormat` / `StorageImageReadWithoutFormat` capabilities.
+///
+/// Apple AIR storage textures carry only an element scalar type (`float`, `half`,
+/// `uint`, `int`) and no pixel format, so Naga emits a placeholder format such as
+/// `Rgba32f`. Vulkan requires either an exact `VkImageView` format match or
+/// `ImageFormat::Unknown` with the without-format capability when dispatching
+/// against runtime pixel formats like `RGBA16Float` or `RGBA8Unorm`.
+pub fn patch_storage_image_unknown_format(words: &[u32]) -> Result<Vec<u32>, AirError> {
+    if words.len() < SPV_HDR_WORDS || words[0] != SPV_MAGIC {
+        return Err(AirError::Backend("invalid SPIR-V header".to_string()));
+    }
+
+    let mut existing_caps: HashSet<u32> = HashSet::new();
+    let mut non_writable: HashSet<u32> = HashSet::new();
+    let mut non_readable: HashSet<u32> = HashSet::new();
+    let mut storage_img_tys: HashSet<u32> = HashSet::new();
+    let mut storage_arr_tys: HashSet<u32> = HashSet::new();
+    let mut storage_ptr_tys: HashSet<u32> = HashSet::new();
+    let mut storage_vars: HashSet<u32> = HashSet::new();
+    let mut storage_ptrs: HashSet<u32> = HashSet::new();
+    let mut storage_vals: HashSet<u32> = HashSet::new();
+    let mut has_image_read = false;
+    let mut has_image_write = false;
+
+    let mut pos = SPV_HDR_WORDS;
+    while pos < words.len() {
+        let hdr = words[pos];
+        let wc = (hdr >> 16) as usize;
+        let op = (hdr & 0xFFFF) as u16;
+        if wc == 0 || pos + wc > words.len() {
+            return Err(AirError::Backend(
+                "truncated SPIR-V instruction while scanning storage images".to_string(),
+            ));
+        }
+        let inst = &words[pos..pos + wc];
+        pos += wc;
+
+        match op {
+            OP_CAPABILITY if wc >= 2 => {
+                existing_caps.insert(inst[1]);
+            }
+            OP_DECORATE if wc >= 3 => {
+                if inst[2] == DEC_NON_WRITABLE {
+                    non_writable.insert(inst[1]);
+                } else if inst[2] == DEC_NON_READABLE {
+                    non_readable.insert(inst[1]);
+                }
+            }
+            OP_TYPE_IMAGE if wc >= 9 => {
+                let dim = inst[3];
+                let sampled = inst[7];
+                let fmt = inst[8];
+                if sampled == 2 && dim != DIM_SUBPASS_DATA && fmt != 0 {
+                    storage_img_tys.insert(inst[1]);
+                }
+            }
+            OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if wc >= 3 => {
+                if storage_img_tys.contains(&inst[2]) || storage_arr_tys.contains(&inst[2]) {
+                    storage_arr_tys.insert(inst[1]);
+                }
+            }
+            OP_TYPE_PTR if wc >= 4 => {
+                if storage_img_tys.contains(&inst[3]) || storage_arr_tys.contains(&inst[3]) {
+                    storage_ptr_tys.insert(inst[1]);
+                }
+            }
+            OP_VARIABLE if wc >= 4 => {
+                if storage_ptr_tys.contains(&inst[1]) {
+                    storage_vars.insert(inst[2]);
+                    storage_ptrs.insert(inst[2]);
+                }
+            }
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if wc >= 4 => {
+                if storage_ptrs.contains(&inst[3]) || storage_ptr_tys.contains(&inst[1]) {
+                    storage_ptrs.insert(inst[2]);
+                }
+            }
+            OP_LOAD if wc >= 4 => {
+                if storage_img_tys.contains(&inst[1]) || storage_ptrs.contains(&inst[3]) {
+                    storage_vals.insert(inst[2]);
+                }
+            }
+            OP_COPY_OBJECT if wc >= 4 => {
+                if storage_vals.contains(&inst[3]) {
+                    storage_vals.insert(inst[2]);
+                }
+                if storage_ptrs.contains(&inst[3]) {
+                    storage_ptrs.insert(inst[2]);
+                }
+            }
+            OP_IMAGE_READ if wc >= 5 => {
+                if storage_vals.contains(&inst[3]) {
+                    has_image_read = true;
+                }
+            }
+            OP_IMAGE_WRITE if wc >= 4 => {
+                if storage_vals.contains(&inst[1]) {
+                    has_image_write = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if storage_img_tys.is_empty() {
+        return Ok(words.to_vec());
+    }
+
+    let mut need_read = has_image_read;
+    let mut need_write = has_image_write;
+    for &vid in &storage_vars {
+        if !non_readable.contains(&vid) {
+            need_read = true;
+        }
+        if !non_writable.contains(&vid) {
+            need_write = true;
+        }
+    }
+    if !need_read && !need_write {
+        need_write = true;
+    }
+
+    let mut caps_to_add = Vec::new();
+    if need_read && !existing_caps.contains(&CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT) {
+        caps_to_add.push(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
+    }
+    if need_write && !existing_caps.contains(&CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT) {
+        caps_to_add.push(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
+    }
+
+    let mut out = Vec::with_capacity(words.len() + caps_to_add.len() * 2);
+    out.extend_from_slice(&words[..SPV_HDR_WORDS]);
+    let mut emitted_caps = caps_to_add.is_empty();
+
+    pos = SPV_HDR_WORDS;
+    while pos < words.len() {
+        let hdr = words[pos];
+        let wc = (hdr >> 16) as usize;
+        let op = (hdr & 0xFFFF) as u16;
+        let inst = &words[pos..pos + wc];
+        pos += wc;
+
+        if !emitted_caps && op != OP_CAPABILITY {
+            for &cap in &caps_to_add {
+                out.push(pack_hdr(2, OP_CAPABILITY));
+                out.push(cap);
+            }
+            emitted_caps = true;
+        }
+
+        if op == OP_TYPE_IMAGE && wc >= 9 && storage_img_tys.contains(&inst[1]) {
+            out.extend_from_slice(&inst[..8]);
+            out.push(0); // ImageFormat = Unknown
+            out.extend_from_slice(&inst[9..]);
+        } else {
+            out.extend_from_slice(inst);
+        }
+    }
+
+    if !emitted_caps {
+        for &cap in &caps_to_add {
+            out.push(pack_hdr(2, OP_CAPABILITY));
+            out.push(cap);
         }
     }
 
@@ -2034,6 +2212,229 @@ mod tests {
             vec![20],
             "Function struct Offset must be stripped while Block struct Offset is preserved"
         );
+    }
+
+    type SpvImageTypeInfo = (u32, u32, u32, u32);
+
+    fn collect_spv_caps_and_image_formats(words: &[u32]) -> (Vec<u32>, Vec<SpvImageTypeInfo>) {
+        let mut caps = Vec::new();
+        let mut imgs = Vec::new();
+        let mut pos = SPV_HDR_WORDS;
+        while pos < words.len() {
+            let wc = (words[pos] >> 16) as usize;
+            let op = (words[pos] & 0xFFFF) as u16;
+            let inst = &words[pos..pos + wc];
+            if op == OP_CAPABILITY && wc >= 2 {
+                caps.push(inst[1]);
+            } else if op == OP_TYPE_IMAGE && wc >= 9 {
+                imgs.push((inst[1], inst[3], inst[7], inst[8]));
+            }
+            pos += wc;
+        }
+        (caps, imgs)
+    }
+
+    #[test]
+    fn patch_storage_image_unknown_format_handles_write_read_and_rw() {
+        let hdr = |op: u16, wc: u32| (wc << 16) | (op as u32);
+        let build_spv = |dec_non_readable: bool, dec_non_writable: bool| {
+            let mut raw = vec![SPV_MAGIC, 0x0001_0500, 0, 32, 0];
+            // OpCapability Shader (1)
+            raw.extend_from_slice(&[hdr(OP_CAPABILITY, 2), 1]);
+            // OpMemoryModel Logical GLSL450
+            raw.extend_from_slice(&[hdr(OP_MEM_MODEL, 3), 0, 1]);
+            if dec_non_readable {
+                raw.extend_from_slice(&[hdr(OP_DECORATE, 3), 12, DEC_NON_READABLE]);
+            }
+            if dec_non_writable {
+                raw.extend_from_slice(&[hdr(OP_DECORATE, 3), 12, DEC_NON_WRITABLE]);
+            }
+            // OpTypeFloat %1 32
+            raw.extend_from_slice(&[hdr(22, 3), 1, 32]);
+            // OpTypeImage %10 %1 2D(1) 0 0 0 Sampled=2 Rgba32f(1) -> should become Unknown(0)
+            raw.extend_from_slice(&[hdr(OP_TYPE_IMAGE, 9), 10, 1, 1, 0, 0, 0, 2, 1]);
+            // OpTypeImage %13 %1 2D(1) 0 0 0 Sampled=1 Unknown(0) -> sampled image, untouched
+            raw.extend_from_slice(&[hdr(OP_TYPE_IMAGE, 9), 13, 1, 1, 0, 0, 0, 1, 0]);
+            // OpTypeImage %14 %1 SubpassData(6) 0 0 0 Sampled=2 Unknown(0) -> untouched
+            raw.extend_from_slice(&[hdr(OP_TYPE_IMAGE, 9), 14, 1, DIM_SUBPASS_DATA, 0, 0, 0, 2, 0]);
+            // OpTypePointer %11 UniformConstant %10
+            raw.extend_from_slice(&[hdr(OP_TYPE_PTR, 4), 11, SC_UNIFORM_CONST, 10]);
+            // OpVariable %11 %12 UniformConstant
+            raw.extend_from_slice(&[hdr(OP_VARIABLE, 4), 11, 12, SC_UNIFORM_CONST]);
+            raw
+        };
+
+        // Write-only (NonReadable): adds StorageImageWriteWithoutFormat(56) only.
+        let wo = patch_storage_image_unknown_format(&build_spv(true, false)).expect("patch wo");
+        let (caps_wo, imgs_wo) = collect_spv_caps_and_image_formats(&wo);
+        assert!(caps_wo.contains(&CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT));
+        assert!(!caps_wo.contains(&CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT));
+        assert_eq!(imgs_wo[0], (10, 1, 2, 0));
+        assert_eq!(imgs_wo[1], (13, 1, 1, 0));
+        assert_eq!(imgs_wo[2], (14, DIM_SUBPASS_DATA, 2, 0));
+
+        // Read-only (NonWritable): adds StorageImageReadWithoutFormat(55) only.
+        let ro = patch_storage_image_unknown_format(&build_spv(false, true)).expect("patch ro");
+        let (caps_ro, imgs_ro) = collect_spv_caps_and_image_formats(&ro);
+        assert!(caps_ro.contains(&CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT));
+        assert!(!caps_ro.contains(&CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT));
+        assert_eq!(imgs_ro[0], (10, 1, 2, 0));
+
+        // Read-write (neither decoration): adds both 55 and 56.
+        let rw = patch_storage_image_unknown_format(&build_spv(false, false)).expect("patch rw");
+        let (caps_rw, imgs_rw) = collect_spv_caps_and_image_formats(&rw);
+        assert!(caps_rw.contains(&CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT));
+        assert!(caps_rw.contains(&CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT));
+        assert_eq!(imgs_rw[0], (10, 1, 2, 0));
+    }
+
+    #[test]
+    fn to_spirv_emits_unknown_format_for_write_storage_texture_while_wgsl_keeps_rgba32float() {
+        let mut module = naga::Module::default();
+        let img_ty = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Image {
+                    dim: naga::ImageDimension::D2,
+                    arrayed: false,
+                    class: naga::ImageClass::Storage {
+                        format: naga::StorageFormat::Rgba32Float,
+                        access: naga::StorageAccess::STORE,
+                    },
+                },
+            },
+            naga::Span::UNDEFINED,
+        );
+        let gv = module.global_variables.append(
+            naga::GlobalVariable {
+                name: Some("out_tex".to_string()),
+                space: naga::AddressSpace::Handle,
+                binding: Some(naga::ResourceBinding {
+                    group: 0,
+                    binding: 32,
+                }),
+                ty: img_ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            naga::Span::UNDEFINED,
+        );
+
+        let mut func = naga::Function {
+            name: Some("write_tex".to_string()),
+            ..Default::default()
+        };
+        let img_expr = func
+            .expressions
+            .append(naga::Expression::GlobalVariable(gv), naga::Span::UNDEFINED);
+        let c0 = func
+            .expressions
+            .append(naga::Expression::Literal(naga::Literal::I32(0)), naga::Span::UNDEFINED);
+        let f1 = func
+            .expressions
+            .append(naga::Expression::Literal(naga::Literal::F32(1.0)), naga::Span::UNDEFINED);
+        let vec2i_ty = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Vector {
+                    size: naga::VectorSize::Bi,
+                    scalar: naga::Scalar::I32,
+                },
+            },
+            naga::Span::UNDEFINED,
+        );
+        let coord = func.expressions.append(
+            naga::Expression::Compose {
+                ty: vec2i_ty,
+                components: vec![c0, c0],
+            },
+            naga::Span::UNDEFINED,
+        );
+        let vec4f_ty = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Vector {
+                    size: naga::VectorSize::Quad,
+                    scalar: naga::Scalar::F32,
+                },
+            },
+            naga::Span::UNDEFINED,
+        );
+        let val = func.expressions.append(
+            naga::Expression::Compose {
+                ty: vec4f_ty,
+                components: vec![f1, f1, f1, f1],
+            },
+            naga::Span::UNDEFINED,
+        );
+        func.body.push(
+            naga::Statement::Emit(naga::Range::new_from_bounds(coord, val)),
+            naga::Span::UNDEFINED,
+        );
+        func.body.push(
+            naga::Statement::ImageStore {
+                image: img_expr,
+                coordinate: coord,
+                array_index: None,
+                value: val,
+            },
+            naga::Span::UNDEFINED,
+        );
+
+        module.entry_points.push(naga::EntryPoint {
+            name: "write_tex".to_string(),
+            stage: naga::ShaderStage::Compute,
+            early_depth_test: None,
+            workgroup_size: [1, 1, 1],
+            workgroup_size_overrides: None,
+            function: func,
+            mesh_info: None,
+            task_payload: None,
+            incoming_ray_payload: None,
+        });
+
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        let info = validator.validate(&module).expect("validate compute module");
+        let lowered = crate::LoweredKernel {
+            module,
+            module_info: info,
+            entry_point: "write_tex".to_string(),
+            stage: ShaderStageKind::Compute,
+            workgroup_size: [1, 1, 1],
+            bindings: Vec::new(),
+            immediate_buffer: None,
+            graphics: crate::GraphicsReflection::default(),
+            function_constants: Vec::new(),
+            uses_subgroups: false,
+            uses_subgroup_matrix: false,
+            uses_ray_query: false,
+            matrix_tier: SubgroupMatrixTier::Auto,
+        };
+
+        let wgsl = crate::to_wgsl(&lowered).expect("to_wgsl");
+        assert!(
+            wgsl.contains("texture_storage_2d<rgba32float,write>"),
+            "WGSL must keep explicit rgba32float format for WebGPU:\n{wgsl}"
+        );
+
+        let spv_words = crate::to_spirv(&lowered).expect("to_spirv");
+        let (caps, imgs) = collect_spv_caps_and_image_formats(&spv_words);
+        assert!(
+            caps.contains(&CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT),
+            "SPIR-V must declare StorageImageWriteWithoutFormat (56), got caps={caps:?}"
+        );
+        assert!(
+            !caps.contains(&CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT),
+            "write-only storage image must not require StorageImageReadWithoutFormat (55)"
+        );
+        assert!(
+            imgs.iter().all(|&(_, dim, sampled, fmt)| !(sampled == 2 && dim != DIM_SUBPASS_DATA && fmt != 0)),
+            "all non-SubpassData storage images must use ImageFormat::Unknown (0), got {imgs:?}"
+        );
+        maybe_run_spirv_val(&spv_words, "storage_image_write_without_format");
     }
 }
 
