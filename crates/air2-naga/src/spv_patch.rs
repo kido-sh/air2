@@ -87,8 +87,8 @@ const OP_RETURN: u16 = 253;
 const OP_UNREACHABLE: u16 = 255;
 const OP_LIFETIME_START: u16 = 256;
 const OP_LIFETIME_STOP: u16 = 257;
-const OP_GROUP_IADD: u16 = 267;
-const OP_GROUP_UMAX: u16 = 272;
+const OP_GROUP_IADD: u16 = 264;
+const OP_GROUP_SMAX: u16 = 271;
 const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u16 = 305;
 const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u16 = 306;
 const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 307;
@@ -105,8 +105,8 @@ const OP_IMAGE_SPARSE_READ: u16 = 320;
 const OP_MOD_PROCESSED: u16 = 330;
 const OP_EXEC_MODE_ID: u16 = 331;
 const OP_DECORATE_ID: u16 = 332;
-const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 344;
-const OP_GROUP_NON_UNIFORM_IADD: u16 = 350;
+const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
+const OP_GROUP_NON_UNIFORM_IADD: u16 = 349;
 const OP_GROUP_NON_UNIFORM_LOGICAL_XOR: u16 = 364;
 const OP_TERMINATE_INVOCATION: u16 = 4416;
 const OP_COOP_MAT_LOAD_KHR: u16 = 4457;
@@ -414,6 +414,11 @@ fn memory_operands_reference_id(mem_ops: &[u32], target_id: u32, allow_pair: boo
 /// Return true if SPIR-V instruction `inst` references `target_id` in any actual `<id>`
 /// operand position, skipping literal immediates, enum/mask words, and literal strings.
 ///
+/// This scanner is used for function-body variable `<id>` liveness (specifically `OpVariable`
+/// `BuiltIn WorkgroupSize`), which cannot appear as an `OpSwitch` branch target label or
+/// `OpSource` `OpString` file operand, so skipping `OpSwitch` case pairs (`inst[3..]`) and
+/// `OpSource` optional operands is sound for variable `<id>` scanning.
+///
 /// Unknown opcodes fail closed by scanning all operand words (`&inst[1..]`).
 fn inst_references_id(inst: &[u32], target_id: u32) -> bool {
     if inst.len() <= 1 {
@@ -473,7 +478,7 @@ fn inst_references_id(inst: &[u32], target_id: u32) -> bool {
 
         OP_EXT_INST
         | OP_IMAGE_WRITE
-        | OP_GROUP_IADD..=OP_GROUP_UMAX
+        | OP_GROUP_IADD..=OP_GROUP_SMAX
         | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
         | OP_GROUP_NON_UNIFORM_IADD..=OP_GROUP_NON_UNIFORM_LOGICAL_XOR => {
             slice_contains_id(inst, 1, 4, target_id)
@@ -2881,6 +2886,86 @@ mod tests {
         assert!(
             err_co.to_string().contains("opcode 83"),
             "expected opcode 83 error, got: {err_co}"
+        );
+
+        // 3. Group and GroupNonUniform opcode literal vs <id> operand positions:
+        //    - OpGroupIAdd (264), OpGroupSMax (271), OpGroupNonUniformBallotBitCount (342),
+        //      and OpGroupNonUniformIAdd (349) take a literal GroupOperation at word 4.
+        //    - OpGroupNonUniformBallotFindMSB (344) takes a Value <id> at word 4 (no GroupOperation).
+        const OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB: u16 = 344;
+        let grp_iadd_lit = [pack_hdr(6, OP_GROUP_IADD), 3, 70, 31, WG_VAR_ID, 31];
+        let grp_smax_lit = [pack_hdr(6, OP_GROUP_SMAX), 3, 71, 31, WG_VAR_ID, 31];
+        let gnu_ballot_cnt_lit = [
+            pack_hdr(6, OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT),
+            3,
+            72,
+            31,
+            WG_VAR_ID,
+            31,
+        ];
+        let gnu_iadd_lit = [
+            pack_hdr(6, OP_GROUP_NON_UNIFORM_IADD),
+            3,
+            73,
+            31,
+            WG_VAR_ID,
+            31,
+        ];
+        patch_local_size_id(
+            &build_compute_spv(&[
+                &grp_iadd_lit,
+                &grp_smax_lit,
+                &gnu_ballot_cnt_lit,
+                &gnu_iadd_lit,
+            ]),
+            1000,
+        )
+        .expect("Group/GroupNonUniform literal GroupOperation word equal to WorkgroupSize ID must succeed");
+
+        let bad_gnu_iadd_val = [
+            pack_hdr(6, OP_GROUP_NON_UNIFORM_IADD),
+            3,
+            74,
+            31,
+            0,
+            WG_VAR_ID,
+        ];
+        let err_gnu_iadd = patch_local_size_id(&build_compute_spv(&[&bad_gnu_iadd_val]), 1000)
+            .expect_err("OpGroupNonUniformIAdd Value <id> referencing WorkgroupSize must fail closed");
+        assert!(
+            err_gnu_iadd.to_string().contains("opcode 349"),
+            "expected opcode 349 error, got: {err_gnu_iadd}"
+        );
+
+        let bad_gnu_ballot_cnt_val = [
+            pack_hdr(6, OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT),
+            3,
+            75,
+            31,
+            0,
+            WG_VAR_ID,
+        ];
+        let err_gnu_bc =
+            patch_local_size_id(&build_compute_spv(&[&bad_gnu_ballot_cnt_val]), 1000).expect_err(
+                "OpGroupNonUniformBallotBitCount Value <id> referencing WorkgroupSize must fail closed",
+            );
+        assert!(
+            err_gnu_bc.to_string().contains("opcode 342"),
+            "expected opcode 342 error, got: {err_gnu_bc}"
+        );
+
+        let bad_find_msb_val = [
+            pack_hdr(5, OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB),
+            3,
+            76,
+            31,
+            WG_VAR_ID,
+        ];
+        let err_find_msb = patch_local_size_id(&build_compute_spv(&[&bad_find_msb_val]), 1000)
+            .expect_err("OpGroupNonUniformBallotFindMSB Value <id> at word 4 must fail closed");
+        assert!(
+            err_find_msb.to_string().contains("opcode 344"),
+            "expected opcode 344 error, got: {err_find_msb}"
         );
     }
 }
