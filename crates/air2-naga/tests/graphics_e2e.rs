@@ -1698,6 +1698,7 @@ fn compositor_framebuffer_fetch_layered_clip_stencil_and_sample_id_spirv() {
     for (name, stage) in [
         ("fs_quad_vs", ShaderStageKind::Vertex),
         ("fbfetch_invert_fs", ShaderStageKind::Fragment),
+        ("fbfetch_dual_fs", ShaderStageKind::Fragment),
         ("layered_vs", ShaderStageKind::Vertex),
         ("layered_fs", ShaderStageKind::Fragment),
         ("clip_halfplane_vs", ShaderStageKind::Vertex),
@@ -1707,5 +1708,125 @@ fn compositor_framebuffer_fetch_layered_clip_stencil_and_sample_id_spirv() {
         let w = compile_metallib_shader_to_wgsl(COMPOSITOR_METALLIB, name, Some(stage), &opts)
             .unwrap_or_else(|e| panic!("WGSL compile failed for {name}: {e}"));
         assert!(!w.wgsl.is_empty());
+    }
+}
+
+#[test]
+fn wgsl_framebuffer_fetch_emits_texture_load_at_frag_coord() {
+    let opts = CompileOptions::default();
+
+    let fb0 = compile_metallib_shader_to_wgsl(
+        COMPOSITOR_METALLIB,
+        "fbfetch_invert_fs",
+        Some(ShaderStageKind::Fragment),
+        &opts,
+    )
+    .expect("fbfetch_invert_fs WGSL");
+    assert_eq!(fb0.color_input_mask(), 0x1);
+    assert_eq!(fb0.graphics.color_inputs.len(), 1);
+    assert_eq!(fb0.graphics.color_inputs[0].group, 1);
+    assert_eq!(fb0.graphics.color_inputs[0].binding, air2_naga::INPUT_ATT_BINDING_BASE);
+    assert!(
+        fb0.wgsl.contains("@group(1) @binding(64)"),
+        "expected @group(1) @binding(64) input attachment in WGSL:\n{}",
+        fb0.wgsl
+    );
+    assert!(
+        fb0.wgsl.contains("texture_2d<f32>"),
+        "expected texture_2d<f32> input attachment in WGSL:\n{}",
+        fb0.wgsl
+    );
+    assert!(
+        fb0.wgsl.contains("@builtin(position)"),
+        "expected @builtin(position) for WGSL framebuffer fetch:\n{}",
+        fb0.wgsl
+    );
+    assert!(
+        fb0.wgsl.contains("textureLoad("),
+        "expected textureLoad() for WGSL framebuffer fetch:\n{}",
+        fb0.wgsl
+    );
+    let parsed0 = naga::front::wgsl::parse_str(&fb0.wgsl)
+        .unwrap_or_else(|e| panic!("WGSL parse failed for fbfetch_invert_fs: {e}\n{}", fb0.wgsl));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&parsed0)
+    .unwrap_or_else(|e| panic!("WGSL validate failed for fbfetch_invert_fs: {e}\n{}", fb0.wgsl));
+
+    let fb_dual = compile_metallib_shader_to_wgsl(
+        COMPOSITOR_METALLIB,
+        "fbfetch_dual_fs",
+        Some(ShaderStageKind::Fragment),
+        &opts,
+    )
+    .expect("fbfetch_dual_fs WGSL");
+    assert_eq!(fb_dual.color_input_mask(), 0x3);
+    assert!(fb_dual.wgsl.contains("@group(1) @binding(64)"));
+    assert!(fb_dual.wgsl.contains("@group(1) @binding(65)"));
+    assert!(fb_dual.wgsl.contains("@builtin(position)"));
+    assert!(fb_dual.wgsl.contains("textureLoad("));
+    let parsed1 = naga::front::wgsl::parse_str(&fb_dual.wgsl)
+        .unwrap_or_else(|e| panic!("WGSL parse failed for fbfetch_dual_fs: {e}\n{}", fb_dual.wgsl));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&parsed1)
+    .unwrap_or_else(|e| panic!("WGSL validate failed for fbfetch_dual_fs: {e}\n{}", fb_dual.wgsl));
+}
+
+#[test]
+fn wgsl_storage_texture_format_specialization() {
+    use air2_naga::{storage_format_from_mtl_pixel_format, StorageFormat};
+
+    assert_eq!(storage_format_from_mtl_pixel_format(70), Some(StorageFormat::Rgba8Unorm));
+    assert_eq!(storage_format_from_mtl_pixel_format(80), Some(StorageFormat::Bgra8Unorm));
+    assert_eq!(storage_format_from_mtl_pixel_format(115), Some(StorageFormat::Rgba16Float));
+    assert_eq!(storage_format_from_mtl_pixel_format(125), Some(StorageFormat::Rgba32Float));
+    assert_eq!(storage_format_from_mtl_pixel_format(55), Some(StorageFormat::R32Float));
+    assert_eq!(storage_format_from_mtl_pixel_format(0), None);
+
+    for (fmt, expected_wgsl) in [
+        (StorageFormat::Rgba16Float, "texture_storage_2d<rgba16float,write>"),
+        (StorageFormat::Rgba8Unorm, "texture_storage_2d<rgba8unorm,write>"),
+        (StorageFormat::Bgra8Unorm, "texture_storage_2d<bgra8unorm,write>"),
+        (StorageFormat::Rgba32Float, "texture_storage_2d<rgba32float,write>"),
+    ] {
+        let mut opts = CompileOptions {
+            workgroup_size: [8, 8, 1],
+            ..Default::default()
+        };
+        opts.storage_texture_formats.insert(1, fmt);
+        let compiled = compile_metallib_shader_to_wgsl(
+            GRAPHICS_METALLIB,
+            "texture_invert_compute",
+            Some(ShaderStageKind::Compute),
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("WGSL compile failed for {fmt:?}: {e}"));
+        assert!(
+            compiled.wgsl.contains(expected_wgsl),
+            "expected '{expected_wgsl}' in specialized WGSL:\n{}",
+            compiled.wgsl
+        );
+        let out_tex = compiled
+            .graphics
+            .textures
+            .iter()
+            .find(|t| t.metal_slot == 1)
+            .expect("missing slot 1 storage texture reflection");
+        assert!(out_tex.is_storage);
+        assert_eq!(out_tex.storage_format, Some(fmt));
+
+        let parsed = naga::front::wgsl::parse_str(&compiled.wgsl)
+            .unwrap_or_else(|e| panic!("WGSL parse failed for {fmt:?}: {e}\n{}", compiled.wgsl));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&parsed)
+        .unwrap_or_else(|e| panic!("WGSL validate failed for {fmt:?}: {e}\n{}", compiled.wgsl));
     }
 }

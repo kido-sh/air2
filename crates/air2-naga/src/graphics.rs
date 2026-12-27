@@ -1229,9 +1229,7 @@ impl<'a> LowerCtx<'a> {
                         name: arg_name.clone(),
                         type_name: arg_type_name.clone(),
                     });
-                    if self.options.allow_non_wgsl_builtins
-                        && self.entry_meta.stage == ShaderStageKind::Fragment
-                    {
+                    if self.entry_meta.stage == ShaderStageKind::Fragment {
                         let is_int_ty = self.is_air_int_scalar_or_vec(param_ty);
                         let is_signed = is_int_ty && is_signed_metal_type_name(arg_type_name);
                         let kind = if is_signed {

@@ -27,6 +27,7 @@ pub use air2naga::{
     lower_kernel, lower_shader, BufferBindingInfo, CompileOptions, ImmediateBufferInfo,
     LoweredKernel, MAX_IMMEDIATE_BYTES,
 };
+pub use naga::StorageFormat;
 pub use opt::OptPasses;
 pub use graphics::{
     ColorInputInfo, ColorOutputInfo, GraphicsReflection, SamplerBindingInfo, TextureBindingInfo,
@@ -91,6 +92,11 @@ impl CompiledWgsl {
     pub fn accel_struct_mask(&self) -> u32 {
         self.graphics.accel_struct_mask()
     }
+
+    /// Bitmask of fragment color attachment inputs (`0..8`, bit `i` => `[[color(i)]]` at binding `64 + i`).
+    pub fn color_input_mask(&self) -> u32 {
+        self.graphics.color_input_mask()
+    }
 }
 
 /// Compiled Vulkan 1.3 SPIR-V shader plus full binding and stage I/O reflection metadata.
@@ -154,6 +160,38 @@ impl CompiledSpirv {
     /// Bitmask of referenced Metal acceleration structure slots (`0..31`).
     pub fn accel_struct_mask(&self) -> u32 {
         self.graphics.accel_struct_mask()
+    }
+
+    /// Bitmask of fragment color attachment inputs (`0..8`, bit `i` => `[[color(i)]]` at binding `64 + i`).
+    pub fn color_input_mask(&self) -> u32 {
+        self.graphics.color_input_mask()
+    }
+}
+
+/// Map a Metal `MTLPixelFormat` numeric code to a WebGPU WGSL `StorageFormat`.
+///
+/// sRGB variants map to their underlying linear storage format (`Rgba8Unorm` / `Bgra8Unorm`),
+/// matching WebGPU storage texture views. Returns `None` for formats without WGSL storage support.
+pub fn storage_format_from_mtl_pixel_format(mtl_pixel_format: u32) -> Option<StorageFormat> {
+    match mtl_pixel_format {
+        53 => Some(StorageFormat::R32Uint),
+        54 => Some(StorageFormat::R32Sint),
+        55 => Some(StorageFormat::R32Float),
+        70 | 71 => Some(StorageFormat::Rgba8Unorm),
+        72 => Some(StorageFormat::Rgba8Snorm),
+        73 => Some(StorageFormat::Rgba8Uint),
+        74 => Some(StorageFormat::Rgba8Sint),
+        80 | 81 => Some(StorageFormat::Bgra8Unorm),
+        103 => Some(StorageFormat::Rg32Uint),
+        104 => Some(StorageFormat::Rg32Sint),
+        105 => Some(StorageFormat::Rg32Float),
+        113 => Some(StorageFormat::Rgba16Uint),
+        114 => Some(StorageFormat::Rgba16Sint),
+        115 => Some(StorageFormat::Rgba16Float),
+        123 => Some(StorageFormat::Rgba32Uint),
+        124 => Some(StorageFormat::Rgba32Sint),
+        125 => Some(StorageFormat::Rgba32Float),
+        _ => None,
     }
 }
 

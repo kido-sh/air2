@@ -135,29 +135,53 @@ impl<'a> LowerCtx<'a> {
     pub(super) fn emit_entry_arg_adapters(&mut self, out: &mut naga::Block) -> Result<(), AirError> {
         let pending_colors = std::mem::take(&mut self.pending_color_inputs);
         if !pending_colors.is_empty() {
-            let ty_i32 = add_type(
-                &mut self.module,
-                naga::TypeInner::Scalar(naga::Scalar::I32),
-                None,
-            );
-            let ty_vec2_i32 = add_type(
-                &mut self.module,
-                naga::TypeInner::Vector {
-                    size: naga::VectorSize::Bi,
-                    scalar: naga::Scalar::I32,
-                },
-                None,
-            );
             let zero_i32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::I32(0)));
-            let coord_zero = self.add_pre_emit(naga::Expression::ZeroValue(ty_vec2_i32));
-            let _ = ty_i32;
+            let coord = if self.options.allow_non_wgsl_builtins {
+                let ty_vec2_i32 = add_type(
+                    &mut self.module,
+                    naga::TypeInner::Vector {
+                        size: naga::VectorSize::Bi,
+                        scalar: naga::Scalar::I32,
+                    },
+                    None,
+                );
+                self.add_pre_emit(naga::Expression::ZeroValue(ty_vec2_i32))
+            } else {
+                let frag_pos = self
+                    .ensure_graphics_builtin_arg(AirBuiltin::Position)?
+                    .ok_or_else(|| {
+                        AirError::Lower(
+                            "fragment position builtin unavailable for color input".to_string(),
+                        )
+                    })?;
+                let pos_xy = self.emit_expr(
+                    out,
+                    naga::Expression::Swizzle {
+                        size: naga::VectorSize::Bi,
+                        vector: frag_pos,
+                        pattern: [
+                            naga::SwizzleComponent::X,
+                            naga::SwizzleComponent::Y,
+                            naga::SwizzleComponent::Z,
+                            naga::SwizzleComponent::W,
+                        ],
+                    },
+                );
+                self.emit_expr(
+                    out,
+                    naga::Expression::As {
+                        expr: pos_xy,
+                        target: naga::Scalar::I32,
+                    },
+                )
+            };
             for pci in pending_colors {
                 let img = self.add_pre_emit(naga::Expression::GlobalVariable(pci.global));
                 let loaded = self.emit_expr(
                     out,
                     naga::Expression::ImageLoad {
                         image: img,
-                        coordinate: coord_zero,
+                        coordinate: coord,
                         array_index: None,
                         sample: None,
                         level: Some(zero_i32),
