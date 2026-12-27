@@ -1611,6 +1611,25 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    pub(super) fn const_u64(&self, val_id: ValueId) -> Option<u64> {
+        let v = self.air.resolve_value(self.func, val_id).ok()?;
+        match v.kind {
+            AirValueKind::Const(AirConst::Int(n)) => {
+                let bits = match self.air.get_type(v.ty).ok()? {
+                    AirType::Int(b) => *b,
+                    _ => 64,
+                };
+                if bits > 0 && bits < 64 {
+                    Some(n & ((1u64 << bits) - 1))
+                } else {
+                    Some(n)
+                }
+            }
+            AirValueKind::Const(AirConst::Null) => Some(0),
+            _ => None,
+        }
+    }
+
     pub(super) fn const_i64(&self, val_id: ValueId) -> Option<i64> {
         let v = self.air.resolve_value(self.func, val_id).ok()?;
         match v.kind {
@@ -1954,28 +1973,73 @@ impl<'a> LowerCtx<'a> {
         h
     }
 
-    pub(crate) fn bind_val(
+    /// Evaluate the upper 32 bits (`bits [32..63]`) of an `AirType::Int(64)` value, returning
+    /// `Ok(None)` when the upper 32 bits are statically known to be zero.
+    pub(crate) fn eval_i64_hi_opt(
+        &mut self,
+        val_id: ValueId,
+        out: &mut naga::Block,
+    ) -> Result<Option<naga::Handle<naga::Expression>>, AirError> {
+        for scope in self.i64_hi_scope_stack.iter().rev() {
+            if let Some(&h) = scope.get(&val_id) {
+                return Ok(Some(h));
+            }
+        }
+        if let Some(&hi_lv) = self.i64_hi_spill_vars.get(&val_id) {
+            let ptr = self.add_pre_emit(naga::Expression::LocalVariable(hi_lv));
+            return Ok(Some(
+                self.emit_expr(out, naga::Expression::Load { pointer: ptr }),
+            ));
+        }
+        if let Ok(air_val) = self.air.resolve_value(self.func, val_id) {
+            if matches!(self.air.get_type(air_val.ty), Ok(AirType::Int(64))) {
+                if let AirValueKind::Const(AirConst::Int(n)) = air_val.kind {
+                    let hi = (n >> 32) as u32;
+                    if hi != 0 {
+                        return Ok(Some(
+                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(hi))),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Evaluate the upper 32 bits of an `AirType::Int(64)` value, defaulting to `0u`.
+    pub(crate) fn eval_i64_hi_or_zero(
+        &mut self,
+        val_id: ValueId,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        match self.eval_i64_hi_opt(val_id, out)? {
+            Some(h) => Ok(h),
+            None => Ok(self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)))),
+        }
+    }
+
+    /// Bind an `AirType::Int(64)` value along with its optional upper-32-bit word.
+    pub(crate) fn bind_val_i64(
         &mut self,
         vid: ValueId,
-        expr: naga::Handle<naga::Expression>,
+        lo: naga::Handle<naga::Expression>,
+        hi: Option<naga::Handle<naga::Expression>>,
         out: &mut naga::Block,
     ) {
         if let Some(top) = self.scope_stack.last_mut() {
-            top.insert(vid, expr);
+            top.insert(vid, lo);
         }
-        // Always spill cross-block values to their LocalVariable so sibling blocks / StateMachine
-        // can reload them cleanly, while lexically enclosed blocks STILL hit `scope_stack` first!
         if let Some(&lv) = self.spill_vars.get(&vid) {
             let ptr = self.add_pre_emit(naga::Expression::LocalVariable(lv));
             out.push(
                 naga::Statement::Store {
                     pointer: ptr,
-                    value: expr,
+                    value: lo,
                 },
                 naga::Span::UNDEFINED,
             );
             if !self.in_state_machine && self.active_pred.is_none() {
-                if let Some(lit) = self.try_extract_scalar_const_lit(expr) {
+                if let Some(lit) = self.try_extract_scalar_const_lit(lo) {
                     self.const_spill_vals.insert(lv, lit);
                 } else {
                     self.const_spill_vals.remove(&lv);
@@ -1984,6 +2048,40 @@ impl<'a> LowerCtx<'a> {
                 self.const_spill_vals.remove(&lv);
             }
         }
+        if let Some(hi_expr) = hi {
+            if let Some(top) = self.i64_hi_scope_stack.last_mut() {
+                top.insert(vid, hi_expr);
+            }
+            if let Some(&hi_lv) = self.i64_hi_spill_vars.get(&vid) {
+                let ptr = self.add_pre_emit(naga::Expression::LocalVariable(hi_lv));
+                out.push(
+                    naga::Statement::Store {
+                        pointer: ptr,
+                        value: hi_expr,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+            }
+        } else if let Some(&hi_lv) = self.i64_hi_spill_vars.get(&vid) {
+            let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+            let ptr = self.add_pre_emit(naga::Expression::LocalVariable(hi_lv));
+            out.push(
+                naga::Statement::Store {
+                    pointer: ptr,
+                    value: z,
+                },
+                naga::Span::UNDEFINED,
+            );
+        }
+    }
+
+    pub(crate) fn bind_val(
+        &mut self,
+        vid: ValueId,
+        expr: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) {
+        self.bind_val_i64(vid, expr, None, out);
     }
 
     pub(crate) fn bind_ptr(&mut self, vid: ValueId, pinfo: PtrInfo, out: &mut naga::Block) {
@@ -2009,12 +2107,14 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn push_scope(&mut self) {
         self.scope_stack.push(HashMap::new());
+        self.i64_hi_scope_stack.push(HashMap::new());
         self.ptr_scope_stack.push(HashMap::new());
         self.agg_ptr_scope_stack.push(HashMap::new());
     }
 
     pub(super) fn pop_scope(&mut self) {
         self.scope_stack.pop();
+        self.i64_hi_scope_stack.pop();
         self.ptr_scope_stack.pop();
         self.agg_ptr_scope_stack.pop();
     }

@@ -491,6 +491,11 @@ pub(crate) struct LowerCtx<'a> {
 
     // SSA & spill management.
     spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
+    /// Companion upper-32-bit spill variables for cross-block / PHI `i64` values that may
+    /// hold non-zero bits in `[32..63]` (e.g. `air.simd_ballot.i64`, 64-bit shifts, bitcasts).
+    i64_hi_spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
+    /// `AirType::Int(64)` SSA values in the current function that may carry non-zero upper 32 bits.
+    i64_needs_hi: BTreeSet<ValueId>,
     /// Known scalar constant values currently held in non-loop-header `spill_vars`
     /// (propagates specialized function constants through folded-If merge PHIs).
     const_spill_vals: HashMap<naga::Handle<naga::LocalVariable>, naga::Literal>,
@@ -503,6 +508,8 @@ pub(crate) struct LowerCtx<'a> {
     block_phis: BTreeMap<BlockId, Vec<PhiBlockEntry>>,
     /// Lexical expression scope stack (for zero-overhead uniform SSA preservation!).
     pub(crate) scope_stack: Vec<HashMap<ValueId, naga::Handle<naga::Expression>>>,
+    /// Lexical upper-32-bit expression scope stack for `AirType::Int(64)` values.
+    i64_hi_scope_stack: Vec<HashMap<ValueId, naga::Handle<naga::Expression>>>,
     /// Pointer offset expressions cached per lexical scope.
     ptr_scope_stack: Vec<HashMap<ValueId, PtrInfo>>,
     /// Lexical runtime `PtrInfo` for fields of pointer-bearing aggregates.
@@ -707,11 +714,14 @@ impl<'a> LowerCtx<'a> {
             arg_values: HashMap::new(),
             nonfinite_tmp_var: None,
             spill_vars: HashMap::new(),
+            i64_hi_spill_vars: HashMap::new(),
+            i64_needs_hi: BTreeSet::new(),
             const_spill_vals: HashMap::new(),
             loop_header_blocks: BTreeSet::new(),
             cur_block: 0,
             block_phis: BTreeMap::new(),
             scope_stack: vec![HashMap::new()],
+            i64_hi_scope_stack: vec![HashMap::new()],
             ptr_scope_stack: vec![HashMap::new()],
             agg_ptr_scope_stack: vec![HashMap::new()],
             cross_block_vals: BTreeSet::new(),

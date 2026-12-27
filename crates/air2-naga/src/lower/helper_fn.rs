@@ -80,11 +80,14 @@ struct SavedFnState<'a> {
     arg_values: HashMap<ValueId, naga::Handle<naga::Expression>>,
     nonfinite_tmp_var: Option<naga::Handle<naga::LocalVariable>>,
     spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
+    i64_hi_spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
+    i64_needs_hi: BTreeSet<ValueId>,
     const_spill_vals: HashMap<naga::Handle<naga::LocalVariable>, naga::Literal>,
     loop_header_blocks: BTreeSet<BlockId>,
     cur_block: BlockId,
     block_phis: BTreeMap<BlockId, Vec<PhiBlockEntry>>,
     scope_stack: Vec<HashMap<ValueId, naga::Handle<naga::Expression>>>,
+    i64_hi_scope_stack: Vec<HashMap<ValueId, naga::Handle<naga::Expression>>>,
     ptr_scope_stack: Vec<HashMap<ValueId, PtrInfo>>,
     agg_ptr_scope_stack: Vec<HashMap<(ValueId, Vec<u32>), PtrInfo>>,
     cross_block_vals: BTreeSet<ValueId>,
@@ -635,11 +638,17 @@ impl<'a> LowerCtx<'a> {
             arg_values: std::mem::replace(&mut self.arg_values, new_arg_values.clone()),
             nonfinite_tmp_var: self.nonfinite_tmp_var.take(),
             spill_vars: std::mem::take(&mut self.spill_vars),
+            i64_hi_spill_vars: std::mem::take(&mut self.i64_hi_spill_vars),
+            i64_needs_hi: std::mem::take(&mut self.i64_needs_hi),
             const_spill_vals: std::mem::take(&mut self.const_spill_vals),
             loop_header_blocks: std::mem::take(&mut self.loop_header_blocks),
             cur_block: std::mem::replace(&mut self.cur_block, 0),
             block_phis: std::mem::take(&mut self.block_phis),
             scope_stack: std::mem::replace(&mut self.scope_stack, vec![new_arg_values]),
+            i64_hi_scope_stack: std::mem::replace(
+                &mut self.i64_hi_scope_stack,
+                vec![HashMap::new()],
+            ),
             ptr_scope_stack: std::mem::replace(&mut self.ptr_scope_stack, vec![HashMap::new()]),
             agg_ptr_scope_stack: std::mem::replace(
                 &mut self.agg_ptr_scope_stack,
@@ -673,11 +682,14 @@ impl<'a> LowerCtx<'a> {
         self.arg_values = saved.arg_values;
         self.nonfinite_tmp_var = saved.nonfinite_tmp_var;
         self.spill_vars = saved.spill_vars;
+        self.i64_hi_spill_vars = saved.i64_hi_spill_vars;
+        self.i64_needs_hi = saved.i64_needs_hi;
         self.const_spill_vals = saved.const_spill_vals;
         self.loop_header_blocks = saved.loop_header_blocks;
         self.cur_block = saved.cur_block;
         self.block_phis = saved.block_phis;
         self.scope_stack = saved.scope_stack;
+        self.i64_hi_scope_stack = saved.i64_hi_scope_stack;
         self.ptr_scope_stack = saved.ptr_scope_stack;
         self.agg_ptr_scope_stack = saved.agg_ptr_scope_stack;
         self.cross_block_vals = saved.cross_block_vals;

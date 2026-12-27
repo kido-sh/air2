@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
 use air2_core::air_ir::{
-    AirBuiltin, AirConst, AirInst, AirType, AirValueKind, BlockId, CastOp, TypeId, ValueId,
+    AirBuiltin, AirConst, AirInst, AirType, AirValueKind, BinOp, BlockId, CastOp, TypeId, ValueId,
 };
+use air2_core::caps::SubgroupMatrixTier;
 use air2_core::cfg::StructuredNode;
 use air2_core::error::AirError;
 use air2_core::graphics_ir::ShaderArgKind;
@@ -494,6 +495,10 @@ impl<'a> LowerCtx<'a> {
         let mut scope_defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new()];
         self.collect_needed_spills(tree, &def_block, &mut scope_defs);
 
+        // Identify `AirType::Int(64)` values that may hold non-zero bits in `[32..63]` so only
+        // those values allocate companion high-word spill slots or dual-word loads.
+        self.compute_i64_needs_hi();
+
         // Allocate `LocalVariable` slots for PHIs and cross-block non-pointer values.
         let mut all_phis: BTreeSet<ValueId> = BTreeSet::new();
         let phi_items: Vec<(ValueId, TypeId)> = self
@@ -532,6 +537,19 @@ impl<'a> LowerCtx<'a> {
                     naga::Span::UNDEFINED,
                 );
                 self.spill_vars.insert(res, lv);
+                if matches!(self.air.get_type(ty), Ok(AirType::Int(64)))
+                    && self.i64_needs_hi.contains(&res)
+                {
+                    let hi_lv = self.naga_fn.local_variables.append(
+                        naga::LocalVariable {
+                            name: Some(format!("phi_{res}_hi")),
+                            ty: self.ty_u32,
+                            init: None,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    self.i64_hi_spill_vars.insert(res, hi_lv);
+                }
             }
         }
 
@@ -583,9 +601,243 @@ impl<'a> LowerCtx<'a> {
                 naga::Span::UNDEFINED,
             );
             self.spill_vars.insert(vid, lv);
+            if matches!(self.air.get_type(ty_id), Ok(AirType::Int(64)))
+                && self.i64_needs_hi.contains(&vid)
+            {
+                let hi_lv = self.naga_fn.local_variables.append(
+                    naga::LocalVariable {
+                        name: Some(format!("v_{vid}_hi")),
+                        ty: self.ty_u32,
+                        init: None,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                self.i64_hi_spill_vars.insert(vid, hi_lv);
+            }
         }
 
         Ok(())
+    }
+
+    fn const_has_i64_hi(&self, vid: ValueId) -> bool {
+        let Ok(v) = self.air.resolve_value(self.func, vid) else {
+            return false;
+        };
+        if !matches!(self.air.get_type(v.ty), Ok(AirType::Int(64))) {
+            return false;
+        }
+        matches!(v.kind, AirValueKind::Const(AirConst::Int(n)) if (n >> 32) != 0)
+    }
+
+    fn compute_i64_needs_hi(&mut self) {
+        self.i64_needs_hi.clear();
+        let baseline = self.options.effective_matrix_tier() == SubgroupMatrixTier::Baseline;
+
+        // Track `i64` values consumed by operations that inspect upper 32 bits.
+        let mut i64_hi_consumers: BTreeSet<ValueId> = BTreeSet::new();
+        for bb in &self.func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    AirInst::BinOp {
+                        ty,
+                        op: BinOp::LShr | BinOp::AShr | BinOp::Shl,
+                        lhs,
+                        ..
+                    } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
+                        i64_hi_consumers.insert(*lhs);
+                    }
+                    AirInst::Store { val, .. } => {
+                        if self
+                            .air
+                            .resolve_value(self.func, *val)
+                            .ok()
+                            .is_some_and(|v| matches!(self.air.get_type(v.ty), Ok(AirType::Int(64))))
+                        {
+                            i64_hi_consumers.insert(*val);
+                        }
+                    }
+                    AirInst::Cast {
+                        op: CastOp::BitCast,
+                        operand,
+                        ..
+                    } => {
+                        if self
+                            .air
+                            .resolve_value(self.func, *operand)
+                            .ok()
+                            .is_some_and(|v| matches!(self.air.get_type(v.ty), Ok(AirType::Int(64))))
+                        {
+                            i64_hi_consumers.insert(*operand);
+                        }
+                    }
+                    AirInst::Cmp { lhs, rhs, .. } => {
+                        if self
+                            .air
+                            .resolve_value(self.func, *lhs)
+                            .ok()
+                            .is_some_and(|v| matches!(self.air.get_type(v.ty), Ok(AirType::Int(64))))
+                        {
+                            i64_hi_consumers.insert(*lhs);
+                            i64_hi_consumers.insert(*rhs);
+                        }
+                    }
+                    AirInst::Call { callee, args, .. } => {
+                        if let Some(cname) = self.callee_name(*callee) {
+                            let is_bit_op = cname.contains("ctpop")
+                                || cname.contains("popcount")
+                                || cname.contains("cttz")
+                                || cname.contains("ctz")
+                                || cname.contains("ctlz")
+                                || cname.contains("clz")
+                                || cname.contains("bitreverse")
+                                || cname.contains("reverse_bits");
+                            if is_bit_op && !args.is_empty() {
+                                i64_hi_consumers.insert(args[0]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Seed direct producers of potentially non-zero upper 32 bits.
+        for bb in &self.func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    AirInst::Call {
+                        result: Some(res),
+                        ty,
+                        callee,
+                        ..
+                    } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
+                        if let Some(cname) = self.callee_name(*callee) {
+                            let is_ballot = !baseline
+                                && (cname == "air.simd_ballot"
+                                    || cname.starts_with("air.simd_ballot."));
+                            let is_bitrev =
+                                cname.contains("bitreverse") || cname.contains("reverse_bits");
+                            if is_ballot || is_bitrev {
+                                self.i64_needs_hi.insert(*res);
+                            }
+                        }
+                    }
+                    AirInst::Cast {
+                        result,
+                        ty,
+                        op: CastOp::BitCast,
+                        ..
+                    } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
+                        self.i64_needs_hi.insert(*result);
+                    }
+                    AirInst::Cast {
+                        result,
+                        ty,
+                        op: CastOp::SExt,
+                        ..
+                    } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                        && i64_hi_consumers.contains(result) =>
+                    {
+                        self.i64_needs_hi.insert(*result);
+                    }
+                    AirInst::Load {
+                        result, ty, ptr, ..
+                    } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
+                        let is_local =
+                            matches!(self.ptr_bases.get(ptr), Some(PtrBase::Local { .. }));
+                        if is_local || i64_hi_consumers.contains(result) {
+                            self.i64_needs_hi.insert(*result);
+                        }
+                    }
+                    AirInst::BinOp {
+                        result,
+                        ty,
+                        op: BinOp::Shl,
+                        rhs,
+                        ..
+                    } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
+                        if self.const_u64(*rhs) != Some(0) {
+                            self.i64_needs_hi.insert(*result);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Fixed-point propagation through i64 PHIs, Selects, and BinOps.
+        let max_iters = (self.func.blocks.len() * 4).clamp(16, 128);
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for bb in &self.func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        AirInst::Phi {
+                            result,
+                            ty,
+                            incoming,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                            && !self.i64_needs_hi.contains(result) =>
+                        {
+                            if incoming.iter().any(|&(v, _)| {
+                                self.i64_needs_hi.contains(&v) || self.const_has_i64_hi(v)
+                            }) {
+                                self.i64_needs_hi.insert(*result);
+                                changed = true;
+                            }
+                        }
+                        AirInst::Select {
+                            result,
+                            ty,
+                            true_val,
+                            false_val,
+                            ..
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                            && !self.i64_needs_hi.contains(result) =>
+                        {
+                            if self.i64_needs_hi.contains(true_val)
+                                || self.const_has_i64_hi(*true_val)
+                                || self.i64_needs_hi.contains(false_val)
+                                || self.const_has_i64_hi(*false_val)
+                            {
+                                self.i64_needs_hi.insert(*result);
+                                changed = true;
+                            }
+                        }
+                        AirInst::BinOp {
+                            result,
+                            ty,
+                            op,
+                            lhs,
+                            rhs,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                            && !self.i64_needs_hi.contains(result) =>
+                        {
+                            let l_hi = self.i64_needs_hi.contains(lhs) || self.const_has_i64_hi(*lhs);
+                            let r_hi = self.i64_needs_hi.contains(rhs) || self.const_has_i64_hi(*rhs);
+                            let produces_hi = match op {
+                                BinOp::And => l_hi && r_hi,
+                                BinOp::Or | BinOp::Xor | BinOp::Add | BinOp::Sub => l_hi || r_hi,
+                                BinOp::LShr => {
+                                    l_hi && !matches!(self.const_u64(*rhs), Some(c) if c >= 32)
+                                }
+                                BinOp::AShr => l_hi,
+                                BinOp::Shl => true,
+                                _ => false,
+                            };
+                            if produces_hi {
+                                self.i64_needs_hi.insert(*result);
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     pub(super) fn is_emulated_subgroup_inst(&self, inst: &AirInst) -> bool {
@@ -1811,9 +2063,11 @@ impl<'a> LowerCtx<'a> {
             let mut cblk = naga::Block::new();
             // Fresh isolated scope per state-machine block (keeps only arg_values visible!).
             let saved_scopes = std::mem::take(&mut self.scope_stack);
+            let saved_i64_hi_scopes = std::mem::take(&mut self.i64_hi_scope_stack);
             let saved_ptr_scopes = std::mem::take(&mut self.ptr_scope_stack);
             let saved_agg_ptr_scopes = std::mem::take(&mut self.agg_ptr_scope_stack);
             self.scope_stack = vec![self.arg_values.clone()];
+            self.i64_hi_scope_stack = vec![HashMap::new()];
             self.ptr_scope_stack = vec![HashMap::new()];
             self.agg_ptr_scope_stack = vec![HashMap::new()];
 
@@ -1994,6 +2248,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             self.scope_stack = saved_scopes;
+            self.i64_hi_scope_stack = saved_i64_hi_scopes;
             self.ptr_scope_stack = saved_ptr_scopes;
             self.agg_ptr_scope_stack = saved_agg_ptr_scopes;
 
@@ -2091,6 +2346,10 @@ impl<'a> LowerCtx<'a> {
             } else if let Some(&lv) = self.spill_vars.get(&res_id) {
                 let rhs = self.eval_value(src_val, out)?;
                 pending.push(PendingPhi::Value(lv, rhs));
+                if let Some(&hi_lv) = self.i64_hi_spill_vars.get(&res_id) {
+                    let rhs_hi = self.eval_i64_hi_or_zero(src_val, out)?;
+                    pending.push(PendingPhi::Ptr(hi_lv, rhs_hi));
+                }
             }
         }
         for p in pending {

@@ -1058,6 +1058,7 @@ impl<'a> LowerCtx<'a> {
         name: &str,
         ret_ty: TypeId,
         args: &[ValueId],
+        out_i64_hi: &mut Option<naga::Handle<naga::Expression>>,
         out: &mut naga::Block,
     ) -> Result<Option<naga::Handle<naga::Expression>>, AirError> {
         let stem = name.strip_prefix("air.simd_").unwrap_or("");
@@ -1123,6 +1124,20 @@ impl<'a> LowerCtx<'a> {
                     index: 0,
                 },
             );
+            if matches!(self.air.get_type(ret_ty), Ok(AirType::Int(64))) {
+                // `subgroupBallot` returns `vec4<u32>` where `.x` holds lanes 0..31 and `.y`
+                // holds lanes 32..63 (guaranteed 0 on 32-lane GPUs). Preserve `.y` as the
+                // upper 32 bits so `mask >> 32u`, 64-bit stores, bitcasts, and popcount match
+                // exact 64-bit ballot semantics without requiring native Int64.
+                let high32 = self.emit_expr(
+                    out,
+                    naga::Expression::AccessIndex {
+                        base: ballot,
+                        index: 1,
+                    },
+                );
+                *out_i64_hi = Some(high32);
+            }
             return Ok(Some(low32));
         }
 

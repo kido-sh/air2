@@ -421,6 +421,14 @@ impl<'a> LowerCtx<'a> {
                     if let Some(top) = self.scope_stack.last_mut() {
                         top.insert(*result, loaded);
                     }
+                    if let Some(&hi_lv) = self.i64_hi_spill_vars.get(result) {
+                        let hi_ptr = self.add_pre_emit(naga::Expression::LocalVariable(hi_lv));
+                        let hi_loaded =
+                            self.emit_expr(out, naga::Expression::Load { pointer: hi_ptr });
+                        if let Some(top) = self.i64_hi_scope_stack.last_mut() {
+                            top.insert(*result, hi_loaded);
+                        }
+                    }
                 }
             }
             AirInst::Alloca { .. } => {
@@ -470,6 +478,14 @@ impl<'a> LowerCtx<'a> {
                         },
                         out,
                     );
+                } else if matches!(self.air.get_type(*ty)?, AirType::Int(64))
+                    && self.i64_needs_hi.contains(result)
+                    && pinfo.base != PtrBase::DisabledFc
+                {
+                    let lo = self.load_u32_word(pinfo.base, pinfo.offset, out)?;
+                    let hi_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
+                    let hi = self.load_u32_word(hi_p.base, hi_p.offset, out)?;
+                    self.bind_val_i64(*result, lo, Some(hi), out);
                 } else {
                     let val = self.emit_mem_load(pinfo, *ty, out, 0)?;
                     self.bind_val(*result, val, out);
@@ -504,6 +520,14 @@ impl<'a> LowerCtx<'a> {
                     }
                     let off = self.offset_to_u32_expr(stored_ptr.offset, out);
                     self.store_u32_word(pinfo.base, pinfo.offset, off, out)?;
+                } else if matches!(self.air.get_type(val_ty)?, AirType::Int(64)) {
+                    if pinfo.base != PtrBase::DisabledFc {
+                        let rhs = self.eval_value(*val, out)?;
+                        let rhs_hi = self.eval_i64_hi_or_zero(*val, out)?;
+                        self.store_u32_word(pinfo.base, pinfo.offset, rhs, out)?;
+                        let hi_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
+                        self.store_u32_word(hi_p.base, hi_p.offset, rhs_hi, out)?;
+                    }
                 } else {
                     let rhs = self.eval_value(*val, out)?;
                     self.emit_mem_store(pinfo, val_ty, rhs, out, 0)?;
@@ -516,10 +540,15 @@ impl<'a> LowerCtx<'a> {
                 lhs,
                 rhs,
             } => {
-                let l = self.eval_value(*lhs, out)?;
-                let r = self.eval_value(*rhs, out)?;
-                let v = self.emit_binop(*op, *ty, l, r, out)?;
-                self.bind_val(*result, v, out);
+                if matches!(self.air.get_type(*ty)?, AirType::Int(64)) {
+                    let (lo, hi_opt) = self.emit_i64_binop(*op, *lhs, *rhs, out)?;
+                    self.bind_val_i64(*result, lo, hi_opt, out);
+                } else {
+                    let l = self.eval_value(*lhs, out)?;
+                    let r = self.eval_value(*rhs, out)?;
+                    let v = self.emit_binop(*op, *ty, l, r, out)?;
+                    self.bind_val(*result, v, out);
+                }
             }
             AirInst::UnOp {
                 result,
@@ -596,6 +625,25 @@ impl<'a> LowerCtx<'a> {
                             },
                         )
                     }
+                } else if matches!(self.air.get_type(op_ty)?, AirType::Int(64)) {
+                    let l_lo = self.eval_value(*lhs, out)?;
+                    let r_lo = self.eval_value(*rhs, out)?;
+                    let l_hi = self.eval_i64_hi_opt(*lhs, out)?;
+                    let r_hi = self.eval_i64_hi_opt(*rhs, out)?;
+                    if l_hi.is_some() || r_hi.is_some() {
+                        let c0 = self
+                            .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                        self.emit_i64_cmp(
+                            *pred,
+                            l_lo,
+                            l_hi.unwrap_or(c0),
+                            r_lo,
+                            r_hi.unwrap_or(c0),
+                            out,
+                        )?
+                    } else {
+                        self.emit_cmp(*pred, op_ty, l_lo, r_lo, out)?
+                    }
                 } else {
                     let l = self.eval_value(*lhs, out)?;
                     let r = self.eval_value(*rhs, out)?;
@@ -669,7 +717,27 @@ impl<'a> LowerCtx<'a> {
                             reject: f,
                         },
                     );
-                    self.bind_val(*result, v, out);
+                    if matches!(self.air.get_type(*ty)?, AirType::Int(64)) {
+                        let t_hi = self.eval_i64_hi_opt(*true_val, out)?;
+                        let f_hi = self.eval_i64_hi_opt(*false_val, out)?;
+                        if t_hi.is_some() || f_hi.is_some() {
+                            let c0 = self
+                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                            let hi_v = self.emit_expr(
+                                out,
+                                naga::Expression::Select {
+                                    condition: c,
+                                    accept: t_hi.unwrap_or(c0),
+                                    reject: f_hi.unwrap_or(c0),
+                                },
+                            );
+                            self.bind_val_i64(*result, v, Some(hi_v), out);
+                        } else {
+                            self.bind_val(*result, v, out);
+                        }
+                    } else {
+                        self.bind_val(*result, v, out);
+                    }
                 }
             }
             AirInst::ExtractElement {
@@ -1231,6 +1299,923 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// Lower a 64-bit integer binary operation using split `(low: u32, high: Option<u32>)`
+    /// halves so 64-bit shifts (`>> 32u`, `<< 32u`, dynamic shifts), bitwise masks, and
+    /// additions/subtractions preserve exact 64-bit semantics on both SPIR-V and WGSL without
+    /// requiring native 64-bit integer capabilities.
+    pub(super) fn emit_i64_binop(
+        &mut self,
+        op: BinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        out: &mut naga::Block,
+    ) -> Result<
+        (
+            naga::Handle<naga::Expression>,
+            Option<naga::Handle<naga::Expression>>,
+        ),
+        AirError,
+    > {
+        let l_lo = self.eval_value(lhs, out)?;
+        let l_hi = self.eval_i64_hi_opt(lhs, out)?;
+
+        match op {
+            BinOp::LShr => {
+                if let Some(c) = self.const_u64(rhs) {
+                    if c == 0 {
+                        return Ok((l_lo, l_hi));
+                    }
+                    if c >= 64 {
+                        let c0 =
+                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                        return Ok((c0, None));
+                    }
+                    if c == 32 {
+                        let lo_r = match l_hi {
+                            Some(hi) => hi,
+                            None => self
+                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))),
+                        };
+                        return Ok((lo_r, None));
+                    }
+                    if c > 32 {
+                        let Some(hi) = l_hi else {
+                            let c0 = self
+                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                            return Ok((c0, None));
+                        };
+                        let sh = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                            (c - 32) as u32,
+                        )));
+                        let lo_r = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::ShiftRight,
+                                left: hi,
+                                right: sh,
+                            },
+                        );
+                        return Ok((lo_r, None));
+                    }
+                    // 1 <= c < 32
+                    let sh = self
+                        .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c as u32)));
+                    let lo_sh = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::ShiftRight,
+                            left: l_lo,
+                            right: sh,
+                        },
+                    );
+                    if let Some(hi) = l_hi {
+                        let inv_sh = self.add_pre_emit(naga::Expression::Literal(
+                            naga::Literal::U32((32 - c) as u32),
+                        ));
+                        let carry = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::ShiftLeft,
+                                left: hi,
+                                right: inv_sh,
+                            },
+                        );
+                        let lo_r = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::InclusiveOr,
+                                left: lo_sh,
+                                right: carry,
+                            },
+                        );
+                        let hi_r = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::ShiftRight,
+                                left: hi,
+                                right: sh,
+                            },
+                        );
+                        return Ok((lo_r, Some(hi_r)));
+                    }
+                    return Ok((lo_sh, None));
+                }
+
+                // Dynamic shift count `r` (0..63).
+                let r_lo = self.eval_value(rhs, out)?;
+                let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
+                let c32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)));
+                let s_lo = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: r_lo,
+                        right: c31,
+                    },
+                );
+                let is_hi = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::GreaterEqual,
+                        left: r_lo,
+                        right: c32,
+                    },
+                );
+                let lo_sh = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftRight,
+                        left: l_lo,
+                        right: s_lo,
+                    },
+                );
+                let Some(hi) = l_hi else {
+                    let lo_r = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: is_hi,
+                            accept: c0,
+                            reject: lo_sh,
+                        },
+                    );
+                    return Ok((lo_r, None));
+                };
+                let s_lo_zero = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: s_lo,
+                        right: c0,
+                    },
+                );
+                let inv_raw = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Subtract,
+                        left: c32,
+                        right: s_lo,
+                    },
+                );
+                let inv_s = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: inv_raw,
+                        right: c31,
+                    },
+                );
+                let hi_shl = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: hi,
+                        right: inv_s,
+                    },
+                );
+                let carry = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: s_lo_zero,
+                        accept: c0,
+                        reject: hi_shl,
+                    },
+                );
+                let low_part = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::InclusiveOr,
+                        left: lo_sh,
+                        right: carry,
+                    },
+                );
+                let hi_part = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftRight,
+                        left: hi,
+                        right: s_lo,
+                    },
+                );
+                let lo_r = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: is_hi,
+                        accept: hi_part,
+                        reject: low_part,
+                    },
+                );
+                let hi_r = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: is_hi,
+                        accept: c0,
+                        reject: hi_part,
+                    },
+                );
+                Ok((lo_r, Some(hi_r)))
+            }
+            BinOp::AShr => {
+                let Some(hi) = l_hi else {
+                    // Upper 32 bits are 0, so sign bit 63 is 0 -> identical to logical shift.
+                    return self.emit_i64_binop(BinOp::LShr, lhs, rhs, out);
+                };
+                let hi_s = self.bitcast_kind(hi, naga::ScalarKind::Sint, out);
+                let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
+                let sign_s = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftRight,
+                        left: hi_s,
+                        right: c31,
+                    },
+                );
+                let sign_fill = self.bitcast_kind(sign_s, naga::ScalarKind::Uint, out);
+
+                if let Some(c) = self.const_u64(rhs) {
+                    if c == 0 {
+                        return Ok((l_lo, Some(hi)));
+                    }
+                    if c >= 64 {
+                        return Ok((sign_fill, Some(sign_fill)));
+                    }
+                    if c == 32 {
+                        return Ok((hi, Some(sign_fill)));
+                    }
+                    if c > 32 {
+                        let sh = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                            (c - 32) as u32,
+                        )));
+                        let lo_s = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::ShiftRight,
+                                left: hi_s,
+                                right: sh,
+                            },
+                        );
+                        let lo_r = self.bitcast_kind(lo_s, naga::ScalarKind::Uint, out);
+                        return Ok((lo_r, Some(sign_fill)));
+                    }
+                    let sh = self
+                        .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c as u32)));
+                    let inv_sh = self.add_pre_emit(naga::Expression::Literal(
+                        naga::Literal::U32((32 - c) as u32),
+                    ));
+                    let lo_sh = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::ShiftRight,
+                            left: l_lo,
+                            right: sh,
+                        },
+                    );
+                    let carry = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::ShiftLeft,
+                            left: hi,
+                            right: inv_sh,
+                        },
+                    );
+                    let lo_r = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::InclusiveOr,
+                            left: lo_sh,
+                            right: carry,
+                        },
+                    );
+                    let hi_sh_s = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::ShiftRight,
+                            left: hi_s,
+                            right: sh,
+                        },
+                    );
+                    let hi_r = self.bitcast_kind(hi_sh_s, naga::ScalarKind::Uint, out);
+                    return Ok((lo_r, Some(hi_r)));
+                }
+
+                let r_lo = self.eval_value(rhs, out)?;
+                let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                let c32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)));
+                let s_lo = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: r_lo,
+                        right: c31,
+                    },
+                );
+                let is_hi = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::GreaterEqual,
+                        left: r_lo,
+                        right: c32,
+                    },
+                );
+                let s_lo_zero = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: s_lo,
+                        right: c0,
+                    },
+                );
+                let inv_raw = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Subtract,
+                        left: c32,
+                        right: s_lo,
+                    },
+                );
+                let inv_s = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: inv_raw,
+                        right: c31,
+                    },
+                );
+                let lo_sh = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftRight,
+                        left: l_lo,
+                        right: s_lo,
+                    },
+                );
+                let hi_shl = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: hi,
+                        right: inv_s,
+                    },
+                );
+                let carry = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: s_lo_zero,
+                        accept: c0,
+                        reject: hi_shl,
+                    },
+                );
+                let low_part = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::InclusiveOr,
+                        left: lo_sh,
+                        right: carry,
+                    },
+                );
+                let hi_part_s = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftRight,
+                        left: hi_s,
+                        right: s_lo,
+                    },
+                );
+                let hi_part = self.bitcast_kind(hi_part_s, naga::ScalarKind::Uint, out);
+                let lo_r = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: is_hi,
+                        accept: hi_part,
+                        reject: low_part,
+                    },
+                );
+                let hi_r = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: is_hi,
+                        accept: sign_fill,
+                        reject: hi_part,
+                    },
+                );
+                Ok((lo_r, Some(hi_r)))
+            }
+            BinOp::Shl => {
+                if let Some(c) = self.const_u64(rhs) {
+                    if c == 0 {
+                        return Ok((l_lo, l_hi));
+                    }
+                    if c >= 64 {
+                        let c0 =
+                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                        return Ok((c0, None));
+                    }
+                    if c == 32 {
+                        let c0 =
+                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                        return Ok((c0, Some(l_lo)));
+                    }
+                    if c > 32 {
+                        let c0 =
+                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                        let sh = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                            (c - 32) as u32,
+                        )));
+                        let hi_r = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::ShiftLeft,
+                                left: l_lo,
+                                right: sh,
+                            },
+                        );
+                        return Ok((c0, Some(hi_r)));
+                    }
+                    let sh = self
+                        .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c as u32)));
+                    let inv_sh = self.add_pre_emit(naga::Expression::Literal(
+                        naga::Literal::U32((32 - c) as u32),
+                    ));
+                    let lo_r = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::ShiftLeft,
+                            left: l_lo,
+                            right: sh,
+                        },
+                    );
+                    let carry = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::ShiftRight,
+                            left: l_lo,
+                            right: inv_sh,
+                        },
+                    );
+                    let hi_r = if let Some(hi) = l_hi {
+                        let hi_sh = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::ShiftLeft,
+                                left: hi,
+                                right: sh,
+                            },
+                        );
+                        self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::InclusiveOr,
+                                left: hi_sh,
+                                right: carry,
+                            },
+                        )
+                    } else {
+                        carry
+                    };
+                    return Ok((lo_r, Some(hi_r)));
+                }
+
+                let r_lo = self.eval_value(rhs, out)?;
+                let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
+                let c32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)));
+                let s_lo = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: r_lo,
+                        right: c31,
+                    },
+                );
+                let is_hi = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::GreaterEqual,
+                        left: r_lo,
+                        right: c32,
+                    },
+                );
+                let s_lo_zero = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: s_lo,
+                        right: c0,
+                    },
+                );
+                let inv_raw = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Subtract,
+                        left: c32,
+                        right: s_lo,
+                    },
+                );
+                let inv_s = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: inv_raw,
+                        right: c31,
+                    },
+                );
+                let lo_shl = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: l_lo,
+                        right: s_lo,
+                    },
+                );
+                let lo_r = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: is_hi,
+                        accept: c0,
+                        reject: lo_shl,
+                    },
+                );
+                let lo_shr = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftRight,
+                        left: l_lo,
+                        right: inv_s,
+                    },
+                );
+                let carry = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: s_lo_zero,
+                        accept: c0,
+                        reject: lo_shr,
+                    },
+                );
+                let hi_when_lo = if let Some(hi) = l_hi {
+                    let hi_shl = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::ShiftLeft,
+                            left: hi,
+                            right: s_lo,
+                        },
+                    );
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::InclusiveOr,
+                            left: hi_shl,
+                            right: carry,
+                        },
+                    )
+                } else {
+                    carry
+                };
+                let hi_r = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: is_hi,
+                        accept: lo_shl,
+                        reject: hi_when_lo,
+                    },
+                );
+                Ok((lo_r, Some(hi_r)))
+            }
+            BinOp::And => {
+                let r_lo = self.eval_value(rhs, out)?;
+                let r_hi = self.eval_i64_hi_opt(rhs, out)?;
+                let lo_r = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: l_lo,
+                        right: r_lo,
+                    },
+                );
+                let hi_r = match (l_hi, r_hi) {
+                    (Some(h1), Some(h2)) => Some(self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::And,
+                            left: h1,
+                            right: h2,
+                        },
+                    )),
+                    _ => None,
+                };
+                Ok((lo_r, hi_r))
+            }
+            BinOp::Or => {
+                let r_lo = self.eval_value(rhs, out)?;
+                let r_hi = self.eval_i64_hi_opt(rhs, out)?;
+                let lo_r = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::InclusiveOr,
+                        left: l_lo,
+                        right: r_lo,
+                    },
+                );
+                let hi_r = match (l_hi, r_hi) {
+                    (Some(h1), Some(h2)) => Some(self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::InclusiveOr,
+                            left: h1,
+                            right: h2,
+                        },
+                    )),
+                    (Some(h), None) | (None, Some(h)) => Some(h),
+                    (None, None) => None,
+                };
+                Ok((lo_r, hi_r))
+            }
+            BinOp::Xor => {
+                let r_lo = self.eval_value(rhs, out)?;
+                let r_hi = self.eval_i64_hi_opt(rhs, out)?;
+                let lo_r = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ExclusiveOr,
+                        left: l_lo,
+                        right: r_lo,
+                    },
+                );
+                let hi_r = match (l_hi, r_hi) {
+                    (Some(h1), Some(h2)) => Some(self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::ExclusiveOr,
+                            left: h1,
+                            right: h2,
+                        },
+                    )),
+                    (Some(h), None) | (None, Some(h)) => Some(h),
+                    (None, None) => None,
+                };
+                Ok((lo_r, hi_r))
+            }
+            BinOp::Add => {
+                let r_lo = self.eval_value(rhs, out)?;
+                let r_hi = self.eval_i64_hi_opt(rhs, out)?;
+                let lo_r = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Add,
+                        left: l_lo,
+                        right: r_lo,
+                    },
+                );
+                if l_hi.is_some() || r_hi.is_some() {
+                    let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                    let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                    let ovf = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Less,
+                            left: lo_r,
+                            right: l_lo,
+                        },
+                    );
+                    let carry = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: ovf,
+                            accept: c1,
+                            reject: c0,
+                        },
+                    );
+                    let hi_sum = match (l_hi, r_hi) {
+                        (Some(h1), Some(h2)) => self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::Add,
+                                left: h1,
+                                right: h2,
+                            },
+                        ),
+                        (Some(h), None) | (None, Some(h)) => h,
+                        (None, None) => unreachable!(),
+                    };
+                    let hi_r = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: hi_sum,
+                            right: carry,
+                        },
+                    );
+                    Ok((lo_r, Some(hi_r)))
+                } else {
+                    Ok((lo_r, None))
+                }
+            }
+            BinOp::Sub => {
+                let r_lo = self.eval_value(rhs, out)?;
+                let r_hi = self.eval_i64_hi_opt(rhs, out)?;
+                let lo_r = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Subtract,
+                        left: l_lo,
+                        right: r_lo,
+                    },
+                );
+                if l_hi.is_some() || r_hi.is_some() {
+                    let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                    let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                    let und = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Less,
+                            left: l_lo,
+                            right: r_lo,
+                        },
+                    );
+                    let borrow = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: und,
+                            accept: c1,
+                            reject: c0,
+                        },
+                    );
+                    let hi_diff = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Subtract,
+                            left: l_hi.unwrap_or(c0),
+                            right: r_hi.unwrap_or(c0),
+                        },
+                    );
+                    let hi_r = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Subtract,
+                            left: hi_diff,
+                            right: borrow,
+                        },
+                    );
+                    Ok((lo_r, Some(hi_r)))
+                } else {
+                    Ok((lo_r, None))
+                }
+            }
+            _ => {
+                let r_lo = self.eval_value(rhs, out)?;
+                let ty_id = self.air.resolve_value(self.func, lhs)?.ty;
+                let v = self.emit_binop(op, ty_id, l_lo, r_lo, out)?;
+                Ok((v, None))
+            }
+        }
+    }
+
+    pub(super) fn emit_i64_cmp(
+        &mut self,
+        pred: CmpPred,
+        l_lo: naga::Handle<naga::Expression>,
+        l_hi: naga::Handle<naga::Expression>,
+        r_lo: naga::Handle<naga::Expression>,
+        r_hi: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        match pred {
+            CmpPred::IEq => {
+                let eq_lo = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: l_lo,
+                        right: r_lo,
+                    },
+                );
+                let eq_hi = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: l_hi,
+                        right: r_hi,
+                    },
+                );
+                Ok(self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: eq_lo,
+                        right: eq_hi,
+                    },
+                ))
+            }
+            CmpPred::INe => {
+                let ne_lo = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::NotEqual,
+                        left: l_lo,
+                        right: r_lo,
+                    },
+                );
+                let ne_hi = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::NotEqual,
+                        left: l_hi,
+                        right: r_hi,
+                    },
+                );
+                Ok(self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::InclusiveOr,
+                        left: ne_lo,
+                        right: ne_hi,
+                    },
+                ))
+            }
+            CmpPred::IUlt
+            | CmpPred::IUle
+            | CmpPred::IUgt
+            | CmpPred::IUge
+            | CmpPred::ISlt
+            | CmpPred::ISle
+            | CmpPred::ISgt
+            | CmpPred::ISge => {
+                let is_signed = matches!(
+                    pred,
+                    CmpPred::ISlt | CmpPred::ISle | CmpPred::ISgt | CmpPred::ISge
+                );
+                let (lh, rh) = if is_signed {
+                    (
+                        self.bitcast_kind(l_hi, naga::ScalarKind::Sint, out),
+                        self.bitcast_kind(r_hi, naga::ScalarKind::Sint, out),
+                    )
+                } else {
+                    (l_hi, r_hi)
+                };
+                let (hi_strict_op, lo_op) = match pred {
+                    CmpPred::IUlt | CmpPred::ISlt => {
+                        (naga::BinaryOperator::Less, naga::BinaryOperator::Less)
+                    }
+                    CmpPred::IUle | CmpPred::ISle => (
+                        naga::BinaryOperator::Less,
+                        naga::BinaryOperator::LessEqual,
+                    ),
+                    CmpPred::IUgt | CmpPred::ISgt => {
+                        (naga::BinaryOperator::Greater, naga::BinaryOperator::Greater)
+                    }
+                    CmpPred::IUge | CmpPred::ISge => (
+                        naga::BinaryOperator::Greater,
+                        naga::BinaryOperator::GreaterEqual,
+                    ),
+                    _ => unreachable!(),
+                };
+                let hi_cmp = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: hi_strict_op,
+                        left: lh,
+                        right: rh,
+                    },
+                );
+                let hi_eq = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: lh,
+                        right: rh,
+                    },
+                );
+                let lo_cmp = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: lo_op,
+                        left: l_lo,
+                        right: r_lo,
+                    },
+                );
+                let eq_and_lo = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::And,
+                        left: hi_eq,
+                        right: lo_cmp,
+                    },
+                );
+                Ok(self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::InclusiveOr,
+                        left: hi_cmp,
+                        right: eq_and_lo,
+                    },
+                ))
+            }
+            _ => Err(AirError::Lower(format!(
+                "unsupported 64-bit integer comparison predicate {pred:?}"
+            ))),
+        }
+    }
+
     pub(super) fn emit_binop(
         &mut self,
         op: BinOp,
@@ -1722,6 +2707,22 @@ impl<'a> LowerCtx<'a> {
                     return Ok(());
                 }
                 let src = self.eval_value(operand, out)?;
+                let st = self.air.get_type(src_ty)?.clone();
+                let dt = self.air.get_type(dst_ty)?.clone();
+                if matches!(st, AirType::Int(64)) && st != dt {
+                    let hi = self.eval_i64_hi_or_zero(operand, out)?;
+                    if let Some(unpacked) =
+                        self.unpack_u32_words_to_value(&[src, hi], 64, dst_ty, out)?
+                    {
+                        self.bind_val(result, unpacked, out);
+                        return Ok(());
+                    }
+                } else if matches!(dt, AirType::Int(64)) && st != dt {
+                    if let Some((64, words)) = self.pack_value_to_u32_words(src, src_ty, out)? {
+                        self.bind_val_i64(result, words[0], Some(words[1]), out);
+                        return Ok(());
+                    }
+                }
                 let v = self.emit_value_bitcast(src, src_ty, dst_ty, out)?;
                 self.bind_val(result, v, out);
                 return Ok(());
@@ -1826,11 +2827,36 @@ impl<'a> LowerCtx<'a> {
                             reject: zero,
                         },
                     );
-                    self.mask_narrow_uint(ext, dst_ty, out)?
+                    let res = self.mask_narrow_uint(ext, dst_ty, out)?;
+                    if matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
+                        && self.i64_needs_hi.contains(&result)
+                    {
+                        self.bind_val_i64(result, res, Some(res), out);
+                        return Ok(());
+                    }
+                    res
                 } else {
                     let s = self.as_signed(src, src_ty, out)?;
                     let u = self.bitcast_kind(s, naga::ScalarKind::Uint, out);
-                    self.mask_narrow_uint(u, dst_ty, out)?
+                    let res = self.mask_narrow_uint(u, dst_ty, out)?;
+                    if matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
+                        && self.i64_needs_hi.contains(&result)
+                    {
+                        let c31 =
+                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
+                        let sign_s = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::ShiftRight,
+                                left: s,
+                                right: c31,
+                            },
+                        );
+                        let sign_u = self.bitcast_kind(sign_s, naga::ScalarKind::Uint, out);
+                        self.bind_val_i64(result, res, Some(sign_u), out);
+                        return Ok(());
+                    }
+                    res
                 }
             }
             CastOp::UiToFp => {
