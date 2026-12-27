@@ -2084,7 +2084,12 @@ impl<'a> LowerCtx<'a> {
         self.bind_val_i64(vid, expr, None, out);
     }
 
-    pub(crate) fn bind_ptr(&mut self, vid: ValueId, pinfo: PtrInfo, out: &mut naga::Block) {
+    pub(crate) fn bind_ptr(
+        &mut self,
+        vid: ValueId,
+        pinfo: PtrInfo,
+        out: &mut naga::Block,
+    ) -> Result<(), AirError> {
         if let Some(top) = self.ptr_scope_stack.last_mut() {
             top.insert(vid, pinfo);
         }
@@ -2102,7 +2107,19 @@ impl<'a> LowerCtx<'a> {
                 },
                 naga::Span::UNDEFINED,
             );
+            if let Some(tv) = ppv.tag_var {
+                let tag_expr = self.remap_ptr_tag_to_base(pinfo, ppv.base, vid, out)?;
+                let tag_ptr = self.add_pre_emit(naga::Expression::LocalVariable(tv));
+                out.push(
+                    naga::Statement::Store {
+                        pointer: tag_ptr,
+                        value: tag_expr,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+            }
         }
+        Ok(())
     }
 
     pub(super) fn push_scope(&mut self) {

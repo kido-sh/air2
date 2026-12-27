@@ -951,10 +951,7 @@ impl<'a> LowerCtx<'a> {
                     self.ptr_bases.insert(arg_val_id, base);
                     self.ptr_info.insert(
                         arg_val_id,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(0),
-                        },
+                        PtrInfo::single(base, ByteOffset::Const(0)),
                     );
                     self.graphics.textures.push(TextureBindingInfo {
                         group: bind_group,
@@ -1025,10 +1022,7 @@ impl<'a> LowerCtx<'a> {
                     self.ptr_bases.insert(arg_val_id, base);
                     self.ptr_info.insert(
                         arg_val_id,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(0),
-                        },
+                        PtrInfo::single(base, ByteOffset::Const(0)),
                     );
                     self.graphics.samplers.push(SamplerBindingInfo {
                         group: bind_group,
@@ -1089,10 +1083,7 @@ impl<'a> LowerCtx<'a> {
                     self.ptr_bases.insert(arg_val_id, base);
                     self.ptr_info.insert(
                         arg_val_id,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(0),
-                        },
+                        PtrInfo::single(base, ByteOffset::Const(0)),
                     );
                     self.graphics.accel_structs.push(AccelStructBindingInfo {
                         group: bind_group,
@@ -1359,10 +1350,7 @@ impl<'a> LowerCtx<'a> {
             self.ptr_bases.insert(cs.global_val_id, base);
             self.ptr_info.insert(
                 cs.global_val_id,
-                PtrInfo {
-                    base,
-                    offset: ByteOffset::Const(0),
-                },
+                PtrInfo::single(base, ByteOffset::Const(0)),
             );
             self.graphics.samplers.push(SamplerBindingInfo {
                 group: bind_group,
@@ -2019,14 +2007,7 @@ impl<'a> LowerCtx<'a> {
         // 3. Dummy sampler helper for `air.read_texture_*`.
         if name == "air.get_read_sampler" || name.starts_with("air.get_read_sampler.") {
             if let Some(r) = result {
-                self.bind_ptr(
-                    r,
-                    PtrInfo {
-                        base: PtrBase::Null,
-                        offset: ByteOffset::Const(0),
-                    },
-                    out,
-                );
+                self.bind_ptr(r, PtrInfo::single(PtrBase::Null, ByteOffset::Const(0)), out)?;
             }
             return Ok(true);
         }
@@ -2034,14 +2015,7 @@ impl<'a> LowerCtx<'a> {
         // 3b. Null texture handle constructor (`air.get_null_texture_*`, `air.get_null_depth_*`).
         if name.starts_with("air.get_null_texture_") || name.starts_with("air.get_null_depth_") {
             if let Some(r) = result {
-                self.bind_ptr(
-                    r,
-                    PtrInfo {
-                        base: PtrBase::Null,
-                        offset: ByteOffset::Const(0),
-                    },
-                    out,
-                );
+                self.bind_ptr(r, PtrInfo::single(PtrBase::Null, ByteOffset::Const(0)), out)?;
             }
             return Ok(true);
         }
@@ -2760,10 +2734,7 @@ impl<'a> LowerCtx<'a> {
         self.ptr_bases.insert(arg_val_id, PtrBase::DisabledFc);
         self.ptr_info.insert(
             arg_val_id,
-            PtrInfo {
-                base: PtrBase::DisabledFc,
-                offset: ByteOffset::Const(0),
-            },
+            PtrInfo::single(PtrBase::DisabledFc, ByteOffset::Const(0)),
         );
     }
 

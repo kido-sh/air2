@@ -1033,10 +1033,7 @@ impl<'a> LowerCtx<'a> {
                 self.ptr_bases.insert(arg_val_id, PtrBase::DisabledFc);
                 self.ptr_info.insert(
                     arg_val_id,
-                    PtrInfo {
-                        base: PtrBase::DisabledFc,
-                        offset: ByteOffset::Const(0),
-                    },
+                    PtrInfo::single(PtrBase::DisabledFc, ByteOffset::Const(0)),
                 );
                 return Ok(());
             }
@@ -1096,10 +1093,7 @@ impl<'a> LowerCtx<'a> {
             self.ptr_bases.insert(arg_val_id, base);
             self.ptr_info.insert(
                 arg_val_id,
-                PtrInfo {
-                    base,
-                    offset: ByteOffset::Const(0),
-                },
+                PtrInfo::single(base, ByteOffset::Const(0)),
             );
         } else {
             // Storage buffer (addrspace 1 = device, addrspace 2 = constant).
@@ -1115,10 +1109,7 @@ impl<'a> LowerCtx<'a> {
                 self.ptr_bases.insert(arg_val_id, PtrBase::DisabledFc);
                 self.ptr_info.insert(
                     arg_val_id,
-                    PtrInfo {
-                        base: PtrBase::DisabledFc,
-                        offset: ByteOffset::Const(0),
-                    },
+                    PtrInfo::single(PtrBase::DisabledFc, ByteOffset::Const(0)),
                 );
                 return Ok(());
             }
@@ -1166,10 +1157,7 @@ impl<'a> LowerCtx<'a> {
                     self.ptr_bases.insert(arg_val_id, base);
                     self.ptr_info.insert(
                         arg_val_id,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(0),
-                        },
+                        PtrInfo::single(base, ByteOffset::Const(0)),
                     );
                     return Ok(());
                 }
@@ -1218,10 +1206,7 @@ impl<'a> LowerCtx<'a> {
             self.ptr_bases.insert(arg_val_id, base);
             self.ptr_info.insert(
                 arg_val_id,
-                PtrInfo {
-                    base,
-                    offset: ByteOffset::Const(0),
-                },
+                PtrInfo::single(base, ByteOffset::Const(0)),
             );
         }
         Ok(())
@@ -1476,10 +1461,7 @@ impl<'a> LowerCtx<'a> {
             self.ptr_bases.insert(gv_id, base);
             self.ptr_info.insert(
                 gv_id,
-                PtrInfo {
-                    base,
-                    offset: ByteOffset::Const(0),
-                },
+                PtrInfo::single(base, ByteOffset::Const(0)),
             );
 
             // If caller requested WGSL `@id(N) override` for unspecified constants, declare it.
@@ -1576,10 +1558,7 @@ impl<'a> LowerCtx<'a> {
                 self.ptr_bases.insert(gv.value_id, base);
                 self.ptr_info.insert(
                     gv.value_id,
-                    PtrInfo {
-                        base,
-                        offset: ByteOffset::Const(0),
-                    },
+                    PtrInfo::single(base, ByteOffset::Const(0)),
                 );
             } else if let Some(init_id) = gv.init_val {
                 // Constant lookup table in module (serialize initializer to u32 words).
@@ -1650,10 +1629,7 @@ impl<'a> LowerCtx<'a> {
                 self.ptr_bases.insert(gv.value_id, base);
                 self.ptr_info.insert(
                     gv.value_id,
-                    PtrInfo {
-                        base,
-                        offset: ByteOffset::Const(0),
-                    },
+                    PtrInfo::single(base, ByteOffset::Const(0)),
                 );
             }
         }

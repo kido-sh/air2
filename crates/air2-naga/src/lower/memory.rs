@@ -7,11 +7,420 @@ use air2_core::air_ir::{AirConst, AirType, AirValueKind, AtomicRmwOp, TypeId, Va
 use air2_core::error::AirError;
 
 use super::{
-    ByteOffset, LowerCtx, PtrBase, PtrInfo, MAX_NAGA_EXPRS, MAX_RECURSION_DEPTH,
-    MAX_UNROLLED_AGG_ELEMS, U16_MASK, U8_MASK,
+    ByteOffset, LowerCtx, PtrBase, PtrInfo, MAX_MULTI_PTR_BASES, MAX_NAGA_EXPRS,
+    MAX_RECURSION_DEPTH, MAX_UNROLLED_AGG_ELEMS, U16_MASK, U8_MASK,
 };
 
 impl<'a> LowerCtx<'a> {
+    pub(super) fn is_multi_ptr_eligible(base: PtrBase) -> bool {
+        matches!(
+            base,
+            PtrBase::Storage { .. }
+                | PtrBase::Workgroup { .. }
+                | PtrBase::PrivateConst { .. }
+                | PtrBase::Local { .. }
+                | PtrBase::LocalArg { .. }
+                | PtrBase::FuncConst(_)
+                | PtrBase::DisabledFc
+                | PtrBase::Null
+        )
+    }
+
+    pub(super) fn is_writable_ptr_base(base: PtrBase) -> bool {
+        matches!(
+            base,
+            PtrBase::Storage {
+                read_only: false,
+                ..
+            } | PtrBase::Workgroup { .. }
+                | PtrBase::Local { .. }
+                | PtrBase::LocalArg { .. }
+        )
+    }
+
+    pub(super) fn is_atomic_writable_ptr_base(base: PtrBase) -> bool {
+        matches!(
+            base,
+            PtrBase::Storage {
+                atomic: true,
+                read_only: false,
+                ..
+            } | PtrBase::Workgroup { atomic: true, .. }
+        )
+    }
+
+    fn ptr_base_sort_key(base: PtrBase) -> (u8, usize, u32, u8) {
+        match base {
+            PtrBase::Storage {
+                global,
+                atomic,
+                read_only,
+            } => (
+                0,
+                global.index(),
+                0,
+                (u8::from(atomic) << 1) | u8::from(read_only),
+            ),
+            PtrBase::Workgroup { global, atomic } => (1, global.index(), 0, u8::from(atomic)),
+            PtrBase::PrivateConst { global } => (2, global.index(), 0, 0),
+            PtrBase::Local { local } => (3, local.index(), 0, 0),
+            PtrBase::LocalArg {
+                arg_expr,
+                num_words,
+            } => (4, arg_expr.index(), num_words, 0),
+            PtrBase::FuncConst(spec_id) => (5, 0, spec_id, 0),
+            PtrBase::DisabledFc => (6, 0, 0, 0),
+            PtrBase::Null => (7, 0, 0, 0),
+            PtrBase::Immediate { global, num_words } => (8, global.index(), num_words, 0),
+            PtrBase::Texture { global, .. } => (9, global.index(), 0, 0),
+            PtrBase::Sampler { global, comparison } => {
+                (10, global.index(), 0, u8::from(comparison))
+            }
+            PtrBase::AccelStruct {
+                global,
+                is_instance,
+            } => (11, global.index(), 0, u8::from(is_instance)),
+            PtrBase::RayQuery {
+                local,
+                flip_front_face,
+            } => (12, local.index(), 0, u8::from(flip_front_face)),
+            PtrBase::Multi(id) => (13, 0, id, 0),
+        }
+    }
+
+    pub(super) fn expand_ptr_base(&self, base: PtrBase) -> Vec<PtrBase> {
+        match base {
+            PtrBase::Multi(id) => self.multi_ptr_sets[id as usize].clone(),
+            single => vec![single],
+        }
+    }
+
+    pub(super) fn merge_ptr_bases(&mut self, a: PtrBase, b: PtrBase) -> Result<PtrBase, AirError> {
+        if a == b {
+            return Ok(a);
+        }
+        let mut combined = self.expand_ptr_base(a);
+        combined.extend(self.expand_ptr_base(b));
+        combined.sort_by_key(|&base| Self::ptr_base_sort_key(base));
+        combined.dedup();
+        if combined.len() == 1 {
+            return Ok(combined[0]);
+        }
+        for &cand in &combined {
+            if !Self::is_multi_ptr_eligible(cand) {
+                return Err(AirError::Lower(format!(
+                    "cannot select or merge non-addressable pointer origin {cand:?}"
+                )));
+            }
+        }
+        if combined.len() > MAX_MULTI_PTR_BASES {
+            return Err(AirError::Lower(format!(
+                "multi-origin pointer merges {} distinct buffers/spaces, exceeding limit of {MAX_MULTI_PTR_BASES}",
+                combined.len()
+            )));
+        }
+        if let Some(&id) = self.multi_ptr_intern.get(&combined) {
+            return Ok(PtrBase::Multi(id));
+        }
+        let id = u32::try_from(self.multi_ptr_sets.len())
+            .map_err(|_| AirError::Lower("multi-origin pointer table overflow".to_string()))?;
+        self.multi_ptr_sets.push(combined.clone());
+        self.multi_ptr_intern.insert(combined, id);
+        Ok(PtrBase::Multi(id))
+    }
+
+    pub(super) fn is_undef_or_poison(&self, vid: ValueId) -> bool {
+        self.air
+            .resolve_value(self.func, vid)
+            .ok()
+            .is_some_and(|v| matches!(v.kind, AirValueKind::Const(AirConst::Undef | AirConst::Poison)))
+    }
+
+    pub(super) fn static_ptr_base(&self, vid: ValueId) -> Option<PtrBase> {
+        if let Some(&b) = self.ptr_bases.get(&vid) {
+            return Some(b);
+        }
+        if let Ok(v) = self.air.resolve_value(self.func, vid) {
+            if matches!(v.kind, AirValueKind::Const(AirConst::Null)) {
+                return Some(PtrBase::Null);
+            }
+        }
+        None
+    }
+
+    pub(super) fn offset_is_word_aligned(offset: ByteOffset) -> bool {
+        matches!(offset, ByteOffset::Const(v) if (v & 3) == 0)
+            || matches!(offset, ByteOffset::WordDynamic(_))
+    }
+
+    pub(super) fn remap_ptr_tag_to_base(
+        &mut self,
+        pinfo: PtrInfo,
+        dst_base: PtrBase,
+        src_val: ValueId,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let PtrBase::Multi(dst_id) = dst_base else {
+            return Ok(self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))));
+        };
+        if pinfo.base == dst_base {
+            return pinfo.tag.ok_or_else(|| {
+                AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+            });
+        }
+        let dst_arms = self.multi_ptr_sets[dst_id as usize].clone();
+        match pinfo.base {
+            PtrBase::Multi(src_id) => {
+                let src_tag = pinfo.tag.ok_or_else(|| {
+                    AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+                })?;
+                let src_arms = self.multi_ptr_sets[src_id as usize].clone();
+                let mut mapping = Vec::with_capacity(src_arms.len());
+                for sb in &src_arms {
+                    let Some(di) = dst_arms.iter().position(|db| db == sb) else {
+                        return Err(AirError::Lower(format!(
+                            "internal error: multi-origin arm {sb:?} missing from merged pointer set"
+                        )));
+                    };
+                    mapping.push(di as u32);
+                }
+                if mapping.iter().enumerate().all(|(i, &di)| di == i as u32) {
+                    return Ok(src_tag);
+                }
+                let shift = mapping[0];
+                if mapping
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &di)| di == shift.wrapping_add(i as u32))
+                {
+                    let lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(shift)));
+                    return Ok(self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: src_tag,
+                            right: lit,
+                        },
+                    ));
+                }
+                let mut acc = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                    *mapping.last().expect("multi-origin set has >= 2 arms"),
+                )));
+                for (si, &di) in mapping.iter().enumerate().rev().skip(1) {
+                    let k = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        si as u32,
+                    )));
+                    let eq = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Equal,
+                            left: src_tag,
+                            right: k,
+                        },
+                    );
+                    let mapped = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(di)));
+                    acc = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: eq,
+                            accept: mapped,
+                            reject: acc,
+                        },
+                    );
+                }
+                Ok(acc)
+            }
+            single => {
+                if let Some(di) = dst_arms.iter().position(|&db| db == single) {
+                    Ok(self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(di as u32))))
+                } else if self.is_undef_or_poison(src_val) {
+                    Ok(self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))))
+                } else {
+                    Err(AirError::Lower(format!(
+                        "internal error: pointer origin {single:?} missing from merged pointer set"
+                    )))
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_multi_ptr_load_dispatch<F>(
+        &mut self,
+        multi_id: u32,
+        tag: Option<naga::Handle<naga::Expression>>,
+        res_ty: naga::Handle<naga::Type>,
+        out: &mut naga::Block,
+        mut emit_arm: F,
+    ) -> Result<naga::Handle<naga::Expression>, AirError>
+    where
+        F: FnMut(&mut Self, PtrBase, &mut naga::Block) -> Result<naga::Handle<naga::Expression>, AirError>,
+    {
+        let tag = tag.ok_or_else(|| {
+            AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+        })?;
+        let arms = self.multi_ptr_sets[multi_id as usize].clone();
+        if arms.iter().all(|&b| b == PtrBase::Null) {
+            return Err(AirError::Lower(
+                "invalid memory access through null/non-buffer pointer".to_string(),
+            ));
+        }
+        let tmp_var = self.naga_fn.local_variables.append(
+            naga::LocalVariable {
+                name: Some("_mptr_val".to_string()),
+                ty: res_ty,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let tmp_ptr = self.add_pre_emit(naga::Expression::LocalVariable(tmp_var));
+
+        let build_arm = |this: &mut Self,
+                         arm_base: PtrBase,
+                         emit_arm: &mut F|
+         -> Result<naga::Block, AirError> {
+            let mut blk = naga::Block::new();
+            let val = match arm_base {
+                PtrBase::Null | PtrBase::DisabledFc => {
+                    this.add_pre_emit(naga::Expression::ZeroValue(res_ty))
+                }
+                concrete => emit_arm(this, concrete, &mut blk)?,
+            };
+            blk.push(
+                naga::Statement::Store {
+                    pointer: tmp_ptr,
+                    value: val,
+                },
+                naga::Span::UNDEFINED,
+            );
+            Ok(blk)
+        };
+
+        if arms.len() == 2 {
+            let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+            let is_arm0 = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: tag,
+                    right: c0,
+                },
+            );
+            let accept = build_arm(self, arms[0], &mut emit_arm)?;
+            let reject = build_arm(self, arms[1], &mut emit_arm)?;
+            out.push(
+                naga::Statement::If {
+                    condition: is_arm0,
+                    accept,
+                    reject,
+                },
+                naga::Span::UNDEFINED,
+            );
+        } else {
+            let mut cases = Vec::with_capacity(arms.len());
+            for (idx, &arm_base) in arms.iter().enumerate() {
+                let body = build_arm(self, arm_base, &mut emit_arm)?;
+                let value = if idx + 1 == arms.len() {
+                    naga::SwitchValue::Default
+                } else {
+                    naga::SwitchValue::U32(idx as u32)
+                };
+                cases.push(naga::SwitchCase {
+                    value,
+                    body,
+                    fall_through: false,
+                });
+            }
+            out.push(
+                naga::Statement::Switch {
+                    selector: tag,
+                    cases,
+                },
+                naga::Span::UNDEFINED,
+            );
+        }
+        Ok(self.emit_expr(out, naga::Expression::Load { pointer: tmp_ptr }))
+    }
+
+    pub(super) fn emit_multi_ptr_store_dispatch<F>(
+        &mut self,
+        multi_id: u32,
+        tag: Option<naga::Handle<naga::Expression>>,
+        out: &mut naga::Block,
+        mut emit_arm: F,
+    ) -> Result<(), AirError>
+    where
+        F: FnMut(&mut Self, PtrBase, &mut naga::Block) -> Result<(), AirError>,
+    {
+        let tag = tag.ok_or_else(|| {
+            AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+        })?;
+        let arms = self.multi_ptr_sets[multi_id as usize].clone();
+        let has_writable_or_disabled = arms
+            .iter()
+            .any(|&b| Self::is_writable_ptr_base(b) || b == PtrBase::DisabledFc);
+        if !has_writable_or_disabled {
+            return Err(AirError::Lower(
+                "store into read-only or null multi-origin pointer".to_string(),
+            ));
+        }
+
+        let build_arm = |this: &mut Self,
+                         arm_base: PtrBase,
+                         emit_arm: &mut F|
+         -> Result<naga::Block, AirError> {
+            let mut blk = naga::Block::new();
+            if Self::is_writable_ptr_base(arm_base) {
+                emit_arm(this, arm_base, &mut blk)?;
+            }
+            Ok(blk)
+        };
+
+        if arms.len() == 2 {
+            let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+            let is_arm0 = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: tag,
+                    right: c0,
+                },
+            );
+            let accept = build_arm(self, arms[0], &mut emit_arm)?;
+            let reject = build_arm(self, arms[1], &mut emit_arm)?;
+            out.push(
+                naga::Statement::If {
+                    condition: is_arm0,
+                    accept,
+                    reject,
+                },
+                naga::Span::UNDEFINED,
+            );
+        } else {
+            let mut cases = Vec::with_capacity(arms.len());
+            for (idx, &arm_base) in arms.iter().enumerate() {
+                let body = build_arm(self, arm_base, &mut emit_arm)?;
+                let value = if idx + 1 == arms.len() {
+                    naga::SwitchValue::Default
+                } else {
+                    naga::SwitchValue::U32(idx as u32)
+                };
+                cases.push(naga::SwitchCase {
+                    value,
+                    body,
+                    fall_through: false,
+                });
+            }
+            out.push(
+                naga::Statement::Switch {
+                    selector: tag,
+                    cases,
+                },
+                naga::Span::UNDEFINED,
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_atomic_rmw(
         &mut self,
         pinfo: PtrInfo,
@@ -19,6 +428,22 @@ impl<'a> LowerCtx<'a> {
         val: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        if let PtrBase::Multi(id) = pinfo.base {
+            let arms = &self.multi_ptr_sets[id as usize];
+            if !arms.iter().any(|&b| Self::is_atomic_writable_ptr_base(b)) {
+                return Err(AirError::Lower(
+                    "atomic RMW on non-atomic multi-origin pointer".to_string(),
+                ));
+            }
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_u32, out, |this, arm, blk| {
+                if Self::is_atomic_writable_ptr_base(arm) {
+                    this.emit_atomic_rmw(PtrInfo::single(arm, off), op, val, blk)
+                } else {
+                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))))
+                }
+            });
+        }
         let word_ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
         let afun = match op {
             AtomicRmwOp::Add => naga::AtomicFunction::Add,
@@ -54,6 +479,22 @@ impl<'a> LowerCtx<'a> {
         val: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        if let PtrBase::Multi(id) = pinfo.base {
+            let arms = &self.multi_ptr_sets[id as usize];
+            if !arms.iter().any(|&b| Self::is_atomic_writable_ptr_base(b)) {
+                return Err(AirError::Lower(
+                    "atomic FP32 RMW on non-atomic multi-origin pointer".to_string(),
+                ));
+            }
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_f32, out, |this, arm, blk| {
+                if Self::is_atomic_writable_ptr_base(arm) {
+                    this.emit_atomic_fp32_rmw(PtrInfo::single(arm, off), op, val, blk)
+                } else {
+                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0))))
+                }
+            });
+        }
         let word_ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
         if matches!(op, AtomicRmwOp::Xchg) {
             let bits = self.bitcast_kind(val, naga::ScalarKind::Uint, out);
@@ -192,8 +633,24 @@ impl<'a> LowerCtx<'a> {
         desired: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        if let PtrBase::Multi(id) = dst_pinfo.base {
+            let arms = &self.multi_ptr_sets[id as usize];
+            if !arms.iter().any(|&b| Self::is_atomic_writable_ptr_base(b)) {
+                return Err(AirError::Lower(
+                    "atomic cmpxchg on non-atomic multi-origin pointer".to_string(),
+                ));
+            }
+            let off = dst_pinfo.offset;
+            return self.emit_multi_ptr_load_dispatch(id, dst_pinfo.tag, self.ty_u32, out, |this, arm, blk| {
+                if Self::is_atomic_writable_ptr_base(arm) {
+                    this.emit_atomic_cmpxchg(PtrInfo::single(arm, off), exp_pinfo, desired, blk)
+                } else {
+                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1))))
+                }
+            });
+        }
         let word_ptr = self.word_ptr_expr(dst_pinfo.base, dst_pinfo.offset, out)?;
-        let expected = self.load_u32_word(exp_pinfo.base, exp_pinfo.offset, out)?;
+        let expected = self.load_u32_word(exp_pinfo, out)?;
         let cas_ty = self.module.generate_predeclared_type(
             naga::PredeclaredType::AtomicCompareExchangeWeakResult(naga::Scalar::U32),
         );
@@ -226,7 +683,7 @@ impl<'a> LowerCtx<'a> {
                 index: 1,
             },
         );
-        self.store_u32_word(exp_pinfo.base, exp_pinfo.offset, old_val, out)?;
+        self.store_u32_word(exp_pinfo, old_val, out)?;
         let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
         let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
         // Apple AIR `air.atomic.*.cmpxchg.*` returns 0 on exchange success and non-zero on failure.
@@ -248,6 +705,22 @@ impl<'a> LowerCtx<'a> {
         val: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        if let PtrBase::Multi(id) = pinfo.base {
+            let arms = &self.multi_ptr_sets[id as usize];
+            if !arms.iter().any(|&b| Self::is_atomic_writable_ptr_base(b)) {
+                return Err(AirError::Lower(
+                    "atomic signed min/max on non-atomic multi-origin pointer".to_string(),
+                ));
+            }
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_u32, out, |this, arm, blk| {
+                if Self::is_atomic_writable_ptr_base(arm) {
+                    this.emit_atomic_i32_minmax(PtrInfo::single(arm, off), is_max, val, blk)
+                } else {
+                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))))
+                }
+            });
+        }
         let word_ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
         let cas_ty = self.module.generate_predeclared_type(
             naga::PredeclaredType::AtomicCompareExchangeWeakResult(naga::Scalar::U32),
@@ -687,10 +1160,7 @@ impl<'a> LowerCtx<'a> {
                 ByteOffset::Dynamic(sum)
             }
         };
-        PtrInfo {
-            base: base.base,
-            offset: new_off,
-        }
+        base.with_offset(new_off)
     }
 
     pub(crate) fn eval_ptr(&mut self, val_id: ValueId, out: &mut naga::Block) -> Result<PtrInfo, AirError> {
@@ -720,6 +1190,10 @@ impl<'a> LowerCtx<'a> {
         if let Some(&ppv) = self.ptr_phi_vars.get(&val_id) {
             let lptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
             let off = self.emit_expr(out, naga::Expression::Load { pointer: lptr });
+            let tag = ppv.tag_var.map(|tv| {
+                let tptr = self.add_pre_emit(naga::Expression::LocalVariable(tv));
+                self.emit_expr(out, naga::Expression::Load { pointer: tptr })
+            });
             return Ok(PtrInfo {
                 base: ppv.base,
                 offset: if ppv.word_aligned {
@@ -727,16 +1201,14 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     ByteOffset::Dynamic(off)
                 },
+                tag,
             });
         }
         // Check constant GEP / constant BitCast / null pointer in module or function-local constants.
         if let Ok(air_val) = self.air.resolve_value(self.func, val_id) {
             match air_val.kind.clone() {
                 AirValueKind::Const(AirConst::Null | AirConst::Undef | AirConst::Poison) => {
-                    return Ok(PtrInfo {
-                        base: PtrBase::Null,
-                        offset: ByteOffset::Const(0),
-                    });
+                    return Ok(PtrInfo::single(PtrBase::Null, ByteOffset::Const(0)));
                 }
                 AirValueKind::Const(AirConst::ConstGep {
                     source_elem_ty,
@@ -773,6 +1245,19 @@ impl<'a> LowerCtx<'a> {
                 "emitted Naga expression budget exceeded".to_string(),
             ));
         }
+        // Multi-origin tagged pointer dispatch: branch once over the full load type so only
+        // the selected backing buffer is ever accessed at runtime.
+        if let PtrBase::Multi(id) = pinfo.base {
+            let res_ty = if self.is_simdgroup_mat_type(ty_id) {
+                self.ty_vec2_f32
+            } else {
+                self.lower_value_type(ty_id)?
+            };
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, res_ty, out, |this, arm, blk| {
+                this.emit_mem_load(PtrInfo::single(arm, off), ty_id, blk, depth + 1)
+            });
+        }
         // Function constant load!
         if let PtrBase::FuncConst(spec_id) = pinfo.base {
             return self.eval_func_const(spec_id, ty_id, out);
@@ -807,9 +1292,9 @@ impl<'a> LowerCtx<'a> {
             }
             AirType::Int(bits) if bits <= 8 => self.load_u8(pinfo, out),
             AirType::Int(bits) if bits <= 16 => self.load_u16(pinfo, out),
-            AirType::Int(bits) if bits <= 64 => self.load_u32_word(pinfo.base, pinfo.offset, out),
+            AirType::Int(bits) if bits <= 64 => self.load_u32_word(pinfo, out),
             AirType::Float | AirType::Double => {
-                let w = self.load_u32_word(pinfo.base, pinfo.offset, out)?;
+                let w = self.load_u32_word(pinfo, out)?;
                 Ok(self.bitcast_kind(w, naga::ScalarKind::Float, out))
             }
             AirType::BFloat => {
@@ -844,7 +1329,7 @@ impl<'a> LowerCtx<'a> {
                     ByteOffset::WordDynamic(w) => ByteOffset::WordDynamic(w),
                     ByteOffset::Dynamic(d) => ByteOffset::Dynamic(d),
                 };
-                let w = self.load_u32_word(pinfo.base, aligned_off, out)?;
+                let w = self.load_u32_word(pinfo.with_offset(aligned_off), out)?;
                 let unpacked = self.emit_expr(
                     out,
                     naga::Expression::Math {
@@ -920,10 +1405,10 @@ impl<'a> LowerCtx<'a> {
             AirType::Vector { elem, len } => {
                 if self.is_simdgroup_mat_type(ty_id) {
                     // Per-lane `vec2<f32>` storage for local simdgroup_matrix allocas (e.g. gated_delta).
-                    let w0 = self.load_u32_word(pinfo.base, pinfo.offset, out)?;
+                    let w0 = self.load_u32_word(pinfo, out)?;
                     let f0 = self.bitcast_kind(w0, naga::ScalarKind::Float, out);
                     let p1 = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
-                    let w1 = self.load_u32_word(p1.base, p1.offset, out)?;
+                    let w1 = self.load_u32_word(p1, out)?;
                     let f1 = self.bitcast_kind(w1, naga::ScalarKind::Float, out);
                     return Ok(self.emit_expr(
                         out,
@@ -942,7 +1427,7 @@ impl<'a> LowerCtx<'a> {
                 if len == 2 && matches!(self.air.get_type(elem)?, AirType::Half) {
                     if let ByteOffset::Const(off) = pinfo.offset {
                         if off % 4 == 0 {
-                            let w = self.load_u32_word(pinfo.base, pinfo.offset, out)?;
+                            let w = self.load_u32_word(pinfo, out)?;
                             return Ok(self.emit_expr(
                                 out,
                                 naga::Expression::Math {
@@ -974,10 +1459,7 @@ impl<'a> LowerCtx<'a> {
                                 right: c2,
                             },
                         );
-                        PtrInfo {
-                            base: pinfo.base,
-                            offset: ByteOffset::WordDynamic(w),
-                        }
+                        pinfo.with_offset(ByteOffset::WordDynamic(w))
                     } else {
                         pinfo
                     }
@@ -1054,7 +1536,7 @@ impl<'a> LowerCtx<'a> {
                     },
                 ))
             }
-            AirType::Pointer { .. } => self.load_u32_word(pinfo.base, pinfo.offset, out),
+            AirType::Pointer { .. } => self.load_u32_word(pinfo, out),
             other => Err(AirError::Lower(format!(
                 "unsupported load type {other:?}"
             ))),
@@ -1079,6 +1561,12 @@ impl<'a> LowerCtx<'a> {
                 "emitted Naga expression budget exceeded".to_string(),
             ));
         }
+        if let PtrBase::Multi(id) = pinfo.base {
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_store_dispatch(id, pinfo.tag, out, |this, arm, blk| {
+                this.emit_mem_store(PtrInfo::single(arm, off), ty_id, val, blk, depth + 1)
+            });
+        }
         if pinfo.base == PtrBase::DisabledFc {
             return Ok(());
         }
@@ -1099,18 +1587,16 @@ impl<'a> LowerCtx<'a> {
             }
             AirType::Int(bits) if bits <= 8 => self.store_u8(pinfo, val, out),
             AirType::Int(bits) if bits <= 16 => self.store_u16(pinfo, val, out),
-            AirType::Int(bits) if bits <= 32 => {
-                self.store_u32_word(pinfo.base, pinfo.offset, val, out)
-            }
+            AirType::Int(bits) if bits <= 32 => self.store_u32_word(pinfo, val, out),
             AirType::Int(bits) if bits <= 64 => {
-                self.store_u32_word(pinfo.base, pinfo.offset, val, out)?;
+                self.store_u32_word(pinfo, val, out)?;
                 let hi_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
                 let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
-                self.store_u32_word(hi_p.base, hi_p.offset, z, out)
+                self.store_u32_word(hi_p, z, out)
             }
             AirType::Float | AirType::Double => {
                 let w = self.bitcast_kind(val, naga::ScalarKind::Uint, out);
-                self.store_u32_word(pinfo.base, pinfo.offset, w, out)
+                self.store_u32_word(pinfo, w, out)
             }
             AirType::BFloat => {
                 let bf16_bits = self.f32_to_bf16_u16_expr(val, out);
@@ -1148,9 +1634,9 @@ impl<'a> LowerCtx<'a> {
                     );
                     let w0 = self.bitcast_kind(f0, naga::ScalarKind::Uint, out);
                     let w1 = self.bitcast_kind(f1, naga::ScalarKind::Uint, out);
-                    self.store_u32_word(pinfo.base, pinfo.offset, w0, out)?;
+                    self.store_u32_word(pinfo, w0, out)?;
                     let p1 = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
-                    return self.store_u32_word(p1.base, p1.offset, w1, out);
+                    return self.store_u32_word(p1, w1, out);
                 }
                 if (len as usize) > MAX_UNROLLED_AGG_ELEMS {
                     return Err(AirError::Lower(format!(
@@ -1171,7 +1657,7 @@ impl<'a> LowerCtx<'a> {
                                     arg3: None,
                                 },
                             );
-                            return self.store_u32_word(pinfo.base, pinfo.offset, packed, out);
+                            return self.store_u32_word(pinfo, packed, out);
                         }
                     }
                 }
@@ -1187,10 +1673,7 @@ impl<'a> LowerCtx<'a> {
                                 right: c2,
                             },
                         );
-                        PtrInfo {
-                            base: pinfo.base,
-                            offset: ByteOffset::WordDynamic(w),
-                        }
+                        pinfo.with_offset(ByteOffset::WordDynamic(w))
                     } else {
                         pinfo
                     }
@@ -1259,7 +1742,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 Ok(())
             }
-            AirType::Pointer { .. } => self.store_u32_word(pinfo.base, pinfo.offset, val, out),
+            AirType::Pointer { .. } => self.store_u32_word(pinfo, val, out),
             other => Err(AirError::Lower(format!(
                 "unsupported store type {other:?}"
             ))),
@@ -1310,7 +1793,8 @@ impl<'a> LowerCtx<'a> {
             | PtrBase::RayQuery { .. }
             | PtrBase::FuncConst(_)
             | PtrBase::DisabledFc
-            | PtrBase::Null => {
+            | PtrBase::Null
+            | PtrBase::Multi(_) => {
                 return Err(AirError::Lower(
                     "invalid memory access through null/non-buffer pointer".to_string(),
                 ));
@@ -1354,29 +1838,42 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn load_u32_word_aligned(
         &mut self,
-        base: PtrBase,
-        offset: ByteOffset,
+        pinfo: PtrInfo,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
-        let ptr = self.word_ptr_expr(base, offset, out)?;
+        if let PtrBase::Multi(id) = pinfo.base {
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_u32, out, |this, arm, blk| {
+                this.load_u32_word_aligned(PtrInfo::single(arm, off), blk)
+            });
+        }
+        if pinfo.base == PtrBase::DisabledFc {
+            return Ok(self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))));
+        }
+        let ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
         Ok(self.emit_expr(out, naga::Expression::Load { pointer: ptr }))
     }
 
     pub(super) fn load_u32_word(
         &mut self,
-        base: PtrBase,
-        offset: ByteOffset,
+        pinfo: PtrInfo,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
-        if let ByteOffset::Const(c) = offset {
+        if let PtrBase::Multi(id) = pinfo.base {
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_u32, out, |this, arm, blk| {
+                this.load_u32_word(PtrInfo::single(arm, off), blk)
+            });
+        }
+        if let ByteOffset::Const(c) = pinfo.offset {
             let rem = c & 3;
             if rem != 0 {
                 let aligned = c & !3;
                 let next_word = aligned
                     .checked_add(4)
                     .ok_or_else(|| AirError::Lower("unaligned u32 load offset overflow".to_string()))?;
-                let w0 = self.load_u32_word_aligned(base, ByteOffset::Const(aligned), out)?;
-                let w1 = self.load_u32_word_aligned(base, ByteOffset::Const(next_word), out)?;
+                let w0 = self.load_u32_word_aligned(pinfo.with_offset(ByteOffset::Const(aligned)), out)?;
+                let w1 = self.load_u32_word_aligned(pinfo.with_offset(ByteOffset::Const(next_word)), out)?;
                 let shr = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(rem * 8)));
                 let shl = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
                     (4 - rem) * 8,
@@ -1407,18 +1904,26 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
         }
-        self.load_u32_word_aligned(base, offset, out)
+        self.load_u32_word_aligned(pinfo, out)
     }
 
     pub(super) fn store_u32_word_aligned(
         &mut self,
-        base: PtrBase,
-        offset: ByteOffset,
+        pinfo: PtrInfo,
         val: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
+        if let PtrBase::Multi(id) = pinfo.base {
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_store_dispatch(id, pinfo.tag, out, |this, arm, blk| {
+                this.store_u32_word_aligned(PtrInfo::single(arm, off), val, blk)
+            });
+        }
+        if pinfo.base == PtrBase::DisabledFc {
+            return Ok(());
+        }
         if matches!(
-            base,
+            pinfo.base,
             PtrBase::Storage {
                 read_only: true,
                 ..
@@ -1429,7 +1934,7 @@ impl<'a> LowerCtx<'a> {
                 "store into read-only buffer/constant".to_string(),
             ));
         }
-        let ptr = self.word_ptr_expr(base, offset, out)?;
+        let ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
         out.push(
             naga::Statement::Store {
                 pointer: ptr,
@@ -1442,12 +1947,17 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn store_u32_word(
         &mut self,
-        base: PtrBase,
-        offset: ByteOffset,
+        pinfo: PtrInfo,
         val: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
-        if let ByteOffset::Const(c) = offset {
+        if let PtrBase::Multi(id) = pinfo.base {
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_store_dispatch(id, pinfo.tag, out, |this, arm, blk| {
+                this.store_u32_word(PtrInfo::single(arm, off), val, blk)
+            });
+        }
+        if let ByteOffset::Const(c) = pinfo.offset {
             if (c & 3) != 0 {
                 for bi in 0..4u32 {
                     let byte_off = c.checked_add(bi).ok_or_else(|| {
@@ -1468,19 +1978,12 @@ impl<'a> LowerCtx<'a> {
                             },
                         )
                     };
-                    self.store_u8(
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(byte_off),
-                        },
-                        b,
-                        out,
-                    )?;
+                    self.store_u8(pinfo.with_offset(ByteOffset::Const(byte_off)), b, out)?;
                 }
                 return Ok(());
             }
         }
-        self.store_u32_word_aligned(base, offset, val, out)
+        self.store_u32_word_aligned(pinfo, val, out)
     }
 
     pub(super) fn is_atomic_base(base: PtrBase) -> bool {
@@ -1498,6 +2001,15 @@ impl<'a> LowerCtx<'a> {
         sub_mask: u32,
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
+        if let PtrBase::Multi(id) = pinfo.base {
+            let off = pinfo.offset;
+            return self.emit_multi_ptr_store_dispatch(id, pinfo.tag, out, |this, arm, blk| {
+                this.store_subword_masked(PtrInfo::single(arm, off), val, raw_mask, sub_mask, blk)
+            });
+        }
+        if pinfo.base == PtrBase::DisabledFc {
+            return Ok(());
+        }
         if matches!(
             pinfo.base,
             PtrBase::Storage {
@@ -1576,7 +2088,8 @@ impl<'a> LowerCtx<'a> {
             );
             Ok(())
         } else {
-            let old = self.load_u32_word_aligned(pinfo.base, aligned_off, out)?;
+            let aligned_p = pinfo.with_offset(aligned_off);
+            let old = self.load_u32_word_aligned(aligned_p, out)?;
             let cleared = self.emit_expr(
                 out,
                 naga::Expression::Binary {
@@ -1593,7 +2106,7 @@ impl<'a> LowerCtx<'a> {
                     right: placed,
                 },
             );
-            self.store_u32_word_aligned(pinfo.base, aligned_off, merged, out)
+            self.store_u32_word_aligned(aligned_p, merged, out)
         }
     }
 
@@ -1607,7 +2120,7 @@ impl<'a> LowerCtx<'a> {
             ByteOffset::WordDynamic(w) => ByteOffset::WordDynamic(w),
             ByteOffset::Dynamic(d) => ByteOffset::Dynamic(d),
         };
-        let w = self.load_u32_word_aligned(pinfo.base, aligned_off, out)?;
+        let w = self.load_u32_word_aligned(pinfo.with_offset(aligned_off), out)?;
         let shift = self.byte_shift_expr(pinfo.offset, 3, out);
         let shifted = self.emit_expr(
             out,
@@ -1648,13 +2161,7 @@ impl<'a> LowerCtx<'a> {
                     AirError::Lower("unaligned u16 load offset overflow".to_string())
                 })?;
                 let b0 = self.load_u8(pinfo, out)?;
-                let b1 = self.load_u8(
-                    PtrInfo {
-                        base: pinfo.base,
-                        offset: ByteOffset::Const(c1),
-                    },
-                    out,
-                )?;
+                let b1 = self.load_u8(pinfo.with_offset(ByteOffset::Const(c1)), out)?;
                 let c8 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(8)));
                 let hi = self.emit_expr(
                     out,
@@ -1679,7 +2186,7 @@ impl<'a> LowerCtx<'a> {
             ByteOffset::WordDynamic(w) => ByteOffset::WordDynamic(w),
             ByteOffset::Dynamic(d) => ByteOffset::Dynamic(d),
         };
-        let w = self.load_u32_word_aligned(pinfo.base, aligned_off, out)?;
+        let w = self.load_u32_word_aligned(pinfo.with_offset(aligned_off), out)?;
         let shift = self.byte_shift_expr(pinfo.offset, 2, out);
         let shifted = self.emit_expr(
             out,
@@ -1721,14 +2228,7 @@ impl<'a> LowerCtx<'a> {
                         right: c8,
                     },
                 );
-                return self.store_u8(
-                    PtrInfo {
-                        base: pinfo.base,
-                        offset: ByteOffset::Const(c1),
-                    },
-                    hi,
-                    out,
-                );
+                return self.store_u8(pinfo.with_offset(ByteOffset::Const(c1)), hi, out);
             }
         }
         self.store_subword_masked(pinfo, val, U16_MASK, 2, out)

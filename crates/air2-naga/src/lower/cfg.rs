@@ -87,10 +87,7 @@ impl<'a> LowerCtx<'a> {
                         self.ptr_bases.insert(*result, base);
                         self.ptr_info.insert(
                             *result,
-                            PtrInfo {
-                                base,
-                                offset: ByteOffset::Const(0),
-                            },
+                            PtrInfo::single(base, ByteOffset::Const(0)),
                         );
                     }
                     AirInst::Phi {
@@ -118,6 +115,7 @@ impl<'a> LowerCtx<'a> {
             }
         }
         let max_prop_iters = (self.func.blocks.len() * 4).clamp(16, 256);
+        let mut converged = false;
         for _ in 0..max_prop_iters {
             let mut changed = false;
             // Propagate through module-level and function-local ConstGep / ConstCast.
@@ -130,23 +128,23 @@ impl<'a> LowerCtx<'a> {
                 .chain(self.func.local_values.iter().enumerate().map(|(i, v)| (mod_len + i, v)))
             {
                 let vid = idx;
-                if self.ptr_bases.contains_key(&vid) {
-                    continue;
-                }
-                match &v.kind {
-                    AirValueKind::Const(AirConst::ConstGep { base, .. }) => {
-                        if let Some(&b) = self.ptr_bases.get(base) {
-                            self.ptr_bases.insert(vid, b);
+                let src = match &v.kind {
+                    AirValueKind::Const(AirConst::ConstGep { base, .. }) => Some(*base),
+                    AirValueKind::Const(AirConst::ConstCast { val, .. }) => Some(*val),
+                    _ => None,
+                };
+                if let Some(src_id) = src {
+                    if let Some(b) = self.static_ptr_base(src_id) {
+                        let prev = self.ptr_bases.get(&vid).copied();
+                        let next = match prev {
+                            Some(p) => self.merge_ptr_bases(p, b)?,
+                            None => b,
+                        };
+                        if prev != Some(next) {
+                            self.ptr_bases.insert(vid, next);
                             changed = true;
                         }
                     }
-                    AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
-                        if let Some(&b) = self.ptr_bases.get(val) {
-                            self.ptr_bases.insert(vid, b);
-                            changed = true;
-                        }
-                    }
-                    _ => {}
                 }
             }
             for bb in &self.func.blocks {
@@ -159,9 +157,14 @@ impl<'a> LowerCtx<'a> {
                             indices,
                             ..
                         } => {
-                            if !self.ptr_bases.contains_key(result) {
-                                if let Some(&b) = self.ptr_bases.get(base) {
-                                    self.ptr_bases.insert(*result, b);
+                            if let Some(b) = self.static_ptr_base(*base) {
+                                let prev = self.ptr_bases.get(result).copied();
+                                let next = match prev {
+                                    Some(p) => self.merge_ptr_bases(p, b)?,
+                                    None => b,
+                                };
+                                if prev != Some(next) {
+                                    self.ptr_bases.insert(*result, next);
                                     changed = true;
                                 }
                             }
@@ -184,15 +187,35 @@ impl<'a> LowerCtx<'a> {
                             operand,
                             ..
                         } => {
-                            if !self.ptr_bases.contains_key(result) {
-                                if let Some(&b) = self.ptr_bases.get(operand) {
-                                    self.ptr_bases.insert(*result, b);
+                            if let Some(b) = self.static_ptr_base(*operand) {
+                                let prev = self.ptr_bases.get(result).copied();
+                                let next = match prev {
+                                    Some(p) => self.merge_ptr_bases(p, b)?,
+                                    None => b,
+                                };
+                                if prev != Some(next) {
+                                    self.ptr_bases.insert(*result, next);
                                     changed = true;
                                 }
                             }
                             if !const_gep_off.contains_key(result) {
                                 if let Some(&off) = const_gep_off.get(operand) {
                                     const_gep_off.insert(*result, off);
+                                }
+                            }
+                        }
+                        AirInst::Freeze { result, ty, val }
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) =>
+                        {
+                            if let Some(b) = self.static_ptr_base(*val) {
+                                let prev = self.ptr_bases.get(result).copied();
+                                let next = match prev {
+                                    Some(p) => self.merge_ptr_bases(p, b)?,
+                                    None => b,
+                                };
+                                if prev != Some(next) {
+                                    self.ptr_bases.insert(*result, next);
+                                    changed = true;
                                 }
                             }
                         }
@@ -275,13 +298,21 @@ impl<'a> LowerCtx<'a> {
                             false_val,
                             ..
                         } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
-                            if !self.ptr_bases.contains_key(result) {
-                                if let Some(&b) = self
-                                    .ptr_bases
-                                    .get(true_val)
-                                    .or_else(|| self.ptr_bases.get(false_val))
-                                {
-                                    self.ptr_bases.insert(*result, b);
+                            let bt = self.static_ptr_base(*true_val);
+                            let bf = self.static_ptr_base(*false_val);
+                            let merged = match (bt, bf) {
+                                (Some(a), Some(b)) => Some(self.merge_ptr_bases(a, b)?),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                            if let Some(m) = merged {
+                                let prev = self.ptr_bases.get(result).copied();
+                                let next = match prev {
+                                    Some(p) => self.merge_ptr_bases(p, m)?,
+                                    None => m,
+                                };
+                                if prev != Some(next) {
+                                    self.ptr_bases.insert(*result, next);
                                     changed = true;
                                 }
                             }
@@ -312,27 +343,28 @@ impl<'a> LowerCtx<'a> {
                         }
                         AirInst::Store { ptr, val, .. } => {
                             if let Some(&PtrBase::Local { local }) = self.ptr_bases.get(ptr) {
-                                if let Some(&stored_base) = self.ptr_bases.get(val) {
-                                    if stored_base != PtrBase::Null {
-                                        let slot_off = const_gep_off.get(ptr).copied().flatten();
-                                        let key = (local, slot_off);
-                                        if let Some(&prev) = self.alloca_stored_ptr_base.get(&key)
-                                        {
-                                            if prev != stored_base {
-                                                return Err(AirError::Lower(
-                                                    "conflicting pointer bases stored into same alloca slot"
-                                                        .to_string(),
-                                                ));
-                                            }
-                                        } else {
-                                            self.alloca_stored_ptr_base.insert(key, stored_base);
-                                            changed = true;
-                                        }
-                                        // Also record dynamic-slot fallback if all stores to this alloca agree.
-                                        let dyn_key = (local, None);
-                                        self.alloca_stored_ptr_base
-                                            .entry(dyn_key)
-                                            .or_insert(stored_base);
+                                if let Some(stored_base) = self.static_ptr_base(*val) {
+                                    let slot_off = const_gep_off.get(ptr).copied().flatten();
+                                    let key = (local, slot_off);
+                                    let prev = self.alloca_stored_ptr_base.get(&key).copied();
+                                    let next = match prev {
+                                        Some(p) => self.merge_ptr_bases(p, stored_base)?,
+                                        None => stored_base,
+                                    };
+                                    if prev != Some(next) {
+                                        self.alloca_stored_ptr_base.insert(key, next);
+                                        changed = true;
+                                    }
+                                    // Also update dynamic-slot fallback monotonically.
+                                    let dyn_key = (local, None);
+                                    let dyn_prev = self.alloca_stored_ptr_base.get(&dyn_key).copied();
+                                    let dyn_next = match dyn_prev {
+                                        Some(p) => self.merge_ptr_bases(p, stored_base)?,
+                                        None => stored_base,
+                                    };
+                                    if dyn_prev != Some(dyn_next) {
+                                        self.alloca_stored_ptr_base.insert(dyn_key, dyn_next);
+                                        changed = true;
                                     }
                                 } else if let (Ok(val_air), Some(base_off)) = (
                                     self.air.resolve_value(self.func, *val),
@@ -375,16 +407,29 @@ impl<'a> LowerCtx<'a> {
                         AirInst::Load {
                             result, ty, ptr, ..
                         } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
-                            if !self.ptr_bases.contains_key(result) {
-                                if let Some(&PtrBase::Local { local }) = self.ptr_bases.get(ptr) {
-                                    let slot_off = const_gep_off.get(ptr).copied().flatten();
-                                    let loaded_base = self
-                                        .alloca_stored_ptr_base
-                                        .get(&(local, slot_off))
-                                        .or_else(|| self.alloca_stored_ptr_base.get(&(local, None)))
-                                        .copied();
-                                    if let Some(b) = loaded_base {
-                                        self.ptr_bases.insert(*result, b);
+                            if let Some(&PtrBase::Local { local }) = self.ptr_bases.get(ptr) {
+                                let slot_off = const_gep_off.get(ptr).copied().flatten();
+                                if slot_off.is_none() && self.alloca_dyn_ptr_loads.insert(local) {
+                                    changed = true;
+                                }
+                                let lookup_off = if self.alloca_dyn_ptr_loads.contains(&local) {
+                                    None
+                                } else {
+                                    slot_off
+                                };
+                                let loaded_base = self
+                                    .alloca_stored_ptr_base
+                                    .get(&(local, lookup_off))
+                                    .or_else(|| self.alloca_stored_ptr_base.get(&(local, None)))
+                                    .copied();
+                                if let Some(b) = loaded_base {
+                                    let prev = self.ptr_bases.get(result).copied();
+                                    let next = match prev {
+                                        Some(p) => self.merge_ptr_bases(p, b)?,
+                                        None => b,
+                                    };
+                                    if prev != Some(next) {
+                                        self.ptr_bases.insert(*result, next);
                                         changed = true;
                                     }
                                 }
@@ -425,27 +470,18 @@ impl<'a> LowerCtx<'a> {
                             ty,
                             incoming,
                         } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
-                            let mut agreed: Option<PtrBase> = None;
+                            let mut merged = self.ptr_bases.get(result).copied();
                             for &(v, _) in incoming {
-                                if let Some(&b) = self.ptr_bases.get(&v) {
-                                    if b == PtrBase::Null {
-                                        continue;
-                                    }
-                                    if let Some(prev) = agreed {
-                                        if prev != b {
-                                            return Err(AirError::Lower(
-                                                "pointer PHI merges pointers from different buffers/spaces"
-                                                    .to_string(),
-                                            ));
-                                        }
-                                    } else {
-                                        agreed = Some(b);
-                                    }
+                                if let Some(b) = self.static_ptr_base(v) {
+                                    merged = Some(match merged {
+                                        Some(prev) => self.merge_ptr_bases(prev, b)?,
+                                        None => b,
+                                    });
                                 }
                             }
-                            if let Some(b) = agreed {
-                                if !self.ptr_bases.contains_key(result) {
-                                    self.ptr_bases.insert(*result, b);
+                            if let Some(m) = merged {
+                                if self.ptr_bases.get(result).copied() != Some(m) {
+                                    self.ptr_bases.insert(*result, m);
                                     changed = true;
                                 }
                             }
@@ -486,8 +522,14 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             if !changed {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            return Err(AirError::Lower(
+                "pointer provenance propagation failed to converge across CFG cycle".to_string(),
+            ));
         }
 
         // Identify values that escape their lexical StructuredNode scope (or cross StateMachine
@@ -518,11 +560,24 @@ impl<'a> LowerCtx<'a> {
                     },
                     naga::Span::UNDEFINED,
                 );
+                let tag_var = if matches!(base, PtrBase::Multi(_)) {
+                    Some(self.naga_fn.local_variables.append(
+                        naga::LocalVariable {
+                            name: Some(format!("ptr_phi_{res}_tag")),
+                            ty: self.ty_u32,
+                            init: None,
+                        },
+                        naga::Span::UNDEFINED,
+                    ))
+                } else {
+                    None
+                };
                 self.ptr_phi_vars.insert(
                     res,
                     PtrPhiVar {
                         base,
                         offset_var: lv,
+                        tag_var,
                         word_aligned: self.ptr_align4.contains(&res),
                     },
                 );
@@ -580,11 +635,24 @@ impl<'a> LowerCtx<'a> {
                         },
                         naga::Span::UNDEFINED,
                     );
+                    let tag_var = if matches!(base, PtrBase::Multi(_)) {
+                        Some(self.naga_fn.local_variables.append(
+                            naga::LocalVariable {
+                                name: Some(format!("ptr_v_{vid}_tag")),
+                                ty: self.ty_u32,
+                                init: None,
+                            },
+                            naga::Span::UNDEFINED,
+                        ))
+                    } else {
+                        None
+                    };
                     self.ptr_phi_vars.insert(
                         vid,
                         PtrPhiVar {
                             base,
                             offset_var: lv,
+                            tag_var,
                             word_aligned: self.ptr_align4.contains(&vid),
                         },
                     );
@@ -2342,6 +2410,10 @@ impl<'a> LowerCtx<'a> {
                         self.offset_to_u32_expr(pinfo.offset, out)
                     };
                     pending.push(PendingPhi::Ptr(ppv.offset_var, off_expr));
+                    if let Some(tv) = ppv.tag_var {
+                        let tag_expr = self.remap_ptr_tag_to_base(pinfo, ppv.base, src_val, out)?;
+                        pending.push(PendingPhi::Ptr(tv, tag_expr));
+                    }
                 }
             } else if let Some(&lv) = self.spill_vars.get(&res_id) {
                 let rhs = self.eval_value(src_val, out)?;

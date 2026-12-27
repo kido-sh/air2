@@ -182,12 +182,9 @@ impl<'a> LowerCtx<'a> {
             if dst_aligned4 && len >= 4 {
                 let dst_w = match dst.offset {
                     ByteOffset::Const(_) | ByteOffset::WordDynamic(_) => dst,
-                    ByteOffset::Dynamic(_) => PtrInfo {
-                        base: dst.base,
-                        offset: ByteOffset::WordDynamic(
-                            self.offset_to_word_u32_expr(dst.offset, out),
-                        ),
-                    },
+                    ByteOffset::Dynamic(_) => dst.with_offset(ByteOffset::WordDynamic(
+                        self.offset_to_word_u32_expr(dst.offset, out),
+                    )),
                 };
                 let b = self.mask_u32_bits(byte_val, 8, out);
                 let m = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
@@ -204,7 +201,7 @@ impl<'a> LowerCtx<'a> {
                 let words = len / 4;
                 for wi in 0..words {
                     let dp = self.add_byte_offset(dst_w, ByteOffset::Const(wi * 4), out);
-                    self.store_u32_word(dp.base, dp.offset, word, out)?;
+                    self.store_u32_word(dp, word, out)?;
                 }
                 for bi in (words * 4)..len {
                     let p = self.add_byte_offset(dst, ByteOffset::Const(bi), out);
@@ -241,10 +238,9 @@ impl<'a> LowerCtx<'a> {
             let norm_word_ptr = |this: &mut Self, p: PtrInfo, out: &mut naga::Block| -> PtrInfo {
                 match p.offset {
                     ByteOffset::Const(_) | ByteOffset::WordDynamic(_) => p,
-                    ByteOffset::Dynamic(_) => PtrInfo {
-                        base: p.base,
-                        offset: ByteOffset::WordDynamic(this.offset_to_word_u32_expr(p.offset, out)),
-                    },
+                    ByteOffset::Dynamic(_) => p.with_offset(ByteOffset::WordDynamic(
+                        this.offset_to_word_u32_expr(p.offset, out),
+                    )),
                 }
             };
             let both_aligned4 = src_aligned4 && dst_aligned4;
@@ -256,11 +252,11 @@ impl<'a> LowerCtx<'a> {
                     let mut buf = Vec::with_capacity(words);
                     for wi in 0..words {
                         let sp = self.add_byte_offset(src_w, ByteOffset::Const((wi as u32) * 4), out);
-                        buf.push(self.load_u32_word(sp.base, sp.offset, out)?);
+                        buf.push(self.load_u32_word(sp, out)?);
                     }
                     for (wi, w) in buf.into_iter().enumerate() {
                         let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as u32) * 4), out);
-                        self.store_u32_word(dp.base, dp.offset, w, out)?;
+                        self.store_u32_word(dp, w, out)?;
                     }
                 } else if dst_aligned4 && (len & 3) == 0 {
                     let dst_w = norm_word_ptr(self, dst, out);
@@ -272,7 +268,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     for (wi, w) in buf.into_iter().enumerate() {
                         let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as u32) * 4), out);
-                        self.store_u32_word(dp.base, dp.offset, w, out)?;
+                        self.store_u32_word(dp, w, out)?;
                     }
                 } else {
                     // Buffer all bytes before writing back so overlapping src/dst never corrupts data.
@@ -294,8 +290,8 @@ impl<'a> LowerCtx<'a> {
                     let off = ByteOffset::Const(wi * 4);
                     let sp = self.add_byte_offset(src_w, off, out);
                     let dp = self.add_byte_offset(dst_w, off, out);
-                    let w = self.load_u32_word(sp.base, sp.offset, out)?;
-                    self.store_u32_word(dp.base, dp.offset, w, out)?;
+                    let w = self.load_u32_word(sp, out)?;
+                    self.store_u32_word(dp, w, out)?;
                 }
                 for bi in (words * 4)..len {
                     let off = ByteOffset::Const(bi);
@@ -315,7 +311,7 @@ impl<'a> LowerCtx<'a> {
                     let sp = self.add_byte_offset(src, off, out);
                     let dp = self.add_byte_offset(dst_w, off, out);
                     let w = self.load_u32_packed_bytes(sp, out)?;
-                    self.store_u32_word(dp.base, dp.offset, w, out)?;
+                    self.store_u32_word(dp, w, out)?;
                 }
                 for bi in (words * 4)..len {
                     let off = ByteOffset::Const(bi);
@@ -353,7 +349,7 @@ impl<'a> LowerCtx<'a> {
                     )
                 });
             if op_part == "load" {
-                let w = self.load_u32_word(pinfo.base, pinfo.offset, out)?;
+                let w = self.load_u32_word(pinfo, out)?;
                 let v = if is_fp {
                     self.bitcast_kind(w, naga::ScalarKind::Float, out)
                 } else {
@@ -370,7 +366,7 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     raw
                 };
-                self.store_u32_word(pinfo.base, pinfo.offset, v, out)?;
+                self.store_u32_word(pinfo, v, out)?;
                 return Ok(());
             } else if op_part == "cmpxchg" && args.len() >= 3 {
                 let exp_pinfo = self.eval_ptr(args[1], out)?;

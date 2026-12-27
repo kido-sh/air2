@@ -582,10 +582,7 @@ impl<'a> LowerCtx<'a> {
                 self.ptr_bases.insert(result, PtrBase::Null);
                 self.ptr_info.insert(
                     result,
-                    PtrInfo {
-                        base: PtrBase::Null,
-                        offset: ByteOffset::Const(0),
-                    },
+                    PtrInfo::single(PtrBase::Null, ByteOffset::Const(0)),
                 );
                 return Ok(true);
             }
@@ -650,10 +647,7 @@ impl<'a> LowerCtx<'a> {
                 self.ptr_bases.insert(res_id, PtrBase::Null);
                 self.ptr_info.insert(
                     res_id,
-                    PtrInfo {
-                        base: PtrBase::Null,
-                        offset: ByteOffset::Const(0),
-                    },
+                    PtrInfo::single(PtrBase::Null, ByteOffset::Const(0)),
                 );
             }
             return Ok(true);
@@ -674,10 +668,7 @@ impl<'a> LowerCtx<'a> {
                 self.ptr_bases.insert(res_id, base);
                 self.ptr_info.insert(
                     res_id,
-                    PtrInfo {
-                        base,
-                        offset: ByteOffset::Const(0),
-                    },
+                    PtrInfo::single(base, ByteOffset::Const(0)),
                 );
             }
             return Ok(true);
@@ -731,10 +722,7 @@ impl<'a> LowerCtx<'a> {
             self.ptr_bases.insert(args[0], updated);
             self.ptr_info.insert(
                 args[0],
-                PtrInfo {
-                    base: updated,
-                    offset: ByteOffset::Const(0),
-                },
+                PtrInfo::single(updated, ByteOffset::Const(0)),
             );
             let desc = self.build_ray_desc(flags, cull_mask, tmin, tmax, origin, dir, out);
             self.emit_ray_query_initialize(rq_local, accel_gv, desc, out);

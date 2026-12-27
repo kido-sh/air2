@@ -7616,3 +7616,1165 @@ fn glir_semantic_varying_tags_and_flat_int_signedness_match_across_stages() {
     assert_eq!(fs_bare.graphics.varying_location_map().get("user(slot10)"), Some(&10));
     assert_eq!(fs_bare.graphics.varying_location_map().get("user(front_color)"), Some(&0));
 }
+
+/// Helper to build `air.kernel` metadata for buffer arguments + optional `thread_position_in_grid`
+/// builtin argument.
+fn attach_compute_kernel_md(
+    m: &mut AirModule,
+    fn_ty: TypeId,
+    fn_val: ValueId,
+    ty_i32: TypeId,
+    buf_slots: &[(usize, u32, bool)], // (arg_idx, metal_slot, is_writable)
+    gid_arg_idx: Option<usize>,
+) {
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let mut const_i32 = |val: u64| -> ValueId {
+        let vid = m.module_values.len();
+        m.module_values.push(AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(val)),
+        });
+        vid
+    };
+    let m_fn = add_md(AirMd::Value {
+        ty: fn_ty,
+        val: fn_val,
+    });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_ro = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_gid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+
+    let mut arg_nodes = Vec::new();
+    for &(arg_idx, slot, writable) in buf_slots {
+        let v_arg = const_i32(arg_idx as u64);
+        let v_slot = const_i32(slot as u64);
+        let ma = add_md(AirMd::Value {
+            ty: ty_i32,
+            val: v_arg,
+        });
+        let ms = add_md(AirMd::Value {
+            ty: ty_i32,
+            val: v_slot,
+        });
+        let m_acc = if writable { m_rw } else { m_ro };
+        arg_nodes.push(Some(add_md(AirMd::Node(vec![
+            Some(ma),
+            Some(m_buf),
+            Some(m_loc),
+            Some(ms),
+            Some(m_acc),
+        ]))));
+    }
+    if let Some(arg_idx) = gid_arg_idx {
+        let v_arg = const_i32(arg_idx as u64);
+        let ma = add_md(AirMd::Value {
+            ty: ty_i32,
+            val: v_arg,
+        });
+        arg_nodes.push(Some(add_md(AirMd::Node(vec![Some(ma), Some(m_gid)]))));
+    }
+    let m_args = add_md(AirMd::Node(arg_nodes));
+    let m_root = add_md(AirMd::Node(vec![Some(m_fn), None, Some(m_args)]));
+    m.metadata = md;
+    m.named_metadata
+        .insert("air.kernel".to_string(), vec![m_root]);
+}
+
+#[test]
+fn cross_buffer_select_gep_load_lowers_to_valid_wgsl_and_spirv() {
+    // Cross-buffer pointer select between two read-only storage bindings followed by nested GEP and load:
+    //   %sel = select i1 %cond, ptr %buf0, ptr %buf4
+    //   %gep1 = gep float, ptr %sel, i32 %gid
+    //   %gep2 = gep float, ptr %gep1, i32 2
+    //   %v = load float, ptr %gep2
+    //   store float %v, ptr %out[%gid]
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_ptr_f32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_i32],
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(1)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(2)),
+        },
+    ];
+    attach_compute_kernel_md(
+        &mut m,
+        ty_fn,
+        0,
+        ty_i32,
+        &[(0, 0, false), (1, 4, false), (2, 1, true)],
+        Some(3),
+    );
+    let base = m.module_values.len();
+    let a_buf0 = base;
+    let a_buf4 = base + 1;
+    let a_out = base + 2;
+    let a_gid = base + 3;
+    let v_bit = base + 4;
+    let v_cond = base + 5;
+    let v_sel = base + 6;
+    let v_gep1 = base + 7;
+    let v_gep2 = base + 8;
+    let v_val = base + 9;
+    let v_dst = base + 10;
+    m.functions.push(AirFunction {
+        name: "cross_buf_select_gep_load".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(3) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::BinOp {
+                    result: v_bit,
+                    ty: ty_i32,
+                    op: BinOp::And,
+                    lhs: a_gid,
+                    rhs: 1,
+                },
+                AirInst::Cmp {
+                    result: v_cond,
+                    ty: ty_i1,
+                    pred: CmpPred::INe,
+                    lhs: v_bit,
+                    rhs: 2,
+                },
+                AirInst::Select {
+                    result: v_sel,
+                    ty: ty_ptr_f32,
+                    cond: v_cond,
+                    true_val: a_buf0,
+                    false_val: a_buf4,
+                },
+                AirInst::Gep {
+                    result: v_gep1,
+                    ty: ty_ptr_f32,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_sel,
+                    indices: vec![a_gid],
+                },
+                AirInst::Gep {
+                    result: v_gep2,
+                    ty: ty_ptr_f32,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_gep1,
+                    indices: vec![3],
+                },
+                AirInst::Load {
+                    result: v_val,
+                    ty: ty_f32,
+                    ptr: v_gep2,
+                    align: 4,
+                },
+                AirInst::Gep {
+                    result: v_dst,
+                    ty: ty_ptr_f32,
+                    source_elem_ty: Some(ty_f32),
+                    base: a_out,
+                    indices: vec![a_gid],
+                },
+                AirInst::Store {
+                    ptr: v_dst,
+                    val: v_val,
+                    align: 4,
+                },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+
+    let lowered = lower_kernel(
+        &m,
+        "cross_buf_select_gep_load",
+        &CompileOptions {
+            workgroup_size: [64, 1, 1],
+            ..Default::default()
+        },
+    )
+    .expect("cross-buffer select + nested GEP + load must lower cleanly");
+
+    // Verify read-only classification is preserved for both source buffers.
+    let b0 = lowered.bindings.iter().find(|b| b.binding == 0).expect("buf 0");
+    let b4 = lowered.bindings.iter().find(|b| b.binding == 4).expect("buf 4");
+    let b1 = lowered.bindings.iter().find(|b| b.binding == 1).expect("buf 1");
+    assert!(b0.read_only, "buf 0 must stay read-only");
+    assert!(b4.read_only, "buf 4 must stay read-only");
+    assert!(!b1.read_only, "buf 1 must be read-write");
+
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("if (") && wgsl.contains("buf_0_[") && wgsl.contains("buf_4_["),
+        "WGSL must branch conditionally between buf_0_ and buf_4_:\n{wgsl}"
+    );
+
+    // Also verify LocalSizeId SPIR-V patching succeeds cleanly.
+    let spv = crate::to_spirv_with_local_size_id(&lowered, 1000)
+        .expect("LocalSizeId SPIR-V emission must succeed");
+    assert!(!spv.is_empty());
+}
+
+#[test]
+fn nested_cross_buffer_select_and_store_through_selected_pointer() {
+    // 3-way nested select for load (`switch` dispatch) + 2-way select for store (`if` dispatch):
+    //   %s01 = select i1 %c0, ptr %in0, ptr %in1
+    //   %s012 = select i1 %c1, ptr %s01, ptr %in2
+    //   %v = load float, ptr (gep %s012, %gid)
+    //   %dst = select i1 %c0, ptr %out0, ptr %out1
+    //   store float %v, ptr (gep %dst, %gid)
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_ptr_f32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![
+                ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_i32,
+            ],
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+    ];
+    attach_compute_kernel_md(
+        &mut m,
+        ty_fn,
+        0,
+        ty_i32,
+        &[
+            (0, 0, false),
+            (1, 1, false),
+            (2, 2, false),
+            (3, 3, true),
+            (4, 4, true),
+        ],
+        Some(5),
+    );
+    let base = m.module_values.len();
+    let a_in0 = base;
+    let a_in1 = base + 1;
+    let a_in2 = base + 2;
+    let a_out0 = base + 3;
+    let a_out1 = base + 4;
+    let a_gid = base + 5;
+    let v_b0 = base + 6;
+    let v_c0 = base + 7;
+    let v_b1 = base + 8;
+    let v_c1 = base + 9;
+    let v_s01 = base + 10;
+    let v_s012 = base + 11;
+    let v_src_p = base + 12;
+    let v_val = base + 13;
+    let v_dst_sel = base + 14;
+    let v_dst_p = base + 15;
+    m.functions.push(AirFunction {
+        name: "nested_select_load_and_store".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![
+            ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_i32,
+        ],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(3) },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(4) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(5) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::BinOp {
+                    result: v_b0,
+                    ty: ty_i32,
+                    op: BinOp::And,
+                    lhs: a_gid,
+                    rhs: 1,
+                },
+                AirInst::Cmp {
+                    result: v_c0,
+                    ty: ty_i1,
+                    pred: CmpPred::INe,
+                    lhs: v_b0,
+                    rhs: 3,
+                },
+                AirInst::BinOp {
+                    result: v_b1,
+                    ty: ty_i32,
+                    op: BinOp::And,
+                    lhs: a_gid,
+                    rhs: 2,
+                },
+                AirInst::Cmp {
+                    result: v_c1,
+                    ty: ty_i1,
+                    pred: CmpPred::INe,
+                    lhs: v_b1,
+                    rhs: 3,
+                },
+                AirInst::Select {
+                    result: v_s01,
+                    ty: ty_ptr_f32,
+                    cond: v_c0,
+                    true_val: a_in0,
+                    false_val: a_in1,
+                },
+                AirInst::Select {
+                    result: v_s012,
+                    ty: ty_ptr_f32,
+                    cond: v_c1,
+                    true_val: v_s01,
+                    false_val: a_in2,
+                },
+                AirInst::Gep {
+                    result: v_src_p,
+                    ty: ty_ptr_f32,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_s012,
+                    indices: vec![a_gid],
+                },
+                AirInst::Load {
+                    result: v_val,
+                    ty: ty_f32,
+                    ptr: v_src_p,
+                    align: 4,
+                },
+                AirInst::Select {
+                    result: v_dst_sel,
+                    ty: ty_ptr_f32,
+                    cond: v_c0,
+                    true_val: a_out0,
+                    false_val: a_out1,
+                },
+                AirInst::Gep {
+                    result: v_dst_p,
+                    ty: ty_ptr_f32,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_dst_sel,
+                    indices: vec![a_gid],
+                },
+                AirInst::Store {
+                    ptr: v_dst_p,
+                    val: v_val,
+                    align: 4,
+                },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+
+    let lowered = lower_kernel(
+        &m,
+        "nested_select_load_and_store",
+        &CompileOptions {
+            workgroup_size: [32, 1, 1],
+            ..Default::default()
+        },
+    )
+    .expect("nested 3-way select load and 2-way select store must lower cleanly");
+
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("switch ")
+            && wgsl.contains("buf_0_[")
+            && wgsl.contains("buf_1_[")
+            && wgsl.contains("buf_2_["),
+        "3-way multi-origin pointer load must emit switch over all 3 inputs:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("buf_3_[") && wgsl.contains("buf_4_["),
+        "2-way multi-origin pointer store must dispatch to buf_3_ and buf_4_:\n{wgsl}"
+    );
+}
+
+#[test]
+fn cross_buffer_pointer_phi_and_loop_carried_gep_and_cmp() {
+    // entry: br %cond, %bb_a, %bb_b
+    // bb_a:  %pa = gep %buf0, 1; %enda = gep %buf0, 5; br %loop
+    // bb_b:  %pb = gep %buf4, 2; %endb = gep %buf4, 6; br %loop
+    // loop:  %p = phi [%pa, %bb_a], [%pb, %bb_b], [%p_next, %loop]
+    //        %end = phi [%enda, %bb_a], [%endb, %bb_b], [%end, %loop]
+    //        %acc = phi [0.0, %bb_a], [0.0, %bb_b], [%acc_next, %loop]
+    //        %v = load float, ptr %p
+    //        %acc_next = fadd %acc, %v
+    //        %p_next = gep %p, 1
+    //        %more = icmp ult ptr %p_next, %end
+    //        br %more, %loop, %exit
+    // exit:  store %acc_next, ptr %out[%gid]
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_ptr_f32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_i32],
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(5)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(6)) },
+        AirValue { ty: ty_f32, kind: AirValueKind::Const(AirConst::Float32(0.0)) },
+    ];
+    attach_compute_kernel_md(
+        &mut m,
+        ty_fn,
+        0,
+        ty_i32,
+        &[(0, 0, false), (1, 4, false), (2, 1, true)],
+        Some(3),
+    );
+    let base = m.module_values.len();
+    let a_buf0 = base;
+    let a_buf4 = base + 1;
+    let a_out = base + 2;
+    let a_gid = base + 3;
+    let v_bit = base + 4;
+    let v_cond = base + 5;
+    let v_pa = base + 6;
+    let v_enda = base + 7;
+    let v_pb = base + 8;
+    let v_endb = base + 9;
+    let v_p = base + 10;
+    let v_end = base + 11;
+    let v_acc = base + 12;
+    let v_ld = base + 13;
+    let v_acc_next = base + 14;
+    let v_p_next = base + 15;
+    let v_more = base + 16;
+    let v_dst = base + 17;
+    m.functions.push(AirFunction {
+        name: "cross_buf_phi_loop_cmp".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_f32, ty_ptr_f32, ty_ptr_f32, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(3) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![
+            // bb0: entry
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::BinOp {
+                        result: v_bit,
+                        ty: ty_i32,
+                        op: BinOp::And,
+                        lhs: a_gid,
+                        rhs: 2,
+                    },
+                    AirInst::Cmp {
+                        result: v_cond,
+                        ty: ty_i1,
+                        pred: CmpPred::INe,
+                        lhs: v_bit,
+                        rhs: 1,
+                    },
+                    AirInst::CondBr {
+                        cond: v_cond,
+                        true_dest: 1,
+                        false_dest: 2,
+                    },
+                ],
+            },
+            // bb1: arm A (buf0)
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Gep {
+                        result: v_pa,
+                        ty: ty_ptr_f32,
+                        source_elem_ty: Some(ty_f32),
+                        base: a_buf0,
+                        indices: vec![2],
+                    },
+                    AirInst::Gep {
+                        result: v_enda,
+                        ty: ty_ptr_f32,
+                        source_elem_ty: Some(ty_f32),
+                        base: a_buf0,
+                        indices: vec![4],
+                    },
+                    AirInst::Br { dest: 3 },
+                ],
+            },
+            // bb2: arm B (buf4)
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Gep {
+                        result: v_pb,
+                        ty: ty_ptr_f32,
+                        source_elem_ty: Some(ty_f32),
+                        base: a_buf4,
+                        indices: vec![3],
+                    },
+                    AirInst::Gep {
+                        result: v_endb,
+                        ty: ty_ptr_f32,
+                        source_elem_ty: Some(ty_f32),
+                        base: a_buf4,
+                        indices: vec![5],
+                    },
+                    AirInst::Br { dest: 3 },
+                ],
+            },
+            // bb3: loop
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Phi {
+                        result: v_p,
+                        ty: ty_ptr_f32,
+                        incoming: vec![(v_pa, 1), (v_pb, 2), (v_p_next, 3)],
+                    },
+                    AirInst::Phi {
+                        result: v_end,
+                        ty: ty_ptr_f32,
+                        incoming: vec![(v_enda, 1), (v_endb, 2), (v_end, 3)],
+                    },
+                    AirInst::Phi {
+                        result: v_acc,
+                        ty: ty_f32,
+                        incoming: vec![(6, 1), (6, 2), (v_acc_next, 3)],
+                    },
+                    AirInst::Load {
+                        result: v_ld,
+                        ty: ty_f32,
+                        ptr: v_p,
+                        align: 4,
+                    },
+                    AirInst::BinOp {
+                        result: v_acc_next,
+                        ty: ty_f32,
+                        op: BinOp::FAdd,
+                        lhs: v_acc,
+                        rhs: v_ld,
+                    },
+                    AirInst::Gep {
+                        result: v_p_next,
+                        ty: ty_ptr_f32,
+                        source_elem_ty: Some(ty_f32),
+                        base: v_p,
+                        indices: vec![2],
+                    },
+                    AirInst::Cmp {
+                        result: v_more,
+                        ty: ty_i1,
+                        pred: CmpPred::IUlt,
+                        lhs: v_p_next,
+                        rhs: v_end,
+                    },
+                    AirInst::CondBr {
+                        cond: v_more,
+                        true_dest: 3,
+                        false_dest: 4,
+                    },
+                ],
+            },
+            // bb4: exit
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Gep {
+                        result: v_dst,
+                        ty: ty_ptr_f32,
+                        source_elem_ty: Some(ty_f32),
+                        base: a_out,
+                        indices: vec![a_gid],
+                    },
+                    AirInst::Store {
+                        ptr: v_dst,
+                        val: v_acc_next,
+                        align: 4,
+                    },
+                    AirInst::Ret { val: None },
+                ],
+            },
+        ],
+    });
+
+    let lowered = lower_kernel(
+        &m,
+        "cross_buf_phi_loop_cmp",
+        &CompileOptions {
+            workgroup_size: [16, 1, 1],
+            ..Default::default()
+        },
+    )
+    .expect("cross-buffer pointer PHI + loop-carried GEP + cmp must lower cleanly");
+
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("ptr_phi_") && wgsl.contains("_tag"),
+        "cross-buffer pointer PHI must materialize a companion tag local variable:\n{wgsl}"
+    );
+}
+
+#[test]
+fn cross_address_space_select_storage_alloca_and_null_guard() {
+    // Select between Storage[0] and Local alloca, plus a second select between Storage[0] and Null
+    // guarded by `icmp ne ptr %opt, null`.
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_ptr_dev = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+    );
+    let ty_ptr_priv = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 0,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_dev, ty_ptr_dev, ty_i32],
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_f32, kind: AirValueKind::Const(AirConst::Float32(3.5)) },
+        AirValue { ty: ty_ptr_dev, kind: AirValueKind::Const(AirConst::Null) },
+    ];
+    attach_compute_kernel_md(
+        &mut m,
+        ty_fn,
+        0,
+        ty_i32,
+        &[(0, 0, false), (1, 1, true)],
+        Some(2),
+    );
+    let base = m.module_values.len();
+    let a_in = base;
+    let a_out = base + 1;
+    let a_gid = base + 2;
+    let v_loc = base + 3;
+    let v_loc_as = base + 4;
+    let v_bit = base + 5;
+    let v_cond = base + 6;
+    let v_sel_as = base + 7;
+    let v_v1 = base + 8;
+    let v_sel_null = base + 9;
+    let v_not_null = base + 10;
+    let v_v2 = base + 11;
+    let v_sum = base + 12;
+    let v_dst = base + 13;
+    m.functions.push(AirFunction {
+        name: "cross_as_and_null_select".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_dev, ty_ptr_dev, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_ptr_dev, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr_dev, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_ptr_priv, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_dev, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_dev, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_dev, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_dev, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Alloca {
+                        result: v_loc,
+                        ty: ty_ptr_priv,
+                        alloc_ty: ty_f32,
+                        count: 1,
+                    },
+                    AirInst::Store {
+                        ptr: v_loc,
+                        val: 3,
+                        align: 4,
+                    },
+                    AirInst::Cast {
+                        result: v_loc_as,
+                        ty: ty_ptr_dev,
+                        op: CastOp::AddrSpaceCast,
+                        operand: v_loc,
+                    },
+                    AirInst::BinOp {
+                        result: v_bit,
+                        ty: ty_i32,
+                        op: BinOp::And,
+                        lhs: a_gid,
+                        rhs: 1,
+                    },
+                    AirInst::Cmp {
+                        result: v_cond,
+                        ty: ty_i1,
+                        pred: CmpPred::INe,
+                        lhs: v_bit,
+                        rhs: 2,
+                    },
+                    AirInst::Select {
+                        result: v_sel_as,
+                        ty: ty_ptr_dev,
+                        cond: v_cond,
+                        true_val: a_in,
+                        false_val: v_loc_as,
+                    },
+                    AirInst::Load {
+                        result: v_v1,
+                        ty: ty_f32,
+                        ptr: v_sel_as,
+                        align: 4,
+                    },
+                    AirInst::Select {
+                        result: v_sel_null,
+                        ty: ty_ptr_dev,
+                        cond: v_cond,
+                        true_val: a_in,
+                        false_val: 4, // null
+                    },
+                    AirInst::Cmp {
+                        result: v_not_null,
+                        ty: ty_i1,
+                        pred: CmpPred::INe,
+                        lhs: v_sel_null,
+                        rhs: 4, // null
+                    },
+                    AirInst::CondBr {
+                        cond: v_not_null,
+                        true_dest: 1,
+                        false_dest: 2,
+                    },
+                ],
+            },
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Load {
+                        result: v_v2,
+                        ty: ty_f32,
+                        ptr: v_sel_null,
+                        align: 4,
+                    },
+                    AirInst::BinOp {
+                        result: v_sum,
+                        ty: ty_f32,
+                        op: BinOp::FAdd,
+                        lhs: v_v1,
+                        rhs: v_v2,
+                    },
+                    AirInst::Gep {
+                        result: v_dst,
+                        ty: ty_ptr_dev,
+                        source_elem_ty: Some(ty_f32),
+                        base: a_out,
+                        indices: vec![a_gid],
+                    },
+                    AirInst::Store {
+                        ptr: v_dst,
+                        val: v_sum,
+                        align: 4,
+                    },
+                    AirInst::Br { dest: 2 },
+                ],
+            },
+            AirBasicBlock {
+                insts: vec![AirInst::Ret { val: None }],
+            },
+        ],
+    });
+
+    let lowered = lower_kernel(
+        &m,
+        "cross_as_and_null_select",
+        &CompileOptions {
+            workgroup_size: [16, 1, 1],
+            ..Default::default()
+        },
+    )
+    .expect("cross-address-space Storage/Local select and Null guard must lower cleanly");
+
+    assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+}
+
+#[test]
+fn multi_origin_pointer_exceeding_cap_fails_closed() {
+    // Chain 17 distinct storage buffers through nested selects (> MAX_MULTI_PTR_BASES = 16).
+    let n_bufs = MAX_MULTI_PTR_BASES + 1;
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_ptr_f32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+    );
+    let mut params = vec![ty_ptr_f32; n_bufs + 1]; // n_bufs inputs + 1 output
+    params.push(ty_i32); // gid
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: params.clone(),
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+    ];
+    let mut slot_specs = Vec::new();
+    for i in 0..n_bufs {
+        slot_specs.push((i, i as u32, false));
+    }
+    slot_specs.push((n_bufs, n_bufs as u32, true));
+    attach_compute_kernel_md(&mut m, ty_fn, 0, ty_i32, &slot_specs, Some(n_bufs + 1));
+
+    let base = m.module_values.len();
+    let a_out = base + n_bufs;
+    let a_gid = base + n_bufs + 1;
+    let mut local_values = Vec::new();
+    for (i, &pt) in params.iter().enumerate() {
+        local_values.push(AirValue {
+            ty: pt,
+            kind: AirValueKind::Arg(i),
+        });
+    }
+    let v_cond = base + local_values.len();
+    local_values.push(AirValue { ty: ty_i1, kind: AirValueKind::Inst });
+    let mut insts = vec![AirInst::Cmp {
+        result: v_cond,
+        ty: ty_i1,
+        pred: CmpPred::INe,
+        lhs: a_gid,
+        rhs: 1,
+    }];
+    let mut cur = base; // buf 0
+    for i in 1..n_bufs {
+        let next_sel = base + local_values.len();
+        local_values.push(AirValue {
+            ty: ty_ptr_f32,
+            kind: AirValueKind::Inst,
+        });
+        insts.push(AirInst::Select {
+            result: next_sel,
+            ty: ty_ptr_f32,
+            cond: v_cond,
+            true_val: cur,
+            false_val: base + i,
+        });
+        cur = next_sel;
+    }
+    let v_ld = base + local_values.len();
+    local_values.push(AirValue { ty: ty_f32, kind: AirValueKind::Inst });
+    insts.push(AirInst::Load {
+        result: v_ld,
+        ty: ty_f32,
+        ptr: cur,
+        align: 4,
+    });
+    insts.push(AirInst::Store {
+        ptr: a_out,
+        val: v_ld,
+        align: 4,
+    });
+    insts.push(AirInst::Ret { val: None });
+
+    m.functions.push(AirFunction {
+        name: "too_many_multi_ptrs".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: params,
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks: vec![AirBasicBlock { insts }],
+    });
+
+    let err = lower_kernel(
+        &m,
+        "too_many_multi_ptrs",
+        &CompileOptions {
+            workgroup_size: [16, 1, 1],
+            ..Default::default()
+        },
+    )
+    .expect_err("exceeding MAX_MULTI_PTR_BASES must fail closed");
+    assert!(
+        err.to_string().contains("exceeding limit"),
+        "expected multi-origin limit error, got: {err}"
+    );
+}
+
+#[test]
+fn multi_origin_pointer_store_to_readonly_and_null_arms_fails_closed() {
+    // Vertex shaders force all storage buffers read-only; storing through a select
+    // between two read-only storage buffers must fail closed.
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_f4 = push_ty(&mut m, AirType::Vector { elem: ty_f32, len: 4 });
+    let ty_ptr_f32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_f4,
+            params: vec![ty_ptr_f32, ty_ptr_f32, ty_i32],
+            vararg: false,
+        },
+    );
+    let _ = ty_void;
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_f32, kind: AirValueKind::Const(AirConst::Float32(1.0)) },
+        AirValue { ty: ty_f4, kind: AirValueKind::Const(AirConst::Null) },
+    ];
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_vid = add_md(AirMd::String("air.vertex_id".to_string()));
+    let m_pos = add_md(AirMd::String("air.position".to_string()));
+    let o0 = add_md(AirMd::Node(vec![Some(m_pos)]));
+    let outs = add_md(AirMd::Node(vec![Some(o0)]));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_buf), Some(m_loc), Some(m_0)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_1)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_vid)]));
+    let args = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(outs), Some(args)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.vertex".to_string(), vec![root]);
+
+    let base = m.module_values.len();
+    let a_b0 = base;
+    let a_b1 = base + 1;
+    let a_vid = base + 2;
+    let v_cond = base + 3;
+    let v_sel = base + 4;
+    m.functions.push(AirFunction {
+        name: "ro_multi_store_vs".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_f4,
+        param_tys: vec![ty_ptr_f32, ty_ptr_f32, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_f32, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Cmp {
+                    result: v_cond,
+                    ty: ty_i1,
+                    pred: CmpPred::INe,
+                    lhs: a_vid,
+                    rhs: 1,
+                },
+                AirInst::Select {
+                    result: v_sel,
+                    ty: ty_ptr_f32,
+                    cond: v_cond,
+                    true_val: a_b0,
+                    false_val: a_b1,
+                },
+                AirInst::Store {
+                    ptr: v_sel,
+                    val: 4,
+                    align: 4,
+                },
+                AirInst::Ret { val: Some(5) },
+            ],
+        }],
+    });
+
+    let err = lower_shader(
+        &m,
+        "ro_multi_store_vs",
+        Some(ShaderStageKind::Vertex),
+        &CompileOptions::default(),
+    )
+    .expect_err("storing through read-only multi-origin pointer must fail closed");
+    assert!(
+        err.to_string().contains("read-only"),
+        "expected read-only multi-origin store error, got: {err}"
+    );
+}

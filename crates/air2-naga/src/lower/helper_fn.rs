@@ -34,6 +34,10 @@ pub(super) enum HelperParamBinding {
     FixedWordOffset(PtrBase),
     /// Pointer parameter specialized to a fixed module-global `PtrBase` with a dynamic byte offset argument.
     FixedByteOffset(PtrBase),
+    /// Multi-origin pointer parameter (module-global/null/disabled arms) with 4B-aligned word offset + tag args.
+    MultiWordOffset(u32),
+    /// Multi-origin pointer parameter (module-global/null/disabled arms) with dynamic byte offset + tag args.
+    MultiByteOffset(u32),
     /// Function-local `array<u32, num_words>` pointer argument with constant byte offset.
     LocalConstOffset { num_words: u32, const_off: u32 },
     /// Function-local `array<u32, num_words>` pointer argument with dynamic 4B word offset.
@@ -76,6 +80,7 @@ struct SavedFnState<'a> {
     ptr_align4: BTreeSet<ValueId>,
     ray_intersect_results: HashMap<ValueId, RayIntersectResult>,
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
+    alloca_dyn_ptr_loads: BTreeSet<naga::Handle<naga::LocalVariable>>,
     agg_ptr_bases: HashMap<(ValueId, Vec<u32>), PtrBase>,
     arg_values: HashMap<ValueId, naga::Handle<naga::Expression>>,
     nonfinite_tmp_var: Option<naga::Handle<naga::LocalVariable>>,
@@ -236,6 +241,50 @@ impl<'a> LowerCtx<'a> {
                             call_args.push(b_expr);
                         }
                     },
+                    PtrBase::Multi(multi_id) => {
+                        let arms = &self.multi_ptr_sets[multi_id as usize];
+                        if arms.iter().any(|b| {
+                            matches!(b, PtrBase::Local { .. } | PtrBase::LocalArg { .. })
+                        }) {
+                            return Err(AirError::Lower(format!(
+                                "cannot pass multi-origin pointer containing local alloca to outlined helper '{}'",
+                                callee_fn.name
+                            )));
+                        }
+                        let tag_expr = pinfo.tag.ok_or_else(|| {
+                            AirError::Lower(
+                                "internal error: multi-origin pointer missing runtime tag".to_string(),
+                            )
+                        })?;
+                        match pinfo.offset {
+                            ByteOffset::Const(c) if (c & 3) == 0 => {
+                                let w_expr = self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(c >> 2),
+                                ));
+                                bindings.push(HelperParamBinding::MultiWordOffset(multi_id));
+                                call_args.push(w_expr);
+                                call_args.push(tag_expr);
+                            }
+                            ByteOffset::Const(c) => {
+                                let b_expr = self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(c),
+                                ));
+                                bindings.push(HelperParamBinding::MultiByteOffset(multi_id));
+                                call_args.push(b_expr);
+                                call_args.push(tag_expr);
+                            }
+                            ByteOffset::WordDynamic(w_expr) => {
+                                bindings.push(HelperParamBinding::MultiWordOffset(multi_id));
+                                call_args.push(w_expr);
+                                call_args.push(tag_expr);
+                            }
+                            ByteOffset::Dynamic(b_expr) => {
+                                bindings.push(HelperParamBinding::MultiByteOffset(multi_id));
+                                call_args.push(b_expr);
+                                call_args.push(tag_expr);
+                            }
+                        }
+                    }
                     _ => match pinfo.offset {
                         ByteOffset::Const(c) => {
                             bindings.push(HelperParamBinding::FixedConstOffset(pinfo.base, c));
@@ -375,13 +424,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 HelperParamBinding::FixedConstOffset(base, off) => {
                     mod_ptr_bases.insert(param_vid, base);
-                    mod_ptr_info.insert(
-                        param_vid,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(off),
-                        },
-                    );
+                    mod_ptr_info.insert(param_vid, PtrInfo::single(base, ByteOffset::Const(off)));
                 }
                 HelperParamBinding::FixedWordOffset(base) => {
                     let arg_idx = new_fn.arguments.len() as u32;
@@ -395,13 +438,8 @@ impl<'a> LowerCtx<'a> {
                         naga::Span::UNDEFINED,
                     );
                     mod_ptr_bases.insert(param_vid, base);
-                    mod_ptr_info.insert(
-                        param_vid,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::WordDynamic(expr),
-                        },
-                    );
+                    mod_ptr_info
+                        .insert(param_vid, PtrInfo::single(base, ByteOffset::WordDynamic(expr)));
                 }
                 HelperParamBinding::FixedByteOffset(base) => {
                     let arg_idx = new_fn.arguments.len() as u32;
@@ -415,12 +453,60 @@ impl<'a> LowerCtx<'a> {
                         naga::Span::UNDEFINED,
                     );
                     mod_ptr_bases.insert(param_vid, base);
+                    mod_ptr_info.insert(param_vid, PtrInfo::single(base, ByteOffset::Dynamic(expr)));
+                }
+                HelperParamBinding::MultiWordOffset(multi_id) => {
+                    let off_idx = new_fn.arguments.len() as u32;
+                    new_fn.arguments.push(naga::FunctionArgument {
+                        name: Some(format!("p{ai}_word")),
+                        ty: self.ty_u32,
+                        binding: None,
+                    });
+                    let off_expr = new_fn.expressions.append(
+                        naga::Expression::FunctionArgument(off_idx),
+                        naga::Span::UNDEFINED,
+                    );
+                    let tag_idx = new_fn.arguments.len() as u32;
+                    new_fn.arguments.push(naga::FunctionArgument {
+                        name: Some(format!("p{ai}_tag")),
+                        ty: self.ty_u32,
+                        binding: None,
+                    });
+                    let tag_expr = new_fn.expressions.append(
+                        naga::Expression::FunctionArgument(tag_idx),
+                        naga::Span::UNDEFINED,
+                    );
+                    mod_ptr_bases.insert(param_vid, PtrBase::Multi(multi_id));
                     mod_ptr_info.insert(
                         param_vid,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Dynamic(expr),
-                        },
+                        PtrInfo::multi(multi_id, ByteOffset::WordDynamic(off_expr), tag_expr),
+                    );
+                }
+                HelperParamBinding::MultiByteOffset(multi_id) => {
+                    let off_idx = new_fn.arguments.len() as u32;
+                    new_fn.arguments.push(naga::FunctionArgument {
+                        name: Some(format!("p{ai}_byte")),
+                        ty: self.ty_u32,
+                        binding: None,
+                    });
+                    let off_expr = new_fn.expressions.append(
+                        naga::Expression::FunctionArgument(off_idx),
+                        naga::Span::UNDEFINED,
+                    );
+                    let tag_idx = new_fn.arguments.len() as u32;
+                    new_fn.arguments.push(naga::FunctionArgument {
+                        name: Some(format!("p{ai}_tag")),
+                        ty: self.ty_u32,
+                        binding: None,
+                    });
+                    let tag_expr = new_fn.expressions.append(
+                        naga::Expression::FunctionArgument(tag_idx),
+                        naga::Span::UNDEFINED,
+                    );
+                    mod_ptr_bases.insert(param_vid, PtrBase::Multi(multi_id));
+                    mod_ptr_info.insert(
+                        param_vid,
+                        PtrInfo::multi(multi_id, ByteOffset::Dynamic(off_expr), tag_expr),
                     );
                 }
                 HelperParamBinding::LocalConstOffset {
@@ -463,10 +549,7 @@ impl<'a> LowerCtx<'a> {
                     mod_ptr_bases.insert(param_vid, base);
                     mod_ptr_info.insert(
                         param_vid,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(const_off),
-                        },
+                        PtrInfo::single(base, ByteOffset::Const(const_off)),
                     );
                 }
                 HelperParamBinding::LocalWordOffset { num_words } => {
@@ -516,10 +599,7 @@ impl<'a> LowerCtx<'a> {
                     mod_ptr_bases.insert(param_vid, base);
                     mod_ptr_info.insert(
                         param_vid,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::WordDynamic(off_expr),
-                        },
+                        PtrInfo::single(base, ByteOffset::WordDynamic(off_expr)),
                     );
                 }
                 HelperParamBinding::LocalByteOffset { num_words } => {
@@ -569,10 +649,7 @@ impl<'a> LowerCtx<'a> {
                     mod_ptr_bases.insert(param_vid, base);
                     mod_ptr_info.insert(
                         param_vid,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Dynamic(off_expr),
-                        },
+                        PtrInfo::single(base, ByteOffset::Dynamic(off_expr)),
                     );
                 }
                 HelperParamBinding::FixedGlobalTexture {
@@ -592,10 +669,7 @@ impl<'a> LowerCtx<'a> {
                     mod_ptr_bases.insert(param_vid, base);
                     mod_ptr_info.insert(
                         param_vid,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(0),
-                        },
+                        PtrInfo::single(base, ByteOffset::Const(0)),
                     );
                 }
                 HelperParamBinding::FixedGlobalSampler { global, comparison } => {
@@ -603,10 +677,7 @@ impl<'a> LowerCtx<'a> {
                     mod_ptr_bases.insert(param_vid, base);
                     mod_ptr_info.insert(
                         param_vid,
-                        PtrInfo {
-                            base,
-                            offset: ByteOffset::Const(0),
-                        },
+                        PtrInfo::single(base, ByteOffset::Const(0)),
                     );
                 }
             }
@@ -634,6 +705,7 @@ impl<'a> LowerCtx<'a> {
             ptr_align4: std::mem::take(&mut self.ptr_align4),
             ray_intersect_results: std::mem::take(&mut self.ray_intersect_results),
             alloca_stored_ptr_base: std::mem::take(&mut self.alloca_stored_ptr_base),
+            alloca_dyn_ptr_loads: std::mem::take(&mut self.alloca_dyn_ptr_loads),
             agg_ptr_bases: std::mem::take(&mut self.agg_ptr_bases),
             arg_values: std::mem::replace(&mut self.arg_values, new_arg_values.clone()),
             nonfinite_tmp_var: self.nonfinite_tmp_var.take(),
@@ -678,6 +750,7 @@ impl<'a> LowerCtx<'a> {
         self.ptr_align4 = saved.ptr_align4;
         self.ray_intersect_results = saved.ray_intersect_results;
         self.alloca_stored_ptr_base = saved.alloca_stored_ptr_base;
+        self.alloca_dyn_ptr_loads = saved.alloca_dyn_ptr_loads;
         self.agg_ptr_bases = saved.agg_ptr_bases;
         self.arg_values = saved.arg_values;
         self.nonfinite_tmp_var = saved.nonfinite_tmp_var;

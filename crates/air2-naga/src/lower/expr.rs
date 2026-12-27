@@ -388,6 +388,10 @@ impl<'a> LowerCtx<'a> {
                     if let Some(&ppv) = self.ptr_phi_vars.get(result) {
                         let ptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
                         let off = self.emit_expr(out, naga::Expression::Load { pointer: ptr });
+                        let tag = ppv.tag_var.map(|tv| {
+                            let tptr = self.add_pre_emit(naga::Expression::LocalVariable(tv));
+                            self.emit_expr(out, naga::Expression::Load { pointer: tptr })
+                        });
                         if let Some(top) = self.ptr_scope_stack.last_mut() {
                             top.insert(
                                 *result,
@@ -398,6 +402,7 @@ impl<'a> LowerCtx<'a> {
                                     } else {
                                         ByteOffset::Dynamic(off)
                                     },
+                                    tag,
                                 },
                             );
                         }
@@ -442,7 +447,7 @@ impl<'a> LowerCtx<'a> {
                 ..
             } => {
                 let pinfo = self.compute_gep(*base, *source_elem_ty, indices, out, 0)?;
-                self.bind_ptr(*result, pinfo, out);
+                self.bind_ptr(*result, pinfo, out)?;
             }
             AirInst::Load {
                 result, ty, ptr, ..
@@ -454,37 +459,43 @@ impl<'a> LowerCtx<'a> {
                         ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => None,
                     };
                     let loaded_base = match pinfo.base {
-                        PtrBase::Local { local } => self
-                            .alloca_stored_ptr_base
-                            .get(&(local, slot_off))
-                            .or_else(|| self.alloca_stored_ptr_base.get(&(local, None)))
-                            .copied()
-                            .or_else(|| self.ptr_bases.get(result).copied())
-                            .unwrap_or(PtrBase::Null),
+                        PtrBase::Local { local } => {
+                            let lookup_off = if self.alloca_dyn_ptr_loads.contains(&local) {
+                                None
+                            } else {
+                                slot_off
+                            };
+                            self.alloca_stored_ptr_base
+                                .get(&(local, lookup_off))
+                                .or_else(|| self.alloca_stored_ptr_base.get(&(local, None)))
+                                .copied()
+                                .or_else(|| self.ptr_bases.get(result).copied())
+                                .unwrap_or(PtrBase::Null)
+                        }
                         _ => self.ptr_bases.get(result).copied().unwrap_or(PtrBase::Null),
                     };
-                    let off = self.load_u32_word(pinfo.base, pinfo.offset, out)?;
+                    let off = self.load_u32_word(pinfo, out)?;
                     let loaded_offset = if self.ptr_align4.contains(result) {
                         let w = self.offset_to_word_u32_expr(ByteOffset::Dynamic(off), out);
                         ByteOffset::WordDynamic(w)
                     } else {
                         ByteOffset::Dynamic(off)
                     };
-                    self.bind_ptr(
-                        *result,
-                        PtrInfo {
-                            base: loaded_base,
-                            offset: loaded_offset,
-                        },
-                        out,
-                    );
+                    let loaded_ptr = if let PtrBase::Multi(id) = loaded_base {
+                        let tag_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
+                        let tag = self.load_u32_word(tag_p, out)?;
+                        PtrInfo::multi(id, loaded_offset, tag)
+                    } else {
+                        PtrInfo::single(loaded_base, loaded_offset)
+                    };
+                    self.bind_ptr(*result, loaded_ptr, out)?;
                 } else if matches!(self.air.get_type(*ty)?, AirType::Int(64))
                     && self.i64_needs_hi.contains(result)
                     && pinfo.base != PtrBase::DisabledFc
                 {
-                    let lo = self.load_u32_word(pinfo.base, pinfo.offset, out)?;
+                    let lo = self.load_u32_word(pinfo, out)?;
                     let hi_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
-                    let hi = self.load_u32_word(hi_p.base, hi_p.offset, out)?;
+                    let hi = self.load_u32_word(hi_p, out)?;
                     self.bind_val_i64(*result, lo, Some(hi), out);
                 } else {
                     let val = self.emit_mem_load(pinfo, *ty, out, 0)?;
@@ -496,37 +507,61 @@ impl<'a> LowerCtx<'a> {
                 let val_ty = self.air.resolve_value(self.func, *val)?.ty;
                 if matches!(self.air.get_type(val_ty)?, AirType::Pointer { .. }) {
                     let stored_ptr = self.eval_ptr(*val, out)?;
-                    if let PtrBase::Local { local } = pinfo.base {
-                        if stored_ptr.base != PtrBase::Null {
-                            let slot_off = match pinfo.offset {
+                    let slot_base = if let PtrBase::Local { local } = pinfo.base {
+                        let slot_off = if self.alloca_dyn_ptr_loads.contains(&local) {
+                            None
+                        } else {
+                            match pinfo.offset {
                                 ByteOffset::Const(c) => Some(c),
                                 ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => None,
-                            };
-                            let key = (local, slot_off);
-                            if let Some(&prev) = self.alloca_stored_ptr_base.get(&key) {
-                                if prev != stored_ptr.base {
-                                    return Err(AirError::Lower(
-                                        "conflicting pointer bases stored into same alloca slot"
-                                            .to_string(),
-                                    ));
-                                }
-                            } else {
-                                self.alloca_stored_ptr_base.insert(key, stored_ptr.base);
                             }
-                            self.alloca_stored_ptr_base
-                                .entry((local, None))
-                                .or_insert(stored_ptr.base);
-                        }
-                    }
+                        };
+                        let key = (local, slot_off);
+                        let existing = self
+                            .alloca_stored_ptr_base
+                            .get(&key)
+                            .or_else(|| self.alloca_stored_ptr_base.get(&(local, None)))
+                            .copied();
+                        let merged = if self.is_undef_or_poison(*val) {
+                            existing.unwrap_or(PtrBase::Null)
+                        } else if let Some(prev) = existing {
+                            self.merge_ptr_bases(prev, stored_ptr.base)?
+                        } else {
+                            stored_ptr.base
+                        };
+                        self.alloca_stored_ptr_base.insert(key, merged);
+                        let dyn_merged = match self.alloca_stored_ptr_base.get(&(local, None)).copied() {
+                            Some(prev) => self.merge_ptr_bases(prev, merged)?,
+                            None => merged,
+                        };
+                        self.alloca_stored_ptr_base.insert((local, None), dyn_merged);
+                        Some(if self.alloca_dyn_ptr_loads.contains(&local) {
+                            dyn_merged
+                        } else {
+                            merged
+                        })
+                    } else if matches!(stored_ptr.base, PtrBase::Multi(_)) {
+                        return Err(AirError::Lower(
+                            "storing multi-origin pointer into non-local memory is unsupported"
+                                .to_string(),
+                        ));
+                    } else {
+                        None
+                    };
                     let off = self.offset_to_u32_expr(stored_ptr.offset, out);
-                    self.store_u32_word(pinfo.base, pinfo.offset, off, out)?;
+                    self.store_u32_word(pinfo, off, out)?;
+                    if let Some(sb @ PtrBase::Multi(_)) = slot_base {
+                        let tag = self.remap_ptr_tag_to_base(stored_ptr, sb, *val, out)?;
+                        let tag_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
+                        self.store_u32_word(tag_p, tag, out)?;
+                    }
                 } else if matches!(self.air.get_type(val_ty)?, AirType::Int(64)) {
                     if pinfo.base != PtrBase::DisabledFc {
                         let rhs = self.eval_value(*val, out)?;
                         let rhs_hi = self.eval_i64_hi_or_zero(*val, out)?;
-                        self.store_u32_word(pinfo.base, pinfo.offset, rhs, out)?;
+                        self.store_u32_word(pinfo, rhs, out)?;
                         let hi_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
-                        self.store_u32_word(hi_p.base, hi_p.offset, rhs_hi, out)?;
+                        self.store_u32_word(hi_p, rhs_hi, out)?;
                     }
                 } else {
                     let rhs = self.eval_value(*val, out)?;
@@ -585,46 +620,7 @@ impl<'a> LowerCtx<'a> {
                 let v = if matches!(self.air.get_type(op_ty)?, AirType::Pointer { .. }) {
                     let pl = self.eval_ptr(*lhs, out)?;
                     let pr = self.eval_ptr(*rhs, out)?;
-                    if pl.base != pr.base {
-                        match pred {
-                            CmpPred::IEq => self.add_pre_emit(naga::Expression::Literal(
-                                naga::Literal::Bool(false),
-                            )),
-                            CmpPred::INe => self.add_pre_emit(naga::Expression::Literal(
-                                naga::Literal::Bool(true),
-                            )),
-                            _ => {
-                                return Err(AirError::Lower(
-                                    "ordered pointer comparison across different buffers is unsupported"
-                                        .to_string(),
-                                ));
-                            }
-                        }
-                    } else {
-                        let ol = self.offset_to_u32_expr(pl.offset, out);
-                        let or = self.offset_to_u32_expr(pr.offset, out);
-                        let nop = match pred {
-                            CmpPred::IEq => naga::BinaryOperator::Equal,
-                            CmpPred::INe => naga::BinaryOperator::NotEqual,
-                            CmpPred::IUgt | CmpPred::ISgt => naga::BinaryOperator::Greater,
-                            CmpPred::IUge | CmpPred::ISge => naga::BinaryOperator::GreaterEqual,
-                            CmpPred::IUlt | CmpPred::ISlt => naga::BinaryOperator::Less,
-                            CmpPred::IUle | CmpPred::ISle => naga::BinaryOperator::LessEqual,
-                            _ => {
-                                return Err(AirError::Lower(
-                                    "invalid pointer comparison predicate".to_string(),
-                                ));
-                            }
-                        };
-                        self.emit_expr(
-                            out,
-                            naga::Expression::Binary {
-                                op: nop,
-                                left: ol,
-                                right: or,
-                            },
-                        )
-                    }
+                    self.emit_ptr_cmp(*pred, pl, pr, out)?
                 } else if matches!(self.air.get_type(op_ty)?, AirType::Int(64)) {
                     let l_lo = self.eval_value(*lhs, out)?;
                     let r_lo = self.eval_value(*rhs, out)?;
@@ -659,51 +655,75 @@ impl<'a> LowerCtx<'a> {
                 false_val,
             } => {
                 if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
-                    let pt = self.eval_ptr(*true_val, out)?;
-                    let pf = self.eval_ptr(*false_val, out)?;
-                    if pt.base != pf.base {
-                        return Err(AirError::Lower(
-                            "select between pointers from different address spaces/buffers is unsupported"
-                                .to_string(),
-                        ));
-                    }
-                    let c = self.eval_bool(*cond, out)?;
-                    let both_w = self.ptr_align4.contains(result)
-                        || ((matches!(pt.offset, ByteOffset::Const(v) if (v & 3) == 0)
-                            || matches!(pt.offset, ByteOffset::WordDynamic(_)))
-                            && (matches!(pf.offset, ByteOffset::Const(v) if (v & 3) == 0)
-                                || matches!(pf.offset, ByteOffset::WordDynamic(_))));
-                    let (ot, of) = if both_w {
-                        (
-                            self.offset_to_word_u32_expr(pt.offset, out),
-                            self.offset_to_word_u32_expr(pf.offset, out),
-                        )
+                    if self.is_undef_or_poison(*true_val) && !self.is_undef_or_poison(*false_val) {
+                        let pf = self.eval_ptr(*false_val, out)?;
+                        self.bind_ptr(*result, pf, out)?;
+                    } else if self.is_undef_or_poison(*false_val)
+                        && !self.is_undef_or_poison(*true_val)
+                    {
+                        let pt = self.eval_ptr(*true_val, out)?;
+                        self.bind_ptr(*result, pt, out)?;
                     } else {
-                        (
-                            self.offset_to_u32_expr(pt.offset, out),
-                            self.offset_to_u32_expr(pf.offset, out),
-                        )
-                    };
-                    let sel_off = self.emit_expr(
-                        out,
-                        naga::Expression::Select {
-                            condition: c,
-                            accept: ot,
-                            reject: of,
-                        },
-                    );
-                    self.bind_ptr(
-                        *result,
-                        PtrInfo {
-                            base: pt.base,
-                            offset: if both_w {
-                                ByteOffset::WordDynamic(sel_off)
-                            } else {
-                                ByteOffset::Dynamic(sel_off)
-                            },
-                        },
-                        out,
-                    );
+                        let pt = self.eval_ptr(*true_val, out)?;
+                        let pf = self.eval_ptr(*false_val, out)?;
+                        let c = self.eval_bool(*cond, out)?;
+                        let new_offset = match (pt.offset, pf.offset) {
+                            (ByteOffset::Const(a), ByteOffset::Const(b)) if a == b => {
+                                ByteOffset::Const(a)
+                            }
+                            _ => {
+                                let both_w = self.ptr_align4.contains(result)
+                                    || (Self::offset_is_word_aligned(pt.offset)
+                                        && Self::offset_is_word_aligned(pf.offset));
+                                let (ot, of) = if both_w {
+                                    (
+                                        self.offset_to_word_u32_expr(pt.offset, out),
+                                        self.offset_to_word_u32_expr(pf.offset, out),
+                                    )
+                                } else {
+                                    (
+                                        self.offset_to_u32_expr(pt.offset, out),
+                                        self.offset_to_u32_expr(pf.offset, out),
+                                    )
+                                };
+                                let sel_off = self.emit_expr(
+                                    out,
+                                    naga::Expression::Select {
+                                        condition: c,
+                                        accept: ot,
+                                        reject: of,
+                                    },
+                                );
+                                if both_w {
+                                    ByteOffset::WordDynamic(sel_off)
+                                } else {
+                                    ByteOffset::Dynamic(sel_off)
+                                }
+                            }
+                        };
+                        if pt.base == pf.base && !matches!(pt.base, PtrBase::Multi(_)) {
+                            self.bind_ptr(*result, PtrInfo::single(pt.base, new_offset), out)?;
+                        } else {
+                            let merged_base = self.merge_ptr_bases(pt.base, pf.base)?;
+                            let t_tag =
+                                self.remap_ptr_tag_to_base(pt, merged_base, *true_val, out)?;
+                            let f_tag =
+                                self.remap_ptr_tag_to_base(pf, merged_base, *false_val, out)?;
+                            let sel_tag = self.emit_expr(
+                                out,
+                                naga::Expression::Select {
+                                    condition: c,
+                                    accept: t_tag,
+                                    reject: f_tag,
+                                },
+                            );
+                            let pinfo = match merged_base {
+                                PtrBase::Multi(id) => PtrInfo::multi(id, new_offset, sel_tag),
+                                single => PtrInfo::single(single, new_offset),
+                            };
+                            self.bind_ptr(*result, pinfo, out)?;
+                        }
+                    }
                 } else {
                     let raw_c = self.eval_value(*cond, out)?;
                     let c = self.coerce_to_bool_like(raw_c, out);
@@ -1085,9 +1105,15 @@ impl<'a> LowerCtx<'a> {
                                 ByteOffset::Dynamic(cur)
                             }
                         };
-                        PtrInfo { base, offset }
+                        if matches!(base, PtrBase::Multi(_)) {
+                            return Err(AirError::Lower(
+                                "multi-origin pointer in cross-block aggregate is unsupported"
+                                    .to_string(),
+                            ));
+                        }
+                        PtrInfo::single(base, offset)
                     };
-                    self.bind_ptr(*result, pinfo, out);
+                    self.bind_ptr(*result, pinfo, out)?;
                     return Ok(());
                 }
                 let mut cur = self.eval_value(*agg, out)?;
@@ -1127,7 +1153,7 @@ impl<'a> LowerCtx<'a> {
             AirInst::Freeze { result, ty, val } => {
                 if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
                     let p = self.eval_ptr(*val, out)?;
-                    self.bind_ptr(*result, p, out);
+                    self.bind_ptr(*result, p, out)?;
                 } else {
                     let v = self.eval_value(*val, out)?;
                     self.bind_val(*result, v, out);
@@ -2697,13 +2723,13 @@ impl<'a> LowerCtx<'a> {
         match op {
             CastOp::AddrSpaceCast => {
                 let p = self.eval_ptr(operand, out)?;
-                self.bind_ptr(result, p, out);
+                self.bind_ptr(result, p, out)?;
                 return Ok(());
             }
             CastOp::BitCast => {
                 if matches!(self.air.get_type(dst_ty)?, AirType::Pointer { .. }) {
                     let p = self.eval_ptr(operand, out)?;
-                    self.bind_ptr(result, p, out);
+                    self.bind_ptr(result, p, out)?;
                     return Ok(());
                 }
                 let src = self.eval_value(operand, out)?;
@@ -2759,12 +2785,9 @@ impl<'a> LowerCtx<'a> {
                 let off = self.eval_value(operand, out)?;
                 self.bind_ptr(
                     result,
-                    PtrInfo {
-                        base: PtrBase::Null,
-                        offset: ByteOffset::Dynamic(off),
-                    },
+                    PtrInfo::single(PtrBase::Null, ByteOffset::Dynamic(off)),
                     out,
-                );
+                )?;
                 return Ok(());
             }
             _ => {}
@@ -3516,6 +3539,256 @@ impl<'a> LowerCtx<'a> {
             Err(AirError::Lower(format!(
                 "unsupported bitcast from {st:?} to {dt:?}"
             )))
+        }
+    }
+
+    fn emit_ptr_cmp(
+        &mut self,
+        pred: CmpPred,
+        pl: PtrInfo,
+        pr: PtrInfo,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let map_ordered_op = |p: CmpPred| -> Result<naga::BinaryOperator, AirError> {
+            match p {
+                CmpPred::IEq => Ok(naga::BinaryOperator::Equal),
+                CmpPred::INe => Ok(naga::BinaryOperator::NotEqual),
+                CmpPred::IUgt | CmpPred::ISgt => Ok(naga::BinaryOperator::Greater),
+                CmpPred::IUge | CmpPred::ISge => Ok(naga::BinaryOperator::GreaterEqual),
+                CmpPred::IUlt | CmpPred::ISlt => Ok(naga::BinaryOperator::Less),
+                CmpPred::IUle | CmpPred::ISle => Ok(naga::BinaryOperator::LessEqual),
+                _ => Err(AirError::Lower(
+                    "invalid pointer comparison predicate".to_string(),
+                )),
+            }
+        };
+
+        if !matches!(pl.base, PtrBase::Multi(_)) && !matches!(pr.base, PtrBase::Multi(_)) {
+            if pl.base != pr.base {
+                return match pred {
+                    CmpPred::IEq => Ok(self.add_pre_emit(naga::Expression::Literal(
+                        naga::Literal::Bool(false),
+                    ))),
+                    CmpPred::INe => Ok(self.add_pre_emit(naga::Expression::Literal(
+                        naga::Literal::Bool(true),
+                    ))),
+                    _ => Err(AirError::Lower(
+                        "ordered pointer comparison across different buffers is unsupported"
+                            .to_string(),
+                    )),
+                };
+            }
+            let ol = self.offset_to_u32_expr(pl.offset, out);
+            let or = self.offset_to_u32_expr(pr.offset, out);
+            let nop = map_ordered_op(pred)?;
+            return Ok(self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: nop,
+                    left: ol,
+                    right: or,
+                },
+            ));
+        }
+
+        let l_bases = self.expand_ptr_base(pl.base);
+        let r_bases = self.expand_ptr_base(pr.base);
+        let mut overlap: Vec<(usize, usize, PtrBase)> = Vec::new();
+        for (li, &lb) in l_bases.iter().enumerate() {
+            if let Some(ri) = r_bases.iter().position(|&rb| rb == lb) {
+                overlap.push((li, ri, lb));
+            }
+        }
+        if overlap.is_empty() {
+            return match pred {
+                CmpPred::IEq => Ok(self.add_pre_emit(naga::Expression::Literal(
+                    naga::Literal::Bool(false),
+                ))),
+                CmpPred::INe => Ok(self.add_pre_emit(naga::Expression::Literal(
+                    naga::Literal::Bool(true),
+                ))),
+                _ => Err(AirError::Lower(
+                    "ordered pointer comparison across different buffers is unsupported".to_string(),
+                )),
+            };
+        }
+
+        if !matches!(pred, CmpPred::IEq | CmpPred::INe) {
+            let ol = self.offset_to_u32_expr(pl.offset, out);
+            let or = self.offset_to_u32_expr(pr.offset, out);
+            let nop = map_ordered_op(pred)?;
+            return Ok(self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: nop,
+                    left: ol,
+                    right: or,
+                },
+            ));
+        }
+
+        let eq = if pl.base == pr.base {
+            let lt = pl.tag.ok_or_else(|| {
+                AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+            })?;
+            let rt = pr.tag.ok_or_else(|| {
+                AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+            })?;
+            let same_tag = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: lt,
+                    right: rt,
+                },
+            );
+            let ol = self.offset_to_u32_expr(pl.offset, out);
+            let or = self.offset_to_u32_expr(pr.offset, out);
+            let off_eq = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Equal,
+                    left: ol,
+                    right: or,
+                },
+            );
+            let off_match = if let Some(ni) = l_bases.iter().position(|&b| b == PtrBase::Null) {
+                let nlit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                    ni as u32,
+                )));
+                let is_null = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: lt,
+                        right: nlit,
+                    },
+                );
+                self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::LogicalOr,
+                        left: is_null,
+                        right: off_eq,
+                    },
+                )
+            } else {
+                off_eq
+            };
+            self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::LogicalAnd,
+                    left: same_tag,
+                    right: off_match,
+                },
+            )
+        } else {
+            let need_off_eq = overlap.iter().any(|&(_, _, b)| b != PtrBase::Null);
+            let off_eq = if need_off_eq {
+                let ol = self.offset_to_u32_expr(pl.offset, out);
+                let or = self.offset_to_u32_expr(pr.offset, out);
+                Some(self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: ol,
+                        right: or,
+                    },
+                ))
+            } else {
+                None
+            };
+            let mut acc: Option<naga::Handle<naga::Expression>> = None;
+            for (li, ri, b) in overlap {
+                let lc = if matches!(pl.base, PtrBase::Multi(_)) {
+                    let lt = pl.tag.ok_or_else(|| {
+                        AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+                    })?;
+                    let lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        li as u32,
+                    )));
+                    Some(self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Equal,
+                            left: lt,
+                            right: lit,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                let rc = if matches!(pr.base, PtrBase::Multi(_)) {
+                    let rt = pr.tag.ok_or_else(|| {
+                        AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+                    })?;
+                    let lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                        ri as u32,
+                    )));
+                    Some(self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Equal,
+                            left: rt,
+                            right: lit,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                let mut pair = match (lc, rc) {
+                    (Some(a), Some(c)) => self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::LogicalAnd,
+                            left: a,
+                            right: c,
+                        },
+                    ),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => self.add_pre_emit(naga::Expression::Literal(
+                        naga::Literal::Bool(true),
+                    )),
+                };
+                if b != PtrBase::Null {
+                    let oe = off_eq.expect("computed for non-Null overlap");
+                    pair = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::LogicalAnd,
+                            left: pair,
+                            right: oe,
+                        },
+                    );
+                }
+                acc = Some(match acc {
+                    Some(prev) => self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::LogicalOr,
+                            left: prev,
+                            right: pair,
+                        },
+                    ),
+                    None => pair,
+                });
+            }
+            acc.unwrap_or_else(|| {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(false)))
+            })
+        };
+
+        if pred == CmpPred::INe {
+            Ok(self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::LogicalNot,
+                    expr: eq,
+                },
+            ))
+        } else {
+            Ok(eq)
         }
     }
 

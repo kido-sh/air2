@@ -55,6 +55,7 @@ pub(super) const MAX_INLINED_INSTS: usize = 131_072;
 pub(super) const MAX_MEMOP_UNROLL_BYTES: u32 = 4096;
 pub(super) const MAX_RECURSION_DEPTH: u32 = 24;
 pub(super) const MAX_ARRAY_LEN: u32 = 65_536;
+pub(super) const MAX_MULTI_PTR_BASES: usize = 16;
 
 pub(super) const DEF_WG_SIZE: [u32; 3] = [64, 1, 1];
 pub(super) const DEF_DYN_TG_BYTES: u32 = 16 * 1024;
@@ -390,6 +391,9 @@ pub(crate) enum PtrBase {
     /// Speculatively hoisted loads return zero and stores are no-ops.
     DisabledFc,
     Null,
+    /// Dynamically selected pointer whose runtime backing buffer is chosen
+    /// from `LowerCtx::multi_ptr_sets[id]` by `PtrInfo::tag`.
+    Multi(u32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -404,6 +408,38 @@ pub(crate) enum ByteOffset {
 pub(crate) struct PtrInfo {
     pub(crate) base: PtrBase,
     pub(crate) offset: ByteOffset,
+    /// Runtime candidate-base index (`u32`) when `base` is `PtrBase::Multi(_)`.
+    pub(crate) tag: Option<naga::Handle<naga::Expression>>,
+}
+
+impl PtrInfo {
+    pub(crate) const fn single(base: PtrBase, offset: ByteOffset) -> Self {
+        Self {
+            base,
+            offset,
+            tag: None,
+        }
+    }
+
+    pub(crate) const fn multi(
+        id: u32,
+        offset: ByteOffset,
+        tag: naga::Handle<naga::Expression>,
+    ) -> Self {
+        Self {
+            base: PtrBase::Multi(id),
+            offset,
+            tag: Some(tag),
+        }
+    }
+
+    pub(crate) const fn with_offset(self, offset: ByteOffset) -> Self {
+        Self {
+            base: self.base,
+            offset,
+            tag: self.tag,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +459,8 @@ pub(super) enum MmaScratchMode {
 pub(super) struct PtrPhiVar {
     base: PtrBase,
     offset_var: naga::Handle<naga::LocalVariable>,
+    /// Companion `u32` tag local variable when `base` is `PtrBase::Multi(_)`.
+    tag_var: Option<naga::Handle<naga::LocalVariable>>,
     /// True when statically proven 4-byte aligned (`offset_var` stores u32 word offsets).
     word_aligned: bool,
 }
@@ -469,6 +507,9 @@ pub(crate) struct LowerCtx<'a> {
     // Pointer provenance for globals, args, allocas, GEPs, bitcasts, and pointer-typed allocas.
     pub(crate) ptr_bases: HashMap<ValueId, PtrBase>,
     pub(crate) ptr_info: HashMap<ValueId, PtrInfo>,
+    /// Interned candidate base sets for `PtrBase::Multi(id)` (canonically sorted, >= 2 entries).
+    pub(crate) multi_ptr_sets: Vec<Vec<PtrBase>>,
+    pub(crate) multi_ptr_intern: HashMap<Vec<PtrBase>, u32>,
     ptr_phi_vars: HashMap<ValueId, PtrPhiVar>,
     /// Pointer ValueIds statically proven to be 4-byte aligned at every execution.
     ptr_align4: BTreeSet<ValueId>,
@@ -476,6 +517,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) ray_intersect_results: HashMap<ValueId, crate::raytracing::RayIntersectResult>,
     /// Keyed by `(local_var, const_byte_offset)` (None = dynamic offset slot).
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
+    /// Allocas that receive at least one dynamic-offset pointer load (must unify all slot tags).
+    alloca_dyn_ptr_loads: BTreeSet<naga::Handle<naga::LocalVariable>>,
     /// Static pointer provenance for fields of pointer-bearing aggregates (`InsertValue`/`ExtractValue`).
     agg_ptr_bases: HashMap<(ValueId, Vec<u32>), PtrBase>,
 
@@ -704,10 +747,13 @@ impl<'a> LowerCtx<'a> {
             naga_size_cache: HashMap::new(),
             ptr_bases: HashMap::new(),
             ptr_info: HashMap::new(),
+            multi_ptr_sets: Vec::new(),
+            multi_ptr_intern: HashMap::new(),
             ptr_phi_vars: HashMap::new(),
             ptr_align4: BTreeSet::new(),
             ray_intersect_results: HashMap::new(),
             alloca_stored_ptr_base: HashMap::new(),
+            alloca_dyn_ptr_loads: BTreeSet::new(),
             agg_ptr_bases: HashMap::new(),
             fc_overrides: HashMap::new(),
             builtin_args: HashMap::new(),
