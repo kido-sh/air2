@@ -20,46 +20,106 @@ const SPV_MAGIC: u32 = 0x0723_0203;
 const SPV_HDR_WORDS: usize = 5;
 const SPV_VER_1_4: u32 = 0x0001_0400;
 
+const OP_NOP: u16 = 0;
 const OP_SOURCE_CONT: u16 = 2;
 const OP_SOURCE: u16 = 3;
 const OP_SOURCE_EXT: u16 = 4;
 const OP_NAME: u16 = 5;
 const OP_MEMBER_NAME: u16 = 6;
 const OP_STRING: u16 = 7;
+const OP_LINE: u16 = 8;
 const OP_EXTENSION: u16 = 10;
 const OP_EXT_INST_IMP: u16 = 11;
+const OP_EXT_INST: u16 = 12;
 const OP_MEM_MODEL: u16 = 14;
 const OP_ENTRY_POINT: u16 = 15;
 const OP_EXEC_MODE: u16 = 16;
 const OP_CAPABILITY: u16 = 17;
 const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VEC: u16 = 23;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_PTR: u16 = 32;
+const OP_CONSTANT: u16 = 43;
 const OP_SPEC_CONST: u16 = 50;
 const OP_SPEC_COMP: u16 = 51;
 const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
+const OP_COPY_MEMORY: u16 = 63;
+const OP_COPY_MEMORY_SIZED: u16 = 64;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
+const OP_ARRAY_LENGTH: u16 = 68;
 const OP_DECORATE: u16 = 71;
 const OP_MEM_DECORATE: u16 = 72;
 const OP_DEC_GROUP: u16 = 73;
 const OP_GRP_DECORATE: u16 = 74;
 const OP_GRP_MEM_DEC: u16 = 75;
+const OP_VECTOR_SHUFFLE: u16 = 79;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_COMPOSITE_INSERT: u16 = 82;
 const OP_COPY_OBJECT: u16 = 83;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
+const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+const OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD: u16 = 91;
+const OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD: u16 = 92;
+const OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u16 = 93;
+const OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u16 = 94;
 const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_GATHER: u16 = 96;
+const OP_IMAGE_DREF_GATHER: u16 = 97;
 const OP_IMAGE_READ: u16 = 98;
 const OP_IMAGE_WRITE: u16 = 99;
+const OP_LOOP_MERGE: u16 = 246;
+const OP_SELECTION_MERGE: u16 = 247;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
+const OP_KILL: u16 = 252;
+const OP_RETURN: u16 = 253;
+const OP_UNREACHABLE: u16 = 255;
+const OP_LIFETIME_START: u16 = 256;
+const OP_LIFETIME_STOP: u16 = 257;
+const OP_GROUP_IADD: u16 = 267;
+const OP_GROUP_UMAX: u16 = 272;
+const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u16 = 305;
+const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u16 = 306;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 307;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 308;
+const OP_IMAGE_SPARSE_SAMPLE_PROJ_IMPLICIT_LOD: u16 = 309;
+const OP_IMAGE_SPARSE_SAMPLE_PROJ_EXPLICIT_LOD: u16 = 310;
+const OP_IMAGE_SPARSE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u16 = 311;
+const OP_IMAGE_SPARSE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u16 = 312;
+const OP_IMAGE_SPARSE_FETCH: u16 = 313;
+const OP_IMAGE_SPARSE_GATHER: u16 = 314;
+const OP_IMAGE_SPARSE_DREF_GATHER: u16 = 315;
+const OP_NO_LINE: u16 = 317;
+const OP_IMAGE_SPARSE_READ: u16 = 320;
 const OP_MOD_PROCESSED: u16 = 330;
 const OP_EXEC_MODE_ID: u16 = 331;
 const OP_DECORATE_ID: u16 = 332;
+const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 344;
+const OP_GROUP_NON_UNIFORM_IADD: u16 = 350;
+const OP_GROUP_NON_UNIFORM_LOGICAL_XOR: u16 = 364;
+const OP_TERMINATE_INVOCATION: u16 = 4416;
+const OP_COOP_MAT_LOAD_KHR: u16 = 4457;
+const OP_COOP_MAT_STORE_KHR: u16 = 4458;
+const OP_COOP_MAT_MUL_ADD_KHR: u16 = 4459;
+const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
 const OP_DECORATE_STR: u16 = 5632;
 const OP_MEM_DEC_STR: u16 = 5633;
+
+const MEM_OP_ALIGNED: u32 = 0x0002;
+const MEM_OP_MAKE_PTR_AVAIL: u32 = 0x0008;
+const MEM_OP_MAKE_PTR_VIS: u32 = 0x0010;
+const MEM_OP_KNOWN_MASK: u32 = 0x003F;
 
 const CAP_INPUT_ATT: u32 = 40;
 const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
@@ -292,6 +352,199 @@ pub fn strip_non_explicit_array_strides(words: &[u32]) -> Result<Vec<u32>, AirEr
     Ok(out)
 }
 
+fn slice_contains_id(inst: &[u32], start: usize, end: usize, target_id: u32) -> bool {
+    if start >= inst.len() {
+        return false;
+    }
+    let hi = end.min(inst.len());
+    start < hi && inst[start..hi].contains(&target_id)
+}
+
+fn slice_contains_id_from(inst: &[u32], start: usize, target_id: u32) -> bool {
+    start < inst.len() && inst[start..].contains(&target_id)
+}
+
+/// Inspect one SPIR-V `Memory Operands` mask and its trailing operands, returning
+/// `(references_target_id, words_consumed)`.
+fn scan_one_memory_operand_set(words: &[u32], target_id: u32) -> (bool, usize) {
+    if words.is_empty() {
+        return (false, 0);
+    }
+    let mask = words[0];
+    let mut idx = 1usize;
+    if (mask & MEM_OP_ALIGNED) != 0 {
+        // Aligned takes a literal byte alignment word, not an <id>.
+        idx = idx.saturating_add(1).min(words.len());
+    }
+    if (mask & MEM_OP_MAKE_PTR_AVAIL) != 0 {
+        if words.get(idx) == Some(&target_id) {
+            return (true, words.len());
+        }
+        idx = idx.saturating_add(1).min(words.len());
+    }
+    if (mask & MEM_OP_MAKE_PTR_VIS) != 0 {
+        if words.get(idx) == Some(&target_id) {
+            return (true, words.len());
+        }
+        idx = idx.saturating_add(1).min(words.len());
+    }
+    if (mask & !MEM_OP_KNOWN_MASK) != 0 {
+        // Unknown extension mask bits: fail closed across any remaining operand words.
+        return (words[idx..].contains(&target_id), words.len());
+    }
+    (false, idx)
+}
+
+fn memory_operands_reference_id(mem_ops: &[u32], target_id: u32, allow_pair: bool) -> bool {
+    let (hit, consumed) = scan_one_memory_operand_set(mem_ops, target_id);
+    if hit || consumed >= mem_ops.len() {
+        return hit;
+    }
+    if allow_pair {
+        let rest = &mem_ops[consumed..];
+        let (hit2, consumed2) = scan_one_memory_operand_set(rest, target_id);
+        if hit2 || consumed2 >= rest.len() {
+            return hit2;
+        }
+        return rest[consumed2..].contains(&target_id);
+    }
+    mem_ops[consumed..].contains(&target_id)
+}
+
+/// Return true if SPIR-V instruction `inst` references `target_id` in any actual `<id>`
+/// operand position, skipping literal immediates, enum/mask words, and literal strings.
+///
+/// Unknown opcodes fail closed by scanning all operand words (`&inst[1..]`).
+fn inst_references_id(inst: &[u32], target_id: u32) -> bool {
+    if inst.len() <= 1 {
+        return false;
+    }
+    let op = (inst[0] & 0xFFFF) as u16;
+    match op {
+        OP_NOP
+        | OP_SOURCE_CONT
+        | OP_SOURCE
+        | OP_SOURCE_EXT
+        | OP_EXTENSION
+        | OP_MEM_MODEL
+        | OP_CAPABILITY
+        | OP_FUNCTION_END
+        | OP_KILL
+        | OP_RETURN
+        | OP_UNREACHABLE
+        | OP_NO_LINE
+        | OP_MOD_PROCESSED
+        | OP_TERMINATE_INVOCATION
+        | OP_DEMOTE_TO_HELPER_INVOCATION => false,
+
+        OP_NAME
+        | OP_MEMBER_NAME
+        | OP_STRING
+        | OP_LINE
+        | OP_EXT_INST_IMP
+        | OP_EXEC_MODE
+        | OP_TYPE_INT
+        | OP_TYPE_FLOAT
+        | OP_DECORATE
+        | OP_MEM_DECORATE
+        | OP_SELECTION_MERGE
+        | OP_LIFETIME_START
+        | OP_LIFETIME_STOP
+        | OP_DECORATE_STR
+        | OP_MEM_DEC_STR => slice_contains_id(inst, 1, 2, target_id),
+
+        OP_EXEC_MODE_ID | OP_DECORATE_ID => {
+            slice_contains_id(inst, 1, 2, target_id)
+                || slice_contains_id_from(inst, 3, target_id)
+        }
+
+        OP_CONSTANT | OP_SPEC_CONST | OP_LOOP_MERGE | OP_SWITCH => {
+            slice_contains_id(inst, 1, 3, target_id)
+        }
+
+        OP_FUNCTION | OP_VARIABLE => {
+            slice_contains_id(inst, 1, 3, target_id)
+                || slice_contains_id_from(inst, 4, target_id)
+        }
+
+        OP_ARRAY_LENGTH | OP_COMPOSITE_EXTRACT | OP_BRANCH_CONDITIONAL => {
+            slice_contains_id(inst, 1, 4, target_id)
+        }
+
+        OP_EXT_INST
+        | OP_IMAGE_WRITE
+        | OP_GROUP_IADD..=OP_GROUP_UMAX
+        | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+        | OP_GROUP_NON_UNIFORM_IADD..=OP_GROUP_NON_UNIFORM_LOGICAL_XOR => {
+            slice_contains_id(inst, 1, 4, target_id)
+                || slice_contains_id_from(inst, 5, target_id)
+        }
+
+        OP_VECTOR_SHUFFLE | OP_COMPOSITE_INSERT => slice_contains_id(inst, 1, 5, target_id),
+
+        OP_IMAGE_SAMPLE_IMPLICIT_LOD
+        | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+        | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
+        | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD
+        | OP_IMAGE_FETCH
+        | OP_IMAGE_READ
+        | OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
+        | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
+        | OP_IMAGE_SPARSE_SAMPLE_PROJ_IMPLICIT_LOD
+        | OP_IMAGE_SPARSE_SAMPLE_PROJ_EXPLICIT_LOD
+        | OP_IMAGE_SPARSE_FETCH
+        | OP_IMAGE_SPARSE_READ => {
+            slice_contains_id(inst, 1, 5, target_id)
+                || slice_contains_id_from(inst, 6, target_id)
+        }
+
+        OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+        | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+        | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
+        | OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
+        | OP_IMAGE_GATHER
+        | OP_IMAGE_DREF_GATHER
+        | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+        | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+        | OP_IMAGE_SPARSE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
+        | OP_IMAGE_SPARSE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
+        | OP_IMAGE_SPARSE_GATHER
+        | OP_IMAGE_SPARSE_DREF_GATHER => {
+            slice_contains_id(inst, 1, 6, target_id)
+                || slice_contains_id_from(inst, 7, target_id)
+        }
+
+        OP_COOP_MAT_MUL_ADD_KHR => slice_contains_id(inst, 1, 6, target_id),
+
+        OP_LOAD => {
+            slice_contains_id(inst, 1, 4, target_id)
+                || memory_operands_reference_id(inst.get(4..).unwrap_or(&[]), target_id, false)
+        }
+        OP_STORE => {
+            slice_contains_id(inst, 1, 3, target_id)
+                || memory_operands_reference_id(inst.get(3..).unwrap_or(&[]), target_id, false)
+        }
+        OP_COPY_MEMORY => {
+            slice_contains_id(inst, 1, 3, target_id)
+                || memory_operands_reference_id(inst.get(3..).unwrap_or(&[]), target_id, true)
+        }
+        OP_COPY_MEMORY_SIZED => {
+            slice_contains_id(inst, 1, 4, target_id)
+                || memory_operands_reference_id(inst.get(4..).unwrap_or(&[]), target_id, true)
+        }
+        OP_COOP_MAT_LOAD_KHR => {
+            slice_contains_id(inst, 1, 6, target_id)
+                || memory_operands_reference_id(inst.get(6..).unwrap_or(&[]), target_id, false)
+        }
+        OP_COOP_MAT_STORE_KHR => {
+            slice_contains_id(inst, 1, 5, target_id)
+                || memory_operands_reference_id(inst.get(5..).unwrap_or(&[]), target_id, false)
+        }
+
+        _ => slice_contains_id_from(inst, 1, target_id),
+    }
+}
+
 fn validate_and_scan(words: &[u32], spec_id_base: u32) -> Result<SpvScan, AirError> {
     let non_explicit_arrays = collect_non_explicit_array_types(words)?;
     let mut has_local_size = false;
@@ -353,7 +606,13 @@ fn validate_and_scan(words: &[u32], spec_id_base: u32) -> Result<SpvScan, AirErr
             if op == OP_FUNCTION {
                 in_funcs = true;
             }
-            if in_funcs && op != OP_LOAD && inst[1..].contains(&wg_var) {
+            let unsupported_ref = if op == OP_LOAD {
+                slice_contains_id(inst, 1, 3, wg_var)
+                    || memory_operands_reference_id(inst.get(4..).unwrap_or(&[]), wg_var, false)
+            } else {
+                inst_references_id(inst, wg_var)
+            };
+            if in_funcs && unsupported_ref {
                 return Err(AirError::Backend(format!(
                     "unsupported instruction opcode {op} referencing BuiltIn WorkgroupSize variable %{wg_var}"
                 )));
@@ -2435,6 +2694,194 @@ mod tests {
             "all non-SubpassData storage images must use ImageFormat::Unknown (0), got {imgs:?}"
         );
         maybe_run_spirv_val(&spv_words, "storage_image_write_without_format");
+    }
+
+    #[test]
+    fn patch_local_size_id_ignores_literal_operands_matching_workgroup_size_var_id() {
+        // Assign %43 to BuiltIn WorkgroupSize so its numeric ID collides with
+        // GLSL.std.450 FClamp (43) in OpExtInst and literal operands in other ops.
+        const WG_VAR_ID: u32 = 43;
+        const GLSL_FCLAMP: u32 = 43;
+        const OP_TYPE_VOID: u16 = 19;
+        const OP_TYPE_FN: u16 = 33;
+        const OP_LABEL: u16 = 248;
+        const OP_BRANCH: u16 = 249;
+
+        let build_compute_spv = |extra_body_insts: &[&[u32]]| -> Vec<u32> {
+            let mut w = vec![SPV_MAGIC, 0x0001_0300, 0, 128, 0];
+            w.extend_from_slice(&[pack_hdr(2, OP_CAPABILITY), 1]);
+            // OpExtInstImport %10 "GLSL.std.450"
+            let glsl_name = encode_spv_string("GLSL.std.450");
+            w.push(pack_hdr(2 + glsl_name.len(), OP_EXT_INST_IMP));
+            w.push(10);
+            w.extend_from_slice(&glsl_name);
+            w.extend_from_slice(&[pack_hdr(3, OP_MEM_MODEL), 0, 1]);
+            // OpEntryPoint GLCompute(5) %20 "main" %43
+            let ep_name = encode_spv_string("main");
+            w.push(pack_hdr(3 + ep_name.len() + 1, OP_ENTRY_POINT));
+            w.push(5);
+            w.push(20);
+            w.extend_from_slice(&ep_name);
+            w.push(WG_VAR_ID);
+            // OpExecutionMode %20 LocalSize 8 8 1
+            w.extend_from_slice(&[pack_hdr(6, OP_EXEC_MODE), 20, EXEC_LOCAL_SIZE, 8, 8, 1]);
+            // OpDecorate %43 BuiltIn WorkgroupSize
+            w.extend_from_slice(&[pack_hdr(4, OP_DECORATE), WG_VAR_ID, DEC_BUILTIN, BI_WG_SIZE]);
+            // Types: %1=void, %2=fn()->void, %3=u32, %4=v3u, %5=ptr<Input,v3u>, %6=f32, %7=ptr<Function,u32>
+            w.extend_from_slice(&[pack_hdr(2, OP_TYPE_VOID), 1]);
+            w.extend_from_slice(&[pack_hdr(3, OP_TYPE_FN), 2, 1]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_INT), 3, 32, 0]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_VEC), 4, 3, 3]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_PTR), 5, SC_INPUT, 4]);
+            w.extend_from_slice(&[pack_hdr(3, OP_TYPE_FLOAT), 6, 32]);
+            w.extend_from_slice(&[pack_hdr(4, OP_TYPE_PTR), 7, 7, 3]);
+            // Constants: %30 = f32 0.0, %31 = u32 0
+            w.extend_from_slice(&[pack_hdr(4, OP_CONSTANT), 6, 30, 0]);
+            w.extend_from_slice(&[pack_hdr(4, OP_CONSTANT), 3, 31, 0]);
+            // OpVariable %5 %43 Input
+            w.extend_from_slice(&[pack_hdr(4, OP_VARIABLE), 5, WG_VAR_ID, SC_INPUT]);
+            // Function %20
+            w.extend_from_slice(&[pack_hdr(5, OP_FUNCTION), 1, 20, 0, 2]);
+            w.extend_from_slice(&[pack_hdr(2, OP_LABEL), 21]);
+            // Local scratch %22 for store/copy tests
+            w.extend_from_slice(&[pack_hdr(4, OP_VARIABLE), 7, 22, 7]);
+            // Valid OpLoad of BuiltIn WorkgroupSize %43 -> %23
+            w.extend_from_slice(&[pack_hdr(4, OP_LOAD), 4, 23, WG_VAR_ID]);
+            for inst in extra_body_insts {
+                w.extend_from_slice(inst);
+            }
+            w.extend_from_slice(&[pack_hdr(1, OP_RETURN)]);
+            w.extend_from_slice(&[pack_hdr(1, OP_FUNCTION_END)]);
+            w
+        };
+
+        // 1. OpExtInst GLSL.std.450 FClamp(43) plus literal immediates == 43 in
+        //    CompositeExtract, CompositeInsert, VectorShuffle, Switch, Store(Aligned),
+        //    CopyMemory, LoopMerge, and SelectionMerge must all succeed.
+        let ext_fclamp = [
+            pack_hdr(8, OP_EXT_INST),
+            6,
+            50,
+            10,
+            GLSL_FCLAMP,
+            30,
+            30,
+            30,
+        ];
+        let comp_extract = [pack_hdr(5, OP_COMPOSITE_EXTRACT), 3, 51, 23, WG_VAR_ID];
+        let comp_insert = [pack_hdr(6, OP_COMPOSITE_INSERT), 4, 52, 31, 23, WG_VAR_ID];
+        let vec_shuffle = [
+            pack_hdr(8, OP_VECTOR_SHUFFLE),
+            4,
+            53,
+            23,
+            23,
+            WG_VAR_ID,
+            1,
+            2,
+        ];
+        let store_aligned = [
+            pack_hdr(5, OP_STORE),
+            22,
+            31,
+            MEM_OP_ALIGNED,
+            WG_VAR_ID,
+        ];
+        let copy_mem = [
+            pack_hdr(5, OP_COPY_MEMORY),
+            22,
+            22,
+            MEM_OP_ALIGNED,
+            WG_VAR_ID,
+        ];
+        let sel_merge = [pack_hdr(3, OP_SELECTION_MERGE), 24, WG_VAR_ID];
+        let switch_inst = [pack_hdr(5, OP_SWITCH), 31, 24, WG_VAR_ID, 24];
+        let merge_lbl = [pack_hdr(2, OP_LABEL), 24];
+        let loop_merge = [pack_hdr(4, OP_LOOP_MERGE), 25, 25, WG_VAR_ID];
+        let br_exit = [pack_hdr(2, OP_BRANCH), 25];
+        let exit_lbl = [pack_hdr(2, OP_LABEL), 25];
+
+        let ok_spv = build_compute_spv(&[
+            &ext_fclamp,
+            &comp_extract,
+            &comp_insert,
+            &vec_shuffle,
+            &store_aligned,
+            &copy_mem,
+            &sel_merge,
+            &switch_inst,
+            &merge_lbl,
+            &loop_merge,
+            &br_exit,
+            &exit_lbl,
+        ]);
+        let patched = patch_local_size_id(&ok_spv, 1000)
+            .expect("literal operands numerically equal to BuiltIn WorkgroupSize ID must not fail");
+
+        let mut saw_ext_fclamp = false;
+        let mut saw_copy_wg = false;
+        let mut saw_old_wg_var = false;
+        let mut pos = SPV_HDR_WORDS;
+        while pos < patched.len() {
+            let wc = (patched[pos] >> 16) as usize;
+            let op = (patched[pos] & 0xFFFF) as u16;
+            let inst = &patched[pos..pos + wc];
+            if op == OP_EXT_INST && inst.get(4) == Some(&GLSL_FCLAMP) {
+                saw_ext_fclamp = true;
+            }
+            if op == OP_COPY_OBJECT && inst.get(2) == Some(&23) {
+                saw_copy_wg = true;
+            }
+            if op == OP_VARIABLE && inst.get(2) == Some(&WG_VAR_ID) {
+                saw_old_wg_var = true;
+            }
+            pos += wc;
+        }
+        assert!(saw_ext_fclamp, "OpExtInst FClamp must be preserved");
+        assert!(saw_copy_wg, "OpLoad of WorkgroupSize must be rewritten to OpCopyObject");
+        assert!(!saw_old_wg_var, "original BuiltIn WorkgroupSize OpVariable must be removed");
+
+        // 2. Genuinely unsupported <id> references to %43 must still fail closed.
+        let bad_access_chain = [pack_hdr(5, OP_ACCESS_CHAIN), 7, 60, WG_VAR_ID, 31];
+        let err_ac = patch_local_size_id(&build_compute_spv(&[&bad_access_chain]), 1000)
+            .expect_err("OpAccessChain referencing WorkgroupSize variable must fail closed");
+        assert!(
+            err_ac.to_string().contains("opcode 65"),
+            "expected opcode 65 error, got: {err_ac}"
+        );
+
+        let bad_ext_arg = [
+            pack_hdr(8, OP_EXT_INST),
+            6,
+            61,
+            10,
+            GLSL_FCLAMP,
+            WG_VAR_ID,
+            30,
+            30,
+        ];
+        let err_ext = patch_local_size_id(&build_compute_spv(&[&bad_ext_arg]), 1000)
+            .expect_err("OpExtInst passing WorkgroupSize variable as <id> arg must fail closed");
+        assert!(
+            err_ext.to_string().contains("opcode 12"),
+            "expected opcode 12 error, got: {err_ext}"
+        );
+
+        let bad_store_ptr = [pack_hdr(3, OP_STORE), WG_VAR_ID, 23];
+        let err_st = patch_local_size_id(&build_compute_spv(&[&bad_store_ptr]), 1000)
+            .expect_err("OpStore targeting WorkgroupSize variable must fail closed");
+        assert!(
+            err_st.to_string().contains("opcode 62"),
+            "expected opcode 62 error, got: {err_st}"
+        );
+
+        let bad_copy_obj = [pack_hdr(4, OP_COPY_OBJECT), 5, 62, WG_VAR_ID];
+        let err_co = patch_local_size_id(&build_compute_spv(&[&bad_copy_obj]), 1000)
+            .expect_err("OpCopyObject referencing WorkgroupSize variable must fail closed");
+        assert!(
+            err_co.to_string().contains("opcode 83"),
+            "expected opcode 83 error, got: {err_co}"
+        );
     }
 }
 
