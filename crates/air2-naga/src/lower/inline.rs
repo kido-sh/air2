@@ -133,11 +133,18 @@ fn select_outlined_helpers(
 
     // Verify caller pointer arguments match callee parameter address spaces:
     // - Buffer/resource params (addr_space 1..=3) must not receive local/stack pointers.
-    // - Local/thread params (addr_space 0) must receive local/stack pointers (not buffers
+    // - Local/thread params (addr_space 0) must receive a single-origin local/stack pointer
+    //   (not buffers, not multi-origin merges like `phi(alloca, null)` or `select(c, a1, a2)`,
     //   and not allocas that store pointer values).
     for &caller_idx in &reachable_topo {
         let caller = &air.functions[caller_idx];
-        let local_derived = collect_local_derived_ptrs(air, caller);
+        let local_origins = collect_local_ptr_origins(air, caller);
+        let local_derived: BTreeSet<ValueId> = local_origins
+            .iter()
+            .filter_map(|(&vid, &orig)| {
+                matches!(orig, LocalOrigin::Single(_) | LocalOrigin::MultiLocal).then_some(vid)
+            })
+            .collect();
         let ptr_storing_locals = collect_ptr_storing_local_ptrs(air, caller, &local_derived);
         for bb in &caller.blocks {
             for inst in &bb.insts {
@@ -158,8 +165,10 @@ fn select_outlined_helpers(
                                     break;
                                 };
                                 if *addr_space == 0 {
-                                    if !local_derived.contains(&arg_v)
-                                        || ptr_storing_locals.contains(&arg_v)
+                                    if !matches!(
+                                        local_origins.get(&arg_v),
+                                        Some(LocalOrigin::Single(_))
+                                    ) || ptr_storing_locals.contains(&arg_v)
                                     {
                                         candidate[*ci] = false;
                                         break;
@@ -594,6 +603,7 @@ fn collect_ptr_storing_local_ptrs(
                         operand,
                         ..
                     } => Some((*result, *operand)),
+                    AirInst::Freeze { result, val, .. } => Some((*result, *val)),
                     _ => None,
                 };
                 if let Some((res, base)) = pair {
@@ -613,10 +623,38 @@ fn collect_ptr_storing_local_ptrs(
     bad
 }
 
-/// Collect all pointer `ValueId`s in `f` that may derive from a local `Alloca`.
-fn collect_local_derived_ptrs(air: &AirModule, f: &AirFunction) -> BTreeSet<ValueId> {
-    let mut local = BTreeSet::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalOrigin {
+    /// Known single local root (`Alloca` or `addr_space 0|5` function parameter).
+    Single(ValueId),
+    /// Non-local pointer origin (`null`, buffer/global parameter, load, call, etc.).
+    NonLocal,
+    /// Merges multiple distinct local roots or mixes a local root with a non-local/null origin.
+    MultiLocal,
+}
+
+impl LocalOrigin {
+    fn join(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (None, x) | (x, None) => x,
+            (Some(Self::Single(x)), Some(Self::Single(y))) if x == y => Some(Self::Single(x)),
+            (Some(Self::NonLocal), Some(Self::NonLocal)) => Some(Self::NonLocal),
+            (Some(Self::Single(_)), Some(Self::Single(_)))
+            | (Some(Self::Single(_)), Some(Self::NonLocal))
+            | (Some(Self::NonLocal), Some(Self::Single(_)))
+            | (Some(Self::MultiLocal), _)
+            | (_, Some(Self::MultiLocal)) => Some(Self::MultiLocal),
+        }
+    }
+}
+
+/// Classify pointer `ValueId`s in `f` by whether they derive from a single local `Alloca`/param,
+/// purely non-local origins, or a multi-origin merge involving at least one local root.
+fn collect_local_ptr_origins(air: &AirModule, f: &AirFunction) -> HashMap<ValueId, LocalOrigin> {
+    let mut origins: HashMap<ValueId, LocalOrigin> = HashMap::new();
+    let mut propagated_defs: BTreeSet<ValueId> = BTreeSet::new();
     for (ai, &pty) in f.param_tys.iter().enumerate() {
+        let vid = f.arg_value_base + ai;
         if matches!(
             air.get_type(pty),
             Ok(AirType::Pointer {
@@ -624,60 +662,99 @@ fn collect_local_derived_ptrs(air: &AirModule, f: &AirFunction) -> BTreeSet<Valu
                 ..
             })
         ) {
-            local.insert(f.arg_value_base + ai);
+            origins.insert(vid, LocalOrigin::Single(vid));
         }
     }
     for bb in &f.blocks {
         for inst in &bb.insts {
-            if let AirInst::Alloca { result, .. } = inst {
-                local.insert(*result);
+            match inst {
+                AirInst::Alloca { result, .. } => {
+                    origins.insert(*result, LocalOrigin::Single(*result));
+                }
+                AirInst::Gep { result, .. }
+                | AirInst::Cast {
+                    result,
+                    op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                    ..
+                }
+                | AirInst::Freeze { result, .. }
+                | AirInst::Select { result, .. }
+                | AirInst::Phi { result, .. } => {
+                    propagated_defs.insert(*result);
+                }
+                _ => {}
             }
         }
     }
-    if local.is_empty() {
-        return local;
+    if origins.is_empty() {
+        return origins;
     }
+    let resolve_op = |v: ValueId, origins: &HashMap<ValueId, LocalOrigin>| -> Option<LocalOrigin> {
+        if let Ok(av) = air.resolve_value(f, v) {
+            if matches!(
+                av.kind,
+                AirValueKind::Const(AirConst::Undef | AirConst::Poison)
+            ) {
+                return None;
+            }
+        }
+        if let Some(&o) = origins.get(&v) {
+            return Some(o);
+        }
+        if propagated_defs.contains(&v) {
+            None
+        } else {
+            Some(LocalOrigin::NonLocal)
+        }
+    };
     loop {
         let mut changed = false;
         for bb in &f.blocks {
             for inst in &bb.insts {
-                match inst {
-                    AirInst::Gep { result, base, .. } => {
-                        if local.contains(base) && local.insert(*result) {
-                            changed = true;
-                        }
-                    }
+                let (result, next) = match inst {
+                    AirInst::Gep { result, base, .. } => (*result, resolve_op(*base, &origins)),
                     AirInst::Cast {
                         result,
                         op: CastOp::BitCast | CastOp::AddrSpaceCast,
                         operand,
                         ..
-                    } => {
-                        if local.contains(operand) && local.insert(*result) {
-                            changed = true;
-                        }
+                    } => (*result, resolve_op(*operand, &origins)),
+                    AirInst::Freeze { result, ty, val }
+                        if matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) =>
+                    {
+                        (*result, resolve_op(*val, &origins))
                     }
                     AirInst::Phi {
-                        result, incoming, ..
-                    } => {
-                        if incoming.iter().any(|(v, _)| local.contains(v)) && local.insert(*result)
-                        {
-                            changed = true;
+                        result,
+                        ty,
+                        incoming,
+                    } if matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                        let mut acc = origins.get(result).copied();
+                        for &(v, _) in incoming {
+                            acc = LocalOrigin::join(acc, resolve_op(v, &origins));
                         }
+                        (*result, acc)
                     }
                     AirInst::Select {
                         result,
+                        ty,
                         true_val,
                         false_val,
                         ..
-                    } => {
-                        if (local.contains(true_val) || local.contains(false_val))
-                            && local.insert(*result)
-                        {
-                            changed = true;
-                        }
+                    } if matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                        let acc = LocalOrigin::join(
+                            resolve_op(*true_val, &origins),
+                            resolve_op(*false_val, &origins),
+                        );
+                        (*result, LocalOrigin::join(origins.get(result).copied(), acc))
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                if let Some(o) = next {
+                    if origins.get(&result).copied() != Some(o) {
+                        origins.insert(result, o);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -685,7 +762,7 @@ fn collect_local_derived_ptrs(air: &AirModule, f: &AirFunction) -> BTreeSet<Valu
             break;
         }
     }
-    local
+    origins
 }
 
 /// Inline non-declaration helper functions called by `root`, skipping any function in `preserved`

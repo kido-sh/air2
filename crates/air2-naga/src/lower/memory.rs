@@ -20,10 +20,80 @@ impl<'a> LowerCtx<'a> {
                 | PtrBase::PrivateConst { .. }
                 | PtrBase::Local { .. }
                 | PtrBase::LocalArg { .. }
-                | PtrBase::FuncConst(_)
                 | PtrBase::DisabledFc
                 | PtrBase::Null
         )
+    }
+
+    pub(super) fn is_nullable_resource_base(base: PtrBase) -> bool {
+        matches!(
+            base,
+            PtrBase::Texture { .. }
+                | PtrBase::Sampler { .. }
+                | PtrBase::AccelStruct { .. }
+                | PtrBase::RayQuery { .. }
+        )
+    }
+
+    pub(super) fn verify_single_origin_spill_base(
+        &self,
+        actual: PtrBase,
+        expected: PtrBase,
+        src_val: ValueId,
+    ) -> Result<(), AirError> {
+        if actual == expected || self.is_undef_or_poison(src_val) {
+            return Ok(());
+        }
+        if matches!(actual, PtrBase::Null | PtrBase::DisabledFc)
+            && Self::is_nullable_resource_base(expected)
+        {
+            return Ok(());
+        }
+        Err(AirError::Lower(format!(
+            "internal error: single-origin pointer spill base mismatch ({actual:?} into {expected:?})"
+        )))
+    }
+
+    /// Return the static `u32` word count for fixed-size array bases (`Local`, `LocalArg`,
+    /// `Workgroup`, `PrivateConst`), or `None` for runtime-sized storage / non-array bases.
+    pub(super) fn fixed_word_len(&self, base: PtrBase) -> Option<u32> {
+        let ty_handle = match base {
+            PtrBase::Local { local } => self.naga_fn.local_variables[local].ty,
+            PtrBase::LocalArg { num_words, .. } => return Some(num_words),
+            PtrBase::Workgroup { global, .. } | PtrBase::PrivateConst { global } => {
+                self.module.global_variables[global].ty
+            }
+            _ => return None,
+        };
+        match self.module.types[ty_handle].inner {
+            naga::TypeInner::Array {
+                size: naga::ArraySize::Constant(n),
+                ..
+            } => Some(n.get()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_const_word_oob(&self, base: PtrBase, offset: ByteOffset) -> bool {
+        match (self.fixed_word_len(base), offset) {
+            (Some(num_words), ByteOffset::Const(c)) => (c >> 2) >= num_words,
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_const_span_oob(&self, base: PtrBase, offset: ByteOffset, byte_len: u32) -> bool {
+        if byte_len == 0 {
+            return false;
+        }
+        match (self.fixed_word_len(base), offset) {
+            (Some(num_words), ByteOffset::Const(c)) => {
+                let Some(end_byte) = c.checked_add(byte_len - 1) else {
+                    return true;
+                };
+                (end_byte >> 2) >= num_words
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn is_writable_ptr_base(base: PtrBase) -> bool {
@@ -105,6 +175,15 @@ impl<'a> LowerCtx<'a> {
         combined.dedup();
         if combined.len() == 1 {
             return Ok(combined[0]);
+        }
+        let mut non_null_concrete = combined
+            .iter()
+            .copied()
+            .filter(|&cand| !matches!(cand, PtrBase::Null | PtrBase::DisabledFc));
+        if let (Some(only), None) = (non_null_concrete.next(), non_null_concrete.next()) {
+            if Self::is_nullable_resource_base(only) {
+                return Ok(only);
+            }
         }
         for &cand in &combined {
             if !Self::is_multi_ptr_eligible(cand) {
@@ -244,137 +323,16 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn emit_multi_ptr_load_dispatch<F>(
+    fn emit_multi_ptr_branch<F>(
         &mut self,
-        multi_id: u32,
-        tag: Option<naga::Handle<naga::Expression>>,
-        res_ty: naga::Handle<naga::Type>,
+        arms: &[PtrBase],
+        tag: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
-        mut emit_arm: F,
-    ) -> Result<naga::Handle<naga::Expression>, AirError>
-    where
-        F: FnMut(&mut Self, PtrBase, &mut naga::Block) -> Result<naga::Handle<naga::Expression>, AirError>,
-    {
-        let tag = tag.ok_or_else(|| {
-            AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
-        })?;
-        let arms = self.multi_ptr_sets[multi_id as usize].clone();
-        if arms.iter().all(|&b| b == PtrBase::Null) {
-            return Err(AirError::Lower(
-                "invalid memory access through null/non-buffer pointer".to_string(),
-            ));
-        }
-        let tmp_var = self.naga_fn.local_variables.append(
-            naga::LocalVariable {
-                name: Some("_mptr_val".to_string()),
-                ty: res_ty,
-                init: None,
-            },
-            naga::Span::UNDEFINED,
-        );
-        let tmp_ptr = self.add_pre_emit(naga::Expression::LocalVariable(tmp_var));
-
-        let build_arm = |this: &mut Self,
-                         arm_base: PtrBase,
-                         emit_arm: &mut F|
-         -> Result<naga::Block, AirError> {
-            let mut blk = naga::Block::new();
-            let val = match arm_base {
-                PtrBase::Null | PtrBase::DisabledFc => {
-                    this.add_pre_emit(naga::Expression::ZeroValue(res_ty))
-                }
-                concrete => emit_arm(this, concrete, &mut blk)?,
-            };
-            blk.push(
-                naga::Statement::Store {
-                    pointer: tmp_ptr,
-                    value: val,
-                },
-                naga::Span::UNDEFINED,
-            );
-            Ok(blk)
-        };
-
-        if arms.len() == 2 {
-            let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
-            let is_arm0 = self.emit_expr(
-                out,
-                naga::Expression::Binary {
-                    op: naga::BinaryOperator::Equal,
-                    left: tag,
-                    right: c0,
-                },
-            );
-            let accept = build_arm(self, arms[0], &mut emit_arm)?;
-            let reject = build_arm(self, arms[1], &mut emit_arm)?;
-            out.push(
-                naga::Statement::If {
-                    condition: is_arm0,
-                    accept,
-                    reject,
-                },
-                naga::Span::UNDEFINED,
-            );
-        } else {
-            let mut cases = Vec::with_capacity(arms.len());
-            for (idx, &arm_base) in arms.iter().enumerate() {
-                let body = build_arm(self, arm_base, &mut emit_arm)?;
-                let value = if idx + 1 == arms.len() {
-                    naga::SwitchValue::Default
-                } else {
-                    naga::SwitchValue::U32(idx as u32)
-                };
-                cases.push(naga::SwitchCase {
-                    value,
-                    body,
-                    fall_through: false,
-                });
-            }
-            out.push(
-                naga::Statement::Switch {
-                    selector: tag,
-                    cases,
-                },
-                naga::Span::UNDEFINED,
-            );
-        }
-        Ok(self.emit_expr(out, naga::Expression::Load { pointer: tmp_ptr }))
-    }
-
-    pub(super) fn emit_multi_ptr_store_dispatch<F>(
-        &mut self,
-        multi_id: u32,
-        tag: Option<naga::Handle<naga::Expression>>,
-        out: &mut naga::Block,
-        mut emit_arm: F,
+        mut build_arm: F,
     ) -> Result<(), AirError>
     where
-        F: FnMut(&mut Self, PtrBase, &mut naga::Block) -> Result<(), AirError>,
+        F: FnMut(&mut Self, PtrBase) -> Result<naga::Block, AirError>,
     {
-        let tag = tag.ok_or_else(|| {
-            AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
-        })?;
-        let arms = self.multi_ptr_sets[multi_id as usize].clone();
-        let has_writable_or_disabled = arms
-            .iter()
-            .any(|&b| Self::is_writable_ptr_base(b) || b == PtrBase::DisabledFc);
-        if !has_writable_or_disabled {
-            return Err(AirError::Lower(
-                "store into read-only or null multi-origin pointer".to_string(),
-            ));
-        }
-
-        let build_arm = |this: &mut Self,
-                         arm_base: PtrBase,
-                         emit_arm: &mut F|
-         -> Result<naga::Block, AirError> {
-            let mut blk = naga::Block::new();
-            if Self::is_writable_ptr_base(arm_base) {
-                emit_arm(this, arm_base, &mut blk)?;
-            }
-            Ok(blk)
-        };
-
         if arms.len() == 2 {
             let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
             let is_arm0 = self.emit_expr(
@@ -385,8 +343,8 @@ impl<'a> LowerCtx<'a> {
                     right: c0,
                 },
             );
-            let accept = build_arm(self, arms[0], &mut emit_arm)?;
-            let reject = build_arm(self, arms[1], &mut emit_arm)?;
+            let accept = build_arm(self, arms[0])?;
+            let reject = build_arm(self, arms[1])?;
             out.push(
                 naga::Statement::If {
                     condition: is_arm0,
@@ -398,7 +356,7 @@ impl<'a> LowerCtx<'a> {
         } else {
             let mut cases = Vec::with_capacity(arms.len());
             for (idx, &arm_base) in arms.iter().enumerate() {
-                let body = build_arm(self, arm_base, &mut emit_arm)?;
+                let body = build_arm(self, arm_base)?;
                 let value = if idx + 1 == arms.len() {
                     naga::SwitchValue::Default
                 } else {
@@ -421,6 +379,146 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    pub(super) fn emit_multi_ptr_load_dispatch<F>(
+        &mut self,
+        multi_id: u32,
+        tag: Option<naga::Handle<naga::Expression>>,
+        res_ty: naga::Handle<naga::Type>,
+        out: &mut naga::Block,
+        mut emit_arm: F,
+    ) -> Result<naga::Handle<naga::Expression>, AirError>
+    where
+        F: FnMut(&mut Self, PtrBase, &mut naga::Block) -> Result<naga::Handle<naga::Expression>, AirError>,
+    {
+        let tag = tag.ok_or_else(|| {
+            AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+        })?;
+        let arms = self.multi_ptr_sets[multi_id as usize].clone();
+        let tmp_var = self.naga_fn.local_variables.append(
+            naga::LocalVariable {
+                name: Some("_mptr_val".to_string()),
+                ty: res_ty,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let tmp_ptr = self.add_pre_emit(naga::Expression::LocalVariable(tmp_var));
+
+        self.emit_multi_ptr_branch(&arms, tag, out, |this, arm_base| {
+            let mut blk = naga::Block::new();
+            let val = match arm_base {
+                PtrBase::Null | PtrBase::DisabledFc => {
+                    this.add_pre_emit(naga::Expression::ZeroValue(res_ty))
+                }
+                concrete => emit_arm(this, concrete, &mut blk)?,
+            };
+            blk.push(
+                naga::Statement::Store {
+                    pointer: tmp_ptr,
+                    value: val,
+                },
+                naga::Span::UNDEFINED,
+            );
+            Ok(blk)
+        })?;
+        Ok(self.emit_expr(out, naga::Expression::Load { pointer: tmp_ptr }))
+    }
+
+    pub(super) fn emit_multi_ptr_store_dispatch<F>(
+        &mut self,
+        multi_id: u32,
+        tag: Option<naga::Handle<naga::Expression>>,
+        out: &mut naga::Block,
+        mut emit_arm: F,
+    ) -> Result<(), AirError>
+    where
+        F: FnMut(&mut Self, PtrBase, &mut naga::Block) -> Result<(), AirError>,
+    {
+        let tag = tag.ok_or_else(|| {
+            AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+        })?;
+        let arms = self.multi_ptr_sets[multi_id as usize].clone();
+        let has_writable_or_disabled = arms
+            .iter()
+            .any(|&b| Self::is_writable_ptr_base(b) || b == PtrBase::DisabledFc);
+        let has_non_writable_concrete = arms
+            .iter()
+            .any(|&b| !Self::is_writable_ptr_base(b) && !matches!(b, PtrBase::Null | PtrBase::DisabledFc));
+        if !has_writable_or_disabled || has_non_writable_concrete {
+            return Err(AirError::Lower(
+                "store into read-only or null multi-origin pointer".to_string(),
+            ));
+        }
+
+        self.emit_multi_ptr_branch(&arms, tag, out, |this, arm_base| {
+            let mut blk = naga::Block::new();
+            if Self::is_writable_ptr_base(arm_base) {
+                emit_arm(this, arm_base, &mut blk)?;
+            }
+            Ok(blk)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_multi_ptr_atomic_dispatch<F>(
+        &mut self,
+        multi_id: u32,
+        tag: Option<naga::Handle<naga::Expression>>,
+        offset: ByteOffset,
+        res_ty: naga::Handle<naga::Type>,
+        fallback_val: naga::Handle<naga::Expression>,
+        err_ctx: &str,
+        out: &mut naga::Block,
+        mut emit_arm: F,
+    ) -> Result<naga::Handle<naga::Expression>, AirError>
+    where
+        F: FnMut(&mut Self, PtrBase, &mut naga::Block) -> Result<naga::Handle<naga::Expression>, AirError>,
+    {
+        let tag = tag.ok_or_else(|| {
+            AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+        })?;
+        let arms = self.multi_ptr_sets[multi_id as usize].clone();
+        let has_atomic = arms.iter().any(|&b| Self::is_atomic_writable_ptr_base(b));
+        let has_non_atomic_concrete = arms.iter().any(|&b| {
+            !Self::is_atomic_writable_ptr_base(b)
+                && !matches!(b, PtrBase::Null | PtrBase::DisabledFc)
+        });
+        if !has_atomic || has_non_atomic_concrete {
+            return Err(AirError::Lower(format!(
+                "{err_ctx} on non-atomic multi-origin pointer"
+            )));
+        }
+        let tmp_var = self.naga_fn.local_variables.append(
+            naga::LocalVariable {
+                name: Some("_mptr_val".to_string()),
+                ty: res_ty,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let tmp_ptr = self.add_pre_emit(naga::Expression::LocalVariable(tmp_var));
+
+        self.emit_multi_ptr_branch(&arms, tag, out, |this, arm_base| {
+            let mut blk = naga::Block::new();
+            let val = if matches!(arm_base, PtrBase::Null | PtrBase::DisabledFc)
+                || this.is_const_word_oob(arm_base, offset)
+            {
+                fallback_val
+            } else {
+                emit_arm(this, arm_base, &mut blk)?
+            };
+            blk.push(
+                naga::Statement::Store {
+                    pointer: tmp_ptr,
+                    value: val,
+                },
+                naga::Span::UNDEFINED,
+            );
+            Ok(blk)
+        })?;
+        Ok(self.emit_expr(out, naga::Expression::Load { pointer: tmp_ptr }))
+    }
+
     pub(super) fn emit_atomic_rmw(
         &mut self,
         pinfo: PtrInfo,
@@ -429,20 +527,18 @@ impl<'a> LowerCtx<'a> {
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
         if let PtrBase::Multi(id) = pinfo.base {
-            let arms = &self.multi_ptr_sets[id as usize];
-            if !arms.iter().any(|&b| Self::is_atomic_writable_ptr_base(b)) {
-                return Err(AirError::Lower(
-                    "atomic RMW on non-atomic multi-origin pointer".to_string(),
-                ));
-            }
             let off = pinfo.offset;
-            return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_u32, out, |this, arm, blk| {
-                if Self::is_atomic_writable_ptr_base(arm) {
-                    this.emit_atomic_rmw(PtrInfo::single(arm, off), op, val, blk)
-                } else {
-                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))))
-                }
-            });
+            let zero = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+            return self.emit_multi_ptr_atomic_dispatch(
+                id,
+                pinfo.tag,
+                off,
+                self.ty_u32,
+                zero,
+                "atomic RMW",
+                out,
+                |this, arm, blk| this.emit_atomic_rmw(PtrInfo::single(arm, off), op, val, blk),
+            );
         }
         let word_ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
         let afun = match op {
@@ -480,20 +576,20 @@ impl<'a> LowerCtx<'a> {
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
         if let PtrBase::Multi(id) = pinfo.base {
-            let arms = &self.multi_ptr_sets[id as usize];
-            if !arms.iter().any(|&b| Self::is_atomic_writable_ptr_base(b)) {
-                return Err(AirError::Lower(
-                    "atomic FP32 RMW on non-atomic multi-origin pointer".to_string(),
-                ));
-            }
             let off = pinfo.offset;
-            return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_f32, out, |this, arm, blk| {
-                if Self::is_atomic_writable_ptr_base(arm) {
+            let zero_f = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
+            return self.emit_multi_ptr_atomic_dispatch(
+                id,
+                pinfo.tag,
+                off,
+                self.ty_f32,
+                zero_f,
+                "atomic FP32 RMW",
+                out,
+                |this, arm, blk| {
                     this.emit_atomic_fp32_rmw(PtrInfo::single(arm, off), op, val, blk)
-                } else {
-                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0))))
-                }
-            });
+                },
+            );
         }
         let word_ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
         if matches!(op, AtomicRmwOp::Xchg) {
@@ -634,20 +730,21 @@ impl<'a> LowerCtx<'a> {
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
         if let PtrBase::Multi(id) = dst_pinfo.base {
-            let arms = &self.multi_ptr_sets[id as usize];
-            if !arms.iter().any(|&b| Self::is_atomic_writable_ptr_base(b)) {
-                return Err(AirError::Lower(
-                    "atomic cmpxchg on non-atomic multi-origin pointer".to_string(),
-                ));
-            }
             let off = dst_pinfo.offset;
-            return self.emit_multi_ptr_load_dispatch(id, dst_pinfo.tag, self.ty_u32, out, |this, arm, blk| {
-                if Self::is_atomic_writable_ptr_base(arm) {
+            // Apple AIR `air.atomic.*.cmpxchg.*` returns 0 on exchange success and non-zero (1) on failure.
+            let fail_u32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+            return self.emit_multi_ptr_atomic_dispatch(
+                id,
+                dst_pinfo.tag,
+                off,
+                self.ty_u32,
+                fail_u32,
+                "atomic cmpxchg",
+                out,
+                |this, arm, blk| {
                     this.emit_atomic_cmpxchg(PtrInfo::single(arm, off), exp_pinfo, desired, blk)
-                } else {
-                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1))))
-                }
-            });
+                },
+            );
         }
         let word_ptr = self.word_ptr_expr(dst_pinfo.base, dst_pinfo.offset, out)?;
         let expected = self.load_u32_word(exp_pinfo, out)?;
@@ -706,20 +803,20 @@ impl<'a> LowerCtx<'a> {
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
         if let PtrBase::Multi(id) = pinfo.base {
-            let arms = &self.multi_ptr_sets[id as usize];
-            if !arms.iter().any(|&b| Self::is_atomic_writable_ptr_base(b)) {
-                return Err(AirError::Lower(
-                    "atomic signed min/max on non-atomic multi-origin pointer".to_string(),
-                ));
-            }
             let off = pinfo.offset;
-            return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_u32, out, |this, arm, blk| {
-                if Self::is_atomic_writable_ptr_base(arm) {
+            let zero = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+            return self.emit_multi_ptr_atomic_dispatch(
+                id,
+                pinfo.tag,
+                off,
+                self.ty_u32,
+                zero,
+                "atomic signed min/max",
+                out,
+                |this, arm, blk| {
                     this.emit_atomic_i32_minmax(PtrInfo::single(arm, off), is_max, val, blk)
-                } else {
-                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))))
-                }
-            });
+                },
+            );
         }
         let word_ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
         let cas_ty = self.module.generate_predeclared_type(
@@ -1248,14 +1345,19 @@ impl<'a> LowerCtx<'a> {
         // Multi-origin tagged pointer dispatch: branch once over the full load type so only
         // the selected backing buffer is ever accessed at runtime.
         if let PtrBase::Multi(id) = pinfo.base {
-            let res_ty = if self.is_simdgroup_mat_type(ty_id) {
-                self.ty_vec2_f32
+            let (res_ty, byte_len) = if self.is_simdgroup_mat_type(ty_id) {
+                (self.ty_vec2_f32, 8u32)
             } else {
-                self.lower_value_type(ty_id)?
+                let (sz, _) = self.air.type_layout(ty_id, 0)?;
+                (self.lower_value_type(ty_id)?, sz)
             };
             let off = pinfo.offset;
             return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, res_ty, out, |this, arm, blk| {
-                this.emit_mem_load(PtrInfo::single(arm, off), ty_id, blk, depth + 1)
+                if this.is_const_span_oob(arm, off, byte_len) {
+                    Ok(this.add_pre_emit(naga::Expression::ZeroValue(res_ty)))
+                } else {
+                    this.emit_mem_load(PtrInfo::single(arm, off), ty_id, blk, depth + 1)
+                }
             });
         }
         // Function constant load!
@@ -1562,9 +1664,18 @@ impl<'a> LowerCtx<'a> {
             ));
         }
         if let PtrBase::Multi(id) = pinfo.base {
+            let byte_len = if self.is_simdgroup_mat_type(ty_id) {
+                8u32
+            } else {
+                self.air.type_layout(ty_id, 0)?.0
+            };
             let off = pinfo.offset;
             return self.emit_multi_ptr_store_dispatch(id, pinfo.tag, out, |this, arm, blk| {
-                this.emit_mem_store(PtrInfo::single(arm, off), ty_id, val, blk, depth + 1)
+                if this.is_const_span_oob(arm, off, byte_len) {
+                    Ok(())
+                } else {
+                    this.emit_mem_store(PtrInfo::single(arm, off), ty_id, val, blk, depth + 1)
+                }
             });
         }
         if pinfo.base == PtrBase::DisabledFc {
@@ -1844,7 +1955,11 @@ impl<'a> LowerCtx<'a> {
         if let PtrBase::Multi(id) = pinfo.base {
             let off = pinfo.offset;
             return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_u32, out, |this, arm, blk| {
-                this.load_u32_word_aligned(PtrInfo::single(arm, off), blk)
+                if this.is_const_word_oob(arm, off) {
+                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))))
+                } else {
+                    this.load_u32_word_aligned(PtrInfo::single(arm, off), blk)
+                }
             });
         }
         if pinfo.base == PtrBase::DisabledFc {
@@ -1862,7 +1977,11 @@ impl<'a> LowerCtx<'a> {
         if let PtrBase::Multi(id) = pinfo.base {
             let off = pinfo.offset;
             return self.emit_multi_ptr_load_dispatch(id, pinfo.tag, self.ty_u32, out, |this, arm, blk| {
-                this.load_u32_word(PtrInfo::single(arm, off), blk)
+                if this.is_const_span_oob(arm, off, 4) {
+                    Ok(this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))))
+                } else {
+                    this.load_u32_word(PtrInfo::single(arm, off), blk)
+                }
             });
         }
         if let ByteOffset::Const(c) = pinfo.offset {
@@ -1916,7 +2035,11 @@ impl<'a> LowerCtx<'a> {
         if let PtrBase::Multi(id) = pinfo.base {
             let off = pinfo.offset;
             return self.emit_multi_ptr_store_dispatch(id, pinfo.tag, out, |this, arm, blk| {
-                this.store_u32_word_aligned(PtrInfo::single(arm, off), val, blk)
+                if this.is_const_word_oob(arm, off) {
+                    Ok(())
+                } else {
+                    this.store_u32_word_aligned(PtrInfo::single(arm, off), val, blk)
+                }
             });
         }
         if pinfo.base == PtrBase::DisabledFc {
@@ -1954,7 +2077,11 @@ impl<'a> LowerCtx<'a> {
         if let PtrBase::Multi(id) = pinfo.base {
             let off = pinfo.offset;
             return self.emit_multi_ptr_store_dispatch(id, pinfo.tag, out, |this, arm, blk| {
-                this.store_u32_word(PtrInfo::single(arm, off), val, blk)
+                if this.is_const_span_oob(arm, off, 4) {
+                    Ok(())
+                } else {
+                    this.store_u32_word(PtrInfo::single(arm, off), val, blk)
+                }
             });
         }
         if let ByteOffset::Const(c) = pinfo.offset {
@@ -2004,7 +2131,11 @@ impl<'a> LowerCtx<'a> {
         if let PtrBase::Multi(id) = pinfo.base {
             let off = pinfo.offset;
             return self.emit_multi_ptr_store_dispatch(id, pinfo.tag, out, |this, arm, blk| {
-                this.store_subword_masked(PtrInfo::single(arm, off), val, raw_mask, sub_mask, blk)
+                if this.is_const_word_oob(arm, off) {
+                    Ok(())
+                } else {
+                    this.store_subword_masked(PtrInfo::single(arm, off), val, raw_mask, sub_mask, blk)
+                }
             });
         }
         if pinfo.base == PtrBase::DisabledFc {

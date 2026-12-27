@@ -80,7 +80,7 @@ struct SavedFnState<'a> {
     ptr_align4: BTreeSet<ValueId>,
     ray_intersect_results: HashMap<ValueId, RayIntersectResult>,
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
-    alloca_dyn_ptr_loads: BTreeSet<naga::Handle<naga::LocalVariable>>,
+    alloca_dyn_ptr_accesses: BTreeSet<naga::Handle<naga::LocalVariable>>,
     agg_ptr_bases: HashMap<(ValueId, Vec<u32>), PtrBase>,
     arg_values: HashMap<ValueId, naga::Handle<naga::Expression>>,
     nonfinite_tmp_var: Option<naga::Handle<naga::LocalVariable>>,
@@ -705,7 +705,7 @@ impl<'a> LowerCtx<'a> {
             ptr_align4: std::mem::take(&mut self.ptr_align4),
             ray_intersect_results: std::mem::take(&mut self.ray_intersect_results),
             alloca_stored_ptr_base: std::mem::take(&mut self.alloca_stored_ptr_base),
-            alloca_dyn_ptr_loads: std::mem::take(&mut self.alloca_dyn_ptr_loads),
+            alloca_dyn_ptr_accesses: std::mem::take(&mut self.alloca_dyn_ptr_accesses),
             agg_ptr_bases: std::mem::take(&mut self.agg_ptr_bases),
             arg_values: std::mem::replace(&mut self.arg_values, new_arg_values.clone()),
             nonfinite_tmp_var: self.nonfinite_tmp_var.take(),
@@ -750,7 +750,7 @@ impl<'a> LowerCtx<'a> {
         self.ptr_align4 = saved.ptr_align4;
         self.ray_intersect_results = saved.ray_intersect_results;
         self.alloca_stored_ptr_base = saved.alloca_stored_ptr_base;
-        self.alloca_dyn_ptr_loads = saved.alloca_dyn_ptr_loads;
+        self.alloca_dyn_ptr_accesses = saved.alloca_dyn_ptr_accesses;
         self.agg_ptr_bases = saved.agg_ptr_bases;
         self.arg_values = saved.arg_values;
         self.nonfinite_tmp_var = saved.nonfinite_tmp_var;

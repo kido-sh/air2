@@ -517,8 +517,8 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) ray_intersect_results: HashMap<ValueId, crate::raytracing::RayIntersectResult>,
     /// Keyed by `(local_var, const_byte_offset)` (None = dynamic offset slot).
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
-    /// Allocas that receive at least one dynamic-offset pointer load (must unify all slot tags).
-    alloca_dyn_ptr_loads: BTreeSet<naga::Handle<naga::LocalVariable>>,
+    /// Allocas that receive at least one dynamic-offset pointer load or store (must unify all slot tags).
+    alloca_dyn_ptr_accesses: BTreeSet<naga::Handle<naga::LocalVariable>>,
     /// Static pointer provenance for fields of pointer-bearing aggregates (`InsertValue`/`ExtractValue`).
     agg_ptr_bases: HashMap<(ValueId, Vec<u32>), PtrBase>,
 
@@ -753,7 +753,7 @@ impl<'a> LowerCtx<'a> {
             ptr_align4: BTreeSet::new(),
             ray_intersect_results: HashMap::new(),
             alloca_stored_ptr_base: HashMap::new(),
-            alloca_dyn_ptr_loads: BTreeSet::new(),
+            alloca_dyn_ptr_accesses: BTreeSet::new(),
             agg_ptr_bases: HashMap::new(),
             fc_overrides: HashMap::new(),
             builtin_args: HashMap::new(),

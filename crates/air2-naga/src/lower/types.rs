@@ -2117,6 +2117,8 @@ impl<'a> LowerCtx<'a> {
                     },
                     naga::Span::UNDEFINED,
                 );
+            } else {
+                self.verify_single_origin_spill_base(pinfo.base, ppv.base, vid)?;
             }
         }
         Ok(())

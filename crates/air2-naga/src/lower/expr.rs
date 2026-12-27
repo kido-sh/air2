@@ -454,20 +454,25 @@ impl<'a> LowerCtx<'a> {
             } => {
                 let pinfo = self.eval_ptr(*ptr, out)?;
                 if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
+                    if matches!(pinfo.base, PtrBase::Multi(_)) {
+                        return Err(AirError::Lower(
+                            "loading a pointer value through a multi-origin pointer is unsupported"
+                                .to_string(),
+                        ));
+                    }
                     let slot_off = match pinfo.offset {
                         ByteOffset::Const(c) => Some(c),
                         ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => None,
                     };
                     let loaded_base = match pinfo.base {
                         PtrBase::Local { local } => {
-                            let lookup_off = if self.alloca_dyn_ptr_loads.contains(&local) {
+                            let lookup_off = if self.alloca_dyn_ptr_accesses.contains(&local) {
                                 None
                             } else {
                                 slot_off
                             };
                             self.alloca_stored_ptr_base
                                 .get(&(local, lookup_off))
-                                .or_else(|| self.alloca_stored_ptr_base.get(&(local, None)))
                                 .copied()
                                 .or_else(|| self.ptr_bases.get(result).copied())
                                 .unwrap_or(PtrBase::Null)
@@ -498,30 +503,98 @@ impl<'a> LowerCtx<'a> {
                     let hi = self.load_u32_word(hi_p, out)?;
                     self.bind_val_i64(*result, lo, Some(hi), out);
                 } else {
+                    let mut ptr_fields = Vec::new();
+                    if matches!(
+                        self.air.get_type(*ty)?,
+                        AirType::Struct { .. } | AirType::Array { .. }
+                    ) {
+                        self.collect_agg_ptr_field_offsets(
+                            *ty,
+                            &mut Vec::new(),
+                            0,
+                            0,
+                            &mut ptr_fields,
+                        );
+                        if !ptr_fields.is_empty() && matches!(pinfo.base, PtrBase::Multi(_)) {
+                            return Err(AirError::Lower(
+                                "loading a pointer-bearing aggregate through a multi-origin pointer is unsupported"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                     let val = self.emit_mem_load(pinfo, *ty, out, 0)?;
                     self.bind_val(*result, val, out);
+                    if !ptr_fields.is_empty() {
+                        if let PtrBase::Local { local } = pinfo.base {
+                            let is_dyn = self.alloca_dyn_ptr_accesses.contains(&local);
+                            let base_off = match pinfo.offset {
+                                ByteOffset::Const(c) => Some(c),
+                                ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => None,
+                            };
+                            for (path, field_off) in ptr_fields {
+                                let key = if is_dyn {
+                                    (local, None)
+                                } else if let Some(c) = base_off {
+                                    (local, Some(c.wrapping_add(field_off)))
+                                } else {
+                                    (local, None)
+                                };
+                                if let Some(&PtrBase::Multi(id)) =
+                                    self.alloca_stored_ptr_base.get(&key)
+                                {
+                                    let mut cur = val;
+                                    for &idx in &path {
+                                        cur = self.emit_expr(
+                                            out,
+                                            naga::Expression::AccessIndex {
+                                                base: cur,
+                                                index: idx,
+                                            },
+                                        );
+                                    }
+                                    let tag_p = self.add_byte_offset(
+                                        pinfo,
+                                        ByteOffset::Const(field_off.wrapping_add(4)),
+                                        out,
+                                    );
+                                    let tag = self.load_u32_word(tag_p, out)?;
+                                    if let Some(top) = self.agg_ptr_scope_stack.last_mut() {
+                                        top.insert(
+                                            (*result, path),
+                                            PtrInfo::multi(id, ByteOffset::Dynamic(cur), tag),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             AirInst::Store { ptr, val, .. } => {
                 let pinfo = self.eval_ptr(*ptr, out)?;
                 let val_ty = self.air.resolve_value(self.func, *val)?.ty;
                 if matches!(self.air.get_type(val_ty)?, AirType::Pointer { .. }) {
+                    if matches!(pinfo.base, PtrBase::Multi(_)) {
+                        return Err(AirError::Lower(
+                            "storing a pointer value through a multi-origin pointer is unsupported"
+                                .to_string(),
+                        ));
+                    }
                     let stored_ptr = self.eval_ptr(*val, out)?;
                     let slot_base = if let PtrBase::Local { local } = pinfo.base {
-                        let slot_off = if self.alloca_dyn_ptr_loads.contains(&local) {
+                        let slot_off = if self.alloca_dyn_ptr_accesses.contains(&local) {
                             None
                         } else {
                             match pinfo.offset {
                                 ByteOffset::Const(c) => Some(c),
-                                ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => None,
+                                ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => {
+                                    self.mark_alloca_dyn_ptr_access(local)?;
+                                    None
+                                }
                             }
                         };
                         let key = (local, slot_off);
-                        let existing = self
-                            .alloca_stored_ptr_base
-                            .get(&key)
-                            .or_else(|| self.alloca_stored_ptr_base.get(&(local, None)))
-                            .copied();
+                        let existing = self.alloca_stored_ptr_base.get(&key).copied();
                         let merged = if self.is_undef_or_poison(*val) {
                             existing.unwrap_or(PtrBase::Null)
                         } else if let Some(prev) = existing {
@@ -530,16 +603,7 @@ impl<'a> LowerCtx<'a> {
                             stored_ptr.base
                         };
                         self.alloca_stored_ptr_base.insert(key, merged);
-                        let dyn_merged = match self.alloca_stored_ptr_base.get(&(local, None)).copied() {
-                            Some(prev) => self.merge_ptr_bases(prev, merged)?,
-                            None => merged,
-                        };
-                        self.alloca_stored_ptr_base.insert((local, None), dyn_merged);
-                        Some(if self.alloca_dyn_ptr_loads.contains(&local) {
-                            dyn_merged
-                        } else {
-                            merged
-                        })
+                        Some(merged)
                     } else if matches!(stored_ptr.base, PtrBase::Multi(_)) {
                         return Err(AirError::Lower(
                             "storing multi-origin pointer into non-local memory is unsupported"
@@ -564,8 +628,105 @@ impl<'a> LowerCtx<'a> {
                         self.store_u32_word(hi_p, rhs_hi, out)?;
                     }
                 } else {
+                    let mut ptr_fields = Vec::new();
+                    if matches!(
+                        self.air.get_type(val_ty)?,
+                        AirType::Struct { .. } | AirType::Array { .. }
+                    ) {
+                        self.collect_agg_ptr_field_offsets(
+                            val_ty,
+                            &mut Vec::new(),
+                            0,
+                            0,
+                            &mut ptr_fields,
+                        );
+                    }
+                    if !ptr_fields.is_empty() {
+                        if matches!(pinfo.base, PtrBase::Multi(_)) {
+                            return Err(AirError::Lower(
+                                "storing a pointer-bearing aggregate through a multi-origin pointer is unsupported"
+                                    .to_string(),
+                            ));
+                        }
+                        if !matches!(pinfo.base, PtrBase::Local { .. }) {
+                            for (path, _) in &ptr_fields {
+                                let is_multi = self
+                                    .lookup_agg_ptr(*val, path)
+                                    .is_some_and(|fp| matches!(fp.base, PtrBase::Multi(_)))
+                                    || self
+                                        .agg_ptr_bases
+                                        .get(&(*val, path.clone()))
+                                        .is_some_and(|b| matches!(b, PtrBase::Multi(_)));
+                                if is_multi {
+                                    return Err(AirError::Lower(
+                                        "storing aggregate containing multi-origin pointer into non-local memory is unsupported"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     let rhs = self.eval_value(*val, out)?;
                     self.emit_mem_store(pinfo, val_ty, rhs, out, 0)?;
+                    if !ptr_fields.is_empty() {
+                        if let PtrBase::Local { local } = pinfo.base {
+                            let base_off = if self.alloca_dyn_ptr_accesses.contains(&local) {
+                                None
+                            } else {
+                                match pinfo.offset {
+                                    ByteOffset::Const(c) => Some(c),
+                                    ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => {
+                                        self.mark_alloca_dyn_ptr_access(local)?;
+                                        None
+                                    }
+                                }
+                            };
+                            for (path, field_off) in ptr_fields {
+                                let key = match base_off {
+                                    Some(c) => (local, Some(c.wrapping_add(field_off))),
+                                    None => (local, None),
+                                };
+                                let Some(sb @ PtrBase::Multi(_)) =
+                                    self.alloca_stored_ptr_base.get(&key).copied()
+                                else {
+                                    continue;
+                                };
+                                let tag = if let Some(fp) = self.lookup_agg_ptr(*val, &path) {
+                                    self.remap_ptr_tag_to_base(fp, sb, *val, out)?
+                                } else if let Some(&fb) =
+                                    self.agg_ptr_bases.get(&(*val, path.clone()))
+                                {
+                                    if matches!(fb, PtrBase::Multi(_)) {
+                                        return Err(AirError::Lower(
+                                            "storing aggregate containing multi-origin pointer without runtime tag is unsupported"
+                                                .to_string(),
+                                        ));
+                                    }
+                                    self.remap_ptr_tag_to_base(
+                                        PtrInfo::single(fb, ByteOffset::Const(0)),
+                                        sb,
+                                        *val,
+                                        out,
+                                    )?
+                                } else if self.is_undef_or_poison(*val) {
+                                    continue;
+                                } else {
+                                    self.remap_ptr_tag_to_base(
+                                        PtrInfo::single(PtrBase::Null, ByteOffset::Const(0)),
+                                        sb,
+                                        *val,
+                                        out,
+                                    )?
+                                };
+                                let tag_p = self.add_byte_offset(
+                                    pinfo,
+                                    ByteOffset::Const(field_off.wrapping_add(4)),
+                                    out,
+                                );
+                                self.store_u32_word(tag_p, tag, out)?;
+                            }
+                        }
+                    }
                 }
             }
             AirInst::BinOp {
@@ -705,21 +866,22 @@ impl<'a> LowerCtx<'a> {
                             self.bind_ptr(*result, PtrInfo::single(pt.base, new_offset), out)?;
                         } else {
                             let merged_base = self.merge_ptr_bases(pt.base, pf.base)?;
-                            let t_tag =
-                                self.remap_ptr_tag_to_base(pt, merged_base, *true_val, out)?;
-                            let f_tag =
-                                self.remap_ptr_tag_to_base(pf, merged_base, *false_val, out)?;
-                            let sel_tag = self.emit_expr(
-                                out,
-                                naga::Expression::Select {
-                                    condition: c,
-                                    accept: t_tag,
-                                    reject: f_tag,
-                                },
-                            );
-                            let pinfo = match merged_base {
-                                PtrBase::Multi(id) => PtrInfo::multi(id, new_offset, sel_tag),
-                                single => PtrInfo::single(single, new_offset),
+                            let pinfo = if let PtrBase::Multi(id) = merged_base {
+                                let t_tag =
+                                    self.remap_ptr_tag_to_base(pt, merged_base, *true_val, out)?;
+                                let f_tag =
+                                    self.remap_ptr_tag_to_base(pf, merged_base, *false_val, out)?;
+                                let sel_tag = self.emit_expr(
+                                    out,
+                                    naga::Expression::Select {
+                                        condition: c,
+                                        accept: t_tag,
+                                        reject: f_tag,
+                                    },
+                                );
+                                PtrInfo::multi(id, new_offset, sel_tag)
+                            } else {
+                                PtrInfo::single(merged_base, new_offset)
                             };
                             self.bind_ptr(*result, pinfo, out)?;
                         }
@@ -3614,6 +3776,11 @@ impl<'a> LowerCtx<'a> {
         }
 
         if !matches!(pred, CmpPred::IEq | CmpPred::INe) {
+            if !overlap.iter().any(|&(_, _, b)| b != PtrBase::Null) {
+                return Err(AirError::Lower(
+                    "ordered pointer comparison across different buffers is unsupported".to_string(),
+                ));
+            }
             let ol = self.offset_to_u32_expr(pl.offset, out);
             let or = self.offset_to_u32_expr(pr.offset, out);
             let nop = map_ordered_op(pred)?;
@@ -3700,43 +3867,32 @@ impl<'a> LowerCtx<'a> {
                 None
             };
             let mut acc: Option<naga::Handle<naga::Expression>> = None;
+            let emit_arm_tag_eq = |this: &mut Self,
+                                   p: PtrInfo,
+                                   arm_idx: usize,
+                                   out: &mut naga::Block|
+             -> Result<Option<naga::Handle<naga::Expression>>, AirError> {
+                if !matches!(p.base, PtrBase::Multi(_)) {
+                    return Ok(None);
+                }
+                let tag = p.tag.ok_or_else(|| {
+                    AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
+                })?;
+                let lit = this.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                    arm_idx as u32,
+                )));
+                Ok(Some(this.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: tag,
+                        right: lit,
+                    },
+                )))
+            };
             for (li, ri, b) in overlap {
-                let lc = if matches!(pl.base, PtrBase::Multi(_)) {
-                    let lt = pl.tag.ok_or_else(|| {
-                        AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
-                    })?;
-                    let lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
-                        li as u32,
-                    )));
-                    Some(self.emit_expr(
-                        out,
-                        naga::Expression::Binary {
-                            op: naga::BinaryOperator::Equal,
-                            left: lt,
-                            right: lit,
-                        },
-                    ))
-                } else {
-                    None
-                };
-                let rc = if matches!(pr.base, PtrBase::Multi(_)) {
-                    let rt = pr.tag.ok_or_else(|| {
-                        AirError::Lower("internal error: multi-origin pointer missing tag".to_string())
-                    })?;
-                    let lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
-                        ri as u32,
-                    )));
-                    Some(self.emit_expr(
-                        out,
-                        naga::Expression::Binary {
-                            op: naga::BinaryOperator::Equal,
-                            left: rt,
-                            right: lit,
-                        },
-                    ))
-                } else {
-                    None
-                };
+                let lc = emit_arm_tag_eq(self, pl, li, out)?;
+                let rc = emit_arm_tag_eq(self, pr, ri, out)?;
                 let mut pair = match (lc, rc) {
                     (Some(a), Some(c)) => self.emit_expr(
                         out,

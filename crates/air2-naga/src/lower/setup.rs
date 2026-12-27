@@ -410,6 +410,11 @@ impl<'a> LowerCtx<'a> {
                     } => {
                         ptr_parent.insert(*result, *operand);
                     }
+                    AirInst::Freeze { result, ty, val }
+                        if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) =>
+                    {
+                        ptr_parent.insert(*result, *val);
+                    }
                     AirInst::Cast {
                         result,
                         op: CastOp::IntToPtr,
@@ -451,7 +456,14 @@ impl<'a> LowerCtx<'a> {
 
         let mut alloca_stored_align: HashMap<ValueId, Option<bool>> = HashMap::new();
         let mod_len = self.air.module_values.len();
-        let max_iters = (self.func.blocks.len() * 4).clamp(16, 256);
+        let phi_count: usize = self
+            .func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i, AirInst::Phi { .. }))
+            .count();
+        let max_iters = (self.func.blocks.len() * 4 + phi_count * 2).clamp(32, 1024);
 
         for _ in 0..max_iters {
             let mut changed = false;
@@ -525,6 +537,17 @@ impl<'a> LowerCtx<'a> {
                             ..
                         } => {
                             let next = state.get(operand).copied().flatten();
+                            let cur = state.get(result).copied().flatten();
+                            let merged = join(cur, next);
+                            if merged != cur {
+                                state.insert(*result, merged);
+                                changed = true;
+                            }
+                        }
+                        AirInst::Freeze { result, ty, val }
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) =>
+                        {
+                            let next = state.get(val).copied().flatten();
                             let cur = state.get(result).copied().flatten();
                             let merged = join(cur, next);
                             if merged != cur {
@@ -628,6 +651,9 @@ impl<'a> LowerCtx<'a> {
                         ..
                     } => {
                         parent.entry(*result).or_default().push(*operand);
+                    }
+                    AirInst::Freeze { result, val, .. } => {
+                        parent.entry(*result).or_default().push(*val);
                     }
                     AirInst::Phi {
                         result, incoming, ..
@@ -923,6 +949,19 @@ impl<'a> LowerCtx<'a> {
                                         .filter(move |((v, _), _)| *v == src_v)
                                         .map(|((_, p), vals)| (p.clone(), vals.clone()))
                                 })
+                                .collect();
+                            for (p, vals) in entries {
+                                let e = agg_fields.entry((*result, p)).or_default();
+                                changed |= merge_vec(e, &vals);
+                            }
+                        }
+                        AirInst::Freeze { result, ty, val }
+                            if !matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) =>
+                        {
+                            let entries: Vec<(Vec<u32>, Vec<ValueId>)> = agg_fields
+                                .iter()
+                                .filter(|((v, _), _)| *v == *val)
+                                .map(|((_, p), vals)| (p.clone(), vals.clone()))
                                 .collect();
                             for (p, vals) in entries {
                                 let e = agg_fields.entry((*result, p)).or_default();
