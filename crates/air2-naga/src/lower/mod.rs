@@ -41,7 +41,8 @@ pub(crate) use self::types::{add_type, for_each_inst_operand, sanitize_ident, to
 use self::helper_fn::HelperKey;
 use self::inline::prepare_program;
 
-pub(super) const MAX_WORKGROUP_BYTES: u32 = 32 * 1024;
+pub(super) const DEFAULT_MAX_WORKGROUP_BYTES: u32 = 32 * 1024;
+pub(super) const HARD_MAX_WORKGROUP_BYTES: u32 = 64 * 1024;
 /// Maximum byte size supported for Naga `AddressSpace::Immediate` (`64 * 4` bytes).
 pub const MAX_IMMEDIATE_BYTES: u32 = 256;
 pub(super) const MAX_ALLOCA_BYTES: u32 = 16 * 1024;
@@ -103,6 +104,9 @@ pub struct CompileOptions {
     pub emit_overrides_for_unspecified: bool,
     /// Size in bytes allocated for dynamic `[[threadgroup(N)]]` kernel pointer parameters.
     pub dynamic_threadgroup_bytes: u32,
+    /// Maximum total threadgroup / workgroup shared memory budget in bytes.
+    /// `0` defaults to `32768` bytes; non-zero values are capped at `65536` bytes.
+    pub max_workgroup_memory: u32,
     /// Bind group index for Compute and Vertex bindings (`@group(bind_group)`).
     pub bind_group: u32,
     /// Bind group index for Fragment bindings (`@group(fragment_bind_group)`, default `1`).
@@ -150,6 +154,7 @@ impl Default for CompileOptions {
             function_constants: BTreeMap::new(),
             emit_overrides_for_unspecified: false,
             dynamic_threadgroup_bytes: DEF_DYN_TG_BYTES,
+            max_workgroup_memory: 0,
             bind_group: 0,
             fragment_bind_group: 1,
             varying_locations: BTreeMap::new(),
@@ -171,6 +176,16 @@ impl CompileOptions {
         match self.matrix_tier {
             SubgroupMatrixTier::Auto => SubgroupMatrixTier::Subgroups,
             concrete => concrete,
+        }
+    }
+
+    /// Resolve effective total workgroup shared memory limit in bytes.
+    /// `0` defaults to 32 KiB; non-zero values are capped at 64 KiB.
+    pub fn effective_max_workgroup_memory(&self) -> u32 {
+        if self.max_workgroup_memory == 0 {
+            DEFAULT_MAX_WORKGROUP_BYTES
+        } else {
+            self.max_workgroup_memory.min(HARD_MAX_WORKGROUP_BYTES)
         }
     }
 }

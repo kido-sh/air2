@@ -681,6 +681,7 @@ fn compile_spirv_impl(
             ..Default::default()
         };
         if caps.max_workgroup_memory > 0 {
+            opts.max_workgroup_memory = caps.max_workgroup_memory;
             opts.dynamic_threadgroup_bytes = opts
                 .dynamic_threadgroup_bytes
                 .min(caps.max_workgroup_memory);
@@ -756,6 +757,7 @@ fn compile_spirv_impl(
             ..Default::default()
         };
         if caps.max_workgroup_memory > 0 {
+            opts.max_workgroup_memory = caps.max_workgroup_memory;
             opts.dynamic_threadgroup_bytes = opts
                 .dynamic_threadgroup_bytes
                 .min(caps.max_workgroup_memory);
@@ -827,6 +829,7 @@ fn compile_wgsl_impl(
         ..Default::default()
     };
     if caps.max_workgroup_memory > 0 {
+        opts.max_workgroup_memory = caps.max_workgroup_memory;
         opts.dynamic_threadgroup_bytes = opts
             .dynamic_threadgroup_bytes
             .min(caps.max_workgroup_memory);

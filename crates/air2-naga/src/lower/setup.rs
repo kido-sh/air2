@@ -17,7 +17,7 @@ use air2_core::graphics_ir::{ShaderArgKind, ShaderStageKind};
 use super::{
     add_type, for_each_inst_operand, BufferBindingInfo, ByteOffset, ImmediateBufferInfo, LowerCtx,
     PtrBase, PtrInfo, MAX_ALLOCA_BYTES, MAX_IMMEDIATE_BYTES, MAX_RECURSION_DEPTH,
-    MAX_TOTAL_CONST_GLOBAL_WORDS, MAX_WORKGROUP_BYTES,
+    MAX_TOTAL_CONST_GLOBAL_WORDS,
 };
 
 impl<'a> LowerCtx<'a> {
@@ -1043,17 +1043,15 @@ impl<'a> LowerCtx<'a> {
         }
         if meta.addr_space == 3 {
             // Dynamic threadgroup shared memory pointer parameter.
-            let bytes = self
-                .options
-                .dynamic_threadgroup_bytes
-                .clamp(4, MAX_WORKGROUP_BYTES);
+            let max_wg_bytes = self.options.effective_max_workgroup_memory();
+            let bytes = self.options.dynamic_threadgroup_bytes.clamp(4, max_wg_bytes);
             self.total_workgroup_bytes = self
                 .total_workgroup_bytes
                 .checked_add(bytes)
                 .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
-            if self.total_workgroup_bytes > MAX_WORKGROUP_BYTES {
+            if self.total_workgroup_bytes > max_wg_bytes {
                 return Err(AirError::Lower(format!(
-                    "total workgroup memory {} exceeds {MAX_WORKGROUP_BYTES} bytes",
+                    "total workgroup memory {} exceeds {max_wg_bytes} bytes",
                     self.total_workgroup_bytes
                 )));
             }
@@ -1279,10 +1277,8 @@ impl<'a> LowerCtx<'a> {
                     continue;
                 }
             }
-            let bytes = self
-                .options
-                .dynamic_threadgroup_bytes
-                .clamp(4, MAX_WORKGROUP_BYTES);
+            let max_wg_bytes = self.options.effective_max_workgroup_memory();
+            let bytes = self.options.dynamic_threadgroup_bytes.clamp(4, max_wg_bytes);
             total = total.saturating_add(bytes);
         }
         let referenced = self.collect_referenced_module_values();
@@ -1533,9 +1529,10 @@ impl<'a> LowerCtx<'a> {
                     .total_workgroup_bytes
                     .checked_add(sz)
                     .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
-                if self.total_workgroup_bytes > MAX_WORKGROUP_BYTES {
+                let max_wg_bytes = self.options.effective_max_workgroup_memory();
+                if self.total_workgroup_bytes > max_wg_bytes {
                     return Err(AirError::Lower(format!(
-                        "threadgroup global '{}' pushes total workgroup memory past {MAX_WORKGROUP_BYTES} bytes",
+                        "threadgroup global '{}' pushes total workgroup memory past {max_wg_bytes} bytes",
                         gv.name
                     )));
                 }

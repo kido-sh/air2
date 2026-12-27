@@ -6359,3 +6359,230 @@ fn to_spirv_disables_webgpu_loop_bounding_while_wgsl_is_unchanged() {
         "WGSL output must preserve loop construct:\n{wgsl}"
     );
 }
+
+fn build_static_threadgroup_module(kernel_name: &str, u32_elems: u64) -> AirModule {
+    use air2_core::air_ir::AirGlobal;
+
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_ptr_buf = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_tg_arr = push_ty(
+        &mut m,
+        AirType::Array {
+            elem: ty_i32,
+            len: u32_elems,
+        },
+    );
+    let ty_ptr_tg_arr = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_tg_arr),
+            addr_space: 3,
+        },
+    );
+    let ty_ptr_tg_i32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 3,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_buf],
+            vararg: false,
+        },
+    );
+
+    // Module values: 0 = fn, 1 = tile global (addr_space 3), 2 = i32 0
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_ptr_tg_arr,
+            kind: AirValueKind::Global(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+    ];
+    m.globals.push(AirGlobal {
+        name: "tile".to_string(),
+        value_id: 1,
+        value_ty: ty_tg_arr,
+        ptr_ty: ty_ptr_tg_arr,
+        addr_space: 3,
+        is_const: false,
+        section: String::new(),
+        init_val: None,
+        strtab_range: None,
+    });
+    let arg_id = m.module_values.len(); // 3: buf ptr
+    let elem_ptr = arg_id + 1; // 4: &tile[0]
+    let loaded = arg_id + 2; // 5: load tile[0]
+    m.functions.push(AirFunction {
+        name: kernel_name.to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_buf],
+        is_proto: false,
+        section: String::new(),
+        arg_value_base: arg_id,
+        local_values: vec![
+            AirValue {
+                ty: ty_ptr_buf,
+                kind: AirValueKind::Arg(0),
+            },
+            AirValue {
+                ty: ty_ptr_tg_i32,
+                kind: AirValueKind::Inst,
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Inst,
+            },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Gep {
+                    result: elem_ptr,
+                    ty: ty_ptr_tg_i32,
+                    source_elem_ty: Some(ty_tg_arr),
+                    base: 1,
+                    indices: vec![2, 2],
+                },
+                AirInst::Store {
+                    ptr: elem_ptr,
+                    val: 2,
+                    align: 4,
+                },
+                AirInst::Load {
+                    result: loaded,
+                    ptr: elem_ptr,
+                    ty: ty_i32,
+                    align: 4,
+                },
+                AirInst::Store {
+                    ptr: arg_id,
+                    val: loaded,
+                    align: 4,
+                },
+                AirInst::Ret { val: None },
+            ],
+        }],
+        strtab_range: None,
+    });
+    m.metadata = vec![
+        AirMd::Value { ty: ty_fn, val: 0 },
+        AirMd::String("air.buffer".to_string()),
+        AirMd::String("air.location_index".to_string()),
+        AirMd::Value { ty: ty_i32, val: 2 },
+        AirMd::Node(vec![Some(3), Some(1), Some(2), Some(3)]),
+        AirMd::Node(vec![Some(4)]),
+        AirMd::Node(vec![Some(0), None, Some(5)]),
+    ];
+    m.named_metadata.insert("air.kernel".to_string(), vec![6]);
+    m
+}
+
+#[test]
+fn configured_max_workgroup_memory_controls_static_threadgroup_cap() {
+    // Verify effective limit resolution (0 -> 32 KiB, explicit values capped at 64 KiB).
+    assert_eq!(CompileOptions::default().effective_max_workgroup_memory(), 32_768);
+    assert_eq!(
+        CompileOptions {
+            max_workgroup_memory: 16_384,
+            ..Default::default()
+        }
+        .effective_max_workgroup_memory(),
+        16_384
+    );
+    assert_eq!(
+        CompileOptions {
+            max_workgroup_memory: 49_152,
+            ..Default::default()
+        }
+        .effective_max_workgroup_memory(),
+        49_152
+    );
+    assert_eq!(
+        CompileOptions {
+            max_workgroup_memory: 65_536,
+            ..Default::default()
+        }
+        .effective_max_workgroup_memory(),
+        65_536
+    );
+    assert_eq!(
+        CompileOptions {
+            max_workgroup_memory: 131_072,
+            ..Default::default()
+        }
+        .effective_max_workgroup_memory(),
+        65_536
+    );
+
+    // 48 KiB static threadgroup tile (12288 * 4 = 49152 bytes).
+    let m48 = build_static_threadgroup_module("tg_48k", 12_288);
+
+    // Default (0 -> 32 KiB) and explicit 32 KiB must reject 48 KiB.
+    assert!(
+        lower_kernel(&m48, "tg_48k", &CompileOptions::default()).is_err(),
+        "default 32 KiB cap must reject 48 KiB threadgroup global"
+    );
+    assert!(
+        lower_kernel(
+            &m48,
+            "tg_48k",
+            &CompileOptions {
+                max_workgroup_memory: 32_768,
+                ..Default::default()
+            },
+        )
+        .is_err(),
+        "explicit 32 KiB cap must reject 48 KiB threadgroup global"
+    );
+
+    // 48 KiB and 64 KiB configured budgets must accept 48 KiB and emit valid SPIR-V.
+    for limit in [49_152u32, 65_536u32] {
+        let lowered = lower_kernel(
+            &m48,
+            "tg_48k",
+            &CompileOptions {
+                max_workgroup_memory: limit,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("limit {limit} must accept 48 KiB threadgroup global: {e}"));
+        let spv = crate::to_spirv(&lowered).expect("to_spirv should succeed for 48 KiB tile");
+        assert!(spv.len() > 5);
+    }
+
+    // Hard 64 KiB ceiling still rejects >64 KiB even if caller requests 128 KiB.
+    let m68 = build_static_threadgroup_module("tg_68k", 17_408);
+    assert!(
+        lower_kernel(
+            &m68,
+            "tg_68k",
+            &CompileOptions {
+                max_workgroup_memory: 131_072,
+                ..Default::default()
+            },
+        )
+        .is_err(),
+        "hard 64 KiB cap must reject 68 KiB threadgroup global"
+    );
+}

@@ -9,7 +9,7 @@ use air2_core::air_ir::{AirBuiltin, AirType, TypeId, ValueId};
 use air2_core::caps::SubgroupMatrixTier;
 use air2_core::error::AirError;
 
-use super::{add_type, LowerCtx, MAX_WORKGROUP_BYTES};
+use super::{add_type, LowerCtx};
 
 impl<'a> LowerCtx<'a> {
     /// Lazily allocate the compact reused workgroup scratchpad (`wg_total` u32 words, max 4 KiB)
@@ -31,9 +31,10 @@ impl<'a> LowerCtx<'a> {
             .total_workgroup_bytes
             .checked_add(bytes)
             .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
-        if self.total_workgroup_bytes > MAX_WORKGROUP_BYTES {
+        let max_wg_bytes = self.options.effective_max_workgroup_memory();
+        if self.total_workgroup_bytes > max_wg_bytes {
             return Err(AirError::Lower(format!(
-                "Baseline subgroup scratchpad pushes total workgroup memory past {MAX_WORKGROUP_BYTES} bytes"
+                "Baseline subgroup scratchpad pushes total workgroup memory past {max_wg_bytes} bytes"
             )));
         }
         let arr_ty = add_type(

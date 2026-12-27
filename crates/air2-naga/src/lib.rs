@@ -765,6 +765,7 @@ impl Backend for NagaSpirvBackend {
     ) -> Result<CompiledOutput, AirError> {
         let mut opts = self.default_options.clone();
         if caps.max_workgroup_memory > 0 {
+            opts.max_workgroup_memory = caps.max_workgroup_memory;
             opts.dynamic_threadgroup_bytes = opts
                 .dynamic_threadgroup_bytes
                 .min(caps.max_workgroup_memory);
@@ -830,6 +831,7 @@ impl Backend for WgslBackend {
     ) -> Result<CompiledOutput, AirError> {
         let mut opts = self.default_options.clone();
         if caps.max_workgroup_memory > 0 {
+            opts.max_workgroup_memory = caps.max_workgroup_memory;
             opts.dynamic_threadgroup_bytes = opts
                 .dynamic_threadgroup_bytes
                 .min(caps.max_workgroup_memory);

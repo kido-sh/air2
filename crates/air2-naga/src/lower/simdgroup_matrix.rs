@@ -10,7 +10,7 @@ use air2_core::caps::SubgroupMatrixTier;
 use air2_core::error::AirError;
 
 use super::{
-    add_type, ByteOffset, LowerCtx, MmaScratchMode, PtrInfo, MAX_WORKGROUP_BYTES, MMA_DUAL_VEC2S,
+    add_type, ByteOffset, LowerCtx, MmaScratchMode, PtrInfo, MMA_DUAL_VEC2S,
     MMA_PP_VEC2S, MMA_SINGLE_VEC2S, MMA_VEC2_BYTES, SG32_BASE_MASK, SG32_LANE_MASK,
     SGM_STAGE_FLOATS, WEBGPU_MIN_WG_MEM,
 };
@@ -281,9 +281,10 @@ impl<'a> LowerCtx<'a> {
             .total_workgroup_bytes
             .checked_add(bytes)
             .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
-        if self.total_workgroup_bytes > MAX_WORKGROUP_BYTES {
+        let max_wg_bytes = self.options.effective_max_workgroup_memory();
+        if self.total_workgroup_bytes > max_wg_bytes {
             return Err(AirError::Lower(format!(
-                "Baseline MMA scratchpad pushes total workgroup memory past {MAX_WORKGROUP_BYTES} bytes"
+                "Baseline MMA scratchpad pushes total workgroup memory past {max_wg_bytes} bytes"
             )));
         }
         let arr_ty = add_type(
@@ -330,9 +331,10 @@ impl<'a> LowerCtx<'a> {
             .total_workgroup_bytes
             .checked_add(bytes)
             .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
-        if self.total_workgroup_bytes > MAX_WORKGROUP_BYTES {
+        let max_wg_bytes = self.options.effective_max_workgroup_memory();
+        if self.total_workgroup_bytes > max_wg_bytes {
             return Err(AirError::Lower(format!(
-                "SubgroupMatrix staging array pushes total workgroup memory past {MAX_WORKGROUP_BYTES} bytes"
+                "SubgroupMatrix staging array pushes total workgroup memory past {max_wg_bytes} bytes"
             )));
         }
         let arr_ty = add_type(

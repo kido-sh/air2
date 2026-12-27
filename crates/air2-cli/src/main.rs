@@ -380,6 +380,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                     ..Default::default()
                 };
                 if caps.max_workgroup_memory > 0 {
+                    opts.max_workgroup_memory = caps.max_workgroup_memory;
                     opts.dynamic_threadgroup_bytes = opts
                         .dynamic_threadgroup_bytes
                         .min(caps.max_workgroup_memory);
@@ -467,6 +468,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                     ..Default::default()
                 };
                 if caps.max_workgroup_memory > 0 {
+                    opts.max_workgroup_memory = caps.max_workgroup_memory;
                     opts.dynamic_threadgroup_bytes = opts
                         .dynamic_threadgroup_bytes
                         .min(caps.max_workgroup_memory);
@@ -502,13 +504,19 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                 }
                 other => other,
             };
-            let opts = CompileOptions {
+            let mut opts = CompileOptions {
                 workgroup_size: workgroup,
                 function_constants,
                 matrix_tier: eff_tier,
                 max_immediate_bytes,
                 ..Default::default()
             };
+            if caps.max_workgroup_memory > 0 {
+                opts.max_workgroup_memory = caps.max_workgroup_memory;
+                opts.dynamic_threadgroup_bytes = opts
+                    .dynamic_threadgroup_bytes
+                    .min(caps.max_workgroup_memory);
+            }
             let compiled = if is_raw_bc {
                 air2_naga::compile_bitcode_kernel_to_wgsl(&data, &kname, &opts)
             } else {
