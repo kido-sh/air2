@@ -74,6 +74,7 @@ const DEC_FLAT: u32 = 14;
 const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
+const DEC_OFFSET: u32 = 35;
 const DEC_INPUT_ATT_INDEX: u32 = 43;
 const BI_LAYER: u32 = 9;
 const BI_WG_SIZE: u32 = 25;
@@ -149,12 +150,15 @@ struct SpvScan {
     non_explicit_arrays: HashSet<u32>,
 }
 
-fn collect_non_explicit_array_types(words: &[u32]) -> Result<HashSet<u32>, AirError> {
+fn collect_non_explicit_layout_types(
+    words: &[u32],
+) -> Result<(HashSet<u32>, HashSet<u32>), AirError> {
     if words.len() < SPV_HDR_WORDS || words[0] != SPV_MAGIC {
         return Err(AirError::Backend("invalid SPIR-V header".to_string()));
     }
     let mut wg_explicit_layout = false;
     let mut fixed_arrays: Vec<u32> = Vec::new();
+    let mut structs: Vec<u32> = Vec::new();
     let mut composite_children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut wg_ptr_pointees: Vec<u32> = Vec::new();
     let mut explicit_queue: Vec<u32> = Vec::new();
@@ -180,6 +184,7 @@ fn collect_non_explicit_array_types(words: &[u32]) -> Result<HashSet<u32>, AirEr
                 composite_children.entry(inst[1]).or_default().push(inst[2]);
             }
             OP_TYPE_STRUCT if wc >= 2 => {
+                structs.push(inst[1]);
                 composite_children
                     .entry(inst[1])
                     .or_default()
@@ -221,24 +226,34 @@ fn collect_non_explicit_array_types(words: &[u32]) -> Result<HashSet<u32>, AirEr
         }
     }
 
-    Ok(fixed_arrays
+    let non_explicit_arrays = fixed_arrays
         .into_iter()
         .filter(|id| !explicit_types.contains(id))
-        .collect())
+        .collect();
+    let non_explicit_structs = structs
+        .into_iter()
+        .filter(|id| !explicit_types.contains(id))
+        .collect();
+    Ok((non_explicit_arrays, non_explicit_structs))
 }
 
-/// Strip `OpDecorate %arr ArrayStride` from `OpTypeArray` types not reachable
+fn collect_non_explicit_array_types(words: &[u32]) -> Result<HashSet<u32>, AirError> {
+    Ok(collect_non_explicit_layout_types(words)?.0)
+}
+
+/// Strip `OpDecorate %arr ArrayStride` from `OpTypeArray` types and
+/// `OpMemberDecorate %st <idx> Offset <off>` from `OpTypeStruct` types not reachable
 /// from explicit-layout storage classes (`Uniform`, `StorageBuffer`,
 /// `PushConstant`, `PhysicalStorageBuffer`, `ShaderRecordBufferKHR`, or
 /// `Block`/`BufferBlock`-decorated structs).
 ///
-/// Naga emits `ArrayStride` unconditionally on `OpTypeArray`, which violates
+/// Naga emits `ArrayStride` and struct member `Offset` unconditionally, which violates
 /// Vulkan standalone SPIR-V validation (`VUID-StandaloneSpirv-None-10684`) for
-/// `Function`, `Private`, and non-explicit `Workgroup` arrays across compute
+/// `Function`, `Private`, and non-explicit `Workgroup` types across compute
 /// and graphics shaders.
 pub fn strip_non_explicit_array_strides(words: &[u32]) -> Result<Vec<u32>, AirError> {
-    let strip_arrays = collect_non_explicit_array_types(words)?;
-    if strip_arrays.is_empty() {
+    let (strip_arrays, strip_structs) = collect_non_explicit_layout_types(words)?;
+    if strip_arrays.is_empty() && strip_structs.is_empty() {
         return Ok(words.to_vec());
     }
 
@@ -255,6 +270,13 @@ pub fn strip_non_explicit_array_strides(words: &[u32]) -> Result<Vec<u32>, AirEr
             && wc == 4
             && inst[2] == DEC_ARRAY_STRIDE
             && strip_arrays.contains(&inst[1])
+        {
+            continue;
+        }
+        if op == OP_MEM_DECORATE
+            && wc == 5
+            && inst[3] == DEC_OFFSET
+            && strip_structs.contains(&inst[1])
         {
             continue;
         }
@@ -1973,6 +1995,45 @@ mod tests {
                 .validate(&parsed)
                 .expect("naga::front::spv round-trip validate");
         }
+    }
+
+    #[test]
+    fn strip_non_explicit_struct_offsets_preserves_block_structs() {
+        let hdr = |op: u16, wc: u32| (wc << 16) | (op as u32);
+        let mut raw = vec![SPV_MAGIC, 0x0001_0500, 0, 32, 0];
+        // OpDecorate %20 Block
+        raw.extend_from_slice(&[hdr(OP_DECORATE, 3), 20, DEC_BLOCK]);
+        // OpMemberDecorate %20 0 Offset 0 (explicit Block struct -> keep)
+        raw.extend_from_slice(&[hdr(OP_MEM_DECORATE, 5), 20, 0, DEC_OFFSET, 0]);
+        // OpMemberDecorate %10 0 Offset 0 (Function struct -> strip)
+        raw.extend_from_slice(&[hdr(OP_MEM_DECORATE, 5), 10, 0, DEC_OFFSET, 0]);
+        // OpTypeInt %1 32 0
+        raw.extend_from_slice(&[hdr(OP_TYPE_INT, 4), 1, 32, 0]);
+        // OpTypeStruct %10 %1
+        raw.extend_from_slice(&[hdr(OP_TYPE_STRUCT, 3), 10, 1]);
+        // OpTypeStruct %20 %1
+        raw.extend_from_slice(&[hdr(OP_TYPE_STRUCT, 3), 20, 1]);
+        // OpTypePointer %11 Function %10 (storage class 7 = Function)
+        raw.extend_from_slice(&[hdr(OP_TYPE_PTR, 4), 11, 7, 10]);
+        // OpTypePointer %21 Uniform %20
+        raw.extend_from_slice(&[hdr(OP_TYPE_PTR, 4), 21, SC_UNIFORM, 20]);
+
+        let stripped = strip_non_explicit_array_strides(&raw).expect("strip non-explicit offsets");
+        let mut offset_structs = Vec::new();
+        let mut pos = SPV_HDR_WORDS;
+        while pos < stripped.len() {
+            let wc = (stripped[pos] >> 16) as usize;
+            let op = (stripped[pos] & 0xFFFF) as u16;
+            if op == OP_MEM_DECORATE && wc == 5 && stripped[pos + 3] == DEC_OFFSET {
+                offset_structs.push(stripped[pos + 1]);
+            }
+            pos += wc;
+        }
+        assert_eq!(
+            offset_structs,
+            vec![20],
+            "Function struct Offset must be stripped while Block struct Offset is preserved"
+        );
     }
 }
 

@@ -633,6 +633,39 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
 
+        // Unlinked visible function reference (`*.MTL_VISIBLE_FN_REF`) fallback when the
+        // caller did not bundle the visible function definition in the metallib (for example,
+        // unspecialized standalone system libraries with dead/optional custom blend hooks).
+        if name.ends_with(".MTL_VISIBLE_FN_REF") {
+            if let Some(r) = result {
+                let passthrough = args
+                    .get(1)
+                    .copied()
+                    .filter(|&a| {
+                        self.air
+                            .resolve_value(self.func, a)
+                            .map(|v| v.ty == ret_ty)
+                            .unwrap_or(false)
+                    })
+                    .or_else(|| {
+                        args.iter().copied().find(|&a| {
+                            self.air
+                                .resolve_value(self.func, a)
+                                .map(|v| v.ty == ret_ty)
+                                .unwrap_or(false)
+                        })
+                    });
+                let val = if let Some(a) = passthrough {
+                    self.eval_value(a, out)?
+                } else {
+                    let nty = self.lower_value_type(ret_ty)?;
+                    self.add_pre_emit(naga::Expression::ZeroValue(nty))
+                };
+                self.bind_val(r, val, out);
+            }
+            return Ok(());
+        }
+
         let fn_diag = match self.air.resolve_value(self.func, callee).ok() {
             Some(AirValue {
                 kind: AirValueKind::Function(idx),
@@ -1032,6 +1065,93 @@ impl<'a> LowerCtx<'a> {
                         arg3: None,
                     },
                 )));
+            }
+            // `air.pack.unorm.rgb565.*`: pack 3-channel float/half [0, 1] into 16-bit RGB565.
+            if base == "pack" && kind == "unorm" && stem.split('.').nth(2) == Some("rgb565") {
+                let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
+                let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(1.0)));
+                let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(31.0)));
+                let c63 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(63.0)));
+                let chalf = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.5)));
+                let s5 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(5)));
+                let s11 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(11)));
+                let mut lanes = [c0; 3];
+                for (i, slot) in lanes.iter_mut().enumerate() {
+                    let ch = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: a0,
+                            index: i as u32,
+                        },
+                    );
+                    let clamped = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Clamp,
+                            arg: ch,
+                            arg1: Some(c0),
+                            arg2: Some(c1),
+                            arg3: None,
+                        },
+                    );
+                    let scale = if i == 1 { c63 } else { c31 };
+                    let scaled = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Multiply,
+                            left: clamped,
+                            right: scale,
+                        },
+                    );
+                    let rounded = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: scaled,
+                            right: chalf,
+                        },
+                    );
+                    *slot = self.emit_expr(
+                        out,
+                        naga::Expression::As {
+                            expr: rounded,
+                            target: naga::Scalar::U32,
+                        },
+                    );
+                }
+                let g_sh = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: lanes[1],
+                        right: s5,
+                    },
+                );
+                let b_sh = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::ShiftLeft,
+                        left: lanes[2],
+                        right: s11,
+                    },
+                );
+                let rg = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::InclusiveOr,
+                        left: lanes[0],
+                        right: g_sh,
+                    },
+                );
+                let rgb = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::InclusiveOr,
+                        left: rg,
+                        right: b_sh,
+                    },
+                );
+                return Ok(Some(rgb));
             }
             // `air.unpack.unorm4x8_srgb.*`: unpack unorm4x8 then apply sRGB->linear to RGB.
             if base == "unpack" && kind == "unorm4x8_srgb" {

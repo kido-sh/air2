@@ -715,7 +715,22 @@ impl<'a> LowerCtx<'a> {
                         naga::Expression::AccessIndex { base: v, index: ci },
                     )
                 } else {
-                    let idx = self.eval_value(*index, out)?;
+                    let raw_idx = self.eval_value(*index, out)?;
+                    let idx_ty = self.air.resolve_value(self.func, *index)?.ty;
+                    let idx = if matches!(self.air.get_type(idx_ty), Ok(AirType::Int(1))) {
+                        let one = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                        let zero = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                        self.emit_expr(
+                            out,
+                            naga::Expression::Select {
+                                condition: raw_idx,
+                                accept: one,
+                                reject: zero,
+                            },
+                        )
+                    } else {
+                        raw_idx
+                    };
                     self.emit_expr(out, naga::Expression::Access { base: v, index: idx })
                 };
                 self.bind_val(*result, elem, out);
@@ -768,7 +783,22 @@ impl<'a> LowerCtx<'a> {
                         self.bind_val(*result, res, out);
                     }
                 } else {
-                    let idx = self.eval_value(*index, out)?;
+                    let raw_idx = self.eval_value(*index, out)?;
+                    let idx_ty = self.air.resolve_value(self.func, *index)?.ty;
+                    let idx = if matches!(self.air.get_type(idx_ty), Ok(AirType::Int(1))) {
+                        let one = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                        let zero = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                        self.emit_expr(
+                            out,
+                            naga::Expression::Select {
+                                condition: raw_idx,
+                                accept: one,
+                                reject: zero,
+                            },
+                        )
+                    } else {
+                        raw_idx
+                    };
                     let mut comps = Vec::with_capacity(eff_len as usize);
                     for i in 0..eff_len {
                         let orig = self.emit_expr(
@@ -962,9 +992,7 @@ impl<'a> LowerCtx<'a> {
                         let offset = if matches!(
                             base,
                             PtrBase::Texture { .. }
-                                | PtrBase::TextureArg { .. }
                                 | PtrBase::Sampler { .. }
-                                | PtrBase::SamplerArg { .. }
                                 | PtrBase::Null
                                 | PtrBase::DisabledFc
                                 | PtrBase::FuncConst(_)

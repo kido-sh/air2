@@ -358,19 +358,8 @@ pub(crate) enum PtrBase {
         is_storage: bool,
         storage_format: Option<naga::StorageFormat>,
     },
-    TextureArg {
-        arg_expr: naga::Handle<naga::Expression>,
-        dim: TextureDim,
-        sample_kind: TextureSampleKind,
-        is_storage: bool,
-        storage_format: Option<naga::StorageFormat>,
-    },
     Sampler {
         global: naga::Handle<naga::GlobalVariable>,
-        comparison: bool,
-    },
-    SamplerArg {
-        arg_expr: naga::Handle<naga::Expression>,
         comparison: bool,
     },
     AccelStruct {

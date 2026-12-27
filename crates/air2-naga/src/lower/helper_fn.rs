@@ -40,17 +40,19 @@ pub(super) enum HelperParamBinding {
     LocalWordOffset { num_words: u32 },
     /// Function-local `array<u32, num_words>` pointer argument with dynamic byte offset.
     LocalByteOffset { num_words: u32 },
-    /// Texture handle passed directly as a Naga `Image` function argument.
-    TextureHandle {
-        ty: naga::Handle<naga::Type>,
+    /// Texture handle specialized directly to a module-global `GlobalVariable` (avoids
+    /// emitting `OpFunctionParameter` of `OpTypePointer UniformConstant` in SPIR-V).
+    FixedGlobalTexture {
+        global: naga::Handle<naga::GlobalVariable>,
         dim: TextureDim,
         sample_kind: TextureSampleKind,
         is_storage: bool,
         storage_format: Option<naga::StorageFormat>,
     },
-    /// Sampler handle passed directly as a Naga `Sampler` function argument.
-    SamplerHandle {
-        ty: naga::Handle<naga::Type>,
+    /// Sampler handle specialized directly to a module-global `GlobalVariable` (avoids
+    /// emitting `OpFunctionParameter` of `OpTypePointer UniformConstant` in SPIR-V).
+    FixedGlobalSampler {
+        global: naga::Handle<naga::GlobalVariable>,
         comparison: bool,
     },
 }
@@ -196,37 +198,8 @@ impl<'a> LowerCtx<'a> {
                         is_storage,
                         storage_format,
                     } => {
-                        let ty = self.module.global_variables[global].ty;
-                        let tex_expr = self.add_pre_emit(naga::Expression::GlobalVariable(global));
-                        call_args.push(tex_expr);
-                        bindings.push(HelperParamBinding::TextureHandle {
-                            ty,
-                            dim,
-                            sample_kind,
-                            is_storage,
-                            storage_format,
-                        });
-                    }
-                    PtrBase::TextureArg {
-                        arg_expr,
-                        dim,
-                        sample_kind,
-                        is_storage,
-                        storage_format,
-                    } => {
-                        let ty = match self.naga_fn.expressions[arg_expr] {
-                            naga::Expression::FunctionArgument(idx) => {
-                                self.naga_fn.arguments[idx as usize].ty
-                            }
-                            _ => {
-                                return Err(AirError::Lower(
-                                    "internal error: invalid TextureArg expression".to_string(),
-                                ));
-                            }
-                        };
-                        call_args.push(arg_expr);
-                        bindings.push(HelperParamBinding::TextureHandle {
-                            ty,
+                        bindings.push(HelperParamBinding::FixedGlobalTexture {
+                            global,
                             dim,
                             sample_kind,
                             is_storage,
@@ -234,27 +207,7 @@ impl<'a> LowerCtx<'a> {
                         });
                     }
                     PtrBase::Sampler { global, comparison } => {
-                        let ty = self.module.global_variables[global].ty;
-                        let samp_expr = self.add_pre_emit(naga::Expression::GlobalVariable(global));
-                        call_args.push(samp_expr);
-                        bindings.push(HelperParamBinding::SamplerHandle { ty, comparison });
-                    }
-                    PtrBase::SamplerArg {
-                        arg_expr,
-                        comparison,
-                    } => {
-                        let ty = match self.naga_fn.expressions[arg_expr] {
-                            naga::Expression::FunctionArgument(idx) => {
-                                self.naga_fn.arguments[idx as usize].ty
-                            }
-                            _ => {
-                                return Err(AirError::Lower(
-                                    "internal error: invalid SamplerArg expression".to_string(),
-                                ));
-                            }
-                        };
-                        call_args.push(arg_expr);
-                        bindings.push(HelperParamBinding::SamplerHandle { ty, comparison });
+                        bindings.push(HelperParamBinding::FixedGlobalSampler { global, comparison });
                     }
                     PtrBase::Storage { .. }
                     | PtrBase::Workgroup { .. }
@@ -619,25 +572,15 @@ impl<'a> LowerCtx<'a> {
                         },
                     );
                 }
-                HelperParamBinding::TextureHandle {
-                    ty,
+                HelperParamBinding::FixedGlobalTexture {
+                    global,
                     dim,
                     sample_kind,
                     is_storage,
                     storage_format,
                 } => {
-                    let arg_idx = new_fn.arguments.len() as u32;
-                    new_fn.arguments.push(naga::FunctionArgument {
-                        name: Some(format!("p{ai}_tex")),
-                        ty,
-                        binding: None,
-                    });
-                    let arg_expr = new_fn.expressions.append(
-                        naga::Expression::FunctionArgument(arg_idx),
-                        naga::Span::UNDEFINED,
-                    );
-                    let base = PtrBase::TextureArg {
-                        arg_expr,
+                    let base = PtrBase::Texture {
+                        global,
                         dim,
                         sample_kind,
                         is_storage,
@@ -652,21 +595,8 @@ impl<'a> LowerCtx<'a> {
                         },
                     );
                 }
-                HelperParamBinding::SamplerHandle { ty, comparison } => {
-                    let arg_idx = new_fn.arguments.len() as u32;
-                    new_fn.arguments.push(naga::FunctionArgument {
-                        name: Some(format!("p{ai}_samp")),
-                        ty,
-                        binding: None,
-                    });
-                    let arg_expr = new_fn.expressions.append(
-                        naga::Expression::FunctionArgument(arg_idx),
-                        naga::Span::UNDEFINED,
-                    );
-                    let base = PtrBase::SamplerArg {
-                        arg_expr,
-                        comparison,
-                    };
+                HelperParamBinding::FixedGlobalSampler { global, comparison } => {
+                    let base = PtrBase::Sampler { global, comparison };
                     mod_ptr_bases.insert(param_vid, base);
                     mod_ptr_info.insert(
                         param_vid,

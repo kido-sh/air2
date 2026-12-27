@@ -20,6 +20,7 @@ pub mod caps;
 pub mod cfg;
 pub mod error;
 pub mod graphics_ir;
+pub mod link;
 pub mod metallib;
 pub mod pipeline;
 
@@ -41,10 +42,12 @@ pub use graphics_ir::{
     StageOutputMeta, TextureAccess, TextureArgMeta, TextureDim, TextureSampleKind, VaryingMeta,
     VertexInputMeta,
 };
+pub use link::{link_visible_functions, parse_visible_function_refs};
 pub use metallib::{
     extract_metallib_subset, extract_metallib_subset_with_spec, fn_type_name, match_subset_pattern,
     unwrap_bitcode_slice, MetallibArchive, MetallibFunc, MetallibFuncInfo, SubsetReport,
-    SubsetSpec, METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX,
+    SubsetSpec, METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_INTERSECTION,
+    METALLIB_FN_VERTEX, METALLIB_FN_VISIBLE,
 };
 pub use pipeline::{
     AirPayload, Backend, CompiledOutput, CompilerContext, Frontend, INPUT_AIR_BITCODE,

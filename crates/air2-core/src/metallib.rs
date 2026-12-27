@@ -15,6 +15,8 @@ pub const METALLIB_MAX_NAME_LEN: usize = 512;
 pub const METALLIB_FN_VERTEX: u8 = 0;
 pub const METALLIB_FN_FRAGMENT: u8 = 1;
 pub const METALLIB_FN_COMPUTE: u8 = 2;
+pub const METALLIB_FN_VISIBLE: u8 = 4;
+pub const METALLIB_FN_INTERSECTION: u8 = 5;
 
 pub const RAW_BC_MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
 
@@ -958,6 +960,8 @@ pub fn fn_type_name(fn_type: u8) -> &'static str {
         METALLIB_FN_VERTEX => "vertex",
         METALLIB_FN_FRAGMENT => "fragment",
         METALLIB_FN_COMPUTE => "compute",
+        METALLIB_FN_VISIBLE => "visible",
+        METALLIB_FN_INTERSECTION => "intersection",
         _ => "unknown",
     }
 }

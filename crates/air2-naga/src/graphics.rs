@@ -2019,11 +2019,31 @@ impl<'a> LowerCtx<'a> {
             return Ok(true);
         }
 
+        // 3b. Null texture handle constructor (`air.get_null_texture_*`, `air.get_null_depth_*`).
+        if name.starts_with("air.get_null_texture_") || name.starts_with("air.get_null_depth_") {
+            if let Some(r) = result {
+                self.bind_ptr(
+                    r,
+                    PtrInfo {
+                        base: PtrBase::Null,
+                        offset: ByteOffset::Const(0),
+                    },
+                    out,
+                );
+            }
+            return Ok(true);
+        }
+
         // 4. Null-texture check (`air.is_null_texture_*`, `air.is_null_depth_*`).
         if name.starts_with("air.is_null_texture_") || name.starts_with("air.is_null_depth_") {
             if let Some(r) = result {
-                let f = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(false)));
-                self.bind_val(r, f, out);
+                let is_null = args
+                    .first()
+                    .and_then(|&a0| self.eval_ptr(a0, out).ok())
+                    .map(|p| matches!(p.base, PtrBase::Null | PtrBase::DisabledFc))
+                    .unwrap_or(false);
+                let b = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(is_null)));
+                self.bind_val(r, b, out);
             }
             return Ok(true);
         }
@@ -2034,18 +2054,52 @@ impl<'a> LowerCtx<'a> {
             || name.starts_with("air.sample_compare_depth_")
             || name.starts_with("air.gather_texture_")
         {
+            if args
+                .first()
+                .and_then(|&a0| self.eval_ptr(a0, out).ok())
+                .map(|p| matches!(p.base, PtrBase::Null | PtrBase::DisabledFc))
+                .unwrap_or(false)
+            {
+                if let Some(r) = result {
+                    let nty = self.lower_value_type(ret_ty)?;
+                    let z = self.add_pre_emit(naga::Expression::ZeroValue(nty));
+                    self.bind_val(r, z, out);
+                }
+                return Ok(true);
+            }
             self.emit_texture_sample(name, result, ret_ty, args, out)?;
             return Ok(true);
         }
 
         // 6. Texture texel read (`air.read_texture_*`, `air.read_depth_*`).
         if name.starts_with("air.read_texture_") || name.starts_with("air.read_depth_") {
+            if args
+                .first()
+                .and_then(|&a0| self.eval_ptr(a0, out).ok())
+                .map(|p| matches!(p.base, PtrBase::Null | PtrBase::DisabledFc))
+                .unwrap_or(false)
+            {
+                if let Some(r) = result {
+                    let nty = self.lower_value_type(ret_ty)?;
+                    let z = self.add_pre_emit(naga::Expression::ZeroValue(nty));
+                    self.bind_val(r, z, out);
+                }
+                return Ok(true);
+            }
             self.emit_texture_read(name, result, ret_ty, args, out)?;
             return Ok(true);
         }
 
         // 7. Texture texel write (`air.write_texture_*`).
         if name.starts_with("air.write_texture_") {
+            if args
+                .first()
+                .and_then(|&a0| self.eval_ptr(a0, out).ok())
+                .map(|p| matches!(p.base, PtrBase::Null | PtrBase::DisabledFc))
+                .unwrap_or(false)
+            {
+                return Ok(true);
+            }
             self.emit_texture_write(name, args, out)?;
             return Ok(true);
         }
@@ -2061,6 +2115,19 @@ impl<'a> LowerCtx<'a> {
             || name.starts_with("air.get_array_size_")
             || name.starts_with("air.get_num_samples_")
         {
+            if args
+                .first()
+                .and_then(|&a0| self.eval_ptr(a0, out).ok())
+                .map(|p| matches!(p.base, PtrBase::Null | PtrBase::DisabledFc))
+                .unwrap_or(false)
+            {
+                if let Some(r) = result {
+                    let nty = self.lower_value_type(ret_ty)?;
+                    let z = self.add_pre_emit(naga::Expression::ZeroValue(nty));
+                    self.bind_val(r, z, out);
+                }
+                return Ok(true);
+            }
             self.emit_texture_query(name, result, ret_ty, args, out)?;
             return Ok(true);
         }
@@ -2091,19 +2158,6 @@ impl<'a> LowerCtx<'a> {
                     storage_format,
                 })
             }
-            PtrBase::TextureArg {
-                arg_expr,
-                dim,
-                sample_kind,
-                is_storage,
-                storage_format,
-            } => Ok(ResolvedTexture {
-                image: arg_expr,
-                dim,
-                sample_kind,
-                is_storage,
-                storage_format,
-            }),
             _ => Err(AirError::Lower(format!(
                 "expected texture handle pointer for value {val}, got {:?}",
                 p.base
@@ -2122,10 +2176,6 @@ impl<'a> LowerCtx<'a> {
                 let expr = self.add_pre_emit(naga::Expression::GlobalVariable(global));
                 Ok((expr, comparison))
             }
-            PtrBase::SamplerArg {
-                arg_expr,
-                comparison,
-            } => Ok((arg_expr, comparison)),
             _ => Err(AirError::Lower(format!(
                 "expected sampler handle pointer for value {val}, got {:?}",
                 p.base

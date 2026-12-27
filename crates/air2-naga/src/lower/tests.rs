@@ -4745,3 +4745,599 @@ fn virtual_simdgroup_builtins_align_with_mma_scratchpad_and_preserve_native_path
         assert!(!words.is_empty());
     }
 }
+
+#[test]
+fn outlined_texture_helper_specializes_global_without_uniform_constant_param() {
+    // Fragment shader calling an outlined helper 3 times with the same texture2d
+    // argument (matching VariableBlurFilter's sample_variable_blur_mipmap pattern).
+    // Outlined helper must reference the module-global texture directly and emit
+    // zero OpFunctionParameter instructions of OpTypePointer UniformConstant.
+    let mut m = AirModule {
+        types: vec![
+            AirType::Void,                                                  // 0
+            AirType::Int(32),                                               // 1
+            AirType::Int(8),                                                // 2
+            AirType::Int(1),                                                // 3
+            AirType::Float,                                                 // 4
+            AirType::Vector { elem: 4, len: 2 },                            // 5: v2f32
+            AirType::Vector { elem: 4, len: 4 },                            // 6: v4f32
+            AirType::Vector { elem: 1, len: 2 },                            // 7: v2i32
+            AirType::Struct {
+                name: Some("struct.metal::texture2d".to_string()),
+                packed: false,
+                fields: vec![],
+            },                                                              // 8
+            AirType::Pointer {
+                pointee: Some(8),
+                addr_space: 1,
+            },                                                              // 9: tex ptr
+            AirType::Struct {
+                name: Some("struct.metal::sampler".to_string()),
+                packed: false,
+                fields: vec![],
+            },                                                              // 10
+            AirType::Pointer {
+                pointee: Some(10),
+                addr_space: 2,
+            },                                                              // 11: samp ptr
+            AirType::Struct {
+                name: None,
+                packed: false,
+                fields: vec![6, 2],
+            },                                                              // 12: { v4f32, i8 }
+            AirType::Function {
+                ret: 6,
+                params: vec![9, 11, 5],
+                vararg: false,
+            },                                                              // 13: entry fn ty
+            AirType::Function {
+                ret: 6,
+                params: vec![9, 11, 5, 4],
+                vararg: false,
+            },                                                              // 14: helper fn ty
+            AirType::Function {
+                ret: 12,
+                params: vec![9, 11, 5, 3, 7, 3, 4, 4, 1],
+                vararg: false,
+            },                                                              // 15: sample_2d ty
+        ],
+        globals: Vec::new(),
+        functions: Vec::new(),
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx27.0.0".to_string(),
+        data_layout: String::new(),
+    };
+
+    m.module_values = vec![
+        AirValue { ty: 13, kind: AirValueKind::Function(0) },               // 0: entry
+        AirValue { ty: 14, kind: AirValueKind::Function(1) },               // 1: helper
+        AirValue { ty: 15, kind: AirValueKind::Function(2) },               // 2: sample_2d
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(0)) },    // 3: i32 0
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(1)) },    // 4: i32 1
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(2)) },    // 5: i32 2
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(1)) },    // 6: i1 true
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(0)) },    // 7: i1 false
+        AirValue { ty: 7, kind: AirValueKind::Const(AirConst::Null) },      // 8: v2i32 zero
+        AirValue { ty: 4, kind: AirValueKind::Const(AirConst::Float32(0.0)) }, // 9: 0.0
+        AirValue { ty: 4, kind: AirValueKind::Const(AirConst::Float32(1.0)) }, // 10: 1.0
+        AirValue { ty: 4, kind: AirValueKind::Const(AirConst::Float32(2.0)) }, // 11: 2.0
+    ];
+    let base = m.module_values.len();
+
+    // Helper: 30 instructions (exceeds HELPER_MIN_INSTS = 24) sampling tex and accumulating.
+    let mut h_locals = vec![
+        AirValue { ty: 9, kind: AirValueKind::Arg(0) },
+        AirValue { ty: 11, kind: AirValueKind::Arg(1) },
+        AirValue { ty: 5, kind: AirValueKind::Arg(2) },
+        AirValue { ty: 4, kind: AirValueKind::Arg(3) },
+    ];
+    let h_tex = base;
+    let h_samp = base + 1;
+    let h_uv = base + 2;
+    let h_lod = base + 3;
+    let mut h_insts = Vec::new();
+    let mut acc_vid = None;
+    for step in 0..10usize {
+        let v_s = base + h_locals.len();
+        h_locals.push(AirValue { ty: 12, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::Call {
+            result: Some(v_s),
+            ty: 12,
+            callee: 2,
+            args: vec![h_tex, h_samp, h_uv, 6, 8, 6, h_lod, 9, 3],
+        });
+        let v_c = base + h_locals.len();
+        h_locals.push(AirValue { ty: 6, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::ExtractValue {
+            result: v_c,
+            ty: 6,
+            agg: v_s,
+            indices: vec![0],
+        });
+        if let Some(prev) = acc_vid {
+            let v_add = base + h_locals.len();
+            h_locals.push(AirValue { ty: 6, kind: AirValueKind::Inst });
+            h_insts.push(AirInst::BinOp {
+                result: v_add,
+                ty: 6,
+                op: BinOp::FAdd,
+                lhs: prev,
+                rhs: v_c,
+            });
+            acc_vid = Some(v_add);
+        } else {
+            acc_vid = Some(v_c);
+        }
+        let _ = step;
+    }
+    h_insts.push(AirInst::Ret { val: acc_vid });
+
+    // Entry: calls helper 3 times with the same texture and sampler.
+    let e_locals = vec![
+        AirValue { ty: 9, kind: AirValueKind::Arg(0) },
+        AirValue { ty: 11, kind: AirValueKind::Arg(1) },
+        AirValue { ty: 5, kind: AirValueKind::Arg(2) },
+        AirValue { ty: 6, kind: AirValueKind::Inst }, // c0
+        AirValue { ty: 6, kind: AirValueKind::Inst }, // c1
+        AirValue { ty: 6, kind: AirValueKind::Inst }, // c2
+        AirValue { ty: 6, kind: AirValueKind::Inst }, // s0
+        AirValue { ty: 6, kind: AirValueKind::Inst }, // s1
+    ];
+    let e_insts = vec![
+        AirInst::Call {
+            result: Some(base + 3),
+            ty: 6,
+            callee: 1,
+            args: vec![base, base + 1, base + 2, 9],
+        },
+        AirInst::Call {
+            result: Some(base + 4),
+            ty: 6,
+            callee: 1,
+            args: vec![base, base + 1, base + 2, 10],
+        },
+        AirInst::Call {
+            result: Some(base + 5),
+            ty: 6,
+            callee: 1,
+            args: vec![base, base + 1, base + 2, 11],
+        },
+        AirInst::BinOp {
+            result: base + 6,
+            ty: 6,
+            op: BinOp::FAdd,
+            lhs: base + 3,
+            rhs: base + 4,
+        },
+        AirInst::BinOp {
+            result: base + 7,
+            ty: 6,
+            op: BinOp::FAdd,
+            lhs: base + 6,
+            rhs: base + 5,
+        },
+        AirInst::Ret { val: Some(base + 7) },
+    ];
+
+    m.functions = vec![
+        AirFunction {
+            name: "vblur_helper_frag".to_string(),
+            value_id: 0,
+            func_ty: 13,
+            ret_ty: 6,
+            param_tys: vec![9, 11, 5],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: e_locals,
+            blocks: vec![AirBasicBlock { insts: e_insts }],
+        },
+        AirFunction {
+            name: "sample_mipmap_helper".to_string(),
+            value_id: 1,
+            func_ty: 14,
+            ret_ty: 6,
+            param_tys: vec![9, 11, 5, 4],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: h_locals,
+            blocks: vec![AirBasicBlock { insts: h_insts }],
+        },
+        AirFunction {
+            name: "air.sample_texture_2d.v4f32".to_string(),
+            value_id: 2,
+            func_ty: 15,
+            ret_ty: 12,
+            param_tys: vec![9, 11, 5, 3, 7, 3, 4, 4, 1],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+    ];
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: 13, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: 1, val: 3 });
+    let m_1 = add_md(AirMd::Value { ty: 1, val: 4 });
+    let m_2 = add_md(AirMd::Value { ty: 1, val: 5 });
+    let m_rt = add_md(AirMd::String("air.render_target".to_string()));
+    let m_tex = add_md(AirMd::String("air.texture".to_string()));
+    let m_samp = add_md(AirMd::String("air.sampler".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_sample = add_md(AirMd::String("air.sample".to_string()));
+    let m_fin = add_md(AirMd::String("air.fragment_input".to_string()));
+    let m_uv_tag = add_md(AirMd::String("user(uv)".to_string()));
+    let m_atn = add_md(AirMd::String("air.arg_type_name".to_string()));
+    let m_t2d = add_md(AirMd::String("texture2d<float, sample>".to_string()));
+    let m_f2 = add_md(AirMd::String("float2".to_string()));
+    let m_f4 = add_md(AirMd::String("float4".to_string()));
+
+    let out0 = add_md(AirMd::Node(vec![
+        Some(m_rt), Some(m_0), Some(m_0), Some(m_atn), Some(m_f4),
+    ]));
+    let outs = add_md(AirMd::Node(vec![Some(out0)]));
+    let arg0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_tex), Some(m_loc), Some(m_0), Some(m_sample), Some(m_atn), Some(m_t2d),
+    ]));
+    let arg1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_samp), Some(m_loc), Some(m_0),
+    ]));
+    let arg2 = add_md(AirMd::Node(vec![
+        Some(m_2), Some(m_fin), Some(m_uv_tag), Some(m_atn), Some(m_f2),
+    ]));
+    let args_md = add_md(AirMd::Node(vec![Some(arg0), Some(arg1), Some(arg2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(outs), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.fragment".to_string(), vec![root]);
+
+    let lowered = lower_shader(
+        &m,
+        "vblur_helper_frag",
+        Some(ShaderStageKind::Fragment),
+        &CompileOptions::default(),
+    )
+    .expect("fragment shader with outlined texture helper should lower cleanly");
+    assert!(
+        !lowered.module.functions.is_empty(),
+        "repeated texture helper should be outlined into module.functions"
+    );
+    for (_, f) in lowered.module.functions.iter() {
+        for arg in &f.arguments {
+            assert!(
+                !matches!(
+                    lowered.module.types[arg.ty].inner,
+                    naga::TypeInner::Image { .. } | naga::TypeInner::Sampler { .. }
+                ),
+                "outlined helper must not take Image/Sampler function parameters"
+            );
+        }
+    }
+    let _wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Fragment,
+        "vblur_helper_frag",
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words = crate::to_spirv(&lowered).expect("SPIR-V emit should succeed");
+        // Verify zero OpFunctionParameter (op 55) referencing UniformConstant (sc 0) pointer types.
+        let mut uc_ptr_ids = std::collections::HashSet::new();
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let wc = (words[pos] >> 16) as usize;
+            let op = (words[pos] & 0xFFFF) as u16;
+            if op == 32 && wc == 4 && words[pos + 2] == 0 {
+                uc_ptr_ids.insert(words[pos + 1]);
+            }
+            if op == 55 && wc == 3 {
+                assert!(
+                    !uc_ptr_ids.contains(&words[pos + 1]),
+                    "SPIR-V must not emit UniformConstant OpFunctionParameter"
+                );
+            }
+            pos += wc;
+        }
+    }
+}
+
+#[test]
+fn visible_fn_fallback_null_texture_rgb565_pack_and_i1_extract_element() {
+    // Exercises RenderBox-style fragment patterns in a single shader:
+    // - dynamic function-constant global `air.location_index` on a texture argument
+    // - `air.get_null_texture_2d()` + `air.is_null_texture_2d()`
+    // - unlinked `custom_blend.MTL_VISIBLE_FN_REF` passthrough fallback
+    // - `air.pack.unorm.rgb565.v3f16`
+    // - `extractelement` with an `i1` (bool) index
+    let mut m = AirModule {
+        types: vec![
+            AirType::Void,                                                  // 0
+            AirType::Int(32),                                               // 1
+            AirType::Int(16),                                               // 2
+            AirType::Int(1),                                                // 3
+            AirType::Half,                                                  // 4
+            AirType::Float,                                                 // 5
+            AirType::Vector { elem: 5, len: 2 },                            // 6: v2f32
+            AirType::Vector { elem: 4, len: 2 },                            // 7: v2f16
+            AirType::Vector { elem: 4, len: 3 },                            // 8: v3f16
+            AirType::Vector { elem: 4, len: 4 },                            // 9: v4f16
+            AirType::Struct {
+                name: Some("struct.metal::texture2d".to_string()),
+                packed: false,
+                fields: vec![],
+            },                                                              // 10
+            AirType::Pointer {
+                pointee: Some(10),
+                addr_space: 1,
+            },                                                              // 11: tex ptr
+            AirType::Pointer {
+                pointee: Some(1),
+                addr_space: 2,
+            },                                                              // 12: const i32 ptr
+            AirType::Function {
+                ret: 9,
+                params: vec![6, 7, 11],
+                vararg: false,
+            },                                                              // 13: entry fn ty
+            AirType::Function {
+                ret: 11,
+                params: vec![],
+                vararg: false,
+            },                                                              // 14: get_null_tex
+            AirType::Function {
+                ret: 3,
+                params: vec![11],
+                vararg: false,
+            },                                                              // 15: is_null_tex
+            AirType::Function {
+                ret: 9,
+                params: vec![6, 9, 11],
+                vararg: false,
+            },                                                              // 16: custom_blend
+            AirType::Function {
+                ret: 2,
+                params: vec![8],
+                vararg: false,
+            },                                                              // 17: pack_rgb565
+        ],
+        globals: vec![air2_core::air_ir::AirGlobal {
+            name: "__metal_implicit_attr_int_expr_2".to_string(),
+            value_id: 5,
+            value_ty: 1,
+            ptr_ty: 12,
+            addr_space: 2,
+            is_const: true,
+            section: String::new(),
+            init_val: None,
+            strtab_range: None,
+        }],
+        functions: Vec::new(),
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx27.0.0".to_string(),
+        data_layout: String::new(),
+    };
+
+    m.module_values = vec![
+        AirValue { ty: 13, kind: AirValueKind::Function(0) },               // 0: entry
+        AirValue { ty: 14, kind: AirValueKind::Function(1) },               // 1: get_null_tex
+        AirValue { ty: 15, kind: AirValueKind::Function(2) },               // 2: is_null_tex
+        AirValue { ty: 16, kind: AirValueKind::Function(3) },               // 3: custom_blend
+        AirValue { ty: 17, kind: AirValueKind::Function(4) },               // 4: pack_rgb565
+        AirValue { ty: 12, kind: AirValueKind::Global(0) },                 // 5: attr global
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(0)) },    // 6: i32 0
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(1)) },    // 7: i32 1
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(2)) },    // 8: i32 2
+        AirValue { ty: 5, kind: AirValueKind::Const(AirConst::Float32(0.5)) }, // 9: f32 0.5
+        AirValue { ty: 8, kind: AirValueKind::Const(AirConst::Null) },      // 10: v3f16 zero
+        AirValue { ty: 9, kind: AirValueKind::Const(AirConst::Null) },      // 11: v4f16 zero
+    ];
+    let base = m.module_values.len();
+
+    let locals = vec![
+        AirValue { ty: 6, kind: AirValueKind::Arg(0) },  // base+0: pos
+        AirValue { ty: 7, kind: AirValueKind::Arg(1) },  // base+1: pair (v2f16)
+        AirValue { ty: 11, kind: AirValueKind::Arg(2) }, // base+2: dynamic-slot tex
+        AirValue { ty: 11, kind: AirValueKind::Inst },   // base+3: null_tex
+        AirValue { ty: 3, kind: AirValueKind::Inst },    // base+4: is_null
+        AirValue { ty: 4, kind: AirValueKind::Inst },    // base+5: picked half via i1 idx
+        AirValue { ty: 8, kind: AirValueKind::Inst },    // base+6: v3f16
+        AirValue { ty: 2, kind: AirValueKind::Inst },    // base+7: packed u16
+        AirValue { ty: 4, kind: AirValueKind::Inst },    // base+8: packed->half
+        AirValue { ty: 9, kind: AirValueKind::Inst },    // base+9: color
+        AirValue { ty: 9, kind: AirValueKind::Inst },    // base+10: blended
+    ];
+    let insts = vec![
+        AirInst::Call {
+            result: Some(base + 3),
+            ty: 11,
+            callee: 1,
+            args: vec![],
+        },
+        AirInst::Call {
+            result: Some(base + 4),
+            ty: 3,
+            callee: 2,
+            args: vec![base + 3],
+        },
+        AirInst::ExtractElement {
+            result: base + 5,
+            ty: 4,
+            vec: base + 1,
+            index: base + 4, // i1 index!
+        },
+        AirInst::InsertElement {
+            result: base + 6,
+            ty: 8,
+            vec: 10,
+            elem: base + 5,
+            index: 6,
+        },
+        AirInst::Call {
+            result: Some(base + 7),
+            ty: 2,
+            callee: 4,
+            args: vec![base + 6],
+        },
+        AirInst::Cast {
+            result: base + 8,
+            ty: 4,
+            op: CastOp::UiToFp,
+            operand: base + 7,
+        },
+        AirInst::InsertElement {
+            result: base + 9,
+            ty: 9,
+            vec: 11,
+            elem: base + 8,
+            index: 6,
+        },
+        AirInst::Call {
+            result: Some(base + 10),
+            ty: 9,
+            callee: 3,
+            args: vec![base, base + 9, base + 3],
+        },
+        AirInst::Ret {
+            val: Some(base + 10),
+        },
+    ];
+
+    m.functions = vec![
+        AirFunction {
+            name: "rb_patterns_frag".to_string(),
+            value_id: 0,
+            func_ty: 13,
+            ret_ty: 9,
+            param_tys: vec![6, 7, 11],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: locals,
+            blocks: vec![AirBasicBlock { insts }],
+        },
+        AirFunction {
+            name: "air.get_null_texture_2d".to_string(),
+            value_id: 1,
+            func_ty: 14,
+            ret_ty: 11,
+            param_tys: vec![],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+        AirFunction {
+            name: "air.is_null_texture_2d".to_string(),
+            value_id: 2,
+            func_ty: 15,
+            ret_ty: 3,
+            param_tys: vec![11],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+        AirFunction {
+            name: "custom_blend.MTL_VISIBLE_FN_REF".to_string(),
+            value_id: 3,
+            func_ty: 16,
+            ret_ty: 9,
+            param_tys: vec![6, 9, 11],
+            is_proto: true,
+            section: "air.externally_defined".to_string(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+        AirFunction {
+            name: "air.pack.unorm.rgb565.v3f16".to_string(),
+            value_id: 4,
+            func_ty: 17,
+            ret_ty: 2,
+            param_tys: vec![8],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+    ];
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: 13, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: 1, val: 6 });
+    let m_1 = add_md(AirMd::Value { ty: 1, val: 7 });
+    let m_2 = add_md(AirMd::Value { ty: 1, val: 8 });
+    let m_attr_gv = add_md(AirMd::Value { ty: 12, val: 5 });
+    let m_rt = add_md(AirMd::String("air.render_target".to_string()));
+    let m_tex = add_md(AirMd::String("air.texture".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_read = add_md(AirMd::String("air.read".to_string()));
+    let m_fin = add_md(AirMd::String("air.fragment_input".to_string()));
+    let m_pos_tag = add_md(AirMd::String("user(pos)".to_string()));
+    let m_pair_tag = add_md(AirMd::String("user(pair)".to_string()));
+    let m_atn = add_md(AirMd::String("air.arg_type_name".to_string()));
+    let m_t2d = add_md(AirMd::String("texture2d<half, read>".to_string()));
+    let m_f2 = add_md(AirMd::String("float2".to_string()));
+    let m_h2 = add_md(AirMd::String("half2".to_string()));
+    let m_h4 = add_md(AirMd::String("half4".to_string()));
+
+    let out0 = add_md(AirMd::Node(vec![
+        Some(m_rt), Some(m_0), Some(m_0), Some(m_atn), Some(m_h4),
+    ]));
+    let outs = add_md(AirMd::Node(vec![Some(out0)]));
+    let arg0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_fin), Some(m_pos_tag), Some(m_atn), Some(m_f2),
+    ]));
+    let arg1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_fin), Some(m_pair_tag), Some(m_atn), Some(m_h2),
+    ]));
+    let arg2 = add_md(AirMd::Node(vec![
+        Some(m_2), Some(m_tex), Some(m_loc), Some(m_attr_gv), Some(m_read), Some(m_atn), Some(m_t2d),
+    ]));
+    let args_md = add_md(AirMd::Node(vec![Some(arg0), Some(arg1), Some(arg2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(outs), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.fragment".to_string(), vec![root]);
+
+    let lowered = lower_shader(
+        &m,
+        "rb_patterns_frag",
+        Some(ShaderStageKind::Fragment),
+        &CompileOptions::default(),
+    )
+    .expect("RenderBox patterns fragment shader should lower cleanly");
+    let _wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Fragment,
+        "rb_patterns_frag",
+    );
+}

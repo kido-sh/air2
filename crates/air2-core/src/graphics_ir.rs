@@ -509,9 +509,7 @@ fn parse_stage_inputs(
                     match key {
                         "air.location_index" => {
                             if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
-                                km.slot = air.md_u32(v_md).ok_or_else(|| {
-                                    AirError::Lower("invalid air.location_index".to_string())
-                                })?;
+                                km.slot = resolve_location_index_md(air, v_md, 0)?;
                             }
                         }
                         "air.address_space" => {
@@ -544,6 +542,7 @@ fn parse_stage_inputs(
             }
             "air.texture" => {
                 let mut slot = 0u32;
+                let mut dynamic_slot = false;
                 let mut tag_access: Option<TextureAccess> = None;
                 for j in (tag_idx + 1)..entry.len() {
                     let Some(key) = entry[j].and_then(|id| air.md_str(id)) else {
@@ -552,9 +551,15 @@ fn parse_stage_inputs(
                     match key {
                         "air.location_index" => {
                             if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
-                                slot = air.md_u32(v_md).ok_or_else(|| {
-                                    AirError::Lower("invalid texture air.location_index".to_string())
-                                })?;
+                                if let Some(s) = air.md_u32(v_md) {
+                                    slot = s;
+                                } else if is_fc_attr_global_md(air, v_md) {
+                                    dynamic_slot = true;
+                                } else {
+                                    return Err(AirError::Lower(
+                                        "invalid texture air.location_index".to_string(),
+                                    ));
+                                }
                             }
                         }
                         "air.sample" => tag_access = Some(TextureAccess::Sample),
@@ -567,6 +572,10 @@ fn parse_stage_inputs(
                 let (arg_type_name, arg_name) = extract_arg_type_and_name(air, entry, tag_idx + 1);
                 let (dim, sample_kind, type_access) = parse_texture_type_name(&arg_type_name);
                 let access = tag_access.or(type_access).unwrap_or(TextureAccess::Sample);
+                if dynamic_slot {
+                    // Mark with sentinel u32::MAX so a post-pass assigns the first unused slot.
+                    slot = u32::MAX;
+                }
                 ShaderArgKind::Texture(TextureArgMeta {
                     slot,
                     dim,
@@ -579,14 +588,24 @@ fn parse_stage_inputs(
             }
             "air.sampler" => {
                 let mut slot = 0u32;
+                let mut dynamic_slot = false;
                 for j in (tag_idx + 1)..entry.len() {
                     if let Some("air.location_index") = entry[j].and_then(|id| air.md_str(id)) {
                         if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
-                            slot = air.md_u32(v_md).ok_or_else(|| {
-                                AirError::Lower("invalid sampler air.location_index".to_string())
-                            })?;
+                            if let Some(s) = air.md_u32(v_md) {
+                                slot = s;
+                            } else if is_fc_attr_global_md(air, v_md) {
+                                dynamic_slot = true;
+                            } else {
+                                return Err(AirError::Lower(
+                                    "invalid sampler air.location_index".to_string(),
+                                ));
+                            }
                         }
                     }
+                }
+                if dynamic_slot {
+                    slot = u32::MAX;
                 }
                 let (_, arg_name) = extract_arg_type_and_name(air, entry, tag_idx + 1);
                 ShaderArgKind::Sampler(SamplerArgMeta {
@@ -665,7 +684,68 @@ fn parse_stage_inputs(
         args[aidx_u] = parsed;
     }
 
+    assign_dynamic_resource_slots(&mut args);
     Ok(args)
+}
+
+fn is_fc_attr_global_md(air: &AirModule, md_id: usize) -> bool {
+    let Some(val_id) = air.md_value_id(md_id) else {
+        return false;
+    };
+    matches!(
+        air.module_values.get(val_id),
+        Some(AirValue {
+            kind: AirValueKind::Global(_),
+            ..
+        })
+    )
+}
+
+fn resolve_location_index_md(air: &AirModule, md_id: usize, fallback: u32) -> Result<u32, AirError> {
+    if let Some(v) = air.md_u32(md_id) {
+        return Ok(v);
+    }
+    if is_fc_attr_global_md(air, md_id) {
+        return Ok(fallback);
+    }
+    Err(AirError::Lower("invalid air.location_index".to_string()))
+}
+
+fn assign_dynamic_resource_slots(args: &mut [ShaderArgKind]) {
+    let mut used_tex = 0u32;
+    let mut used_samp = 0u32;
+    for arg in args.iter() {
+        match arg {
+            ShaderArgKind::Texture(tm) if tm.slot < 16 => used_tex |= 1u32 << tm.slot,
+            ShaderArgKind::Sampler(sm) if sm.slot < 16 => used_samp |= 1u32 << sm.slot,
+            _ => {}
+        }
+    }
+    for arg in args.iter_mut() {
+        match arg {
+            ShaderArgKind::Texture(tm) if tm.slot == u32::MAX => {
+                let mut s = 0u32;
+                while s < 16 && (used_tex & (1u32 << s)) != 0 {
+                    s += 1;
+                }
+                tm.slot = s.min(15);
+                if tm.slot < 16 {
+                    used_tex |= 1u32 << tm.slot;
+                }
+            }
+            ShaderArgKind::Sampler(sm) if sm.slot == u32::MAX => {
+                let mut s = 0u32;
+                while s < 16 && (used_samp & (1u32 << s)) != 0 {
+                    s += 1;
+                }
+                sm.slot = s.min(15);
+                if sm.slot < 16 {
+                    used_samp |= 1u32 << sm.slot;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn parse_constexpr_samplers(air: &AirModule) -> Vec<ConstexprSamplerMeta> {

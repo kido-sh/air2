@@ -643,7 +643,10 @@ pub fn compile_metallib_shader_to_naga(
     };
     if let Some(mf) = found {
         let hint = stage_hint.or_else(|| ShaderStageKind::from_fn_type(mf.fn_type));
-        return compile_air_bitcode_with_stage(mf.bitcode, shader_name, hint, options);
+        let raw = air2_core::metallib::unwrap_bitcode_slice(mf.bitcode)?;
+        let mut air = air2_core::bitcode::parse_bitcode(raw)?;
+        air2_core::link::link_visible_functions(&mut air, &archive)?;
+        return lower_shader(&air, shader_name, hint, options);
     }
     Err(AirError::Metallib(format!(
         "shader '{shader_name}' not found in metallib"
