@@ -524,7 +524,7 @@ fn resolve_repl_vec(
     h
 }
 
-fn visit_expr_handles(expr: &Expression, f: &mut impl FnMut(Handle<Expression>)) {
+pub(crate) fn visit_expr_handles(expr: &Expression, f: &mut impl FnMut(Handle<Expression>)) {
     match expr {
         Expression::Literal(_)
         | Expression::Constant(_)
@@ -659,7 +659,10 @@ fn visit_expr_handles(expr: &Expression, f: &mut impl FnMut(Handle<Expression>))
     }
 }
 
-fn map_expr_handles(expr: &mut Expression, f: &mut impl FnMut(&mut Handle<Expression>)) {
+pub(crate) fn map_expr_handles(
+    expr: &mut Expression,
+    f: &mut impl FnMut(&mut Handle<Expression>),
+) {
     match expr {
         Expression::Literal(_)
         | Expression::Constant(_)
@@ -794,7 +797,7 @@ fn map_expr_handles(expr: &mut Expression, f: &mut impl FnMut(&mut Handle<Expres
     }
 }
 
-fn visit_stmt_direct_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Expression>)) {
+pub(crate) fn visit_stmt_input_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Expression>)) {
     match stmt {
         Statement::Emit(_)
         | Statement::Block(_)
@@ -802,9 +805,7 @@ fn visit_stmt_direct_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Express
         | Statement::Continue
         | Statement::Kill
         | Statement::ControlBarrier(_)
-        | Statement::MemoryBarrier(_)
-        | Statement::RayPipelineFunction(_)
-        | Statement::HitObject { .. } => {}
+        | Statement::MemoryBarrier(_) => {}
         Statement::If { condition, .. } => f(*condition),
         Statement::Switch { selector, .. } => f(*selector),
         Statement::Loop { break_if, .. } => {
@@ -838,16 +839,13 @@ fn visit_stmt_direct_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Express
             pointer,
             fun,
             value,
-            result,
+            result: _,
         } => {
             f(*pointer);
             if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
                 f(*c);
             }
             f(*value);
-            if let Some(r) = result {
-                f(*r);
-            }
         }
         Statement::ImageAtomic {
             image,
@@ -866,18 +864,16 @@ fn visit_stmt_direct_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Express
             }
             f(*value);
         }
-        Statement::WorkGroupUniformLoad { pointer, result } => {
+        Statement::WorkGroupUniformLoad { pointer, result: _ } => {
             f(*pointer);
-            f(*result);
         }
         Statement::Call {
-            arguments, result, ..
+            arguments,
+            result: _,
+            ..
         } => {
             for &a in arguments {
                 f(a);
-            }
-            if let Some(r) = result {
-                f(*r);
             }
         }
         Statement::RayQuery { query, fun } => {
@@ -890,29 +886,71 @@ fn visit_stmt_direct_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Express
                     f(*acceleration_structure);
                     f(*descriptor);
                 }
-                naga::RayQueryFunction::Proceed { result } => f(*result),
-                naga::RayQueryFunction::GenerateIntersection { hit_t } => f(*hit_t),
-                naga::RayQueryFunction::ConfirmIntersection
+                naga::RayQueryFunction::Proceed { result: _ }
+                | naga::RayQueryFunction::ConfirmIntersection
                 | naga::RayQueryFunction::Terminate
                 | naga::RayQueryFunction::Begin => {}
+                naga::RayQueryFunction::GenerateIntersection { hit_t } => f(*hit_t),
             }
         }
-        Statement::SubgroupBallot { result, predicate } => {
-            f(*result);
+        Statement::RayPipelineFunction(fun) => match fun {
+            naga::RayPipelineFunction::TraceRay {
+                acceleration_structure,
+                descriptor,
+                payload,
+            } => {
+                f(*acceleration_structure);
+                f(*descriptor);
+                f(*payload);
+            }
+            naga::RayPipelineFunction::ReorderThread { hint, bits } => {
+                f(*hint);
+                f(*bits);
+            }
+        },
+        Statement::HitObject { hit_object, fun } => {
+            f(*hit_object);
+            match fun {
+                naga::HitObjectFunction::TraceRay {
+                    acceleration_structure,
+                    descriptor,
+                    payload,
+                } => {
+                    f(*acceleration_structure);
+                    f(*descriptor);
+                    f(*payload);
+                }
+                naga::HitObjectFunction::RecordMiss { descriptor } => f(*descriptor),
+                naga::HitObjectFunction::RecordFromQuery { query } => f(*query),
+                naga::HitObjectFunction::RecordEmpty => {}
+                naga::HitObjectFunction::ExecuteShader { payload } => f(*payload),
+                naga::HitObjectFunction::Reorder { hint } => {
+                    if let Some(h) = hint {
+                        f(h.hint);
+                        f(h.bits);
+                    }
+                }
+            }
+        }
+        Statement::SubgroupBallot {
+            result: _,
+            predicate,
+        } => {
             if let Some(p) = predicate {
                 f(*p);
             }
         }
         Statement::SubgroupCollectiveOperation {
-            argument, result, ..
+            argument,
+            result: _,
+            ..
         } => {
             f(*argument);
-            f(*result);
         }
         Statement::SubgroupGather {
             mode,
             argument,
-            result,
+            result: _,
         } => {
             match mode {
                 naga::GatherMode::BroadcastFirst => {}
@@ -925,13 +963,13 @@ fn visit_stmt_direct_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Express
                 naga::GatherMode::QuadSwap(_) => {}
             }
             f(*argument);
-            f(*result);
         }
         Statement::SubgroupBallotFindBit {
-            argument, result, ..
+            argument,
+            result: _,
+            ..
         } => {
             f(*argument);
-            f(*result);
         }
         Statement::CooperativeStore { target, data } => {
             f(*target);
@@ -946,7 +984,60 @@ fn visit_stmt_direct_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Express
     }
 }
 
-fn map_stmt_direct_handles(stmt: &mut Statement, f: &mut impl FnMut(&mut Handle<Expression>)) {
+fn visit_stmt_direct_handles(stmt: &Statement, f: &mut impl FnMut(Handle<Expression>)) {
+    visit_stmt_input_handles(stmt, f);
+    match stmt {
+        Statement::Atomic {
+            result: Some(r), ..
+        }
+        | Statement::Call {
+            result: Some(r), ..
+        } => f(*r),
+        Statement::WorkGroupUniformLoad { result, .. }
+        | Statement::RayQuery {
+            fun: naga::RayQueryFunction::Proceed { result },
+            ..
+        }
+        | Statement::SubgroupBallot { result, .. }
+        | Statement::SubgroupCollectiveOperation { result, .. }
+        | Statement::SubgroupGather { result, .. }
+        | Statement::SubgroupBallotFindBit { result, .. } => f(*result),
+        Statement::Emit(_)
+        | Statement::Block(_)
+        | Statement::If { .. }
+        | Statement::Switch { .. }
+        | Statement::Loop { .. }
+        | Statement::Break
+        | Statement::Continue
+        | Statement::Return { .. }
+        | Statement::Kill
+        | Statement::ControlBarrier(_)
+        | Statement::MemoryBarrier(_)
+        | Statement::Store { .. }
+        | Statement::ImageStore { .. }
+        | Statement::Atomic { result: None, .. }
+        | Statement::ImageAtomic { .. }
+        | Statement::Call { result: None, .. }
+        | Statement::RayQuery {
+            fun:
+                naga::RayQueryFunction::Initialize { .. }
+                | naga::RayQueryFunction::GenerateIntersection { .. }
+                | naga::RayQueryFunction::ConfirmIntersection
+                | naga::RayQueryFunction::Terminate
+                | naga::RayQueryFunction::Begin,
+            ..
+        }
+        | Statement::RayPipelineFunction(_)
+        | Statement::HitObject { .. }
+        | Statement::CooperativeStore { .. }
+        | Statement::DebugPrintf { .. } => {}
+    }
+}
+
+pub(crate) fn map_stmt_input_handles(
+    stmt: &mut Statement,
+    f: &mut impl FnMut(&mut Handle<Expression>),
+) {
     match stmt {
         Statement::Emit(_)
         | Statement::Block(_)
@@ -954,9 +1045,7 @@ fn map_stmt_direct_handles(stmt: &mut Statement, f: &mut impl FnMut(&mut Handle<
         | Statement::Continue
         | Statement::Kill
         | Statement::ControlBarrier(_)
-        | Statement::MemoryBarrier(_)
-        | Statement::RayPipelineFunction(_)
-        | Statement::HitObject { .. } => {}
+        | Statement::MemoryBarrier(_) => {}
         Statement::If { condition, .. } => f(condition),
         Statement::Switch { selector, .. } => f(selector),
         Statement::Loop { break_if, .. } => {
@@ -990,16 +1079,13 @@ fn map_stmt_direct_handles(stmt: &mut Statement, f: &mut impl FnMut(&mut Handle<
             pointer,
             fun,
             value,
-            result,
+            result: _,
         } => {
             f(pointer);
             if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
                 f(c);
             }
             f(value);
-            if let Some(r) = result {
-                f(r);
-            }
         }
         Statement::ImageAtomic {
             image,
@@ -1018,18 +1104,16 @@ fn map_stmt_direct_handles(stmt: &mut Statement, f: &mut impl FnMut(&mut Handle<
             }
             f(value);
         }
-        Statement::WorkGroupUniformLoad { pointer, result } => {
+        Statement::WorkGroupUniformLoad { pointer, result: _ } => {
             f(pointer);
-            f(result);
         }
         Statement::Call {
-            arguments, result, ..
+            arguments,
+            result: _,
+            ..
         } => {
             for a in arguments.iter_mut() {
                 f(a);
-            }
-            if let Some(r) = result {
-                f(r);
             }
         }
         Statement::RayQuery { query, fun } => {
@@ -1042,29 +1126,71 @@ fn map_stmt_direct_handles(stmt: &mut Statement, f: &mut impl FnMut(&mut Handle<
                     f(acceleration_structure);
                     f(descriptor);
                 }
-                naga::RayQueryFunction::Proceed { result } => f(result),
-                naga::RayQueryFunction::GenerateIntersection { hit_t } => f(hit_t),
-                naga::RayQueryFunction::ConfirmIntersection
+                naga::RayQueryFunction::Proceed { result: _ }
+                | naga::RayQueryFunction::ConfirmIntersection
                 | naga::RayQueryFunction::Terminate
                 | naga::RayQueryFunction::Begin => {}
+                naga::RayQueryFunction::GenerateIntersection { hit_t } => f(hit_t),
             }
         }
-        Statement::SubgroupBallot { result, predicate } => {
-            f(result);
+        Statement::RayPipelineFunction(fun) => match fun {
+            naga::RayPipelineFunction::TraceRay {
+                acceleration_structure,
+                descriptor,
+                payload,
+            } => {
+                f(acceleration_structure);
+                f(descriptor);
+                f(payload);
+            }
+            naga::RayPipelineFunction::ReorderThread { hint, bits } => {
+                f(hint);
+                f(bits);
+            }
+        },
+        Statement::HitObject { hit_object, fun } => {
+            f(hit_object);
+            match fun {
+                naga::HitObjectFunction::TraceRay {
+                    acceleration_structure,
+                    descriptor,
+                    payload,
+                } => {
+                    f(acceleration_structure);
+                    f(descriptor);
+                    f(payload);
+                }
+                naga::HitObjectFunction::RecordMiss { descriptor } => f(descriptor),
+                naga::HitObjectFunction::RecordFromQuery { query } => f(query),
+                naga::HitObjectFunction::RecordEmpty => {}
+                naga::HitObjectFunction::ExecuteShader { payload } => f(payload),
+                naga::HitObjectFunction::Reorder { hint } => {
+                    if let Some(h) = hint {
+                        f(&mut h.hint);
+                        f(&mut h.bits);
+                    }
+                }
+            }
+        }
+        Statement::SubgroupBallot {
+            result: _,
+            predicate,
+        } => {
             if let Some(p) = predicate {
                 f(p);
             }
         }
         Statement::SubgroupCollectiveOperation {
-            argument, result, ..
+            argument,
+            result: _,
+            ..
         } => {
             f(argument);
-            f(result);
         }
         Statement::SubgroupGather {
             mode,
             argument,
-            result,
+            result: _,
         } => {
             match mode {
                 naga::GatherMode::BroadcastFirst => {}
@@ -1077,13 +1203,13 @@ fn map_stmt_direct_handles(stmt: &mut Statement, f: &mut impl FnMut(&mut Handle<
                 naga::GatherMode::QuadSwap(_) => {}
             }
             f(argument);
-            f(result);
         }
         Statement::SubgroupBallotFindBit {
-            argument, result, ..
+            argument,
+            result: _,
+            ..
         } => {
             f(argument);
-            f(result);
         }
         Statement::CooperativeStore { target, data } => {
             f(target);
@@ -1095,6 +1221,56 @@ fn map_stmt_direct_handles(stmt: &mut Statement, f: &mut impl FnMut(&mut Handle<
                 f(a);
             }
         }
+    }
+}
+
+fn map_stmt_direct_handles(stmt: &mut Statement, f: &mut impl FnMut(&mut Handle<Expression>)) {
+    map_stmt_input_handles(stmt, f);
+    match stmt {
+        Statement::Atomic {
+            result: Some(r), ..
+        }
+        | Statement::Call {
+            result: Some(r), ..
+        } => f(r),
+        Statement::WorkGroupUniformLoad { result, .. }
+        | Statement::RayQuery {
+            fun: naga::RayQueryFunction::Proceed { result },
+            ..
+        }
+        | Statement::SubgroupBallot { result, .. }
+        | Statement::SubgroupCollectiveOperation { result, .. }
+        | Statement::SubgroupGather { result, .. }
+        | Statement::SubgroupBallotFindBit { result, .. } => f(result),
+        Statement::Emit(_)
+        | Statement::Block(_)
+        | Statement::If { .. }
+        | Statement::Switch { .. }
+        | Statement::Loop { .. }
+        | Statement::Break
+        | Statement::Continue
+        | Statement::Return { .. }
+        | Statement::Kill
+        | Statement::ControlBarrier(_)
+        | Statement::MemoryBarrier(_)
+        | Statement::Store { .. }
+        | Statement::ImageStore { .. }
+        | Statement::Atomic { result: None, .. }
+        | Statement::ImageAtomic { .. }
+        | Statement::Call { result: None, .. }
+        | Statement::RayQuery {
+            fun:
+                naga::RayQueryFunction::Initialize { .. }
+                | naga::RayQueryFunction::GenerateIntersection { .. }
+                | naga::RayQueryFunction::ConfirmIntersection
+                | naga::RayQueryFunction::Terminate
+                | naga::RayQueryFunction::Begin,
+            ..
+        }
+        | Statement::RayPipelineFunction(_)
+        | Statement::HitObject { .. }
+        | Statement::CooperativeStore { .. }
+        | Statement::DebugPrintf { .. } => {}
     }
 }
 

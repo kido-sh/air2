@@ -5354,3 +5354,774 @@ fn visible_fn_fallback_null_texture_rgb565_pack_and_i1_extract_element() {
         "rb_patterns_frag",
     );
 }
+
+fn build_large_ptr_mutating_helper(
+    ty_f32: naga::Handle<naga::Type>,
+    ty_ptr_fn_f32: naga::Handle<naga::Type>,
+) -> naga::Function {
+    let mut helper = naga::Function {
+        name: Some("mut_state_step".to_string()),
+        result: Some(naga::FunctionResult {
+            ty: ty_f32,
+            binding: None,
+        }),
+        ..Default::default()
+    };
+    helper.arguments.push(naga::FunctionArgument {
+        name: Some("acc".to_string()),
+        ty: ty_f32,
+        binding: None,
+    });
+    helper.arguments.push(naga::FunctionArgument {
+        name: Some("state".to_string()),
+        ty: ty_ptr_fn_f32,
+        binding: None,
+    });
+    helper.arguments.push(naga::FunctionArgument {
+        name: Some("weight".to_string()),
+        ty: ty_f32,
+        binding: None,
+    });
+
+    let a_acc = helper
+        .expressions
+        .append(naga::Expression::FunctionArgument(0), naga::Span::UNDEFINED);
+    let a_state = helper
+        .expressions
+        .append(naga::Expression::FunctionArgument(1), naga::Span::UNDEFINED);
+    let a_weight = helper
+        .expressions
+        .append(naga::Expression::FunctionArgument(2), naga::Span::UNDEFINED);
+
+    // Mutate caller's local variable through the pointer argument.
+    let cur_state = helper.expressions.append(
+        naga::Expression::Load { pointer: a_state },
+        naga::Span::UNDEFINED,
+    );
+    let next_state = helper.expressions.append(
+        naga::Expression::Binary {
+            op: naga::BinaryOperator::Add,
+            left: cur_state,
+            right: a_weight,
+        },
+        naga::Span::UNDEFINED,
+    );
+    helper.body.push(
+        naga::Statement::Emit(naga::Range::new_from_bounds(cur_state, next_state)),
+        naga::Span::UNDEFINED,
+    );
+    helper.body.push(
+        naga::Statement::Store {
+            pointer: a_state,
+            value: next_state,
+        },
+        naga::Span::UNDEFINED,
+    );
+
+    // Pad helper expression count above the reroll threshold.
+    let tmp_lv = helper.local_variables.append(
+        naga::LocalVariable {
+            name: Some("tmp".to_string()),
+            ty: ty_f32,
+            init: None,
+        },
+        naga::Span::UNDEFINED,
+    );
+    let tmp_ptr = helper
+        .expressions
+        .append(naga::Expression::LocalVariable(tmp_lv), naga::Span::UNDEFINED);
+    helper.body.push(
+        naga::Statement::Store {
+            pointer: tmp_ptr,
+            value: a_acc,
+        },
+        naga::Span::UNDEFINED,
+    );
+    for _ in 0..70 {
+        let cur = helper.expressions.append(
+            naga::Expression::Load { pointer: tmp_ptr },
+            naga::Span::UNDEFINED,
+        );
+        let add = helper.expressions.append(
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::Add,
+                left: cur,
+                right: next_state,
+            },
+            naga::Span::UNDEFINED,
+        );
+        helper.body.push(
+            naga::Statement::Emit(naga::Range::new_from_bounds(cur, add)),
+            naga::Span::UNDEFINED,
+        );
+        helper.body.push(
+            naga::Statement::Store {
+                pointer: tmp_ptr,
+                value: add,
+            },
+            naga::Span::UNDEFINED,
+        );
+    }
+    let res = helper.expressions.append(
+        naga::Expression::Load { pointer: tmp_ptr },
+        naga::Span::UNDEFINED,
+    );
+    helper.body.push(
+        naga::Statement::Emit(naga::Range::new_from_bounds(res, res)),
+        naga::Span::UNDEFINED,
+    );
+    helper.body.push(
+        naga::Statement::Return { value: Some(res) },
+        naga::Span::UNDEFINED,
+    );
+    helper
+}
+
+#[test]
+fn reroll_does_not_hoist_load_across_mutating_pointer_callee() {
+    // Case A: Interleaved Load of the local mutated by the pointer callee must not be hoisted.
+    let mut module = naga::Module::default();
+    let ty_u32 = add_type(&mut module, naga::TypeInner::Scalar(naga::Scalar::U32), None);
+    let ty_f32 = add_type(&mut module, naga::TypeInner::Scalar(naga::Scalar::F32), None);
+    let ty_ptr_fn_f32 = add_type(
+        &mut module,
+        naga::TypeInner::Pointer {
+            base: ty_f32,
+            space: naga::AddressSpace::Function,
+        },
+        None,
+    );
+    let ty_arr_f32 = add_type(
+        &mut module,
+        naga::TypeInner::Array {
+            base: ty_f32,
+            size: naga::ArraySize::Dynamic,
+            stride: 4,
+        },
+        None,
+    );
+    let out_global = module.global_variables.append(
+        naga::GlobalVariable {
+            name: Some("out_buf".to_string()),
+            space: naga::AddressSpace::Storage {
+                access: naga::StorageAccess::LOAD | naga::StorageAccess::STORE,
+            },
+            binding: Some(naga::ResourceBinding {
+                group: 0,
+                binding: 0,
+            }),
+            ty: ty_arr_f32,
+            init: None,
+            memory_decorations: naga::MemoryDecorations::empty(),
+        },
+        naga::Span::UNDEFINED,
+    );
+    let helper_h = module.functions.append(
+        build_large_ptr_mutating_helper(ty_f32, ty_ptr_fn_f32),
+        naga::Span::UNDEFINED,
+    );
+
+    let mut caller = naga::Function {
+        name: Some("main".to_string()),
+        ..Default::default()
+    };
+    let state_lv = caller.local_variables.append(
+        naga::LocalVariable {
+            name: Some("state".to_string()),
+            ty: ty_f32,
+            init: None,
+        },
+        naga::Span::UNDEFINED,
+    );
+    let state_ptr = caller
+        .expressions
+        .append(naga::Expression::LocalVariable(state_lv), naga::Span::UNDEFINED);
+    let zero = caller.expressions.append(
+        naga::Expression::Literal(naga::Literal::F32(0.0)),
+        naga::Span::UNDEFINED,
+    );
+    let one = caller.expressions.append(
+        naga::Expression::Literal(naga::Literal::F32(1.0)),
+        naga::Span::UNDEFINED,
+    );
+    let two = caller.expressions.append(
+        naga::Expression::Literal(naga::Literal::F32(2.0)),
+        naga::Span::UNDEFINED,
+    );
+    caller.body.push(
+        naga::Statement::Store {
+            pointer: state_ptr,
+            value: zero,
+        },
+        naga::Span::UNDEFINED,
+    );
+
+    let r0 = caller
+        .expressions
+        .append(naga::Expression::CallResult(helper_h), naga::Span::UNDEFINED);
+    caller.body.push(
+        naga::Statement::Call {
+            function: helper_h,
+            arguments: vec![zero, state_ptr, one],
+            result: Some(r0),
+        },
+        naga::Span::UNDEFINED,
+    );
+    // Load state AFTER call 0 mutates it, BEFORE call 1.
+    let mid_state = caller.expressions.append(
+        naga::Expression::Load { pointer: state_ptr },
+        naga::Span::UNDEFINED,
+    );
+    caller.body.push(
+        naga::Statement::Emit(naga::Range::new_from_bounds(mid_state, mid_state)),
+        naga::Span::UNDEFINED,
+    );
+    let r1 = caller
+        .expressions
+        .append(naga::Expression::CallResult(helper_h), naga::Span::UNDEFINED);
+    caller.body.push(
+        naga::Statement::Call {
+            function: helper_h,
+            arguments: vec![r0, state_ptr, mid_state],
+            result: Some(r1),
+        },
+        naga::Span::UNDEFINED,
+    );
+    let r2 = caller
+        .expressions
+        .append(naga::Expression::CallResult(helper_h), naga::Span::UNDEFINED);
+    caller.body.push(
+        naga::Statement::Call {
+            function: helper_h,
+            arguments: vec![r1, state_ptr, two],
+            result: Some(r2),
+        },
+        naga::Span::UNDEFINED,
+    );
+
+    let buf_ptr = caller.expressions.append(
+        naga::Expression::GlobalVariable(out_global),
+        naga::Span::UNDEFINED,
+    );
+    let idx0 = caller.expressions.append(
+        naga::Expression::Literal(naga::Literal::U32(0)),
+        naga::Span::UNDEFINED,
+    );
+    let elem0 = caller.expressions.append(
+        naga::Expression::Access {
+            base: buf_ptr,
+            index: idx0,
+        },
+        naga::Span::UNDEFINED,
+    );
+    caller.body.push(
+        naga::Statement::Emit(naga::Range::new_from_bounds(elem0, elem0)),
+        naga::Span::UNDEFINED,
+    );
+    caller.body.push(
+        naga::Statement::Store {
+            pointer: elem0,
+            value: r2,
+        },
+        naga::Span::UNDEFINED,
+    );
+
+    assert!(
+        !reroll::reroll_chained_helper_calls(&mut module, &mut caller, ty_u32),
+        "must not hoist Load of pointer-mutated local across mutating callee"
+    );
+
+    // Case B: Interleaved Load of an unrelated read-only storage global still rerolls cleanly.
+    let ro_global = module.global_variables.append(
+        naga::GlobalVariable {
+            name: Some("weights".to_string()),
+            space: naga::AddressSpace::Storage {
+                access: naga::StorageAccess::LOAD,
+            },
+            binding: Some(naga::ResourceBinding {
+                group: 0,
+                binding: 1,
+            }),
+            ty: ty_arr_f32,
+            init: None,
+            memory_decorations: naga::MemoryDecorations::empty(),
+        },
+        naga::Span::UNDEFINED,
+    );
+    let mut caller_b = naga::Function {
+        name: Some("main_ro".to_string()),
+        ..Default::default()
+    };
+    let state_b = caller_b.local_variables.append(
+        naga::LocalVariable {
+            name: Some("state".to_string()),
+            ty: ty_f32,
+            init: None,
+        },
+        naga::Span::UNDEFINED,
+    );
+    let state_b_ptr = caller_b
+        .expressions
+        .append(naga::Expression::LocalVariable(state_b), naga::Span::UNDEFINED);
+    let zero_b = caller_b.expressions.append(
+        naga::Expression::Literal(naga::Literal::F32(0.0)),
+        naga::Span::UNDEFINED,
+    );
+    caller_b.body.push(
+        naga::Statement::Store {
+            pointer: state_b_ptr,
+            value: zero_b,
+        },
+        naga::Span::UNDEFINED,
+    );
+    let ro_ptr = caller_b.expressions.append(
+        naga::Expression::GlobalVariable(ro_global),
+        naga::Span::UNDEFINED,
+    );
+    let mut acc = zero_b;
+    for k in 0..4u32 {
+        let idx = caller_b.expressions.append(
+            naga::Expression::Literal(naga::Literal::U32(k)),
+            naga::Span::UNDEFINED,
+        );
+        let wp = caller_b.expressions.append(
+            naga::Expression::Access {
+                base: ro_ptr,
+                index: idx,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let wv = caller_b
+            .expressions
+            .append(naga::Expression::Load { pointer: wp }, naga::Span::UNDEFINED);
+        caller_b.body.push(
+            naga::Statement::Emit(naga::Range::new_from_bounds(wp, wv)),
+            naga::Span::UNDEFINED,
+        );
+        let res = caller_b
+            .expressions
+            .append(naga::Expression::CallResult(helper_h), naga::Span::UNDEFINED);
+        caller_b.body.push(
+            naga::Statement::Call {
+                function: helper_h,
+                arguments: vec![acc, state_b_ptr, wv],
+                result: Some(res),
+            },
+            naga::Span::UNDEFINED,
+        );
+        acc = res;
+    }
+    let out_b_ptr = caller_b.expressions.append(
+        naga::Expression::GlobalVariable(out_global),
+        naga::Span::UNDEFINED,
+    );
+    let idx0_b = caller_b.expressions.append(
+        naga::Expression::Literal(naga::Literal::U32(0)),
+        naga::Span::UNDEFINED,
+    );
+    let elem0_b = caller_b.expressions.append(
+        naga::Expression::Access {
+            base: out_b_ptr,
+            index: idx0_b,
+        },
+        naga::Span::UNDEFINED,
+    );
+    caller_b.body.push(
+        naga::Statement::Emit(naga::Range::new_from_bounds(elem0_b, elem0_b)),
+        naga::Span::UNDEFINED,
+    );
+    caller_b.body.push(
+        naga::Statement::Store {
+            pointer: elem0_b,
+            value: acc,
+        },
+        naga::Span::UNDEFINED,
+    );
+
+    assert!(
+        reroll::reroll_chained_helper_calls(&mut module, &mut caller_b, ty_u32),
+        "disjoint storage-buffer loads between mutating local-pointer calls should still reroll"
+    );
+    module.entry_points.push(naga::EntryPoint {
+        name: "main_ro".to_string(),
+        stage: naga::ShaderStage::Compute,
+        early_depth_test: None,
+        workgroup_size: [1, 1, 1],
+        workgroup_size_overrides: None,
+        function: caller_b,
+        mesh_info: None,
+        task_payload: None,
+        incoming_ray_payload: None,
+    });
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    );
+    validator
+        .validate(&module)
+        .expect("rerolled disjoint-load module must validate");
+}
+
+#[test]
+fn reroll_rewrites_subgroup_and_ray_query_consumers() {
+    let build_pure_large_helper = |ty_f32: naga::Handle<naga::Type>| -> naga::Function {
+        let mut h = naga::Function {
+            name: Some("pure_step".to_string()),
+            result: Some(naga::FunctionResult {
+                ty: ty_f32,
+                binding: None,
+            }),
+            ..Default::default()
+        };
+        h.arguments.push(naga::FunctionArgument {
+            name: Some("acc".to_string()),
+            ty: ty_f32,
+            binding: None,
+        });
+        h.arguments.push(naga::FunctionArgument {
+            name: Some("w".to_string()),
+            ty: ty_f32,
+            binding: None,
+        });
+        let a0 = h
+            .expressions
+            .append(naga::Expression::FunctionArgument(0), naga::Span::UNDEFINED);
+        let a1 = h
+            .expressions
+            .append(naga::Expression::FunctionArgument(1), naga::Span::UNDEFINED);
+        let lv = h.local_variables.append(
+            naga::LocalVariable {
+                name: Some("tmp".to_string()),
+                ty: ty_f32,
+                init: None,
+            },
+            naga::Span::UNDEFINED,
+        );
+        let lp = h
+            .expressions
+            .append(naga::Expression::LocalVariable(lv), naga::Span::UNDEFINED);
+        h.body.push(
+            naga::Statement::Store {
+                pointer: lp,
+                value: a0,
+            },
+            naga::Span::UNDEFINED,
+        );
+        for _ in 0..70 {
+            let cur = h
+                .expressions
+                .append(naga::Expression::Load { pointer: lp }, naga::Span::UNDEFINED);
+            let add = h.expressions.append(
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Add,
+                    left: cur,
+                    right: a1,
+                },
+                naga::Span::UNDEFINED,
+            );
+            h.body.push(
+                naga::Statement::Emit(naga::Range::new_from_bounds(cur, add)),
+                naga::Span::UNDEFINED,
+            );
+            h.body.push(
+                naga::Statement::Store {
+                    pointer: lp,
+                    value: add,
+                },
+                naga::Span::UNDEFINED,
+            );
+        }
+        let ret = h
+            .expressions
+            .append(naga::Expression::Load { pointer: lp }, naga::Span::UNDEFINED);
+        h.body.push(
+            naga::Statement::Emit(naga::Range::new_from_bounds(ret, ret)),
+            naga::Span::UNDEFINED,
+        );
+        h.body.push(
+            naga::Statement::Return { value: Some(ret) },
+            naga::Span::UNDEFINED,
+        );
+        h
+    };
+
+    // Part 1: SubgroupCollectiveOperation consumer of final rerolled result must be rewritten
+    // to the post-loop accumulator load (NOT left pointing at ZeroValue).
+    let mut sg_mod = naga::Module::default();
+    let ty_u32 = add_type(&mut sg_mod, naga::TypeInner::Scalar(naga::Scalar::U32), None);
+    let ty_f32 = add_type(&mut sg_mod, naga::TypeInner::Scalar(naga::Scalar::F32), None);
+    let ty_arr_f32 = add_type(
+        &mut sg_mod,
+        naga::TypeInner::Array {
+            base: ty_f32,
+            size: naga::ArraySize::Dynamic,
+            stride: 4,
+        },
+        None,
+    );
+    let out_global = sg_mod.global_variables.append(
+        naga::GlobalVariable {
+            name: Some("out_buf".to_string()),
+            space: naga::AddressSpace::Storage {
+                access: naga::StorageAccess::LOAD | naga::StorageAccess::STORE,
+            },
+            binding: Some(naga::ResourceBinding {
+                group: 0,
+                binding: 0,
+            }),
+            ty: ty_arr_f32,
+            init: None,
+            memory_decorations: naga::MemoryDecorations::empty(),
+        },
+        naga::Span::UNDEFINED,
+    );
+    let helper_h = sg_mod
+        .functions
+        .append(build_pure_large_helper(ty_f32), naga::Span::UNDEFINED);
+
+    let mut sg_fn = naga::Function {
+        name: Some("sg_main".to_string()),
+        ..Default::default()
+    };
+    let mut acc = sg_fn.expressions.append(
+        naga::Expression::Literal(naga::Literal::F32(1.0)),
+        naga::Span::UNDEFINED,
+    );
+    let mut call_results = Vec::new();
+    for k in 0..4u32 {
+        let w = sg_fn.expressions.append(
+            naga::Expression::Literal(naga::Literal::F32((k + 1) as f32)),
+            naga::Span::UNDEFINED,
+        );
+        let r = sg_fn
+            .expressions
+            .append(naga::Expression::CallResult(helper_h), naga::Span::UNDEFINED);
+        sg_fn.body.push(
+            naga::Statement::Call {
+                function: helper_h,
+                arguments: vec![acc, w],
+                result: Some(r),
+            },
+            naga::Span::UNDEFINED,
+        );
+        call_results.push(r);
+        acc = r;
+    }
+    let last_old_res = *call_results.last().unwrap();
+    let sg_res = sg_fn.expressions.append(
+        naga::Expression::SubgroupOperationResult { ty: ty_f32 },
+        naga::Span::UNDEFINED,
+    );
+    sg_fn.body.push(
+        naga::Statement::SubgroupCollectiveOperation {
+            op: naga::SubgroupOperation::Add,
+            collective_op: naga::CollectiveOperation::Reduce,
+            argument: last_old_res,
+            result: sg_res,
+        },
+        naga::Span::UNDEFINED,
+    );
+    let bp = sg_fn.expressions.append(
+        naga::Expression::GlobalVariable(out_global),
+        naga::Span::UNDEFINED,
+    );
+    let i0 = sg_fn.expressions.append(
+        naga::Expression::Literal(naga::Literal::U32(0)),
+        naga::Span::UNDEFINED,
+    );
+    let ep0 = sg_fn.expressions.append(
+        naga::Expression::Access {
+            base: bp,
+            index: i0,
+        },
+        naga::Span::UNDEFINED,
+    );
+    sg_fn.body.push(
+        naga::Statement::Emit(naga::Range::new_from_bounds(ep0, ep0)),
+        naga::Span::UNDEFINED,
+    );
+    sg_fn.body.push(
+        naga::Statement::Store {
+            pointer: ep0,
+            value: sg_res,
+        },
+        naga::Span::UNDEFINED,
+    );
+
+    assert!(reroll::reroll_chained_helper_calls(
+        &mut sg_mod,
+        &mut sg_fn,
+        ty_u32
+    ));
+    let mut saw_sg = false;
+    for stmt in sg_fn.body.iter() {
+        if let naga::Statement::SubgroupCollectiveOperation { argument, .. } = stmt {
+            saw_sg = true;
+            assert_ne!(
+                *argument, last_old_res,
+                "SubgroupCollectiveOperation argument must be rewritten off stale call result"
+            );
+            assert!(
+                matches!(sg_fn.expressions[*argument], naga::Expression::Load { .. }),
+                "SubgroupCollectiveOperation argument must reference post-loop accumulator Load, got {:?}",
+                sg_fn.expressions[*argument]
+            );
+        }
+    }
+    assert!(saw_sg);
+    sg_mod.entry_points.push(naga::EntryPoint {
+        name: "sg_main".to_string(),
+        stage: naga::ShaderStage::Compute,
+        early_depth_test: None,
+        workgroup_size: [1, 1, 1],
+        workgroup_size_overrides: None,
+        function: sg_fn,
+        mesh_info: None,
+        task_payload: None,
+        incoming_ray_payload: None,
+    });
+    let mut sg_val = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::SUBGROUP,
+    );
+    sg_val
+        .validate(&sg_mod)
+        .expect("rerolled SubgroupCollectiveOperation module must validate");
+
+    // Part 2: Intermediate call result consumed by SubgroupCollectiveOperation must be counted
+    // as an extra use (use_count == 2), preventing invalid rerolling of that chain.
+    let mut sg_inter_fn = naga::Function {
+        name: Some("sg_inter".to_string()),
+        ..Default::default()
+    };
+    let mut acc_i = sg_inter_fn.expressions.append(
+        naga::Expression::Literal(naga::Literal::F32(1.0)),
+        naga::Span::UNDEFINED,
+    );
+    let mut first_i = None;
+    for k in 0..3u32 {
+        let w = sg_inter_fn.expressions.append(
+            naga::Expression::Literal(naga::Literal::F32((k + 1) as f32)),
+            naga::Span::UNDEFINED,
+        );
+        let r = sg_inter_fn
+            .expressions
+            .append(naga::Expression::CallResult(helper_h), naga::Span::UNDEFINED);
+        sg_inter_fn.body.push(
+            naga::Statement::Call {
+                function: helper_h,
+                arguments: vec![acc_i, w],
+                result: Some(r),
+            },
+            naga::Span::UNDEFINED,
+        );
+        if first_i.is_none() {
+            first_i = Some(r);
+        }
+        acc_i = r;
+    }
+    let sg_inter_res = sg_inter_fn.expressions.append(
+        naga::Expression::SubgroupOperationResult { ty: ty_f32 },
+        naga::Span::UNDEFINED,
+    );
+    sg_inter_fn.body.push(
+        naga::Statement::SubgroupCollectiveOperation {
+            op: naga::SubgroupOperation::Add,
+            collective_op: naga::CollectiveOperation::Reduce,
+            argument: first_i.unwrap(),
+            result: sg_inter_res,
+        },
+        naga::Span::UNDEFINED,
+    );
+    assert!(
+        !reroll::reroll_chained_helper_calls(&mut sg_mod, &mut sg_inter_fn, ty_u32),
+        "intermediate call result read by SubgroupCollectiveOperation must block rerolling"
+    );
+
+    // Part 3: RayQuery GenerateIntersection consumer of final rerolled result must be rewritten.
+    let mut rq_mod = naga::Module::default();
+    let ty_u32_rq = add_type(&mut rq_mod, naga::TypeInner::Scalar(naga::Scalar::U32), None);
+    let ty_f32_rq = add_type(&mut rq_mod, naga::TypeInner::Scalar(naga::Scalar::F32), None);
+    let ty_rq = add_type(
+        &mut rq_mod,
+        naga::TypeInner::RayQuery {
+            vertex_return: false,
+        },
+        None,
+    );
+    let rq_helper = rq_mod
+        .functions
+        .append(build_pure_large_helper(ty_f32_rq), naga::Span::UNDEFINED);
+    let mut rq_fn = naga::Function {
+        name: Some("rq_main".to_string()),
+        ..Default::default()
+    };
+    let rq_lv = rq_fn.local_variables.append(
+        naga::LocalVariable {
+            name: Some("rq".to_string()),
+            ty: ty_rq,
+            init: None,
+        },
+        naga::Span::UNDEFINED,
+    );
+    let rq_ptr = rq_fn
+        .expressions
+        .append(naga::Expression::LocalVariable(rq_lv), naga::Span::UNDEFINED);
+    let mut acc_rq = rq_fn.expressions.append(
+        naga::Expression::Literal(naga::Literal::F32(0.25)),
+        naga::Span::UNDEFINED,
+    );
+    let mut last_rq_res = acc_rq;
+    for k in 0..4u32 {
+        let w = rq_fn.expressions.append(
+            naga::Expression::Literal(naga::Literal::F32((k + 1) as f32)),
+            naga::Span::UNDEFINED,
+        );
+        let r = rq_fn
+            .expressions
+            .append(naga::Expression::CallResult(rq_helper), naga::Span::UNDEFINED);
+        rq_fn.body.push(
+            naga::Statement::Call {
+                function: rq_helper,
+                arguments: vec![acc_rq, w],
+                result: Some(r),
+            },
+            naga::Span::UNDEFINED,
+        );
+        acc_rq = r;
+        last_rq_res = r;
+    }
+    rq_fn.body.push(
+        naga::Statement::RayQuery {
+            query: rq_ptr,
+            fun: naga::RayQueryFunction::GenerateIntersection { hit_t: last_rq_res },
+        },
+        naga::Span::UNDEFINED,
+    );
+
+    assert!(reroll::reroll_chained_helper_calls(
+        &mut rq_mod,
+        &mut rq_fn,
+        ty_u32_rq
+    ));
+    let mut saw_rq = false;
+    for stmt in rq_fn.body.iter() {
+        if let naga::Statement::RayQuery {
+            fun: naga::RayQueryFunction::GenerateIntersection { hit_t },
+            ..
+        } = stmt
+        {
+            saw_rq = true;
+            assert_ne!(
+                *hit_t, last_rq_res,
+                "RayQuery::GenerateIntersection hit_t must be rewritten off stale call result"
+            );
+            assert!(
+                matches!(rq_fn.expressions[*hit_t], naga::Expression::Load { .. }),
+                "RayQuery::GenerateIntersection hit_t must reference post-loop accumulator Load, got {:?}",
+                rq_fn.expressions[*hit_t]
+            );
+        }
+    }
+    assert!(saw_rq);
+}

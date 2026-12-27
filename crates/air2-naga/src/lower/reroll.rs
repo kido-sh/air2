@@ -13,6 +13,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
 use super::add_type;
+use crate::opt::{
+    map_expr_handles, map_stmt_input_handles, visit_expr_handles, visit_stmt_input_handles,
+};
 
 /// Minimum expression count in a helper function before re-rolling repeated sequential
 /// chained calls into a single-call-site loop.
@@ -142,6 +145,225 @@ fn array_elem_stride_for_param(module: &naga::Module, ty: naga::Handle<naga::Typ
     }
 }
 
+const MAX_PTR_ROOT_DEPTH: usize = 32;
+
+#[derive(Default)]
+struct CalleeWriteEffects {
+    writes_non_local: bool,
+    written_ptr_args: BTreeSet<usize>,
+}
+
+fn ptr_root_expr(
+    exprs: &naga::Arena<naga::Expression>,
+    mut h: naga::Handle<naga::Expression>,
+) -> Option<&naga::Expression> {
+    for _ in 0..MAX_PTR_ROOT_DEPTH {
+        match &exprs[h] {
+            naga::Expression::Access { base, .. } | naga::Expression::AccessIndex { base, .. } => {
+                h = *base;
+            }
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+fn record_callee_ptr_write(
+    module: &naga::Module,
+    callee: &naga::Function,
+    ptr: naga::Handle<naga::Expression>,
+    effects: &mut CalleeWriteEffects,
+) {
+    match ptr_root_expr(&callee.expressions, ptr) {
+        Some(naga::Expression::LocalVariable(_)) => {}
+        Some(naga::Expression::FunctionArgument(idx)) => {
+            let idx_usize = *idx as usize;
+            if let Some(arg) = callee.arguments.get(idx_usize) {
+                if matches!(
+                    module.types[arg.ty].inner,
+                    naga::TypeInner::Pointer {
+                        space: naga::AddressSpace::Function,
+                        ..
+                    }
+                ) {
+                    effects.written_ptr_args.insert(idx_usize);
+                    return;
+                }
+            }
+            effects.writes_non_local = true;
+        }
+        _ => {
+            effects.writes_non_local = true;
+        }
+    }
+}
+
+fn analyze_callee_block(
+    module: &naga::Module,
+    callee: &naga::Function,
+    block: &naga::Block,
+    visiting: &mut BTreeSet<naga::Handle<naga::Function>>,
+    effects: &mut CalleeWriteEffects,
+) {
+    for stmt in block.iter() {
+        match stmt {
+            naga::Statement::Emit(_)
+            | naga::Statement::Break
+            | naga::Statement::Continue
+            | naga::Statement::Return { .. }
+            | naga::Statement::SubgroupBallot { .. }
+            | naga::Statement::SubgroupGather { .. }
+            | naga::Statement::SubgroupCollectiveOperation { .. }
+            | naga::Statement::SubgroupBallotFindBit { .. }
+            | naga::Statement::DebugPrintf { .. } => {}
+            naga::Statement::Block(b) => {
+                analyze_callee_block(module, callee, b, visiting, effects);
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                analyze_callee_block(module, callee, accept, visiting, effects);
+                analyze_callee_block(module, callee, reject, visiting, effects);
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for c in cases {
+                    analyze_callee_block(module, callee, &c.body, visiting, effects);
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                analyze_callee_block(module, callee, body, visiting, effects);
+                analyze_callee_block(module, callee, continuing, visiting, effects);
+            }
+            naga::Statement::Store { pointer, .. } | naga::Statement::Atomic { pointer, .. } => {
+                record_callee_ptr_write(module, callee, *pointer, effects);
+            }
+            naga::Statement::CooperativeStore { data, .. } => {
+                record_callee_ptr_write(module, callee, data.pointer, effects);
+            }
+            naga::Statement::RayQuery { query, .. } => {
+                record_callee_ptr_write(module, callee, *query, effects);
+            }
+            naga::Statement::Kill
+            | naga::Statement::ControlBarrier(_)
+            | naga::Statement::MemoryBarrier(_)
+            | naga::Statement::WorkGroupUniformLoad { .. }
+            | naga::Statement::ImageStore { .. }
+            | naga::Statement::ImageAtomic { .. }
+            | naga::Statement::RayPipelineFunction(_)
+            | naga::Statement::HitObject { .. } => {
+                effects.writes_non_local = true;
+            }
+            naga::Statement::Call {
+                function: sub_fn,
+                arguments,
+                ..
+            } => {
+                let sub = analyze_callee_write_effects_inner(module, *sub_fn, visiting);
+                if sub.writes_non_local {
+                    effects.writes_non_local = true;
+                }
+                for sub_idx in sub.written_ptr_args {
+                    if let Some(&arg_expr) = arguments.get(sub_idx) {
+                        record_callee_ptr_write(module, callee, arg_expr, effects);
+                    } else {
+                        effects.writes_non_local = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn analyze_callee_write_effects_inner(
+    module: &naga::Module,
+    fn_h: naga::Handle<naga::Function>,
+    visiting: &mut BTreeSet<naga::Handle<naga::Function>>,
+) -> CalleeWriteEffects {
+    let callee = &module.functions[fn_h];
+    if !visiting.insert(fn_h) {
+        let mut conservative = CalleeWriteEffects {
+            writes_non_local: true,
+            written_ptr_args: BTreeSet::new(),
+        };
+        for (idx, arg) in callee.arguments.iter().enumerate() {
+            if matches!(module.types[arg.ty].inner, naga::TypeInner::Pointer { .. }) {
+                conservative.written_ptr_args.insert(idx);
+            }
+        }
+        return conservative;
+    }
+    let mut effects = CalleeWriteEffects::default();
+    analyze_callee_block(module, callee, &callee.body, visiting, &mut effects);
+    visiting.remove(&fn_h);
+    effects
+}
+
+fn analyze_callee_write_effects(
+    module: &naga::Module,
+    fn_h: naga::Handle<naga::Function>,
+) -> CalleeWriteEffects {
+    let mut visiting = BTreeSet::new();
+    analyze_callee_write_effects_inner(module, fn_h, &mut visiting)
+}
+
+fn expr_reads_written_memory(
+    exprs: &naga::Arena<naga::Expression>,
+    h: naga::Handle<naga::Expression>,
+    effects: &CalleeWriteEffects,
+    written_caller_locals: &BTreeSet<naga::Handle<naga::LocalVariable>>,
+    writes_any_local: bool,
+) -> bool {
+    match &exprs[h] {
+        naga::Expression::Load { pointer } => {
+            if effects.writes_non_local {
+                return true;
+            }
+            match ptr_root_expr(exprs, *pointer) {
+                Some(naga::Expression::GlobalVariable(_)) => false,
+                Some(naga::Expression::LocalVariable(lv)) => {
+                    writes_any_local || written_caller_locals.contains(lv)
+                }
+                _ => writes_any_local || !written_caller_locals.is_empty(),
+            }
+        }
+        naga::Expression::ImageLoad { .. }
+        | naga::Expression::ImageSample { .. }
+        | naga::Expression::CooperativeLoad { .. }
+        | naga::Expression::RayQueryGetIntersection { .. }
+        | naga::Expression::RayQueryVertexPositions { .. }
+        | naga::Expression::HitObjectQuery { .. } => effects.writes_non_local,
+        naga::Expression::Literal(_)
+        | naga::Expression::Constant(_)
+        | naga::Expression::Override(_)
+        | naga::Expression::ZeroValue(_)
+        | naga::Expression::Compose { .. }
+        | naga::Expression::Access { .. }
+        | naga::Expression::AccessIndex { .. }
+        | naga::Expression::Splat { .. }
+        | naga::Expression::Swizzle { .. }
+        | naga::Expression::FunctionArgument(_)
+        | naga::Expression::GlobalVariable(_)
+        | naga::Expression::LocalVariable(_)
+        | naga::Expression::ImageQuery { .. }
+        | naga::Expression::Unary { .. }
+        | naga::Expression::Binary { .. }
+        | naga::Expression::Select { .. }
+        | naga::Expression::Derivative { .. }
+        | naga::Expression::Relational { .. }
+        | naga::Expression::Math { .. }
+        | naga::Expression::As { .. }
+        | naga::Expression::Bitcast { .. }
+        | naga::Expression::CallResult(_)
+        | naga::Expression::AtomicResult { .. }
+        | naga::Expression::WorkGroupUniformLoadResult { .. }
+        | naga::Expression::ArrayLength(_)
+        | naga::Expression::RayQueryProceedResult
+        | naga::Expression::SubgroupBallotResult
+        | naga::Expression::SubgroupOperationResult { .. }
+        | naga::Expression::CooperativeMultiplyAdd { .. } => false,
+    }
+}
+
 fn expr_depends_on_any(
     exprs: &naga::Arena<naga::Expression>,
     root: naga::Handle<naga::Expression>,
@@ -156,7 +378,7 @@ fn expr_depends_on_any(
         if !seen.insert(h) {
             continue;
         }
-        for_each_child_expr(&exprs[h], &mut |c| stack.push(c));
+        visit_expr_handles(&exprs[h], &mut |c| stack.push(c));
     }
     false
 }
@@ -189,8 +411,23 @@ fn try_reroll_run(
         return None;
     }
 
+    let effects = analyze_callee_write_effects(module, target_fn);
+    let mut written_caller_locals: BTreeSet<naga::Handle<naga::LocalVariable>> = BTreeSet::new();
+    let mut writes_any_local = false;
+    for &idx in &effects.written_ptr_args {
+        match ptr_root_expr(&func.expressions, first_args[idx]) {
+            Some(naga::Expression::LocalVariable(lv)) => {
+                written_caller_locals.insert(*lv);
+            }
+            _ => {
+                writes_any_local = true;
+            }
+        }
+    }
+
     // Collect consecutive calls to `target_fn` (allowing interleaved `Statement::Emit`
-    // ranges whose expressions do not depend on earlier call results in this run).
+    // ranges whose expressions do not depend on earlier call results or read memory
+    // that `target_fn` may write during the run).
     struct ChainedCall {
         args: Vec<naga::Handle<naga::Expression>>,
         res: naga::Handle<naga::Expression>,
@@ -212,7 +449,15 @@ fn try_reroll_run(
             naga::Statement::Emit(range) => {
                 let mut ok = true;
                 for h in range.clone() {
-                    if expr_depends_on_any(&func.expressions, h, &prev_results) {
+                    if expr_depends_on_any(&func.expressions, h, &prev_results)
+                        || expr_reads_written_memory(
+                            &func.expressions,
+                            h,
+                            &effects,
+                            &written_caller_locals,
+                            writes_any_local,
+                        )
+                    {
                         ok = false;
                         break;
                     }
@@ -228,6 +473,13 @@ fn try_reroll_run(
                 arguments,
                 result: Some(res),
             } if *function == target_fn && arguments.len() == num_args => {
+                if effects
+                    .written_ptr_args
+                    .iter()
+                    .any(|&idx| !expr_identically_invariant(&func.expressions, first_args[idx], arguments[idx]))
+                {
+                    break;
+                }
                 hoisted_emits.append(&mut pending_emits);
                 calls.push(ChainedCall {
                     args: arguments.clone(),
@@ -555,134 +807,16 @@ fn try_reroll_run(
     Some((last_call_end, out_stmts))
 }
 
-fn for_each_child_expr(expr: &naga::Expression, f: &mut impl FnMut(naga::Handle<naga::Expression>)) {
-    match expr {
-        naga::Expression::Compose { components, .. } => {
-            for &c in components {
-                f(c);
-            }
-        }
-        naga::Expression::Access { base, index } => {
-            f(*base);
-            f(*index);
-        }
-        naga::Expression::AccessIndex { base, .. } => f(*base),
-        naga::Expression::Splat { value, .. } => f(*value),
-        naga::Expression::Swizzle { vector, .. } => f(*vector),
-        naga::Expression::Load { pointer } => f(*pointer),
-        naga::Expression::ImageSample {
-            image,
-            sampler,
-            coordinate,
-            array_index,
-            offset,
-            level,
-            depth_ref,
-            ..
-        } => {
-            f(*image);
-            f(*sampler);
-            f(*coordinate);
-            if let Some(a) = *array_index {
-                f(a);
-            }
-            if let Some(o) = *offset {
-                f(o);
-            }
-            match *level {
-                naga::SampleLevel::Exact(e) | naga::SampleLevel::Bias(e) => f(e),
-                naga::SampleLevel::Gradient { x, y } => {
-                    f(x);
-                    f(y);
-                }
-                _ => {}
-            }
-            if let Some(d) = *depth_ref {
-                f(d);
-            }
-        }
-        naga::Expression::ImageLoad {
-            image,
-            coordinate,
-            array_index,
-            sample,
-            level,
-        } => {
-            f(*image);
-            f(*coordinate);
-            if let Some(a) = *array_index {
-                f(a);
-            }
-            if let Some(s) = *sample {
-                f(s);
-            }
-            if let Some(l) = *level {
-                f(l);
-            }
-        }
-        naga::Expression::ImageQuery { image, query } => {
-            f(*image);
-            if let naga::ImageQuery::Size { level: Some(l) } = *query {
-                f(l);
-            }
-        }
-        naga::Expression::Unary { expr: e, .. } => f(*e),
-        naga::Expression::Binary { left, right, .. } => {
-            f(*left);
-            f(*right);
-        }
-        naga::Expression::Select {
-            condition,
-            accept,
-            reject,
-        } => {
-            f(*condition);
-            f(*accept);
-            f(*reject);
-        }
-        naga::Expression::Derivative { expr: e, .. } => f(*e),
-        naga::Expression::Relational { argument, .. } => f(*argument),
-        naga::Expression::Math {
-            arg,
-            arg1,
-            arg2,
-            arg3,
-            ..
-        } => {
-            f(*arg);
-            if let Some(a) = *arg1 {
-                f(a);
-            }
-            if let Some(a) = *arg2 {
-                f(a);
-            }
-            if let Some(a) = *arg3 {
-                f(a);
-            }
-        }
-        naga::Expression::As { expr: e, .. } => f(*e),
-        naga::Expression::ArrayLength(e) => f(*e),
-        _ => {}
-    }
-}
-
 fn count_expr_uses_in_fn(
     func: &naga::Function,
     counts: &mut HashMap<naga::Handle<naga::Expression>, usize>,
 ) {
     for (_, expr) in func.expressions.iter() {
-        for_each_child_expr(expr, &mut |h| {
+        visit_expr_handles(expr, &mut |h| {
             *counts.entry(h).or_insert(0) += 1;
         });
     }
     count_expr_uses_in_block(&func.body, counts);
-}
-
-fn bump_count(
-    counts: &mut HashMap<naga::Handle<naga::Expression>, usize>,
-    h: naga::Handle<naga::Expression>,
-) {
-    *counts.entry(h).or_insert(0) += 1;
 }
 
 fn count_expr_uses_in_block(
@@ -690,70 +824,48 @@ fn count_expr_uses_in_block(
     counts: &mut HashMap<naga::Handle<naga::Expression>, usize>,
 ) {
     for stmt in block.iter() {
+        visit_stmt_input_handles(stmt, &mut |h| {
+            *counts.entry(h).or_insert(0) += 1;
+        });
         match stmt {
             naga::Statement::Block(b) => count_expr_uses_in_block(b, counts),
-            naga::Statement::If {
-                condition,
-                accept,
-                reject,
-            } => {
-                bump_count(counts, *condition);
+            naga::Statement::If { accept, reject, .. } => {
                 count_expr_uses_in_block(accept, counts);
                 count_expr_uses_in_block(reject, counts);
             }
-            naga::Statement::Switch { selector, cases } => {
-                bump_count(counts, *selector);
+            naga::Statement::Switch { cases, .. } => {
                 for c in cases {
                     count_expr_uses_in_block(&c.body, counts);
                 }
             }
             naga::Statement::Loop {
-                body,
-                continuing,
-                break_if,
+                body, continuing, ..
             } => {
                 count_expr_uses_in_block(body, counts);
                 count_expr_uses_in_block(continuing, counts);
-                if let Some(bi) = *break_if {
-                    bump_count(counts, bi);
-                }
             }
-            naga::Statement::Return { value: Some(v) } => bump_count(counts, *v),
-            naga::Statement::Store { pointer, value } => {
-                bump_count(counts, *pointer);
-                bump_count(counts, *value);
-            }
-            naga::Statement::ImageStore {
-                image,
-                coordinate,
-                array_index,
-                value,
-            } => {
-                bump_count(counts, *image);
-                bump_count(counts, *coordinate);
-                if let Some(a) = *array_index {
-                    bump_count(counts, a);
-                }
-                bump_count(counts, *value);
-            }
-            naga::Statement::Atomic {
-                pointer,
-                value,
-                result,
-                ..
-            } => {
-                bump_count(counts, *pointer);
-                bump_count(counts, *value);
-                if let Some(r) = *result {
-                    bump_count(counts, r);
-                }
-            }
-            naga::Statement::Call { arguments, .. } => {
-                for &a in arguments {
-                    bump_count(counts, a);
-                }
-            }
-            _ => {}
+            naga::Statement::Emit(_)
+            | naga::Statement::Break
+            | naga::Statement::Continue
+            | naga::Statement::Return { .. }
+            | naga::Statement::Kill
+            | naga::Statement::ControlBarrier(_)
+            | naga::Statement::MemoryBarrier(_)
+            | naga::Statement::Store { .. }
+            | naga::Statement::ImageStore { .. }
+            | naga::Statement::Atomic { .. }
+            | naga::Statement::ImageAtomic { .. }
+            | naga::Statement::WorkGroupUniformLoad { .. }
+            | naga::Statement::Call { .. }
+            | naga::Statement::RayQuery { .. }
+            | naga::Statement::RayPipelineFunction(_)
+            | naga::Statement::HitObject { .. }
+            | naga::Statement::SubgroupBallot { .. }
+            | naga::Statement::SubgroupGather { .. }
+            | naga::Statement::SubgroupCollectiveOperation { .. }
+            | naga::Statement::SubgroupBallotFindBit { .. }
+            | naga::Statement::CooperativeStore { .. }
+            | naga::Statement::DebugPrintf { .. } => {}
         }
     }
 }
@@ -762,120 +874,13 @@ fn rewrite_expr_handles_in_fn(
     func: &mut naga::Function,
     rewrites: &HashMap<naga::Handle<naga::Expression>, naga::Handle<naga::Expression>>,
 ) {
-    let map = |h: &mut naga::Handle<naga::Expression>| {
+    let mut map = |h: &mut naga::Handle<naga::Expression>| {
         if let Some(&new_h) = rewrites.get(h) {
             *h = new_h;
         }
     };
     for (_, expr) in func.expressions.iter_mut() {
-        match expr {
-            naga::Expression::Compose { components, .. } => {
-                for c in components.iter_mut() {
-                    map(c);
-                }
-            }
-            naga::Expression::Access { base, index } => {
-                map(base);
-                map(index);
-            }
-            naga::Expression::AccessIndex { base, .. } => map(base),
-            naga::Expression::Splat { value, .. } => map(value),
-            naga::Expression::Swizzle { vector, .. } => map(vector),
-            naga::Expression::Load { pointer } => map(pointer),
-            naga::Expression::ImageSample {
-                image,
-                sampler,
-                coordinate,
-                array_index,
-                offset,
-                level,
-                depth_ref,
-                ..
-            } => {
-                map(image);
-                map(sampler);
-                map(coordinate);
-                if let Some(a) = array_index {
-                    map(a);
-                }
-                if let Some(o) = offset {
-                    map(o);
-                }
-                match level {
-                    naga::SampleLevel::Exact(e) | naga::SampleLevel::Bias(e) => map(e),
-                    naga::SampleLevel::Gradient { x, y } => {
-                        map(x);
-                        map(y);
-                    }
-                    _ => {}
-                }
-                if let Some(d) = depth_ref {
-                    map(d);
-                }
-            }
-            naga::Expression::ImageLoad {
-                image,
-                coordinate,
-                array_index,
-                sample,
-                level,
-            } => {
-                map(image);
-                map(coordinate);
-                if let Some(a) = array_index {
-                    map(a);
-                }
-                if let Some(s) = sample {
-                    map(s);
-                }
-                if let Some(l) = level {
-                    map(l);
-                }
-            }
-            naga::Expression::ImageQuery { image, query } => {
-                map(image);
-                if let naga::ImageQuery::Size { level: Some(l) } = query {
-                    map(l);
-                }
-            }
-            naga::Expression::Unary { expr: e, .. } => map(e),
-            naga::Expression::Binary { left, right, .. } => {
-                map(left);
-                map(right);
-            }
-            naga::Expression::Select {
-                condition,
-                accept,
-                reject,
-            } => {
-                map(condition);
-                map(accept);
-                map(reject);
-            }
-            naga::Expression::Derivative { expr: e, .. } => map(e),
-            naga::Expression::Relational { argument, .. } => map(argument),
-            naga::Expression::Math {
-                arg,
-                arg1,
-                arg2,
-                arg3,
-                ..
-            } => {
-                map(arg);
-                if let Some(a) = arg1 {
-                    map(a);
-                }
-                if let Some(a) = arg2 {
-                    map(a);
-                }
-                if let Some(a) = arg3 {
-                    map(a);
-                }
-            }
-            naga::Expression::As { expr: e, .. } => map(e),
-            naga::Expression::ArrayLength(e) => map(e),
-            _ => {}
-        }
+        map_expr_handles(expr, &mut map);
     }
     rewrite_expr_handles_in_block(&mut func.body, rewrites);
 }
@@ -884,68 +889,52 @@ fn rewrite_expr_handles_in_block(
     block: &mut naga::Block,
     rewrites: &HashMap<naga::Handle<naga::Expression>, naga::Handle<naga::Expression>>,
 ) {
-    let map = |h: &mut naga::Handle<naga::Expression>| {
+    let mut map = |h: &mut naga::Handle<naga::Expression>| {
         if let Some(&new_h) = rewrites.get(h) {
             *h = new_h;
         }
     };
     for stmt in block.iter_mut() {
+        map_stmt_input_handles(stmt, &mut map);
         match stmt {
             naga::Statement::Block(b) => rewrite_expr_handles_in_block(b, rewrites),
-            naga::Statement::If {
-                condition,
-                accept,
-                reject,
-            } => {
-                map(condition);
+            naga::Statement::If { accept, reject, .. } => {
                 rewrite_expr_handles_in_block(accept, rewrites);
                 rewrite_expr_handles_in_block(reject, rewrites);
             }
-            naga::Statement::Switch { selector, cases } => {
-                map(selector);
+            naga::Statement::Switch { cases, .. } => {
                 for c in cases.iter_mut() {
                     rewrite_expr_handles_in_block(&mut c.body, rewrites);
                 }
             }
             naga::Statement::Loop {
-                body,
-                continuing,
-                break_if,
+                body, continuing, ..
             } => {
                 rewrite_expr_handles_in_block(body, rewrites);
                 rewrite_expr_handles_in_block(continuing, rewrites);
-                if let Some(bi) = break_if {
-                    map(bi);
-                }
             }
-            naga::Statement::Return { value: Some(v) } => map(v),
-            naga::Statement::Store { pointer, value } => {
-                map(pointer);
-                map(value);
-            }
-            naga::Statement::ImageStore {
-                image,
-                coordinate,
-                array_index,
-                value,
-            } => {
-                map(image);
-                map(coordinate);
-                if let Some(a) = array_index {
-                    map(a);
-                }
-                map(value);
-            }
-            naga::Statement::Atomic { pointer, value, .. } => {
-                map(pointer);
-                map(value);
-            }
-            naga::Statement::Call { arguments, .. } => {
-                for a in arguments.iter_mut() {
-                    map(a);
-                }
-            }
-            _ => {}
+            naga::Statement::Emit(_)
+            | naga::Statement::Break
+            | naga::Statement::Continue
+            | naga::Statement::Return { .. }
+            | naga::Statement::Kill
+            | naga::Statement::ControlBarrier(_)
+            | naga::Statement::MemoryBarrier(_)
+            | naga::Statement::Store { .. }
+            | naga::Statement::ImageStore { .. }
+            | naga::Statement::Atomic { .. }
+            | naga::Statement::ImageAtomic { .. }
+            | naga::Statement::WorkGroupUniformLoad { .. }
+            | naga::Statement::Call { .. }
+            | naga::Statement::RayQuery { .. }
+            | naga::Statement::RayPipelineFunction(_)
+            | naga::Statement::HitObject { .. }
+            | naga::Statement::SubgroupBallot { .. }
+            | naga::Statement::SubgroupGather { .. }
+            | naga::Statement::SubgroupCollectiveOperation { .. }
+            | naga::Statement::SubgroupBallotFindBit { .. }
+            | naga::Statement::CooperativeStore { .. }
+            | naga::Statement::DebugPrintf { .. } => {}
         }
     }
 }
