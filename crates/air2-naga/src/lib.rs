@@ -498,6 +498,8 @@ fn rewrite_coop_mem_line(
 ///
 /// `WriterFlags::ADJUST_COORDINATE_SPACE` is intentionally disabled so Metal / WebGPU Y-up `[0, 1]`
 /// NDC coordinates remain untouched and Vulkan render passes handle Y-up via negative viewport height.
+/// `force_loop_bounding` is disabled because WebGPU's 64-bit loop-fuel counter is not a GPU
+/// watchdog on Vulkan and adds register pressure and branches across every loop.
 #[cfg(any(feature = "spv", test))]
 pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
     let naga_stage = graphics::to_naga_stage(lowered.stage);
@@ -516,7 +518,12 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
         } else {
             (1, 5)
         },
+        bounds_check_policies: naga::proc::BoundsCheckPolicies::default(),
         zero_initialize_workgroup_memory: naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
+        force_loop_bounding: false,
+        ray_query_initialization_tracking: true,
+        trace_ray_argument_validation: true,
+        emit_int_div_checks: true,
         ..Default::default()
     };
     spv_opts

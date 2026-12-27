@@ -6125,3 +6125,237 @@ fn reroll_rewrites_subgroup_and_ray_query_consumers() {
     }
     assert!(saw_rq);
 }
+
+fn count_spv_loop_bound_counters(words: &[u32]) -> (usize, usize) {
+    const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_COMPOSITE: u32 = 44;
+    let mut u32_max_ids = std::collections::HashSet::new();
+    let mut u32_max_consts = 0usize;
+    let mut u32_max_vec2_composites = 0usize;
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        assert!(wc >= 1 && i + wc <= words.len(), "malformed SPIR-V instruction at word {i}");
+        if op == OP_CONSTANT && wc == 4 && words[i + 3] == 0xFFFF_FFFF {
+            u32_max_consts += 1;
+            u32_max_ids.insert(words[i + 2]);
+        } else if op == OP_CONSTANT_COMPOSITE
+            && wc == 5
+            && u32_max_ids.contains(&words[i + 3])
+            && u32_max_ids.contains(&words[i + 4])
+        {
+            u32_max_vec2_composites += 1;
+        }
+        i += wc;
+    }
+    (u32_max_consts, u32_max_vec2_composites)
+}
+
+#[test]
+fn to_spirv_disables_webgpu_loop_bounding_while_wgsl_is_unchanged() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_ptr_i32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_i32],
+            vararg: false,
+        },
+    );
+
+    // Module values: 0 = fn, 1 = const 0, 2 = const 1
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(1)),
+        },
+    ];
+    let arg_id = m.module_values.len(); // 3: buf ptr
+    let n_id = arg_id + 1; // 4: load buf[0] (runtime trip count)
+    let i_phi = arg_id + 2; // 5: loop induction variable
+    let acc_phi = arg_id + 3; // 6: loop accumulator
+    let cond_id = arg_id + 4; // 7: i < n
+    let i_next = arg_id + 5; // 8: i + 1
+    let acc_next = arg_id + 6; // 9: acc + i
+    m.functions.push(AirFunction {
+        name: "runtime_loop_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_i32],
+        is_proto: false,
+        section: String::new(),
+        arg_value_base: arg_id,
+        local_values: vec![
+            AirValue {
+                ty: ty_ptr_i32,
+                kind: AirValueKind::Arg(0),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Inst,
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Inst,
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Inst,
+            },
+            AirValue {
+                ty: ty_i1,
+                kind: AirValueKind::Inst,
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Inst,
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Inst,
+            },
+        ],
+        blocks: vec![
+            // BB0: load runtime trip count n = buf[0]; br BB1
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Load {
+                        result: n_id,
+                        ptr: arg_id,
+                        ty: ty_i32,
+                        align: 4,
+                    },
+                    AirInst::Br { dest: 1 },
+                ],
+            },
+            // BB1: loop header
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Phi {
+                        result: i_phi,
+                        ty: ty_i32,
+                        incoming: vec![(1, 0), (i_next, 2)],
+                    },
+                    AirInst::Phi {
+                        result: acc_phi,
+                        ty: ty_i32,
+                        incoming: vec![(1, 0), (acc_next, 2)],
+                    },
+                    AirInst::Cmp {
+                        result: cond_id,
+                        ty: ty_i1,
+                        pred: CmpPred::IUlt,
+                        lhs: i_phi,
+                        rhs: n_id,
+                    },
+                    AirInst::CondBr {
+                        cond: cond_id,
+                        true_dest: 2,
+                        false_dest: 3,
+                    },
+                ],
+            },
+            // BB2: loop body
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::BinOp {
+                        result: acc_next,
+                        ty: ty_i32,
+                        op: BinOp::Add,
+                        lhs: acc_phi,
+                        rhs: i_phi,
+                    },
+                    AirInst::BinOp {
+                        result: i_next,
+                        ty: ty_i32,
+                        op: BinOp::Add,
+                        lhs: i_phi,
+                        rhs: 2,
+                    },
+                    AirInst::Br { dest: 1 },
+                ],
+            },
+            // BB3: exit, store acc into buf[0]
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Store {
+                        ptr: arg_id,
+                        val: acc_phi,
+                        align: 4,
+                    },
+                    AirInst::Ret { val: None },
+                ],
+            },
+        ],
+        strtab_range: None,
+    });
+    m.metadata = vec![
+        AirMd::Value { ty: ty_fn, val: 0 },
+        AirMd::String("air.buffer".to_string()),
+        AirMd::String("air.location_index".to_string()),
+        AirMd::Value { ty: ty_i32, val: 1 },
+        AirMd::Node(vec![Some(3), Some(1), Some(2), Some(3)]),
+        AirMd::Node(vec![Some(4)]),
+        AirMd::Node(vec![Some(0), None, Some(5)]),
+    ];
+    m.named_metadata.insert("air.kernel".to_string(), vec![6]);
+
+    let lowered = lower_kernel(&m, "runtime_loop_kernel", &CompileOptions::default())
+        .expect("lowering runtime loop kernel should succeed");
+
+    // Control check: default naga spv::Options (force_loop_bounding = true) injects 0xFFFFFFFF counter.
+    let bounded_words = naga::back::spv::write_vec(
+        &lowered.module,
+        &lowered.module_info,
+        &naga::back::spv::Options {
+            lang_version: (1, 5),
+            ..Default::default()
+        },
+        Some(&naga::back::spv::PipelineOptions {
+            shader_stage: naga::ShaderStage::Compute,
+            entry_point: lowered.entry_point.clone(),
+        }),
+    )
+    .expect("control SPIR-V emit with force_loop_bounding=true should succeed");
+    let (bounded_consts, bounded_vec2s) = count_spv_loop_bound_counters(&bounded_words);
+    assert!(
+        bounded_consts > 0 && bounded_vec2s > 0,
+        "control check expected Naga loop-bounding 0xFFFFFFFF counter injection"
+    );
+
+    // air2-naga::to_spirv must emit zero Naga loop-bounding 0xFFFFFFFF counters.
+    let spv_words = crate::to_spirv(&lowered).expect("to_spirv should succeed");
+    let (spv_consts, spv_vec2s) = count_spv_loop_bound_counters(&spv_words);
+    assert_eq!(
+        (spv_consts, spv_vec2s),
+        (0, 0),
+        "to_spirv must not inject WebGPU 0xFFFFFFFF loop-bounding counters"
+    );
+
+    // WGSL backend remains unchanged and preserves the structured loop.
+    let wgsl = crate::to_wgsl(&lowered).expect("to_wgsl should succeed");
+    assert!(
+        wgsl.contains("loop {"),
+        "WGSL output must preserve loop construct:\n{wgsl}"
+    );
+}

@@ -309,6 +309,7 @@ fn real_metallib_lists_all_six_kernels_and_emits_wgsl_and_spirv() {
             lang_version: (1, 5),
             zero_initialize_workgroup_memory:
                 naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None,
+            force_loop_bounding: false,
             ..Default::default()
         };
         spv_opts
