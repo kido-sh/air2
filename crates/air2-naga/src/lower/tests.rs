@@ -13944,3 +13944,223 @@ fn signed_i64_producers_and_long_chain_liveness_validate_wgsl_and_spirv() {
         "signed i64 producers must preserve sign-extended upper 32-bit words:\n{wgsl}"
     );
 }
+
+#[test]
+fn overlapping_unaligned_pointer_store_clobbers_tracked_slot_offset() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i8 = push_ty(&mut m, AirType::Int(8));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_arr16 = push_ty(&mut m, AirType::Array { elem: ty_i8, len: 16 });
+    let ty_ptr_dev = push_ty(&mut m, AirType::Pointer { pointee: Some(ty_i32), addr_space: 1 });
+    let ty_ptr_loc = push_ty(&mut m, AirType::Pointer { pointee: Some(ty_arr16), addr_space: 0 });
+    let ty_ptr_loc_p = push_ty(&mut m, AirType::Pointer { pointee: Some(ty_ptr_dev), addr_space: 0 });
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_dev, ty_ptr_dev],
+            vararg: false,
+        },
+    );
+
+    // Module values:
+    // 0: kernel fn
+    // 1: i32 0, 2: i32 1, 3: i32 4 (byte offset 4), 4: i32 7 (word index 7 -> byte 28)
+    // 5: undef ptr addrspace(1)
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(4)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(7)) },
+        AirValue { ty: ty_ptr_dev, kind: AirValueKind::Const(AirConst::Undef) },
+    ];
+    let mv_len = m.module_values.len();
+    let (v_in, v_out) = (mv_len, mv_len + 1);
+    let (v_alloca, v_p_in7, v_slot4, v_loaded_p, v_val) = (
+        mv_len + 2,
+        mv_len + 3,
+        mv_len + 4,
+        mv_len + 5,
+        mv_len + 6,
+    );
+    let local_values = vec![
+        AirValue { ty: ty_ptr_dev, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_dev, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_ptr_loc, kind: AirValueKind::Inst },
+        AirValue { ty: ty_ptr_dev, kind: AirValueKind::Inst },
+        AirValue { ty: ty_ptr_loc_p, kind: AirValueKind::Inst },
+        AirValue { ty: ty_ptr_dev, kind: AirValueKind::Inst },
+        AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+    ];
+    let insts = vec![
+        AirInst::Alloca { result: v_alloca, ty: ty_ptr_loc, alloc_ty: ty_arr16, count: 2 },
+        // Store a pointer with constant offset 28 into [0, 8).
+        AirInst::Gep { result: v_p_in7, ty: ty_ptr_dev, source_elem_ty: Some(ty_i32), base: v_in, indices: vec![4] },
+        AirInst::Store { ptr: v_alloca, val: v_p_in7, align: 8 },
+        // Overlapping unaligned pointer store of `undef` at [4, 12) must clobber [0, 8)'s const offset.
+        AirInst::Gep { result: v_slot4, ty: ty_ptr_loc_p, source_elem_ty: Some(ty_i8), base: v_alloca, indices: vec![3] },
+        AirInst::Store { ptr: v_slot4, val: 5, align: 4 },
+        AirInst::Load { result: v_loaded_p, ty: ty_ptr_dev, ptr: v_alloca, align: 8 },
+        AirInst::Load { result: v_val, ty: ty_i32, ptr: v_loaded_p, align: 4 },
+        AirInst::Store { ptr: v_out, val: v_val, align: 4 },
+        AirInst::Ret { val: None },
+    ];
+
+    m.functions = vec![AirFunction {
+        name: "overlapping_ptr_slot_clobber".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_dev, ty_ptr_dev],
+        is_proto: false,
+        section: String::new(),
+        blocks: vec![AirBasicBlock { insts }],
+        local_values,
+        arg_value_base: mv_len,
+        strtab_range: None,
+    }];
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let empty = add_md(AirMd::Node(vec![]));
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rd = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rd), Some(m_as), Some(m_1)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_kernel(
+        &m,
+        "overlapping_ptr_slot_clobber",
+        &CompileOptions {
+            opt_passes: Some(crate::OptPasses::none()),
+            ..Default::default()
+        },
+    )
+    .expect("overlapping unaligned pointer store must lower cleanly");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        !wgsl.contains("buf_0_[7u]"),
+        "overlapping unaligned pointer store must prevent folding constant offset 7:\n{wgsl}"
+    );
+}
+
+#[test]
+fn dynamic_workgroup_barrier_flags_include_texture_barrier() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_ptr_dev = push_ty(&mut m, AirType::Pointer { pointee: Some(ty_i32), addr_space: 1 });
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_dev],
+            vararg: false,
+        },
+    );
+    let ty_bar = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_i32, ty_i32],
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_bar, kind: AirValueKind::Function(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+    ];
+    let mv_len = m.module_values.len();
+    let (v_buf, v_flags) = (mv_len, mv_len + 1);
+    m.functions = vec![
+        AirFunction {
+            name: "dyn_barrier_kernel".to_string(),
+            value_id: 0,
+            func_ty: ty_fn,
+            ret_ty: ty_void,
+            param_tys: vec![ty_ptr_dev],
+            is_proto: false,
+            section: String::new(),
+            blocks: vec![AirBasicBlock {
+                insts: vec![
+                    AirInst::Load { result: v_flags, ty: ty_i32, ptr: v_buf, align: 4 },
+                    AirInst::Call { result: None, ty: ty_void, callee: 1, args: vec![v_flags, 3] },
+                    AirInst::Ret { val: None },
+                ],
+            }],
+            local_values: vec![
+                AirValue { ty: ty_ptr_dev, kind: AirValueKind::Arg(0) },
+                AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            ],
+            arg_value_base: mv_len,
+            strtab_range: None,
+        },
+        AirFunction {
+            name: "air.wg.barrier".to_string(),
+            value_id: 1,
+            func_ty: ty_bar,
+            ret_ty: ty_void,
+            param_tys: vec![ty_i32, ty_i32],
+            is_proto: true,
+            section: String::new(),
+            blocks: Vec::new(),
+            local_values: Vec::new(),
+            arg_value_base: mv_len,
+            strtab_range: None,
+        },
+    ];
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let empty = add_md(AirMd::Node(vec![]));
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_1)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_kernel(&m, "dyn_barrier_kernel", &CompileOptions::default())
+        .expect("dynamic barrier flags must lower cleanly");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("textureBarrier()")
+            && wgsl.contains("storageBarrier()")
+            && wgsl.contains("workgroupBarrier()"),
+        "dynamic workgroup barrier flags must include textureBarrier, storageBarrier, and workgroupBarrier:\n{wgsl}"
+    );
+}

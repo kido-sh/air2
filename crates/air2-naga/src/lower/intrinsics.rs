@@ -113,10 +113,16 @@ impl<'a> LowerCtx<'a> {
             // workgroup and is used by kernels with zero `addrspace(3)` variables to
             // synchronize device-buffer workgroup reductions. Never drop the barrier.
             let mut barrier = naga::Barrier::WORK_GROUP | naga::Barrier::STORAGE;
-            if let Some(flags) = args.first().and_then(|&a| self.const_u32(a)) {
-                if (flags & 4) != 0 {
+            match args.first().and_then(|&a| self.const_u32(a)) {
+                Some(flags) => {
+                    if (flags & 4) != 0 {
+                        barrier |= naga::Barrier::TEXTURE;
+                    }
+                }
+                None if !args.is_empty() => {
                     barrier |= naga::Barrier::TEXTURE;
                 }
+                None => {}
             }
             out.push(
                 naga::Statement::ControlBarrier(barrier),
@@ -127,10 +133,10 @@ impl<'a> LowerCtx<'a> {
         if name.starts_with("air.simdgroup.barrier") {
             // Standard W3C WebGPU WGSL does not include `subgroupBarrier()`.
             // When `mem_flags == 0` (`mem_none`, used by MLX steel_gemm as a compiler scheduling
-            // hint), this is a no-op; when memory flags are non-zero, emit a portable
-            // `workgroupBarrier()` (plus `storageBarrier()` if device memory flag is set).
-            let flags = args.first().and_then(|&a| self.const_u32(a)).unwrap_or(0);
-            if flags == 0 {
+            // hint), this is a no-op; when memory flags are non-zero or dynamic, emit a portable
+            // control barrier with matching memory flags.
+            let const_flags = args.first().and_then(|&a| self.const_u32(a));
+            if const_flags == Some(0) || args.is_empty() {
                 return Ok(());
             }
             if self.in_state_machine {
@@ -139,8 +145,18 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
             let mut b = naga::Barrier::WORK_GROUP;
-            if (flags & 1) != 0 {
-                b |= naga::Barrier::STORAGE;
+            match const_flags {
+                Some(flags) => {
+                    if (flags & 1) != 0 {
+                        b |= naga::Barrier::STORAGE;
+                    }
+                    if (flags & 4) != 0 {
+                        b |= naga::Barrier::TEXTURE;
+                    }
+                }
+                None => {
+                    b |= naga::Barrier::STORAGE | naga::Barrier::TEXTURE;
+                }
             }
             out.push(naga::Statement::ControlBarrier(b), naga::Span::UNDEFINED);
             return Ok(());

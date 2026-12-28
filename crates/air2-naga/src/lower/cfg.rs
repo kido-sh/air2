@@ -113,6 +113,10 @@ impl<'a> LowerCtx<'a> {
             naga::Handle<naga::LocalVariable>,
             BTreeSet<(u32, u32)>,
         > = HashMap::new();
+        let mut alloca_ptr_write_offs: HashMap<
+            naga::Handle<naga::LocalVariable>,
+            BTreeSet<u32>,
+        > = HashMap::new();
         for (&vid, pinfo) in &self.ptr_info {
             if let ByteOffset::Const(c) = pinfo.offset {
                 const_gep_off.insert(vid, ConstOffset::Const(c));
@@ -422,6 +426,12 @@ impl<'a> LowerCtx<'a> {
                                     match self.static_const_off(&const_gep_off, *ptr) {
                                         Some(ConstOffset::Const(slot_off)) => {
                                             if val_is_ptr {
+                                                self.record_ptr_slot_write(
+                                                    &mut alloca_ptr_write_offs,
+                                                    local,
+                                                    slot_off,
+                                                    &mut changed,
+                                                );
                                                 if let Some(stored_base) =
                                                     self.static_ptr_base(*val)
                                                 {
@@ -445,6 +455,10 @@ impl<'a> LowerCtx<'a> {
                                                     {
                                                         let eff = if Self::slot_overlaps_clobbered(
                                                             &alloca_clobbered_ranges,
+                                                            local,
+                                                            slot_off,
+                                                        ) || Self::slot_overlaps_other_ptr_write(
+                                                            &alloca_ptr_write_offs,
                                                             local,
                                                             slot_off,
                                                         ) {
@@ -717,6 +731,11 @@ impl<'a> LowerCtx<'a> {
                                             || self.alloca_clobbered_locals.contains(&local)
                                             || Self::slot_overlaps_clobbered(
                                                 &alloca_clobbered_ranges,
+                                                local,
+                                                slot_off,
+                                            )
+                                            || Self::slot_overlaps_other_ptr_write(
+                                                &alloca_ptr_write_offs,
                                                 local,
                                                 slot_off,
                                             )
@@ -1234,6 +1253,50 @@ impl<'a> LowerCtx<'a> {
                 .iter()
                 .any(|&(w_off, w_len)| Self::ranges_overlap(slot_off, 8, w_off, w_len))
         })
+    }
+
+    fn slot_overlaps_other_ptr_write(
+        ptr_writes: &HashMap<naga::Handle<naga::LocalVariable>, BTreeSet<u32>>,
+        local: naga::Handle<naga::LocalVariable>,
+        slot_off: u32,
+    ) -> bool {
+        ptr_writes.get(&local).is_some_and(|offs| {
+            offs.iter()
+                .any(|&other| other != slot_off && Self::ranges_overlap(slot_off, 8, other, 8))
+        })
+    }
+
+    fn record_ptr_slot_write(
+        &mut self,
+        ptr_writes: &mut HashMap<naga::Handle<naga::LocalVariable>, BTreeSet<u32>>,
+        local: naga::Handle<naga::LocalVariable>,
+        slot_off: u32,
+        changed: &mut bool,
+    ) {
+        if ptr_writes.entry(local).or_default().insert(slot_off) {
+            *changed = true;
+        }
+        let affected: Vec<u32> = self
+            .alloca_stored_ptr_off
+            .keys()
+            .filter_map(|&(loc, s_off)| {
+                if loc == local && s_off != slot_off && Self::ranges_overlap(s_off, 8, slot_off, 8)
+                {
+                    Some(s_off)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for s_off in affected {
+            if self
+                .alloca_stored_ptr_off
+                .insert((local, s_off), ConstOffset::Dynamic)
+                != Some(ConstOffset::Dynamic)
+            {
+                *changed = true;
+            }
+        }
     }
 
     fn record_clobbered_range(

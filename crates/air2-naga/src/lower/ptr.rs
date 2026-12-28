@@ -1029,26 +1029,7 @@ impl<'a> LowerCtx<'a> {
             return Ok(p);
         }
         if let Some(&ppv) = self.ptr_phi_vars.get(&val_id) {
-            let offset = if let Some(c) = ppv.const_offset {
-                ByteOffset::Const(c)
-            } else {
-                let lptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
-                let off = self.emit_expr(out, naga::Expression::Load { pointer: lptr });
-                if ppv.word_aligned {
-                    ByteOffset::WordDynamic(off)
-                } else {
-                    ByteOffset::Dynamic(off)
-                }
-            };
-            let tag = ppv.tag_var.map(|tv| {
-                let tptr = self.add_pre_emit(naga::Expression::LocalVariable(tv));
-                self.emit_expr(out, naga::Expression::Load { pointer: tptr })
-            });
-            return Ok(PtrInfo {
-                base: ppv.base,
-                offset,
-                tag,
-            });
+            return Ok(self.load_ptr_phi_var(ppv, out));
         }
         // Check constant GEP / constant BitCast / null pointer in module or function-local constants.
         if let Ok(air_val) = self.air.resolve_value(self.func, val_id) {
@@ -1078,32 +1059,38 @@ impl<'a> LowerCtx<'a> {
     // Pointer instruction lowering helpers (Phi, Load, Store, Select, Cast, Cmp)
     // -----------------------------------------------------------------------
 
+    fn load_ptr_phi_var(
+        &mut self,
+        ppv: super::PtrPhiVar,
+        out: &mut naga::Block,
+    ) -> PtrInfo {
+        let offset = if let Some(c) = ppv.const_offset {
+            ByteOffset::Const(c)
+        } else {
+            let lptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
+            let off = self.emit_expr(out, naga::Expression::Load { pointer: lptr });
+            if ppv.word_aligned {
+                ByteOffset::WordDynamic(off)
+            } else {
+                ByteOffset::Dynamic(off)
+            }
+        };
+        let tag = ppv.tag_var.map(|tv| {
+            let tptr = self.add_pre_emit(naga::Expression::LocalVariable(tv));
+            self.emit_expr(out, naga::Expression::Load { pointer: tptr })
+        });
+        PtrInfo {
+            base: ppv.base,
+            offset,
+            tag,
+        }
+    }
+
     pub(super) fn emit_ptr_phi(&mut self, result: ValueId, out: &mut naga::Block) {
         if let Some(&ppv) = self.ptr_phi_vars.get(&result) {
-            let offset = if let Some(c) = ppv.const_offset {
-                ByteOffset::Const(c)
-            } else {
-                let ptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
-                let off = self.emit_expr(out, naga::Expression::Load { pointer: ptr });
-                if ppv.word_aligned {
-                    ByteOffset::WordDynamic(off)
-                } else {
-                    ByteOffset::Dynamic(off)
-                }
-            };
-            let tag = ppv.tag_var.map(|tv| {
-                let tptr = self.add_pre_emit(naga::Expression::LocalVariable(tv));
-                self.emit_expr(out, naga::Expression::Load { pointer: tptr })
-            });
+            let info = self.load_ptr_phi_var(ppv, out);
             if let Some(top) = self.ptr_scope_stack.last_mut() {
-                top.insert(
-                    result,
-                    PtrInfo {
-                        base: ppv.base,
-                        offset,
-                        tag,
-                    },
-                );
+                top.insert(result, info);
             }
         }
     }
