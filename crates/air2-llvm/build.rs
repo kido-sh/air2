@@ -71,8 +71,14 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AIR2_LLVM_CONFIG");
     println!("cargo:rerun-if-env-changed=LLVM_CONFIG");
     println!("cargo:rerun-if-env-changed=AIR2_SPIRV_INCDIR");
-    println!("cargo:rerun-if-changed=cpp/air2spv.cpp");
     println!("cargo:rerun-if-changed=cpp/air2spv.h");
+    println!("cargo:rerun-if-changed=cpp/air2spv_internal.h");
+    println!("cargo:rerun-if-changed=cpp/air2spv_core.cpp");
+    println!("cargo:rerun-if-changed=cpp/air2spv_setup.cpp");
+    println!("cargo:rerun-if-changed=cpp/air2spv_memory.cpp");
+    println!("cargo:rerun-if-changed=cpp/air2spv_matrix.cpp");
+    println!("cargo:rerun-if-changed=cpp/air2spv_intrinsics.cpp");
+    println!("cargo:rerun-if-changed=cpp/air2spv_lower.cpp");
     println!("cargo:rerun-if-changed=cpp/metallib.cpp");
     println!("cargo:rerun-if-changed=cpp/metallib.h");
     println!("cargo:rerun-if-changed=../../include/air2.h");
@@ -93,7 +99,12 @@ fn main() {
     build
         .cpp(true)
         .file("cpp/metallib.cpp")
-        .file("cpp/air2spv.cpp")
+        .file("cpp/air2spv_core.cpp")
+        .file("cpp/air2spv_setup.cpp")
+        .file("cpp/air2spv_memory.cpp")
+        .file("cpp/air2spv_matrix.cpp")
+        .file("cpp/air2spv_intrinsics.cpp")
+        .file("cpp/air2spv_lower.cpp")
         .include("cpp")
         .include("../../include");
 
