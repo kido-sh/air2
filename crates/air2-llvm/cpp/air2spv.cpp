@@ -6232,8 +6232,39 @@ struct Compiler {
         (stem.starts_with("clamp") && rty->isFPOrFPVectorTy())) {
       return ternary_glsl(GLSLstd450FClamp, true);
     }
-    if (stem == "sclamp" || stem.starts_with("sclamp.")) return ternary_glsl(GLSLstd450SClamp, false);
-    if (stem == "uclamp" || stem.starts_with("uclamp.")) return ternary_glsl(GLSLstd450UClamp, false);
+    if (stem == "sclamp" || stem.starts_with("sclamp.") || stem == "clamp.s" || stem.starts_with("clamp.s.")) {
+      return ternary_glsl(GLSLstd450SClamp, false);
+    }
+    if (stem == "uclamp" || stem.starts_with("uclamp.") || stem == "clamp.u" || stem.starts_with("clamp.u.")) {
+      return ternary_glsl(GLSLstd450UClamp, false);
+    }
+    if (stem == "mix" || stem.starts_with("mix.") || stem == "fmix" || stem.starts_with("fmix.")) {
+      return ternary_glsl(GLSLstd450FMix, true);
+    }
+    if (stem == "ldexp" || stem.starts_with("ldexp.")) {
+      if (ci->arg_size() < 2) return spv.fail("missing ldexp args");
+      if (!rty->isFPOrFPVectorTy() || ci->getArgOperand(0)->getType() != rty) {
+        return spv.fail("ldexp intrinsic operand type mismatch");
+      }
+      llvm::Type *exp_ty = ci->getArgOperand(1)->getType();
+      if (!is_nonbool_int(exp_ty)) return spv.fail("ldexp exponent must be integer");
+      uint32_t x = get_val(ci->getArgOperand(0));
+      uint32_t e = get_val(ci->getArgOperand(1));
+      if (!x || !e) return false;
+      if (rty->getScalarType()->isBFloatTy()) {
+        llvm::Type *f32_llvm = make_f32_llvm_ty(rty);
+        uint32_t f32_spv = spv.map_llvm_type(f32_llvm);
+        uint32_t xf = emit_bf16_to_f32(x, rty);
+        if (!f32_spv || !xf) return false;
+        uint32_t rf = emit_glsl_ext(f32_spv, GLSLstd450Ldexp, {xf, e});
+        uint32_t rb = emit_f32_to_bf16(rf, f32_llvm);
+        if (!rb) return false;
+        val_map[ci] = rb;
+        return spv.error.empty();
+      }
+      val_map[ci] = emit_glsl_ext(spv_rty, GLSLstd450Ldexp, {x, e});
+      return spv.error.empty();
+    }
 
     if (stem == "dot" || stem.starts_with("dot.")) {
       if (ci->arg_size() < 2) return spv.fail("missing dot args");
