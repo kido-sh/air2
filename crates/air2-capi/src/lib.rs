@@ -551,6 +551,7 @@ fn detect_shader_stage(input: &[u8], is_metallib: bool, name: &str) -> Option<Sh
 struct ComputeRoutingHints {
     uses_texture_or_sampler: bool,
     uses_ray_query: bool,
+    uses_visible_functions: bool,
     uses_simdgroup_matrix: bool,
     uses_subgroup_ops: bool,
 }
@@ -597,6 +598,9 @@ fn inspect_compute_routing(input: &[u8], is_metallib: bool, name: &str) -> Compu
                 )
             )
         });
+    }
+    if !air2_core::parse_visible_function_refs(&air).is_empty() {
+        hints.uses_visible_functions = true;
     }
     for f in &air.functions {
         if f.name.starts_with("air.simdgroup_matrix_") {
@@ -651,7 +655,8 @@ fn compile_spirv_impl(
         stage,
         Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
     ) || hints.uses_texture_or_sampler
-        || hints.uses_ray_query;
+        || hints.uses_ray_query
+        || hints.uses_visible_functions;
 
     // Keep simdgroup_matrix and non-32-lane / no-Int64 subgroup compute kernels on the LLVM
     // SPIR-V backend when available so cooperative-matrix lowering, 16/64/128-lane emulation,

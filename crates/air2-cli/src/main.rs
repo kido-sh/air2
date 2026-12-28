@@ -174,7 +174,7 @@ fn detect_cli_shader_stage(data: &[u8], is_raw_bc: bool, name: &str) -> Option<S
     }
 }
 
-fn cli_compute_uses_texture_or_sampler(data: &[u8], is_raw_bc: bool, name: &str) -> bool {
+fn cli_compute_requires_naga(data: &[u8], is_raw_bc: bool, name: &str) -> bool {
     let bc = if is_raw_bc {
         data
     } else {
@@ -195,6 +195,9 @@ fn cli_compute_uses_texture_or_sampler(data: &[u8], is_raw_bc: bool, name: &str)
     let Ok(air) = air2_core::bitcode::parse_bitcode(raw) else {
         return false;
     };
+    if !air2_core::parse_visible_function_refs(&air).is_empty() {
+        return true;
+    }
     let Ok(entry) = parse_air_entry(&air, name, Some(ShaderStageKind::Compute)) else {
         return false;
     };
@@ -367,7 +370,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             let route_to_naga = matches!(
                 detected_stage,
                 Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
-            ) || cli_compute_uses_texture_or_sampler(&data, is_raw_bc, &kname);
+            ) || cli_compute_requires_naga(&data, is_raw_bc, &kname);
             if route_to_naga || max_immediate_bytes > 0 {
                 let mut opts = CompileOptions {
                     local_size_spec_id_base: if detected_stage == Some(ShaderStageKind::Compute) {
