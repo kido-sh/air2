@@ -4,6 +4,7 @@
 //! Unit tests for `air2-lower` shared analyses, pointer provenance, TG reflection, and LIR.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
 
 use air2_core::air_ir::{
     AirBasicBlock, AirBuiltin, AirConst, AirFunction, AirInst, AirMd, AirModule, AirType, AirValue,
@@ -13,13 +14,17 @@ use air2_core::caps::{TargetCaps, TargetProfile};
 use air2_core::error::AirError;
 use air2_core::graphics_ir::{parse_air_entry, ShaderStageKind};
 
+use crate::lir_inst::{lower_air_type, lower_air_type_cached, LirTypeCache};
 use crate::{
-    build_val_def_inst, compute_i64_needs_hi, compute_ptr_align4, compute_ptr_align_mod,
-    inspect_air_dynamic_tg_slots, is_i64_provably_zero_hi, lower_air_to_lir, prepare_program,
+    build_val_def_inst, collect_agg_ptr_field_offsets, collect_agg_ptr_paths,
+    compute_i64_needs_hi, compute_ptr_align4, compute_ptr_align_mod, inspect_air_dynamic_tg_slots,
+    is_i64_provably_zero_hi, lir_type_layout, lower_air_to_lir, prepare_program,
     prescan_graphics_resources, prescan_memory_usage, propagate_ptr_provenance, ranges_overlap,
-    resolved_dyn_tg_alloc_bytes, AirLowerOptions, ConstOffset, LirBarrierFlags, LirBarrierScope,
+    resolved_dyn_tg_alloc_bytes, type_contains_pointer, type_contains_pointer_cached,
+    type_has_subword_stores, AirLowerOptions, ConstOffset, LirBarrierFlags, LirBarrierScope,
     LirEmitter, LirInst, LirModule, LirParamKind, LirSubgroupKind, LirSubgroupScope, LocalId,
     PointerModel, PtrBase, PtrMergeOps, PtrProvenanceState, PtrSpace, RootId, StorageElemKind,
+    TypeContainsPtrCache,
 };
 
 fn empty_air_module() -> AirModule {
@@ -779,4 +784,192 @@ fn lir_preserves_subgroup_prefix_mul_barrier_flags_and_rejects_ambiguous_ops() {
         args: vec![arg_base + 1],
     };
     assert!(lower_air_to_lir(&air, "sg_test", None, &AirLowerOptions::default()).is_err());
+}
+
+#[test]
+fn memoized_type_walks_handle_deep_binary_and_wide_dags_in_linear_time() {
+    let mut air = empty_air_module();
+    let ty_i32 = air.types.len();
+    air.types.push(AirType::Int(32));
+    let ty_ptr = air.types.len();
+    air.types.push(AirType::Pointer {
+        pointee: Some(ty_i32),
+        addr_space: 1,
+    });
+
+    // Build 32-level binary DAG struct S_k = { S_{k-1}, S_{k-1} } (2^32 naive paths).
+    let mut bin_levels = Vec::with_capacity(33);
+    bin_levels.push(ty_i32);
+    for lvl in 1..=32usize {
+        let prev = bin_levels[lvl - 1];
+        let id = air.types.len();
+        air.types.push(AirType::Struct {
+            name: Some(format!("bin_{lvl}")),
+            packed: false,
+            fields: vec![prev, prev],
+        });
+        bin_levels.push(id);
+    }
+
+    // Build 24-level binary DAG with a single pointer leaf on the rightmost path only.
+    let mut right_ptr_levels = Vec::with_capacity(25);
+    right_ptr_levels.push(ty_ptr);
+    for lvl in 1..=24usize {
+        let left = bin_levels[lvl - 1];
+        let right = right_ptr_levels[lvl - 1];
+        let id = air.types.len();
+        air.types.push(AirType::Struct {
+            name: Some(format!("rptr_{lvl}")),
+            packed: false,
+            fields: vec![left, right],
+        });
+        right_ptr_levels.push(id);
+    }
+
+    // Build 64-level 256-field DAG struct W_k = { W_{k-1} x 256 }.
+    let mut wide_levels = Vec::with_capacity(65);
+    wide_levels.push(ty_i32);
+    for lvl in 1..=64usize {
+        let prev = wide_levels[lvl - 1];
+        let id = air.types.len();
+        air.types.push(AirType::Struct {
+            name: Some(format!("wide_{lvl}")),
+            packed: false,
+            fields: vec![prev; 256],
+        });
+        wide_levels.push(id);
+    }
+
+    // Hybrid struct: { S_23 (no pointers, 2^23 naive paths), ptr }.
+    let ty_hybrid = air.types.len();
+    air.types.push(AirType::Struct {
+        name: Some("hybrid_dag_ptr".to_string()),
+        packed: false,
+        fields: vec![bin_levels[23], ty_ptr],
+    });
+
+    // Cyclic self-referential struct C = { C, C }.
+    let ty_cyclic = air.types.len();
+    air.types.push(AirType::Struct {
+        name: Some("cyclic_dag".to_string()),
+        packed: false,
+        fields: vec![ty_cyclic, ty_cyclic],
+    });
+
+    // 1. 32-level binary DAG (2^32 naive paths): both type_contains_pointer and lower_air_type < 10 ms.
+    let t0 = Instant::now();
+    assert!(type_contains_pointer(&air, bin_levels[32], 0));
+    assert!(matches!(
+        lower_air_type(&air, bin_levels[32], 0),
+        Err(AirError::Unsupported(_))
+    ));
+    assert!(type_has_subword_stores(&air, bin_levels[32], true, 0));
+    let elapsed_32 = t0.elapsed();
+    assert!(
+        elapsed_32.as_millis() < 10,
+        "32-level binary DAG walks took {} ms (expected < 10 ms)",
+        elapsed_32.as_millis()
+    );
+
+    // 2. 24-level binary DAG (within MAX_RECURSION_DEPTH = 24, 2^24 naive paths): linear O(N).
+    let t1 = Instant::now();
+    assert!(!type_contains_pointer(&air, bin_levels[24], 0));
+    assert!(type_contains_pointer(&air, right_ptr_levels[24], 0));
+    assert!(!type_has_subword_stores(&air, bin_levels[24], true, 0));
+    assert!(matches!(
+        lower_air_type(&air, bin_levels[24], 0),
+        Err(AirError::Unsupported(_))
+    ));
+    let elapsed_24 = t1.elapsed();
+    assert!(
+        elapsed_24.as_millis() < 10,
+        "24-level binary DAG walks took {} ms (expected < 10 ms)",
+        elapsed_24.as_millis()
+    );
+
+    // 3. 10-level and 64-level 256-field wide DAGs: linear O(N).
+    let t2 = Instant::now();
+    assert!(!type_contains_pointer(&air, wide_levels[10], 0));
+    assert!(type_contains_pointer(&air, wide_levels[64], 0));
+    assert!(!type_has_subword_stores(&air, wide_levels[3], true, 0));
+    assert!(matches!(
+        lower_air_type(&air, wide_levels[10], 0),
+        Err(AirError::Unsupported(_))
+    ));
+    assert!(matches!(
+        lower_air_type(&air, wide_levels[64], 0),
+        Err(AirError::Unsupported(_))
+    ));
+    let elapsed_wide = t2.elapsed();
+    assert!(
+        elapsed_wide.as_millis() < 10,
+        "256-field wide DAG walks took {} ms (expected < 10 ms)",
+        elapsed_wide.as_millis()
+    );
+
+    // 4. Hybrid non-pointer DAG + pointer field, plus boundary depth 25 & 32 DAGs, finish in O(N).
+    let t3 = Instant::now();
+    let mut ptr_paths = Vec::new();
+    assert!(collect_agg_ptr_paths(
+        &air,
+        ty_hybrid,
+        &mut Vec::new(),
+        0,
+        &mut ptr_paths
+    ));
+    assert_eq!(ptr_paths, vec![vec![1]]);
+    let mut ptr_field_offs = Vec::new();
+    collect_agg_ptr_field_offsets(&air, ty_hybrid, &mut Vec::new(), 0, 0, &mut ptr_field_offs);
+    assert_eq!(ptr_field_offs.len(), 1);
+    assert_eq!(ptr_field_offs[0].0, vec![1]);
+    let mut s25_paths = Vec::new();
+    assert!(!collect_agg_ptr_paths(
+        &air,
+        bin_levels[25],
+        &mut Vec::new(),
+        0,
+        &mut s25_paths
+    ));
+    let mut s25_offs = Vec::new();
+    collect_agg_ptr_field_offsets(&air, bin_levels[25], &mut Vec::new(), 0, 0, &mut s25_offs);
+    assert!(s25_offs.is_empty());
+    let mut s32_offs = Vec::new();
+    collect_agg_ptr_field_offsets(&air, bin_levels[32], &mut Vec::new(), 0, 0, &mut s32_offs);
+    assert!(s32_offs.is_empty());
+    let elapsed_hybrid = t3.elapsed();
+    assert!(
+        elapsed_hybrid.as_millis() < 10,
+        "hybrid and boundary-depth DAG pointer collection took {} ms (expected < 10 ms)",
+        elapsed_hybrid.as_millis()
+    );
+
+    // 5. Cyclic struct fails closed cleanly without hanging.
+    let t4 = Instant::now();
+    assert!(type_contains_pointer(&air, ty_cyclic, 0));
+    assert!(type_has_subword_stores(&air, ty_cyclic, true, 0));
+    assert!(matches!(
+        lower_air_type(&air, ty_cyclic, 0),
+        Err(AirError::Unsupported(_))
+    ));
+    assert!(t4.elapsed().as_millis() < 10);
+
+    // 6. Moderately shared valid DAG lowers accurately and height-aware caches honor depth.
+    let mut lir_cache = LirTypeCache::default();
+    let s6 = lower_air_type_cached(&air, bin_levels[6], 0, &mut lir_cache)
+        .expect("6-level binary DAG (127 nodes) must lower cleanly");
+    assert_eq!(lir_type_layout(&s6), (4 * 64, 4));
+    assert!(
+        matches!(
+            lower_air_type_cached(&air, bin_levels[6], 19, &mut lir_cache),
+            Err(AirError::Unsupported(_))
+        ),
+        "cached shape height 6 at depth 19 exceeds MAX_RECURSION_DEPTH=24"
+    );
+
+    let mut ptr_cache = TypeContainsPtrCache::default();
+    assert!(!type_contains_pointer_cached(&air, bin_levels[10], 0, &mut ptr_cache));
+    assert!(
+        type_contains_pointer_cached(&air, bin_levels[10], 15, &mut ptr_cache),
+        "cached height 10 at depth 15 exceeds MAX_RECURSION_DEPTH=24"
+    );
 }

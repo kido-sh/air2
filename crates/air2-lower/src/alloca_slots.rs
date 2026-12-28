@@ -12,6 +12,7 @@ use air2_core::error::AirError;
 
 use crate::air_util::MAX_RECURSION_DEPTH;
 use crate::lir::{ConstOffset, LocalId, PtrBase};
+use crate::prescan::{type_contains_pointer_cached, TypeContainsPtrCache};
 
 /// Backend-agnostic interface over a pointer base type used by shared provenance analysis.
 pub trait PtrBaseOps: Copy + Eq + Hash + std::fmt::Debug {
@@ -287,6 +288,101 @@ pub fn agg_path_byte_offset(air: &AirModule, mut ty_id: TypeId, path: &[u32]) ->
     Some(off)
 }
 
+const MAX_AGG_PTR_OFFSET_STEPS: usize = 4096;
+
+#[allow(clippy::too_many_arguments)]
+fn collect_agg_ptr_field_offsets_inner(
+    air: &AirModule,
+    ty_id: TypeId,
+    prefix: &mut Vec<u32>,
+    base_off: u32,
+    depth: u32,
+    out: &mut Vec<(Vec<u32>, u32)>,
+    ptr_cache: &mut TypeContainsPtrCache,
+    visiting: &mut Vec<TypeId>,
+    visited_steps: &mut usize,
+) {
+    if depth > MAX_RECURSION_DEPTH
+        || out.len() >= 64
+        || *visited_steps >= MAX_AGG_PTR_OFFSET_STEPS
+        || visiting.contains(&ty_id)
+    {
+        return;
+    }
+    *visited_steps += 1;
+    if !type_contains_pointer_cached(air, ty_id, 0, ptr_cache) {
+        return;
+    }
+    match air.get_type(ty_id) {
+        Ok(AirType::Pointer { .. }) => {
+            out.push((prefix.clone(), base_off));
+        }
+        Ok(AirType::Struct { .. }) => {
+            if let Ok(offsets) = air.struct_field_offsets(ty_id) {
+                visiting.push(ty_id);
+                for (i, (foff, fty)) in offsets.into_iter().enumerate() {
+                    if out.len() >= 64 || *visited_steps >= MAX_AGG_PTR_OFFSET_STEPS {
+                        break;
+                    }
+                    if !type_contains_pointer_cached(air, fty, 0, ptr_cache) {
+                        continue;
+                    }
+                    if let Some(next_off) = base_off.checked_add(foff) {
+                        prefix.push(i as u32);
+                        collect_agg_ptr_field_offsets_inner(
+                            air,
+                            fty,
+                            prefix,
+                            next_off,
+                            depth + 1,
+                            out,
+                            ptr_cache,
+                            visiting,
+                            visited_steps,
+                        );
+                        prefix.pop();
+                    }
+                }
+                visiting.pop();
+            }
+        }
+        Ok(AirType::Array { elem, len }) if *len <= 16 => {
+            let elem = *elem;
+            let len = *len as u32;
+            if len == 0 || !type_contains_pointer_cached(air, elem, 0, ptr_cache) {
+                return;
+            }
+            if let Ok((es, _)) = air.type_layout(elem, 0) {
+                visiting.push(ty_id);
+                for i in 0..len {
+                    if out.len() >= 64 || *visited_steps >= MAX_AGG_PTR_OFFSET_STEPS {
+                        break;
+                    }
+                    if let Some(delta) = i.checked_mul(es) {
+                        if let Some(next_off) = base_off.checked_add(delta) {
+                            prefix.push(i);
+                            collect_agg_ptr_field_offsets_inner(
+                                air,
+                                elem,
+                                prefix,
+                                next_off,
+                                depth + 1,
+                                out,
+                                ptr_cache,
+                                visiting,
+                                visited_steps,
+                            );
+                            prefix.pop();
+                        }
+                    }
+                }
+                visiting.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Enumerate every pointer field path and byte offset inside aggregate type `ty_id`.
 pub fn collect_agg_ptr_field_offsets(
     air: &AirModule,
@@ -296,47 +392,18 @@ pub fn collect_agg_ptr_field_offsets(
     depth: u32,
     out: &mut Vec<(Vec<u32>, u32)>,
 ) {
-    if depth > MAX_RECURSION_DEPTH || out.len() >= 64 {
-        return;
-    }
-    match air.get_type(ty_id) {
-        Ok(AirType::Pointer { .. }) => {
-            out.push((prefix.clone(), base_off));
-        }
-        Ok(AirType::Struct { fields, .. }) => {
-            let n = fields.len();
-            for i in 0..n {
-                if let Ok((foff, fty)) = air.struct_field_offset(ty_id, i as u32) {
-                    if let Some(next_off) = base_off.checked_add(foff) {
-                        prefix.push(i as u32);
-                        collect_agg_ptr_field_offsets(air, fty, prefix, next_off, depth + 1, out);
-                        prefix.pop();
-                    }
-                }
-            }
-        }
-        Ok(AirType::Array { elem, len }) if *len <= 16 => {
-            let elem = *elem;
-            let len = *len as u32;
-            if let Ok((es, _)) = air.type_layout(elem, 0) {
-                for i in 0..len {
-                    if let Some(delta) = i.checked_mul(es) {
-                        if let Some(next_off) = base_off.checked_add(delta) {
-                            prefix.push(i);
-                            collect_agg_ptr_field_offsets(
-                                air,
-                                elem,
-                                prefix,
-                                next_off,
-                                depth + 1,
-                                out,
-                            );
-                            prefix.pop();
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
+    let mut ptr_cache = TypeContainsPtrCache::default();
+    let mut visiting = Vec::new();
+    let mut visited_steps = 0usize;
+    collect_agg_ptr_field_offsets_inner(
+        air,
+        ty_id,
+        prefix,
+        base_off,
+        depth,
+        out,
+        &mut ptr_cache,
+        &mut visiting,
+        &mut visited_steps,
+    );
 }

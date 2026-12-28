@@ -24,6 +24,10 @@ pub const MAX_INLINE_CALLS: usize = 512;
 pub const MAX_INLINED_INSTS: usize = 131_072;
 pub const MAX_MEMOP_UNROLL_BYTES: u32 = 4096;
 pub const MAX_RECURSION_DEPTH: u32 = 24;
+/// Maximum step budget permitted for a single recursive AIR type walk.
+pub const MAX_TYPE_WALK_NODES: usize = 65_536;
+/// Maximum expanded node budget permitted for a lowered canonical [`LirType`] tree.
+pub const MAX_LIR_TYPE_NODES: usize = 8192;
 pub const MAX_ARRAY_LEN: u32 = 65_536;
 pub const MAX_MULTI_PTR_BASES: usize = 16;
 /// Maximum Metal `[[threadgroup(slot)]]` dynamic slot index count exported by reflection.

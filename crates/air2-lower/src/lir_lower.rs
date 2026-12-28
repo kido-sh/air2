@@ -26,7 +26,7 @@ use crate::lir::{
 use crate::prescan::{
     analyze_immediate_candidates, analyze_storage_elem_kinds, prescan_memory_usage,
 };
-use crate::lir_inst::{build_lir_func, lower_air_type};
+use crate::lir_inst::{build_lir_func, lower_air_type_cached, LirTypeCache};
 use crate::tg_slots::inspect_dynamic_tg_slots;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +44,14 @@ pub(crate) struct LirLowerState<'a> {
     pub(crate) pointer_model: PointerModel,
     gv_roots: HashMap<ValueId, RootId>,
     select_roots: Vec<Vec<RootId>>,
+    type_cache: LirTypeCache,
 }
 
 impl<'a> LirLowerState<'a> {
+    pub(crate) fn lower_type(&mut self, ty_id: TypeId) -> Result<LirType, AirError> {
+        lower_air_type_cached(self.air, ty_id, 0, &mut self.type_cache)
+    }
+
     fn intern_select_roots(&mut self, roots: Vec<RootId>) -> PtrRoot {
         if let Some(idx) = self.select_roots.iter().position(|r| r == &roots) {
             return PtrRoot::Select(idx as u32);
@@ -107,7 +112,7 @@ impl<'a> LirLowerState<'a> {
     }
 
     fn lower_air_const_val(
-        &self,
+        &mut self,
         func: Option<&AirFunction>,
         val_id: ValueId,
         depth: u32,
@@ -117,13 +122,14 @@ impl<'a> LirLowerState<'a> {
                 "AIR constant recursion depth exceeded in canonical LIR".to_string(),
             ));
         }
+        let air = self.air;
         let val = match func {
-            Some(f) => self.air.resolve_value(f, val_id)?,
-            None => self.air.module_values.get(val_id).ok_or_else(|| {
+            Some(f) => air.resolve_value(f, val_id)?,
+            None => air.module_values.get(val_id).ok_or_else(|| {
                 AirError::Lower(format!("invalid module constant value id {val_id}"))
             })?,
         };
-        let ty = lower_air_type(self.air, val.ty, 0)?;
+        let ty = self.lower_type(val.ty)?;
         match &val.kind {
             AirValueKind::Global(_) => {
                 let Some(&root) = self.gv_roots.get(&val_id) else {
@@ -150,7 +156,7 @@ impl<'a> LirLowerState<'a> {
     }
 
     fn lower_air_const(
-        &self,
+        &mut self,
         func: Option<&AirFunction>,
         ty_id: TypeId,
         c: &AirConst,
@@ -226,7 +232,7 @@ impl<'a> LirLowerState<'a> {
     }
 
     pub(crate) fn record_operand_const(
-        &self,
+        &mut self,
         func: &AirFunction,
         val_id: ValueId,
         fn_consts: &mut BTreeMap<LirValId, (LirType, LirConst)>,
@@ -830,6 +836,7 @@ pub fn lower_air_to_lir(
         pointer_model: options.pointer_model,
         gv_roots,
         select_roots: Vec::new(),
+        type_cache: LirTypeCache::default(),
     };
 
     let mut stage_outputs = Vec::new();
@@ -855,7 +862,7 @@ pub fn lower_air_to_lir(
 
     let mut globals = Vec::with_capacity(pending_globals.len());
     for (gv, root, space, is_atomic) in pending_globals {
-        let ty = lower_air_type(air, gv.value_ty, 0)?;
+        let ty = state.lower_type(gv.value_ty)?;
         let (byte_size, align) = air.type_layout(gv.value_ty, 0)?;
         let init = match gv.init_val {
             Some(init_id) => Some(state.lower_air_const_val(None, init_id, 0)?.1),

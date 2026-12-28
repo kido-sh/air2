@@ -13,7 +13,10 @@ use air2_core::cfg::{CfgInfo, StructuredNode};
 use air2_core::error::AirError;
 use air2_core::graphics_ir::ShaderStageKind;
 
-use crate::air_util::{callee_name, const_u32, sanitize_ident, MAX_RECURSION_DEPTH};
+use crate::air_util::{
+    callee_name, const_u32, sanitize_ident, MAX_LIR_TYPE_NODES, MAX_RECURSION_DEPTH,
+    MAX_TYPE_WALK_NODES,
+};
 use crate::align::try_const_gep_byte_offset;
 use crate::lir::{
     LirBarrierFlags, LirBarrierScope, LirBinOp, LirBlock, LirCastOp, LirCmpPred, LirConst, LirFunc, LirInst,
@@ -22,65 +25,212 @@ use crate::lir::{
 };
 use crate::lir_lower::{LirLowerState, PtrMetaMap, TrackedPtrMeta};
 
-pub(crate) fn lower_air_type(air: &AirModule, ty_id: TypeId, depth: u32) -> Result<LirType, AirError> {
+#[derive(Debug, Clone, Copy)]
+struct TypeShapeMeta {
+    expanded_nodes: usize,
+    max_height: u32,
+}
+
+/// Memoization cache for [`lower_air_type_cached`], enforcing strictly linear `O(V + E)`
+/// DAG shape validation (recursion depth, cycle, traversal step, and expanded-node budgets)
+/// before materializing [`LirType`] trees.
+#[derive(Debug, Default)]
+pub(crate) struct LirTypeCache {
+    shapes: HashMap<TypeId, TypeShapeMeta>,
+    lowered: HashMap<TypeId, LirType>,
+}
+
+fn check_air_type_shape(
+    air: &AirModule,
+    ty_id: TypeId,
+    depth: u32,
+    cache: &mut LirTypeCache,
+    visiting: &mut Vec<TypeId>,
+    visited_steps: &mut usize,
+) -> Result<TypeShapeMeta, AirError> {
     if depth > MAX_RECURSION_DEPTH {
         return Err(AirError::Unsupported(
             "AIR type recursion depth exceeded during LIR lowering".to_string(),
         ));
     }
-    match air.get_type(ty_id)? {
-        AirType::Void => Ok(LirType::Void),
-        AirType::Int(1) => Ok(LirType::Bool),
-        AirType::Int(bits) if *bits > 0 && *bits <= 64 => Ok(LirType::Int {
+    if *visited_steps >= MAX_TYPE_WALK_NODES {
+        return Err(AirError::Unsupported(format!(
+            "AIR type traversal exceeded {MAX_TYPE_WALK_NODES} steps during LIR lowering"
+        )));
+    }
+    *visited_steps += 1;
+    if let Some(&meta) = cache.shapes.get(&ty_id) {
+        if depth.saturating_add(meta.max_height) > MAX_RECURSION_DEPTH {
+            return Err(AirError::Unsupported(
+                "AIR type recursion depth exceeded during LIR lowering".to_string(),
+            ));
+        }
+        return Ok(meta);
+    }
+    if visiting.contains(&ty_id) {
+        return Err(AirError::Unsupported(
+            "cyclic AIR type definition during LIR lowering".to_string(),
+        ));
+    }
+    visiting.push(ty_id);
+    let res = (|| -> Result<TypeShapeMeta, AirError> {
+        match air.get_type(ty_id)? {
+            AirType::Void
+            | AirType::Half
+            | AirType::BFloat
+            | AirType::Float
+            | AirType::Double
+            | AirType::Pointer { .. }
+            | AirType::Opaque
+            | AirType::Label
+            | AirType::Metadata => Ok(TypeShapeMeta {
+                expanded_nodes: 1,
+                max_height: 0,
+            }),
+            AirType::Int(bits) if *bits > 0 && *bits <= 64 => Ok(TypeShapeMeta {
+                expanded_nodes: 1,
+                max_height: 0,
+            }),
+            AirType::Int(bits) => Err(AirError::Unsupported(format!(
+                "unsupported integer width i{bits} in canonical LIR"
+            ))),
+            AirType::Vector { elem, len: 64 } => match air.get_type(*elem)? {
+                AirType::Half | AirType::BFloat | AirType::Float => Ok(TypeShapeMeta {
+                    expanded_nodes: 1,
+                    max_height: 0,
+                }),
+                other => Err(AirError::Unsupported(format!(
+                    "unsupported 64-element matrix vector element type {other:?}"
+                ))),
+            },
+            AirType::Vector { elem, len } if *len >= 2 && *len <= 16 => {
+                let em =
+                    check_air_type_shape(air, *elem, depth + 1, cache, visiting, visited_steps)?;
+                let nodes = 1usize.saturating_add(em.expanded_nodes);
+                if nodes > MAX_LIR_TYPE_NODES {
+                    return Err(AirError::Unsupported(format!(
+                        "AIR type expanded node count exceeds {MAX_LIR_TYPE_NODES} during LIR lowering"
+                    )));
+                }
+                Ok(TypeShapeMeta {
+                    expanded_nodes: nodes,
+                    max_height: em.max_height.saturating_add(1),
+                })
+            }
+            AirType::Vector { len, .. } => Err(AirError::Unsupported(format!(
+                "unsupported vector width {len} in canonical LIR"
+            ))),
+            AirType::Array { elem, len } => {
+                let _ = u32::try_from(*len).map_err(|_| {
+                    AirError::Unsupported(format!("array length {len} exceeds u32 range in LIR"))
+                })?;
+                let em =
+                    check_air_type_shape(air, *elem, depth + 1, cache, visiting, visited_steps)?;
+                let nodes = 1usize.saturating_add(em.expanded_nodes);
+                if nodes > MAX_LIR_TYPE_NODES {
+                    return Err(AirError::Unsupported(format!(
+                        "AIR type expanded node count exceeds {MAX_LIR_TYPE_NODES} during LIR lowering"
+                    )));
+                }
+                Ok(TypeShapeMeta {
+                    expanded_nodes: nodes,
+                    max_height: em.max_height.saturating_add(1),
+                })
+            }
+            AirType::Struct { fields, .. } => {
+                if fields.len() >= MAX_LIR_TYPE_NODES {
+                    return Err(AirError::Unsupported(format!(
+                        "AIR struct field count {} exceeds {MAX_LIR_TYPE_NODES} during LIR lowering",
+                        fields.len()
+                    )));
+                }
+                let mut total_nodes = 1usize;
+                let mut max_h = 0u32;
+                for &f in fields {
+                    let fm =
+                        check_air_type_shape(air, f, depth + 1, cache, visiting, visited_steps)?;
+                    total_nodes = total_nodes.saturating_add(fm.expanded_nodes);
+                    if total_nodes > MAX_LIR_TYPE_NODES {
+                        return Err(AirError::Unsupported(format!(
+                            "AIR type expanded node count exceeds {MAX_LIR_TYPE_NODES} during LIR lowering"
+                        )));
+                    }
+                    max_h = max_h.max(fm.max_height.saturating_add(1));
+                }
+                Ok(TypeShapeMeta {
+                    expanded_nodes: total_nodes,
+                    max_height: max_h,
+                })
+            }
+            other => Err(AirError::Unsupported(format!(
+                "unsupported AIR type {other:?} in canonical LIR"
+            ))),
+        }
+    })();
+    visiting.pop();
+    if let Ok(meta) = res {
+        cache.shapes.insert(ty_id, meta);
+    }
+    res
+}
+
+fn materialize_air_type(
+    air: &AirModule,
+    ty_id: TypeId,
+    cache: &mut LirTypeCache,
+) -> Result<LirType, AirError> {
+    if let Some(lty) = cache.lowered.get(&ty_id) {
+        return Ok(lty.clone());
+    }
+    let lty = match air.get_type(ty_id)? {
+        AirType::Void => LirType::Void,
+        AirType::Int(1) => LirType::Bool,
+        AirType::Int(bits) if *bits > 0 && *bits <= 64 => LirType::Int {
             bits: *bits as u8,
             signed: false,
-        }),
-        AirType::Int(bits) => Err(AirError::Unsupported(format!(
-            "unsupported integer width i{bits} in canonical LIR"
-        ))),
-        AirType::Half => Ok(LirType::F16),
-        AirType::BFloat => Ok(LirType::BF16),
-        AirType::Float => Ok(LirType::F32),
-        AirType::Double => Ok(LirType::F64),
-        AirType::Vector { elem, len: 64 } => match air.get_type(*elem)? {
-            AirType::Half => Ok(LirType::Matrix8x8 {
-                elem: LirMatrixElem::F16,
-            }),
-            AirType::BFloat => Ok(LirType::Matrix8x8 {
-                elem: LirMatrixElem::BF16,
-            }),
-            AirType::Float => Ok(LirType::Matrix8x8 {
-                elem: LirMatrixElem::F32,
-            }),
-            other => Err(AirError::Unsupported(format!(
-                "unsupported 64-element matrix vector element type {other:?}"
-            ))),
         },
-        AirType::Vector { elem, len } if *len >= 2 && *len <= 16 => Ok(LirType::Vec {
-            elem: Box::new(lower_air_type(air, *elem, depth + 1)?),
+        AirType::Half => LirType::F16,
+        AirType::BFloat => LirType::BF16,
+        AirType::Float => LirType::F32,
+        AirType::Double => LirType::F64,
+        AirType::Vector { elem, len: 64 } => match air.get_type(*elem)? {
+            AirType::Half => LirType::Matrix8x8 {
+                elem: LirMatrixElem::F16,
+            },
+            AirType::BFloat => LirType::Matrix8x8 {
+                elem: LirMatrixElem::BF16,
+            },
+            AirType::Float => LirType::Matrix8x8 {
+                elem: LirMatrixElem::F32,
+            },
+            other => {
+                return Err(AirError::Unsupported(format!(
+                    "unsupported 64-element matrix vector element type {other:?}"
+                )));
+            }
+        },
+        AirType::Vector { elem, len } if *len >= 2 && *len <= 16 => LirType::Vec {
+            elem: Box::new(materialize_air_type(air, *elem, cache)?),
             len: *len as u8,
-        }),
-        AirType::Vector { len, .. } => Err(AirError::Unsupported(format!(
-            "unsupported vector width {len} in canonical LIR"
-        ))),
+        },
         AirType::Array { elem, len } => {
             let len_u32 = u32::try_from(*len).map_err(|_| {
                 AirError::Unsupported(format!("array length {len} exceeds u32 range in LIR"))
             })?;
-            Ok(LirType::Array {
-                elem: Box::new(lower_air_type(air, *elem, depth + 1)?),
+            LirType::Array {
+                elem: Box::new(materialize_air_type(air, *elem, cache)?),
                 len: len_u32,
-            })
+            }
         }
         AirType::Struct { fields, packed, .. } => {
             let mut lfields = Vec::with_capacity(fields.len());
             for &f in fields {
-                lfields.push(lower_air_type(air, f, depth + 1)?);
+                lfields.push(materialize_air_type(air, f, cache)?);
             }
-            Ok(LirType::Struct {
+            LirType::Struct {
                 fields: lfields,
                 packed: *packed,
-            })
+            }
         }
         AirType::Pointer { addr_space, .. } => {
             let space = match *addr_space {
@@ -89,13 +239,39 @@ pub(crate) fn lower_air_type(air: &AirModule, ty_id: TypeId, depth: u32) -> Resu
                 3 => PtrSpace::Workgroup,
                 _ => PtrSpace::Local,
             };
-            Ok(LirType::Ptr { space })
+            LirType::Ptr { space }
         }
-        AirType::Opaque | AirType::Label | AirType::Metadata => Ok(LirType::Opaque),
-        other => Err(AirError::Unsupported(format!(
-            "unsupported AIR type {other:?} in canonical LIR"
-        ))),
-    }
+        AirType::Opaque | AirType::Label | AirType::Metadata => LirType::Opaque,
+        other => {
+            return Err(AirError::Unsupported(format!(
+                "unsupported AIR type {other:?} in canonical LIR"
+            )));
+        }
+    };
+    cache.lowered.insert(ty_id, lty.clone());
+    Ok(lty)
+}
+
+pub(crate) fn lower_air_type_cached(
+    air: &AirModule,
+    ty_id: TypeId,
+    depth: u32,
+    cache: &mut LirTypeCache,
+) -> Result<LirType, AirError> {
+    let mut visiting = Vec::new();
+    let mut visited_steps = 0usize;
+    let _ = check_air_type_shape(air, ty_id, depth, cache, &mut visiting, &mut visited_steps)?;
+    materialize_air_type(air, ty_id, cache)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn lower_air_type(
+    air: &AirModule,
+    ty_id: TypeId,
+    depth: u32,
+) -> Result<LirType, AirError> {
+    let mut cache = LirTypeCache::default();
+    lower_air_type_cached(air, ty_id, depth, &mut cache)
 }
 
 fn map_binop(op: BinOp) -> LirBinOp {
@@ -642,7 +818,7 @@ fn resolve_gep_source_elem_ty(
 
 #[allow(clippy::too_many_arguments)]
 fn lower_block_insts(
-    state: &LirLowerState<'_>,
+    state: &mut LirLowerState<'_>,
     func: &AirFunction,
     bi: BlockId,
     ptr_align4: &BTreeSet<ValueId>,
@@ -664,7 +840,7 @@ fn lower_block_insts(
                 LirInst::Alloca {
                     result: LirValId(*result as u32),
                     local: alloca_locals.get(result).copied().unwrap_or(LocalId(0)),
-                    elem_ty: lower_air_type(state.air, *alloc_ty, 0)?,
+                    elem_ty: state.lower_type(*alloc_ty)?,
                     count: LirValId(*count as u32),
                 }
             }
@@ -679,7 +855,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *rhs, fn_consts)?;
                 LirInst::BinOp {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     op: map_binop(*op),
                     lhs: LirValId(*lhs as u32),
                     rhs: LirValId(*rhs as u32),
@@ -697,7 +873,7 @@ fn lower_block_insts(
                 };
                 LirInst::UnOp {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     op: lop,
                     operand: LirValId(*operand as u32),
                 }
@@ -711,7 +887,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *operand, fn_consts)?;
                 LirInst::Cast {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     op: map_cast(*op),
                     operand: LirValId(*operand as u32),
                 }
@@ -744,7 +920,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *false_val, fn_consts)?;
                 LirInst::Select {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     cond: LirValId(*cond as u32),
                     true_val: LirValId(*true_val as u32),
                     false_val: LirValId(*false_val as u32),
@@ -757,7 +933,7 @@ fn lower_block_insts(
                 align,
             } => {
                 let lptr = build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, false)?;
-                let lty = lower_air_type(state.air, *ty, 0)?;
+                let lty = state.lower_type(*ty)?;
                 if let (PtrSpace::FuncConst, PtrRoot::FuncConst(spec_id)) = (lptr.space, lptr.root)
                 {
                     LirInst::ReadFuncConst {
@@ -783,7 +959,7 @@ fn lower_block_insts(
                 ..
             } => LirInst::Load {
                 result: LirValId(*result as u32),
-                ty: lower_air_type(state.air, *ty, 0)?,
+                ty: state.lower_type(*ty)?,
                 ptr: build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, false)?,
                 align: *align,
                 atomic: true,
@@ -818,7 +994,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *val, fn_consts)?;
                 LirInst::AtomicRmw {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     op: *op,
                     ptr: build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, true)?,
                     val: LirValId(*val as u32),
@@ -840,7 +1016,7 @@ fn lower_block_insts(
                 LirInst::Gep {
                     result: LirValId(*result as u32),
                     base: build_lir_ptr(state, func, *base, ptr_align4, ptr_meta, false)?,
-                    source_elem_ty: lower_air_type(state.air, sty, 0)?,
+                    source_elem_ty: state.lower_type(sty)?,
                     source_elem_size,
                     indices: indices.iter().map(|&i| LirValId(i as u32)).collect(),
                 }
@@ -855,7 +1031,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *index, fn_consts)?;
                 LirInst::ExtractElement {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     vec: LirValId(*vec as u32),
                     index: LirValId(*index as u32),
                 }
@@ -872,7 +1048,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *index, fn_consts)?;
                 LirInst::InsertElement {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     vec: LirValId(*vec as u32),
                     elem: LirValId(*elem as u32),
                     index: LirValId(*index as u32),
@@ -890,7 +1066,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *mask, fn_consts)?;
                 LirInst::ShuffleVector {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     v1: LirValId(*v1 as u32),
                     v2: LirValId(*v2 as u32),
                     mask: LirValId(*mask as u32),
@@ -905,7 +1081,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *agg, fn_consts)?;
                 LirInst::ExtractValue {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     agg: LirValId(*agg as u32),
                     indices: indices.clone(),
                 }
@@ -921,7 +1097,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *elem, fn_consts)?;
                 LirInst::InsertValue {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     agg: LirValId(*agg as u32),
                     elem: LirValId(*elem as u32),
                     indices: indices.clone(),
@@ -931,7 +1107,7 @@ fn lower_block_insts(
                 state.record_operand_const(func, *val, fn_consts)?;
                 LirInst::Freeze {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     val: LirValId(*val as u32),
                 }
             }
@@ -945,7 +1121,7 @@ fn lower_block_insts(
                 }
                 LirInst::Phi {
                     result: LirValId(*result as u32),
-                    ty: lower_air_type(state.air, *ty, 0)?,
+                    ty: state.lower_type(*ty)?,
                     incoming: incoming
                         .iter()
                         .map(|&(v, b)| (LirValId(v as u32), b))
@@ -992,7 +1168,7 @@ fn lower_block_insts(
                 } else if cname.starts_with("air.discard_fragment") {
                     LirInst::Discard
                 } else if cname.starts_with("air.simd_") || cname.starts_with("air.quad_") {
-                    let lty = lower_air_type(state.air, *ty, 0)?;
+                    let lty = state.lower_type(*ty)?;
                     let (scope, kind) = parse_subgroup_op(cname, &lty)?;
                     for &a in args {
                         state.record_operand_const(func, a, fn_consts)?;
@@ -1024,7 +1200,7 @@ fn lower_block_insts(
                             }
                             LirInst::Call {
                                 result: result.map(|r| LirValId(r as u32)),
-                                ty: lower_air_type(state.air, *ty, 0)?,
+                                ty: state.lower_type(*ty)?,
                                 callee_idx: lir_fi,
                                 args: args.iter().map(|&a| LirValId(a as u32)).collect(),
                             }
@@ -1061,7 +1237,7 @@ fn lower_block_insts(
 
 #[allow(clippy::too_many_arguments)]
 fn lower_structured_nodes(
-    state: &LirLowerState<'_>,
+    state: &mut LirLowerState<'_>,
     func: &AirFunction,
     nodes: &[StructuredNode],
     ptr_align4: &BTreeSet<ValueId>,
@@ -1320,7 +1496,7 @@ pub(crate) fn build_lir_func(
     for (i, &pty) in func.param_tys.iter().enumerate() {
         params.push(LirParam {
             value: LirValId((func.arg_value_base + i) as u32),
-            ty: lower_air_type(state.air, pty, 0)?,
+            ty: state.lower_type(pty)?,
             kind: param_kinds.get(i).cloned().unwrap_or(LirParamKind::Plain),
         });
     }
@@ -1330,7 +1506,7 @@ pub(crate) fn build_lir_func(
         stage,
         is_entry,
         params,
-        ret_ty: lower_air_type(state.air, func.ret_ty, 0)?,
+        ret_ty: state.lower_type(func.ret_ty)?,
         consts: fn_consts,
         blocks,
         workgroup_size,

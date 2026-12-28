@@ -15,7 +15,7 @@ use crate::air_util::{const_u32, MAX_MEMOP_UNROLL_BYTES};
 use crate::lir::{
     LirCastOp, LirCmpPred, LirConst, LirInst, LirMathOp, LirType, LirValId,
 };
-use crate::lir_inst::{build_lir_ptr, lower_air_type};
+use crate::lir_inst::build_lir_ptr;
 use crate::lir_lower::{LirLowerState, PtrMetaMap};
 
 fn is_float_lir_ty(ty: &LirType) -> bool {
@@ -79,7 +79,7 @@ fn alloc_zero_const(
 /// Returns `Ok(Some(inst))` if recognized, `Ok(None)` if not a known intrinsic.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_lower_intrinsic_call(
-    state: &LirLowerState<'_>,
+    state: &mut LirLowerState<'_>,
     func: &AirFunction,
     cname: &str,
     result: Option<ValueId>,
@@ -97,7 +97,7 @@ pub(crate) fn try_lower_intrinsic_call(
             state.record_operand_const(func, a0, fn_consts)?;
             return Ok(Some(LirInst::Freeze {
                 result: LirValId(r as u32),
-                ty: lower_air_type(state.air, ret_ty, 0)?,
+                ty: state.lower_type(ret_ty)?,
                 val: LirValId(a0 as u32),
             }));
         }
@@ -105,7 +105,7 @@ pub(crate) fn try_lower_intrinsic_call(
     }
     if cname == "air.is_uniform" || cname.starts_with("air.is_uniform.") {
         if let Some(r) = result {
-            let lty = lower_air_type(state.air, ret_ty, 0)?;
+            let lty = state.lower_type(ret_ty)?;
             let value = match &lty {
                 LirType::Bool => LirConst::Bool(true),
                 LirType::Int { bits, .. } => LirConst::Int {
@@ -126,7 +126,7 @@ pub(crate) fn try_lower_intrinsic_call(
         if let Some(r) = result {
             return Ok(Some(LirInst::ReadBuiltin {
                 result: LirValId(r as u32),
-                ty: lower_air_type(state.air, ret_ty, 0)?,
+                ty: state.lower_type(ret_ty)?,
                 builtin: AirBuiltin::SubgroupSize,
             }));
         }
@@ -135,11 +135,9 @@ pub(crate) fn try_lower_intrinsic_call(
     if cname.starts_with("air.normalize_function_constant_predicate") {
         if let (Some(r), Some(&a0)) = (result, args.first()) {
             state.record_operand_const(func, a0, fn_consts)?;
-            let lty = lower_air_type(state.air, ret_ty, 0)?;
-            let src_ty = state
-                .air
-                .resolve_value(func, a0)
-                .and_then(|v| lower_air_type(state.air, v.ty, 0))?;
+            let lty = state.lower_type(ret_ty)?;
+            let src_air_ty = state.air.resolve_value(func, a0)?.ty;
+            let src_ty = state.lower_type(src_air_ty)?;
             if lty == src_ty {
                 return Ok(Some(LirInst::Freeze {
                     result: LirValId(r as u32),
@@ -224,7 +222,7 @@ pub(crate) fn try_lower_intrinsic_call(
             let Some(r) = result else {
                 return Ok(Some(LirInst::Nop));
             };
-            let lty = lower_air_type(state.air, ret_ty, 0)?;
+            let lty = state.lower_type(ret_ty)?;
             let ptr = build_lir_ptr(state, func, args[0], ptr_align4, ptr_meta, false)?;
             return Ok(Some(LirInst::Load {
                 result: LirValId(r as u32),
@@ -252,10 +250,8 @@ pub(crate) fn try_lower_intrinsic_call(
             state.record_operand_const(func, args[2], fn_consts)?;
             let ptr = build_lir_ptr(state, func, args[0], ptr_align4, ptr_meta, true)?;
             let expected_ptr = build_lir_ptr(state, func, args[1], ptr_align4, ptr_meta, true)?;
-            let desired_ty = state
-                .air
-                .resolve_value(func, args[2])
-                .and_then(|v| lower_air_type(state.air, v.ty, 0))?;
+            let desired_air_ty = state.air.resolve_value(func, args[2])?.ty;
+            let desired_ty = state.lower_type(desired_air_ty)?;
             return Ok(Some(LirInst::AtomicCas {
                 result: res_vid,
                 ty: desired_ty,
@@ -295,12 +291,10 @@ pub(crate) fn try_lower_intrinsic_call(
             };
             state.record_operand_const(func, args[1], fn_consts)?;
             let ptr = build_lir_ptr(state, func, args[0], ptr_align4, ptr_meta, true)?;
-            let val_ty = state
-                .air
-                .resolve_value(func, args[1])
-                .and_then(|v| lower_air_type(state.air, v.ty, 0))?;
+            let val_air_ty = state.air.resolve_value(func, args[1])?.ty;
+            let val_ty = state.lower_type(val_air_ty)?;
             let (res_vid, lty) = match result {
-                Some(r) => (LirValId(r as u32), lower_air_type(state.air, ret_ty, 0)?),
+                Some(r) => (LirValId(r as u32), state.lower_type(ret_ty)?),
                 None => (alloc_synthetic_val_id(fn_consts), val_ty),
             };
             return Ok(Some(LirInst::AtomicRmw {
@@ -324,9 +318,9 @@ pub(crate) fn try_lower_intrinsic_call(
             let dst_k = parts[2];
             let src_k = parts[4];
             state.record_operand_const(func, args[0], fn_consts)?;
-            let dst_ty = lower_air_type(state.air, ret_ty, 0)?;
+            let dst_ty = state.lower_type(ret_ty)?;
             let src_air_ty = state.air.resolve_value(func, args[0])?.ty;
-            let src_ty = lower_air_type(state.air, src_air_ty, 0)?;
+            let src_ty = state.lower_type(src_air_ty)?;
             if dst_ty == src_ty {
                 return Ok(Some(LirInst::Freeze {
                     result: LirValId(r as u32),
@@ -418,7 +412,7 @@ pub(crate) fn try_lower_intrinsic_call(
         }
         return Ok(Some(LirInst::MathOp {
             result: LirValId(r as u32),
-            ty: lower_air_type(state.air, ret_ty, 0)?,
+            ty: state.lower_type(ret_ty)?,
             op,
             args: lir_args,
         }));
