@@ -232,6 +232,16 @@ pub fn to_wgsl(lowered: &LoweredKernel) -> Result<String, AirError> {
     // kernel name to `createComputePipeline` match directly.
     wgsl = restore_numeric_entry_point_name(&wgsl, &lowered.entry_point);
 
+    // Metal allows texture sampling and implicit derivatives inside non-uniform
+    // control flow (for example CoreAnimation 3D color-cube LUT branches), while
+    // WebGPU WGSL rejects them under default uniformity analysis unless disabled.
+    if lowered.stage == ShaderStageKind::Fragment
+        && !wgsl.starts_with("diagnostic(off, derivative_uniformity);")
+        && !wgsl.contains("\ndiagnostic(off, derivative_uniformity);")
+    {
+        wgsl = format!("diagnostic(off, derivative_uniformity);\n{wgsl}");
+    }
+
     // Naga 31.0 WGSL writer does not yet emit `enable subgroups;` automatically even when
     // subgroup builtins or collective/shuffle calls are emitted. Prepend the W3C WGSL
     // enable directive cleanly whenever the lowered module uses subgroup operations.

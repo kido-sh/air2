@@ -1763,6 +1763,7 @@ fn wgsl_framebuffer_fetch_emits_texture_load_at_frag_coord() {
     )
     .expect("fbfetch_dual_fs WGSL");
     assert_eq!(fb_dual.color_input_mask(), 0x3);
+    assert!(fb_dual.wgsl.contains("diagnostic(off, derivative_uniformity);"));
     assert!(fb_dual.wgsl.contains("@group(1) @binding(64)"));
     assert!(fb_dual.wgsl.contains("@group(1) @binding(65)"));
     assert!(fb_dual.wgsl.contains("@builtin(position)"));
