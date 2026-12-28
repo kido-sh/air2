@@ -31,8 +31,8 @@ use air2_core::caps::SubgroupMatrixTier;
 use air2_core::cfg::CfgInfo;
 use air2_core::error::AirError;
 use air2_core::graphics_ir::{
-    parse_air_entry, ShaderArgKind, ShaderEntryMeta, ShaderStageKind, TextureDim,
-    TextureSampleKind,
+    parse_air_entry, ConstexprSamplerState, ShaderArgKind, ShaderEntryMeta, ShaderStageKind,
+    TextureDim, TextureSampleKind,
 };
 
 use crate::graphics::{to_naga_stage, GraphicsReflection, PendingColorInput, StageReturnPlan};
@@ -510,6 +510,7 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) signed_stage_in_args: BTreeSet<ValueId>,
     pub(crate) bool_stage_in_args: BTreeSet<ValueId>,
     pub(crate) pending_color_inputs: Vec<PendingColorInput>,
+    pub(crate) constexpr_sampler_states: HashMap<naga::Handle<naga::GlobalVariable>, ConstexprSamplerState>,
     pub(crate) used_fc_ids: BTreeSet<u32>,
 
     // Cached common Naga types.
@@ -761,6 +762,7 @@ impl<'a> LowerCtx<'a> {
             signed_stage_in_args: BTreeSet::new(),
             bool_stage_in_args: BTreeSet::new(),
             pending_color_inputs: Vec::new(),
+            constexpr_sampler_states: HashMap::new(),
             used_fc_ids: BTreeSet::new(),
             ty_u32,
             ty_f32,

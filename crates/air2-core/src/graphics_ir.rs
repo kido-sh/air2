@@ -8,8 +8,8 @@
 //! and resource descriptors shared across `air2-naga`, `air2-capi`, and `air2-cli`.
 
 use crate::air_ir::{
-    parse_builtin_tag, AirBuiltin, AirFunction, AirModule, AirType, AirValue, AirValueKind,
-    KernelArgMeta, MdId, ValueId,
+    parse_builtin_tag, AirBuiltin, AirConst, AirFunction, AirModule, AirType, AirValue,
+    AirValueKind, KernelArgMeta, MdId, ValueId,
 };
 use crate::error::AirError;
 use crate::metallib::{METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX};
@@ -202,11 +202,85 @@ pub enum ShaderArgKind {
     Unused,
 }
 
+/// Texture coordinate addressing mode decoded from an AIR `constexpr sampler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SamplerAddressMode {
+    ClampToBorder,
+    ClampToEdge,
+    Repeat,
+    MirroredRepeat,
+}
+
+/// Border color decoded from an AIR `constexpr sampler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SamplerBorderColor {
+    TransparentBlack,
+    OpaqueBlack,
+    OpaqueWhite,
+}
+
+/// Decoded addressing and coordinate settings from an AIR `__air_sampler_state` word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConstexprSamplerState {
+    pub address: [SamplerAddressMode; 3],
+    pub pixel_coords: bool,
+    pub border_color: SamplerBorderColor,
+}
+
+const AIR_SAMP_ADDR_MASK: u64 = 0x7;
+const AIR_SAMP_T_SHIFT: u32 = 3;
+const AIR_SAMP_R_SHIFT: u32 = 6;
+const AIR_SAMP_PIXEL_BIT: u64 = 1 << 15;
+const AIR_SAMP_BORDER_SHIFT: u32 = 56;
+const AIR_SAMP_BORDER_MASK: u64 = 0x3;
+
+impl Default for ConstexprSamplerState {
+    fn default() -> Self {
+        Self {
+            address: [
+                SamplerAddressMode::ClampToEdge,
+                SamplerAddressMode::ClampToEdge,
+                SamplerAddressMode::ClampToEdge,
+            ],
+            pixel_coords: false,
+            border_color: SamplerBorderColor::TransparentBlack,
+        }
+    }
+}
+
+impl ConstexprSamplerState {
+    /// Decode the first 64-bit word of an Apple AIR `__air_sampler_state` constant.
+    pub fn decode_air_word(w0: u64) -> Self {
+        let decode_addr = |bits: u64| match bits & AIR_SAMP_ADDR_MASK {
+            0 => SamplerAddressMode::ClampToBorder,
+            1 => SamplerAddressMode::ClampToEdge,
+            2 => SamplerAddressMode::Repeat,
+            3 => SamplerAddressMode::MirroredRepeat,
+            _ => SamplerAddressMode::ClampToEdge,
+        };
+        let border_color = match (w0 >> AIR_SAMP_BORDER_SHIFT) & AIR_SAMP_BORDER_MASK {
+            1 => SamplerBorderColor::OpaqueBlack,
+            2 => SamplerBorderColor::OpaqueWhite,
+            _ => SamplerBorderColor::TransparentBlack,
+        };
+        Self {
+            address: [
+                decode_addr(w0),
+                decode_addr(w0 >> AIR_SAMP_T_SHIFT),
+                decode_addr(w0 >> AIR_SAMP_R_SHIFT),
+            ],
+            pixel_coords: (w0 & AIR_SAMP_PIXEL_BIT) != 0,
+            border_color,
+        }
+    }
+}
+
 /// Module-level `constexpr sampler` global declared in `!air.sampler_states`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstexprSamplerMeta {
     pub global_val_id: ValueId,
     pub name: String,
+    pub state: Option<ConstexprSamplerState>,
 }
 
 /// Full parsed entry point metadata from `!air.kernel`, `!air.vertex`, or `!air.fragment`.
@@ -748,6 +822,33 @@ fn assign_dynamic_resource_slots(args: &mut [ShaderArgKind]) {
     }
 }
 
+fn decode_constexpr_sampler_state(air: &AirModule, gv_val_id: ValueId) -> Option<ConstexprSamplerState> {
+    let gidx = match air.module_values.get(gv_val_id) {
+        Some(AirValue {
+            kind: AirValueKind::Global(gidx),
+            ..
+        }) => *gidx,
+        _ => return None,
+    };
+    let init_id = air.globals.get(gidx)?.init_val?;
+    let init_val = air.module_values.get(init_id)?;
+    let w0 = match &init_val.kind {
+        AirValueKind::Const(AirConst::Data(words)) => *words.first()?,
+        AirValueKind::Const(AirConst::Aggregate(ids)) => {
+            let first = air.module_values.get(*ids.first()?)?;
+            match first.kind {
+                AirValueKind::Const(AirConst::Int(n)) => n,
+                AirValueKind::Const(AirConst::Null) => 0,
+                _ => return None,
+            }
+        }
+        AirValueKind::Const(AirConst::Int(n)) => *n,
+        AirValueKind::Const(AirConst::Null) => 0,
+        _ => return None,
+    };
+    Some(ConstexprSamplerState::decode_air_word(w0))
+}
+
 fn parse_constexpr_samplers(air: &AirModule) -> Vec<ConstexprSamplerMeta> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -775,18 +876,22 @@ fn parse_constexpr_samplers(air: &AirModule) -> Vec<ConstexprSamplerMeta> {
                 }) => air.globals[*gidx].name.clone(),
                 _ => format!("constexpr_sampler_{}", out.len()),
             };
+            let state = decode_constexpr_sampler_state(air, gv_val_id);
             out.push(ConstexprSamplerMeta {
                 global_val_id: gv_val_id,
                 name,
+                state,
             });
         }
     }
     // Also recognize `__air_sampler_state*` constant globals even if `!air.sampler_states` was stripped.
     for gv in &air.globals {
         if gv.name.starts_with("__air_sampler_state") && seen.insert(gv.value_id) {
+            let state = decode_constexpr_sampler_state(air, gv.value_id);
             out.push(ConstexprSamplerMeta {
                 global_val_id: gv.value_id,
                 name: gv.name.clone(),
+                state,
             });
         }
     }
@@ -1041,5 +1146,46 @@ mod tests {
         assert!(is_signed_metal_type_name("int4"));
         assert!(!is_signed_metal_type_name("uint4"));
         assert!(!is_signed_metal_type_name("float4"));
+    }
+
+    #[test]
+    fn decodes_constexpr_sampler_air_word() {
+        let repeat_norm = ConstexprSamplerState::decode_air_word(0x007b_ff00_0008_0a92);
+        assert_eq!(repeat_norm.address, [SamplerAddressMode::Repeat; 3]);
+        assert!(!repeat_norm.pixel_coords);
+        assert_eq!(repeat_norm.border_color, SamplerBorderColor::TransparentBlack);
+
+        let edge_pixel = ConstexprSamplerState::decode_air_word(0x007b_ff00_0008_8049);
+        assert_eq!(edge_pixel.address, [SamplerAddressMode::ClampToEdge; 3]);
+        assert!(edge_pixel.pixel_coords);
+        assert_eq!(edge_pixel.border_color, SamplerBorderColor::TransparentBlack);
+
+        let mirror_norm = ConstexprSamplerState::decode_air_word(0x007b_ff00_0008_00db);
+        assert_eq!(
+            mirror_norm.address,
+            [SamplerAddressMode::MirroredRepeat; 3]
+        );
+        assert!(!mirror_norm.pixel_coords);
+
+        let border_black = ConstexprSamplerState::decode_air_word(0x017b_ff00_0008_0000);
+        assert_eq!(
+            border_black.address,
+            [SamplerAddressMode::ClampToBorder; 3]
+        );
+        assert_eq!(border_black.border_color, SamplerBorderColor::OpaqueBlack);
+
+        let border_white = ConstexprSamplerState::decode_air_word(0x027b_ff00_0008_0000);
+        assert_eq!(border_white.border_color, SamplerBorderColor::OpaqueWhite);
+
+        // Mixed S=repeat(2), T=clamp_to_edge(1), R=mirrored_repeat(3).
+        let mixed = ConstexprSamplerState::decode_air_word(2 | (1 << 3) | (3 << 6));
+        assert_eq!(
+            mixed.address,
+            [
+                SamplerAddressMode::Repeat,
+                SamplerAddressMode::ClampToEdge,
+                SamplerAddressMode::MirroredRepeat,
+            ]
+        );
     }
 }

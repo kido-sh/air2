@@ -11843,3 +11843,478 @@ fn pointer_phi_preserves_constant_offset_into_heterogeneous_struct_alloca() {
         "WGSL must directly access buf_0_ and buf_1_:\n{wgsl}"
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+fn build_integer_texture_sample_module(
+    kernel_name: &str,
+    tex_type_name: &str,
+    intrinsic_name: &str,
+    is_cube: bool,
+    constexpr_sampler_word: Option<u64>,
+    texel_offset: [i32; 2],
+    explicit_lod: Option<f32>,
+) -> AirModule {
+    let mut m = empty_air_module();
+    // Types:
+    // 0: void
+    // 1: i32
+    // 2: i8
+    // 3: i1
+    // 4: f32
+    // 5: <2 x f32>
+    // 6: <3 x f32>
+    // 7: <4 x i32>
+    // 8: <2 x i32>
+    // 9: ptr addrspace(1) (texture / buffer)
+    // 10: ptr addrspace(2) (sampler)
+    // 11: { <4 x i32>, i8 }
+    // 12: [2 x i64]
+    // 13: i64
+    // 14: kernel fn type
+    // 15: intrinsic fn type
+    let coord_ty = if is_cube { 6 } else { 5 };
+    let kernel_params = if constexpr_sampler_word.is_some() {
+        vec![9, 9, 1]
+    } else {
+        vec![9, 10, 9, 1]
+    };
+    let intr_params = if is_cube {
+        vec![9, 10, 6, 3, 4, 4, 1]
+    } else {
+        vec![9, 10, 5, 3, 8, 3, 4, 4, 1]
+    };
+    m.types = vec![
+        AirType::Void,                                                                    // 0
+        AirType::Int(32),                                                                 // 1
+        AirType::Int(8),                                                                  // 2
+        AirType::Int(1),                                                                  // 3
+        AirType::Float,                                                                   // 4
+        AirType::Vector { elem: 4, len: 2 },                                              // 5
+        AirType::Vector { elem: 4, len: 3 },                                              // 6
+        AirType::Vector { elem: 1, len: 4 },                                              // 7
+        AirType::Vector { elem: 1, len: 2 },                                              // 8
+        AirType::Pointer { pointee: None, addr_space: 1 },                                // 9
+        AirType::Pointer { pointee: None, addr_space: 2 },                                // 10
+        AirType::Struct { name: None, fields: vec![7, 2], packed: false },                // 11
+        AirType::Array { elem: 13, len: 2 },                                              // 12
+        AirType::Int(64),                                                                 // 13
+        AirType::Function { ret: 0, params: kernel_params.clone(), vararg: false },       // 14
+        AirType::Function { ret: 11, params: intr_params.clone(), vararg: false },        // 15
+    ];
+
+    // Module values:
+    // 0: kernel fn
+    // 1: intrinsic fn
+    // 2: i32 0
+    // 3: i32 1
+    // 4: i32 2
+    // 5: i32 3
+    // 6: i1 true
+    // 7: i1 false
+    // 8: f32 0.0
+    // 9: f32 lod
+    // 10: <2 x i32> offset
+    // 11: <2 x f32> / <3 x f32> coord
+    // 12: [2 x i64] sampler init (if constexpr)
+    // 13: global @__air_sampler_state (if constexpr)
+    m.module_values = vec![
+        AirValue { ty: 14, kind: AirValueKind::Function(0) },
+        AirValue { ty: 15, kind: AirValueKind::Function(1) },
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: 1, kind: AirValueKind::Const(AirConst::Int(3)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: 3, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: 4, kind: AirValueKind::Const(AirConst::Float32(0.0)) },
+        AirValue {
+            ty: 4,
+            kind: AirValueKind::Const(AirConst::Float32(explicit_lod.unwrap_or(0.0))),
+        },
+        AirValue {
+            ty: 8,
+            kind: AirValueKind::Const(AirConst::Data(vec![
+                texel_offset[0] as u32 as u64,
+                texel_offset[1] as u32 as u64,
+            ])),
+        },
+        if is_cube {
+            AirValue {
+                ty: 6,
+                kind: AirValueKind::Const(AirConst::Data(vec![
+                    0.25_f32.to_bits() as u64,
+                    0.5_f32.to_bits() as u64,
+                    0.75_f32.to_bits() as u64,
+                ])),
+            }
+        } else {
+            AirValue {
+                ty: 5,
+                kind: AirValueKind::Const(AirConst::Data(vec![
+                    0.25_f32.to_bits() as u64,
+                    0.75_f32.to_bits() as u64,
+                ])),
+            }
+        },
+    ];
+
+    let mut sampler_global_vid: Option<ValueId> = None;
+    if let Some(word0) = constexpr_sampler_word {
+        let init_vid = m.module_values.len();
+        m.module_values.push(AirValue {
+            ty: 12,
+            kind: AirValueKind::Const(AirConst::Data(vec![word0, 0])),
+        });
+        let gv_vid = m.module_values.len();
+        m.module_values.push(AirValue {
+            ty: 10,
+            kind: AirValueKind::Global(0),
+        });
+        m.globals.push(air2_core::air_ir::AirGlobal {
+            name: "__air_sampler_state".to_string(),
+            value_id: gv_vid,
+            value_ty: 12,
+            ptr_ty: 10,
+            addr_space: 2,
+            is_const: true,
+            section: String::new(),
+            init_val: Some(init_vid),
+            strtab_range: None,
+        });
+        sampler_global_vid = Some(gv_vid);
+    }
+
+    let base = m.module_values.len();
+    let (a_tex, a_samp, a_out, a_gid, locals_start) = if let Some(gv_vid) = sampler_global_vid {
+        (base, gv_vid, base + 1, base + 2, base + 3)
+    } else {
+        (base, base + 1, base + 2, base + 3, base + 4)
+    };
+    let v_gid_f = locals_start;
+    let v_coord = locals_start + 1;
+    let v_sample = locals_start + 2;
+    let v_vec = locals_start + 3;
+    let v_ptr = locals_start + 4;
+
+    let mut locals = vec![
+        AirValue { ty: 9, kind: AirValueKind::Arg(0) },
+    ];
+    if sampler_global_vid.is_none() {
+        locals.push(AirValue { ty: 10, kind: AirValueKind::Arg(1) });
+        locals.push(AirValue { ty: 9, kind: AirValueKind::Arg(2) });
+        locals.push(AirValue { ty: 1, kind: AirValueKind::Arg(3) });
+    } else {
+        locals.push(AirValue { ty: 9, kind: AirValueKind::Arg(1) });
+        locals.push(AirValue { ty: 1, kind: AirValueKind::Arg(2) });
+    }
+    locals.push(AirValue { ty: 4, kind: AirValueKind::Inst });
+    locals.push(AirValue { ty: coord_ty, kind: AirValueKind::Inst });
+    locals.push(AirValue { ty: 11, kind: AirValueKind::Inst });
+    locals.push(AirValue { ty: 7, kind: AirValueKind::Inst });
+    locals.push(AirValue { ty: 9, kind: AirValueKind::Inst });
+
+    let is_lod_vid = if explicit_lod.is_some() { 6 } else { 7 };
+    let call_args = if is_cube {
+        vec![a_tex, a_samp, v_coord, is_lod_vid, 9, 8, 2]
+    } else {
+        vec![a_tex, a_samp, v_coord, 6, 10, is_lod_vid, 9, 8, 2]
+    };
+
+    let insts = vec![
+        AirInst::Cast {
+            result: v_gid_f,
+            ty: 4,
+            op: CastOp::UiToFp,
+            operand: a_gid,
+        },
+        AirInst::InsertElement {
+            result: v_coord,
+            ty: coord_ty,
+            vec: 11,
+            elem: v_gid_f,
+            index: 2,
+        },
+        AirInst::Call {
+            result: Some(v_sample),
+            ty: 11,
+            callee: 1,
+            args: call_args,
+        },
+        AirInst::ExtractValue {
+            result: v_vec,
+            ty: 7,
+            agg: v_sample,
+            indices: vec![0],
+        },
+        AirInst::Gep {
+            result: v_ptr,
+            ty: 9,
+            source_elem_ty: Some(7),
+            base: a_out,
+            indices: vec![a_gid],
+        },
+        AirInst::Store {
+            ptr: v_ptr,
+            val: v_vec,
+            align: 16,
+        },
+        AirInst::Ret { val: None },
+    ];
+
+    m.functions = vec![
+        AirFunction {
+            name: kernel_name.to_string(),
+            value_id: 0,
+            func_ty: 14,
+            ret_ty: 0,
+            param_tys: kernel_params,
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: locals,
+            blocks: vec![AirBasicBlock { insts }],
+        },
+        AirFunction {
+            name: intrinsic_name.to_string(),
+            value_id: 1,
+            func_ty: 15,
+            ret_ty: 11,
+            param_tys: intr_params,
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+    ];
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: 14, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: 1, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: 1, val: 3 });
+    let m_2 = add_md(AirMd::Value { ty: 1, val: 4 });
+    let m_3 = add_md(AirMd::Value { ty: 1, val: 5 });
+    let m_tex = add_md(AirMd::String("air.texture".to_string()));
+    let m_samp = add_md(AirMd::String("air.sampler".to_string()));
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_sample = add_md(AirMd::String("air.sample".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_atn = add_md(AirMd::String("air.arg_type_name".to_string()));
+    let m_tex_ty = add_md(AirMd::String(tex_type_name.to_string()));
+    let m_u4 = add_md(AirMd::String("uint4".to_string()));
+    let m_tpg = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let m_u32 = add_md(AirMd::String("uint".to_string()));
+
+    let empty = add_md(AirMd::Node(vec![]));
+    let arg0 = add_md(AirMd::Node(vec![
+        Some(m_0),
+        Some(m_tex),
+        Some(m_loc),
+        Some(m_0),
+        Some(m_1),
+        Some(m_sample),
+        Some(m_atn),
+        Some(m_tex_ty),
+    ]));
+    let args_md = if sampler_global_vid.is_some() {
+        let arg1 = add_md(AirMd::Node(vec![
+            Some(m_1),
+            Some(m_buf),
+            Some(m_loc),
+            Some(m_0),
+            Some(m_1),
+            Some(m_rw),
+            Some(m_as),
+            Some(m_1),
+            Some(m_atn),
+            Some(m_u4),
+        ]));
+        let arg2 = add_md(AirMd::Node(vec![
+            Some(m_2),
+            Some(m_tpg),
+            Some(m_atn),
+            Some(m_u32),
+        ]));
+        add_md(AirMd::Node(vec![Some(arg0), Some(arg1), Some(arg2)]))
+    } else {
+        let arg1 = add_md(AirMd::Node(vec![
+            Some(m_1),
+            Some(m_samp),
+            Some(m_loc),
+            Some(m_0),
+            Some(m_1),
+        ]));
+        let arg2 = add_md(AirMd::Node(vec![
+            Some(m_2),
+            Some(m_buf),
+            Some(m_loc),
+            Some(m_0),
+            Some(m_1),
+            Some(m_rw),
+            Some(m_as),
+            Some(m_1),
+            Some(m_atn),
+            Some(m_u4),
+        ]));
+        let arg3 = add_md(AirMd::Node(vec![
+            Some(m_3),
+            Some(m_tpg),
+            Some(m_atn),
+            Some(m_u32),
+        ]));
+        add_md(AirMd::Node(vec![
+            Some(arg0),
+            Some(arg1),
+            Some(arg2),
+            Some(arg3),
+        ]))
+    };
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+
+    let mut sampler_state_roots = Vec::new();
+    if let Some(gv_vid) = sampler_global_vid {
+        let m_ss = add_md(AirMd::String("air.sampler_state".to_string()));
+        let m_gv = add_md(AirMd::Value { ty: 10, val: gv_vid });
+        let ss_node = add_md(AirMd::Node(vec![Some(m_ss), Some(m_gv)]));
+        sampler_state_roots.push(ss_node);
+    }
+
+    let _ = coord_ty;
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+    if !sampler_state_roots.is_empty() {
+        m.named_metadata
+            .insert("air.sampler_states".to_string(), sampler_state_roots);
+    }
+    m
+}
+
+#[test]
+fn sample_uint_texture2d_constexpr_repeat_lowers_to_image_load() {
+    // constexpr sampler(coord::normalized, address::repeat, filter::linear)
+    let m = build_integer_texture_sample_module(
+        "sample_uint_repeat",
+        "texture2d<uint, sample>",
+        "air.sample_texture_2d.u.v4i32",
+        false,
+        Some(0x007b_ff00_0008_0a92),
+        [0, 0],
+        None,
+    );
+    let lowered = lower_kernel(&m, "sample_uint_repeat", &CompileOptions::default())
+        .expect("sampling texture2d<uint> must lower to validated Naga IR");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("textureLoad(") && wgsl.contains("textureDimensions(") && wgsl.contains("fract("),
+        "expected repeat normalized textureLoad lowering in WGSL:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("textureSample"),
+        "integer texture sample must not emit WGSL textureSample:\n{wgsl}"
+    );
+}
+
+#[test]
+fn sample_sint_texture2d_border_pixel_offset_lod_lowers_to_image_load() {
+    // constexpr sampler(coord::pixel, address::clamp_to_border, border_color::opaque_black)
+    let m = build_integer_texture_sample_module(
+        "sample_sint_border_pixel_lod",
+        "texture2d<int, sample>",
+        "air.sample_texture_2d.s.v4i32",
+        false,
+        Some(0x017b_ff00_0008_8000),
+        [2, 1],
+        Some(1.0),
+    );
+    let lowered = lower_kernel(&m, "sample_sint_border_pixel_lod", &CompileOptions::default())
+        .expect("sampling texture2d<int> with border+pixel+offset+lod must lower cleanly");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("textureLoad(")
+            && wgsl.contains("textureNumLevels(")
+            && wgsl.contains("select("),
+        "expected pixel-coord clamp_to_border + explicit LOD textureLoad in WGSL:\n{wgsl}"
+    );
+}
+
+#[test]
+fn sample_uint_texture2d_mirrored_repeat_and_runtime_sampler() {
+    // Mirrored repeat constexpr sampler with non-zero texel offset.
+    let m_mirror = build_integer_texture_sample_module(
+        "sample_uint_mirror",
+        "texture2d<uint, sample>",
+        "air.sample_texture_2d.u.v4i32",
+        false,
+        Some(0x007b_ff00_0008_00db),
+        [1, 1],
+        None,
+    );
+    let lowered_mirror = lower_kernel(&m_mirror, "sample_uint_mirror", &CompileOptions::default())
+        .expect("mirrored_repeat integer texture sample must lower cleanly");
+    let wgsl_mirror = assert_valid_wgsl_and_spirv(
+        &lowered_mirror,
+        naga::ShaderStage::Compute,
+        &lowered_mirror.entry_point,
+    );
+    assert!(wgsl_mirror.contains("textureLoad("));
+
+    // Runtime [[sampler(0)]] argument (defaults to normalized clamp_to_edge).
+    let m_rt = build_integer_texture_sample_module(
+        "sample_uint_runtime_samp",
+        "texture2d<uint, sample>",
+        "air.sample_texture_2d.u.v4i32",
+        false,
+        None,
+        [0, 0],
+        None,
+    );
+    let lowered_rt = lower_kernel(&m_rt, "sample_uint_runtime_samp", &CompileOptions::default())
+        .expect("runtime-sampler integer texture sample must lower cleanly");
+    let wgsl_rt = assert_valid_wgsl_and_spirv(
+        &lowered_rt,
+        naga::ShaderStage::Compute,
+        &lowered_rt.entry_point,
+    );
+    assert!(wgsl_rt.contains("textureLoad("));
+}
+
+#[test]
+fn sample_uint_texturecube_lowers_to_per_channel_gather() {
+    let m = build_integer_texture_sample_module(
+        "sample_uint_cube",
+        "texturecube<uint, sample>",
+        "air.sample_texture_cube.u.v4i32",
+        true,
+        Some(0x007b_ff00_0008_0049),
+        [0, 0],
+        None,
+    );
+    let lowered = lower_kernel(&m, "sample_uint_cube", &CompileOptions::default())
+        .expect("sampling texturecube<uint> must lower to per-channel gather");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("textureGather("),
+        "cube integer texture sample should lower via textureGather:\n{wgsl}"
+    );
+}
