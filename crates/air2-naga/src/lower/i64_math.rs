@@ -1122,6 +1122,8 @@ impl<'a> LowerCtx<'a> {
                 let r_lo = self.eval_value(rhs, out)?;
                 let sl = self.bitcast_kind(l_lo, naga::ScalarKind::Sint, out);
                 let sr = self.bitcast_kind(r_lo, naga::ScalarKind::Sint, out);
+                let ty_id = self.air.resolve_value(self.func, lhs)?.ty;
+                let (sl, sr) = self.guard_predicated_int_div(ty_id, sl, sr, true, out)?;
                 let nop = if op == BinOp::SDiv {
                     naga::BinaryOperator::Divide
                 } else {

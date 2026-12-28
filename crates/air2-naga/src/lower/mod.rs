@@ -872,7 +872,7 @@ impl<'a> LowerCtx<'a> {
         self.setup_stage_outputs()?;
 
         // 3. Declare module globals (workgroup shared memory, function constants, constant LUTs).
-        self.setup_module_globals(&mem_usage.atomic)?;
+        self.setup_module_globals(&mem_usage)?;
 
         // 4. Analyze CFG and build structured control flow tree first so we only
         // allocate spill LocalVariables for values that escape their lexical scope.

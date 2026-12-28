@@ -913,6 +913,7 @@ impl<'a> LowerCtx<'a> {
         pred: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
     ) -> Result<(), AirError> {
+        debug_assert_eq!(self.active_pred, Some(pred));
         let insts = self.func.blocks[bi].insts.clone();
         for inst in &insts {
             if inst.is_terminator() {

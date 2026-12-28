@@ -1169,6 +1169,71 @@ impl<'a> LowerCtx<'a> {
         ))
     }
 
+    /// Guard integer division/remainder operands on inactive lanes during branch predication
+    /// (`self.active_pred.is_some()`): replace inactive divisors with `1` (and signed inactive
+    /// dividends with `0`) so inactive lanes never hit div-by-zero or `INT_MIN / -1` UB on SPIR-V.
+    pub(super) fn guard_predicated_int_div(
+        &mut self,
+        ty_id: TypeId,
+        lhs: naga::Handle<naga::Expression>,
+        rhs: naga::Handle<naga::Expression>,
+        signed: bool,
+        out: &mut naga::Block,
+    ) -> Result<(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>), AirError> {
+        let Some(pred) = self.active_pred else {
+            return Ok((lhs, rhs));
+        };
+        let make_int_like = |this: &mut Self,
+                             lit: naga::Literal,
+                             out: &mut naga::Block|
+         -> Result<naga::Handle<naga::Expression>, AirError> {
+            let scalar = this.add_pre_emit(naga::Expression::Literal(lit));
+            if let AirType::Vector { len, .. } = this.air.get_type(ty_id)? {
+                let vs = to_vec_size(*len)?;
+                Ok(this.emit_expr(
+                    out,
+                    naga::Expression::Splat {
+                        size: vs,
+                        value: scalar,
+                    },
+                ))
+            } else {
+                Ok(scalar)
+            }
+        };
+        let one = make_int_like(
+            self,
+            if signed {
+                naga::Literal::I32(1)
+            } else {
+                naga::Literal::U32(1)
+            },
+            out,
+        )?;
+        let safe_rhs = self.emit_expr(
+            out,
+            naga::Expression::Select {
+                condition: pred,
+                accept: rhs,
+                reject: one,
+            },
+        );
+        let safe_lhs = if signed {
+            let zero = make_int_like(self, naga::Literal::I32(0), out)?;
+            self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: pred,
+                    accept: lhs,
+                    reject: zero,
+                },
+            )
+        } else {
+            lhs
+        };
+        Ok((safe_lhs, safe_rhs))
+    }
+
     pub(super) fn emit_binop(
         &mut self,
         op: BinOp,
@@ -1227,6 +1292,7 @@ impl<'a> LowerCtx<'a> {
             BinOp::UDiv => {
                 let ml = self.mask_narrow_uint(lhs, ty_id, out)?;
                 let mr = self.mask_narrow_uint(rhs, ty_id, out)?;
+                let (ml, mr) = self.guard_predicated_int_div(ty_id, ml, mr, false, out)?;
                 self.emit_expr(
                     out,
                     naga::Expression::Binary {
@@ -1247,6 +1313,7 @@ impl<'a> LowerCtx<'a> {
             BinOp::URem => {
                 let ml = self.mask_narrow_uint(lhs, ty_id, out)?;
                 let mr = self.mask_narrow_uint(rhs, ty_id, out)?;
+                let (ml, mr) = self.guard_predicated_int_div(ty_id, ml, mr, false, out)?;
                 self.emit_expr(
                     out,
                     naga::Expression::Binary {
@@ -1267,6 +1334,7 @@ impl<'a> LowerCtx<'a> {
             BinOp::SDiv | BinOp::SRem => {
                 let sl = self.as_signed(lhs, ty_id, out)?;
                 let sr = self.as_signed(rhs, ty_id, out)?;
+                let (sl, sr) = self.guard_predicated_int_div(ty_id, sl, sr, true, out)?;
                 let nop = if op == BinOp::SDiv {
                     naga::BinaryOperator::Divide
                 } else {

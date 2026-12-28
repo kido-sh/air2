@@ -4985,3 +4985,255 @@ fn coalesced_subword_vectors_and_unaligned_partial_stores_gpu_numerical_e2e() {
         );
     }
 }
+
+#[test]
+fn predicated_int_div_rem_inactive_lanes_gpu_numerical_e2e() {
+    use air2_core::air_ir::{
+        AirBasicBlock, AirConst, AirFunction, AirInst, AirMd, AirModule, AirType, AirValue,
+        AirValueKind, BinOp, CmpPred, MdId,
+    };
+
+    let mut m = AirModule {
+        target_triple: String::new(),
+        data_layout: String::new(),
+        types: Vec::new(),
+        module_values: Vec::new(),
+        globals: Vec::new(),
+        functions: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+    };
+    let mut push_ty = |t: AirType| -> usize {
+        let id = m.types.len();
+        m.types.push(t);
+        id
+    };
+    let ty_void = push_ty(AirType::Void);
+    let ty_i1 = push_ty(AirType::Int(1));
+    let ty_i32 = push_ty(AirType::Int(32));
+    let ty_ptr = push_ty(AirType::Pointer {
+        pointee: Some(ty_i32),
+        addr_space: 1,
+    });
+    let ty_fn = push_ty(AirType::Function {
+        ret: ty_void,
+        params: vec![ty_ptr, ty_i32],
+        vararg: false,
+    });
+    let ty_sum = push_ty(AirType::Function {
+        ret: ty_i32,
+        params: vec![ty_i32],
+        vararg: false,
+    });
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_sum, kind: AirValueKind::Function(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(100)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0x8000_0000)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(3)) },
+    ];
+    let base = m.module_values.len();
+    let (a_out, a_tid) = (base, base + 1);
+    let (v_cmp, v_sdiv_rhs, v_ud, v_ur, v_sd, v_sr, v_s0, v_s1, v_s2, v_sum, v_po) = (
+        base + 2,
+        base + 3,
+        base + 4,
+        base + 5,
+        base + 6,
+        base + 7,
+        base + 8,
+        base + 9,
+        base + 10,
+        base + 11,
+        base + 12,
+    );
+    m.functions.push(AirFunction {
+        name: "pred_div_rem_e2e".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_ptr, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Cmp {
+                        result: v_cmp,
+                        ty: ty_i1,
+                        pred: CmpPred::IUge,
+                        lhs: a_tid,
+                        rhs: 7,
+                    },
+                    AirInst::CondBr {
+                        cond: v_cmp,
+                        true_dest: 1,
+                        false_dest: 2,
+                    },
+                ],
+            },
+            AirBasicBlock {
+                insts: vec![
+                    // For lane 1 (inactive), sdiv_rhs = 1 - 2 = -1 while lhs = INT_MIN!
+                    // For lane 0 (inactive), a_tid = 0 (div-by-zero!).
+                    AirInst::BinOp {
+                        result: v_sdiv_rhs,
+                        ty: ty_i32,
+                        op: BinOp::Sub,
+                        lhs: a_tid,
+                        rhs: 4,
+                    },
+                    AirInst::BinOp { result: v_ud, ty: ty_i32, op: BinOp::UDiv, lhs: 5, rhs: a_tid },
+                    AirInst::BinOp { result: v_ur, ty: ty_i32, op: BinOp::URem, lhs: 5, rhs: a_tid },
+                    AirInst::BinOp {
+                        result: v_sd,
+                        ty: ty_i32,
+                        op: BinOp::SDiv,
+                        lhs: 6,
+                        rhs: v_sdiv_rhs,
+                    },
+                    AirInst::BinOp {
+                        result: v_sr,
+                        ty: ty_i32,
+                        op: BinOp::SRem,
+                        lhs: 6,
+                        rhs: v_sdiv_rhs,
+                    },
+                    AirInst::BinOp { result: v_s0, ty: ty_i32, op: BinOp::Add, lhs: v_ud, rhs: v_ur },
+                    AirInst::BinOp { result: v_s1, ty: ty_i32, op: BinOp::Add, lhs: v_s0, rhs: v_sd },
+                    AirInst::BinOp { result: v_s2, ty: ty_i32, op: BinOp::Add, lhs: v_s1, rhs: v_sr },
+                    AirInst::Call { result: Some(v_sum), ty: ty_i32, callee: 1, args: vec![v_s2] },
+                    AirInst::Gep {
+                        result: v_po,
+                        ty: ty_ptr,
+                        source_elem_ty: Some(ty_i32),
+                        base: a_out,
+                        indices: vec![a_tid],
+                    },
+                    AirInst::Store { ptr: v_po, val: v_sum, align: 4 },
+                    AirInst::Br { dest: 2 },
+                ],
+            },
+            AirBasicBlock {
+                insts: vec![AirInst::Ret { val: None }],
+            },
+        ],
+    });
+    m.functions.push(AirFunction {
+        name: "air.simd_sum.u.i32".to_string(),
+        value_id: 1,
+        func_ty: ty_sum,
+        ret_ty: ty_i32,
+        param_tys: vec![ty_i32],
+        is_proto: true,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: Vec::new(),
+        blocks: Vec::new(),
+    });
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let opts = CompileOptions {
+        matrix_tier: SubgroupMatrixTier::Baseline,
+        workgroup_size: [32, 1, 1],
+        ..Default::default()
+    };
+    let lowered = air2_naga::lower_kernel(&m, "pred_div_rem_e2e", &opts).unwrap();
+    let wgsl = to_wgsl(&lowered).unwrap();
+    validate_pure_baseline_wgsl(&wgsl, "pred_div_rem_e2e");
+    assert!(wgsl.contains("select(1u,") && wgsl.contains("select(1i,") && wgsl.contains("select(0i,"));
+
+    let spv_words = air2_naga::to_spirv(&lowered).expect("to_spirv must succeed");
+    let spv_bytes: Vec<u8> = spv_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let parsed_spv = naga::front::spv::parse_u8_slice(
+        &spv_bytes,
+        &naga::front::spv::Options {
+            adjust_coordinate_space: false,
+            strict_capabilities: false,
+            block_ctx_dump_prefix: None,
+        },
+    )
+    .expect("predicated div/rem SPIR-V must parse cleanly");
+    let mut caps = naga::valid::Capabilities::all();
+    caps.remove(naga::valid::Capabilities::MESH_SHADER);
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+        .validate(&parsed_spv)
+        .expect("predicated div/rem SPIR-V must validate cleanly");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = WgpuHarness::try_new_with_subgroups(false) {
+        let sentinel = 0xCAFE_BABEu32;
+        let init = vec![sentinel; 32];
+        let res = gpu.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[(0, &u32_slice_to_bytes(&init), true)],
+            [1, 1, 1],
+        );
+        let got = bytes_to_u32_vec(&res[&0]);
+
+        let mut expected_sum = 0u32;
+        for tid in 3..32u32 {
+            let ud = 100u32 / tid;
+            let ur = 100u32 % tid;
+            let rhs_s = (tid as i32) - 2;
+            let sd = (i32::MIN / rhs_s) as u32;
+            let sr = (i32::MIN % rhs_s) as u32;
+            expected_sum = expected_sum
+                .wrapping_add(ud)
+                .wrapping_add(ur)
+                .wrapping_add(sd)
+                .wrapping_add(sr);
+        }
+        assert_eq!(got[0], sentinel, "inactive lane 0 must stay untouched");
+        assert_eq!(got[1], sentinel, "inactive lane 1 must stay untouched");
+        assert_eq!(got[2], sentinel, "inactive lane 2 must stay untouched");
+        for (tid, &val) in got.iter().enumerate().skip(3) {
+            assert_eq!(val, expected_sum, "active lane {tid} sum mismatch");
+        }
+    }
+}

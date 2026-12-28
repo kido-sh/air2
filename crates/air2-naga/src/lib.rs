@@ -548,8 +548,10 @@ fn rewrite_coop_mem_line(
 /// NDC coordinates remain untouched and Vulkan render passes handle Y-up via negative viewport height.
 /// `force_loop_bounding` is disabled because WebGPU's 64-bit loop-fuel counter is not a GPU
 /// watchdog on Vulkan and adds register pressure and branches across every loop.
-/// `emit_int_div_checks` is disabled because integer division/modulo by zero or signed `INT_MIN / -1`
-/// overflow is undefined behavior in both Metal and Vulkan SPIR-V, avoiding extra guard selects.
+/// `emit_int_div_checks` is disabled to avoid extra guard selects on active lanes: integer
+/// division/modulo by zero or signed `INT_MIN / -1` overflow yields an unspecified result in MSL
+/// and is undefined behavior in Vulkan SPIR-V, while predicated inactive lanes are explicitly
+/// guarded during lowering.
 #[cfg(any(feature = "spv", test))]
 pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
     let naga_stage = graphics::to_naga_stage(lowered.stage);

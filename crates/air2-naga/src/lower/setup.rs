@@ -28,7 +28,13 @@ pub(crate) struct MemoryUsagePrescan {
     /// True when any write had unresolved pointer provenance or pointer propagation did not
     /// converge, so unwritten `device` buffers must remain conservatively writable.
     pub(crate) has_unknown_write_provenance: bool,
+    /// True when any sub-word or atomic write had unresolved provenance (or propagation was
+    /// incomplete), requiring conservative atomic backing on writable storage/workgroup buffers.
+    pub(crate) has_unknown_atomic_provenance: bool,
 }
+
+const MAX_AGG_PTR_PATHS: usize = 64;
+const MAX_AGG_PTR_ARRAY_LEN: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PtrAlign4 {
@@ -510,8 +516,9 @@ impl<'a> LowerCtx<'a> {
         };
 
         let mut state: HashMap<ValueId, Option<PtrAlign4>> = HashMap::new();
+        let mut agg_align: HashMap<ValueId, Option<PtrAlign4>> = HashMap::new();
         let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
-        let mut ptr_parent: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut ptr_parents: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
 
         // Roots guaranteed 4-byte aligned (entry buffer args start at byte offset 0;
         // helper pointer params inherit exact/word/dynamic alignment from their PtrInfo offset).
@@ -541,7 +548,7 @@ impl<'a> LowerCtx<'a> {
                         state.insert(*result, Some(PtrAlign4::Exact(0)));
                     }
                     AirInst::Gep { result, base, .. } => {
-                        ptr_parent.insert(*result, *base);
+                        ptr_parents.entry(*result).or_default().push(*base);
                     }
                     AirInst::Cast {
                         result,
@@ -549,12 +556,33 @@ impl<'a> LowerCtx<'a> {
                         operand,
                         ..
                     } => {
-                        ptr_parent.insert(*result, *operand);
+                        ptr_parents.entry(*result).or_default().push(*operand);
                     }
                     AirInst::Freeze { result, ty, val }
                         if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) =>
                     {
-                        ptr_parent.insert(*result, *val);
+                        ptr_parents.entry(*result).or_default().push(*val);
+                    }
+                    AirInst::Select {
+                        result,
+                        ty,
+                        true_val,
+                        false_val,
+                        ..
+                    } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                        let e = ptr_parents.entry(*result).or_default();
+                        e.push(*true_val);
+                        e.push(*false_val);
+                    }
+                    AirInst::Phi {
+                        result,
+                        ty,
+                        incoming,
+                    } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
+                        let e = ptr_parents.entry(*result).or_default();
+                        for &(v, _) in incoming {
+                            e.push(v);
+                        }
                     }
                     AirInst::Cast {
                         result,
@@ -567,9 +595,6 @@ impl<'a> LowerCtx<'a> {
                         result: Some(res),
                         ty,
                         ..
-                    }
-                    | AirInst::ExtractValue {
-                        result: res, ty, ..
                     } => {
                         if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
                             state.insert(*res, Some(PtrAlign4::Unknown));
@@ -579,24 +604,59 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
-
-        let find_alloca_root = |mut cur: ValueId| -> Option<ValueId> {
-            let mut seen = BTreeSet::new();
-            while seen.insert(cur) {
-                if alloca_ids.contains(&cur) {
-                    return Some(cur);
+        let mod_len = self.air.module_values.len();
+        for (vid, v) in self
+            .air
+            .module_values
+            .iter()
+            .enumerate()
+            .chain(
+                self.func
+                    .local_values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (mod_len + i, v)),
+            )
+        {
+            match &v.kind {
+                AirValueKind::Const(AirConst::ConstGep { base, .. }) => {
+                    ptr_parents.entry(vid).or_default().push(*base);
                 }
-                if let Some(&p) = ptr_parent.get(&cur) {
-                    cur = p;
-                } else {
-                    break;
+                AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
+                    ptr_parents.entry(vid).or_default().push(*val);
                 }
+                _ => {}
             }
-            None
+        }
+
+        // Collect all reachable alloca roots plus whether any non-alloca root is reachable.
+        let find_alloca_roots = |start: ValueId| -> (Vec<ValueId>, bool) {
+            let mut roots = Vec::new();
+            let mut has_non_alloca = false;
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![start];
+            while let Some(cur) = stack.pop() {
+                if !seen.insert(cur) {
+                    continue;
+                }
+                if alloca_ids.contains(&cur) {
+                    roots.push(cur);
+                    continue;
+                }
+                if let Some(ps) = ptr_parents.get(&cur) {
+                    if !ps.is_empty() {
+                        for &p in ps {
+                            stack.push(p);
+                        }
+                        continue;
+                    }
+                }
+                has_non_alloca = true;
+            }
+            (roots, has_non_alloca)
         };
 
         let mut alloca_stored_align: HashMap<ValueId, Option<PtrAlign4>> = HashMap::new();
-        let mod_len = self.air.module_values.len();
         let phi_count: usize = self
             .func
             .blocks
@@ -605,6 +665,7 @@ impl<'a> LowerCtx<'a> {
             .filter(|i| matches!(i, AirInst::Phi { .. }))
             .count();
         let max_iters = (self.func.blocks.len() * 4 + phi_count * 2).clamp(32, 1024);
+        let mut converged = false;
 
         for _ in 0..max_iters {
             let mut changed = false;
@@ -680,15 +741,23 @@ impl<'a> LowerCtx<'a> {
                                 changed = true;
                             }
                         }
-                        AirInst::Freeze { result, ty, val }
-                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) =>
-                        {
-                            let next = state.get(val).copied().flatten();
-                            let cur = state.get(result).copied().flatten();
-                            let merged = join(cur, next);
-                            if merged != cur {
-                                state.insert(*result, merged);
-                                changed = true;
+                        AirInst::Freeze { result, ty, val } => {
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                                let next = state.get(val).copied().flatten();
+                                let cur = state.get(result).copied().flatten();
+                                let merged = join(cur, next);
+                                if merged != cur {
+                                    state.insert(*result, merged);
+                                    changed = true;
+                                }
+                            } else if Self::type_contains_pointer(self.air, *ty, 0) {
+                                let next = agg_align.get(val).copied().flatten();
+                                let cur = agg_align.get(result).copied().flatten();
+                                let merged = join(cur, next);
+                                if merged != cur {
+                                    agg_align.insert(*result, merged);
+                                    changed = true;
+                                }
                             }
                         }
                         AirInst::Select {
@@ -697,40 +766,133 @@ impl<'a> LowerCtx<'a> {
                             true_val,
                             false_val,
                             ..
-                        } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
-                            let next = join(
-                                state.get(true_val).copied().flatten(),
-                                state.get(false_val).copied().flatten(),
-                            );
-                            let cur = state.get(result).copied().flatten();
-                            let merged = join(cur, next);
-                            if merged != cur {
-                                state.insert(*result, merged);
-                                changed = true;
+                        } => {
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                                let next = join(
+                                    state.get(true_val).copied().flatten(),
+                                    state.get(false_val).copied().flatten(),
+                                );
+                                let cur = state.get(result).copied().flatten();
+                                let merged = join(cur, next);
+                                if merged != cur {
+                                    state.insert(*result, merged);
+                                    changed = true;
+                                }
+                            } else if Self::type_contains_pointer(self.air, *ty, 0) {
+                                let next = join(
+                                    agg_align.get(true_val).copied().flatten(),
+                                    agg_align.get(false_val).copied().flatten(),
+                                );
+                                let cur = agg_align.get(result).copied().flatten();
+                                let merged = join(cur, next);
+                                if merged != cur {
+                                    agg_align.insert(*result, merged);
+                                    changed = true;
+                                }
                             }
                         }
                         AirInst::Phi {
                             result,
                             ty,
                             incoming,
-                        } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
-                            let mut acc = None;
-                            for &(v, _) in incoming {
-                                acc = join(acc, state.get(&v).copied().flatten());
+                        } => {
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                                let mut acc = None;
+                                for &(v, _) in incoming {
+                                    acc = join(acc, state.get(&v).copied().flatten());
+                                }
+                                let cur = state.get(result).copied().flatten();
+                                let merged = join(cur, acc);
+                                if merged != cur {
+                                    state.insert(*result, merged);
+                                    changed = true;
+                                }
+                            } else if Self::type_contains_pointer(self.air, *ty, 0) {
+                                let mut acc = None;
+                                for &(v, _) in incoming {
+                                    acc = join(acc, agg_align.get(&v).copied().flatten());
+                                }
+                                let cur = agg_align.get(result).copied().flatten();
+                                let merged = join(cur, acc);
+                                if merged != cur {
+                                    agg_align.insert(*result, merged);
+                                    changed = true;
+                                }
                             }
-                            let cur = state.get(result).copied().flatten();
-                            let merged = join(cur, acc);
+                        }
+                        AirInst::InsertValue {
+                            result,
+                            agg,
+                            elem,
+                            ..
+                        } => {
+                            let mut next = agg_align.get(agg).copied().flatten();
+                            if let Ok(ev) = self.air.resolve_value(self.func, *elem) {
+                                if matches!(self.air.get_type(ev.ty), Ok(AirType::Pointer { .. })) {
+                                    next = join(next, state.get(elem).copied().flatten());
+                                } else if Self::type_contains_pointer(self.air, ev.ty, 0) {
+                                    next = join(next, agg_align.get(elem).copied().flatten());
+                                }
+                            }
+                            let cur = agg_align.get(result).copied().flatten();
+                            let merged = join(cur, next);
                             if merged != cur {
-                                state.insert(*result, merged);
+                                agg_align.insert(*result, merged);
                                 changed = true;
+                            }
+                        }
+                        AirInst::ExtractValue {
+                            result, ty, agg, ..
+                        } => {
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                                let next = agg_align
+                                    .get(agg)
+                                    .copied()
+                                    .flatten()
+                                    .or(Some(PtrAlign4::Unknown));
+                                let cur = state.get(result).copied().flatten();
+                                let merged = join(cur, next);
+                                if merged != cur {
+                                    state.insert(*result, merged);
+                                    changed = true;
+                                }
+                            } else if Self::type_contains_pointer(self.air, *ty, 0) {
+                                let next = agg_align
+                                    .get(agg)
+                                    .copied()
+                                    .flatten()
+                                    .or(Some(PtrAlign4::Unknown));
+                                let cur = agg_align.get(result).copied().flatten();
+                                let merged = join(cur, next);
+                                if merged != cur {
+                                    agg_align.insert(*result, merged);
+                                    changed = true;
+                                }
                             }
                         }
                         AirInst::Store { ptr, val, .. } => {
                             if let Ok(v) = self.air.resolve_value(self.func, *val) {
-                                if matches!(self.air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
-                                    if let Some(root) = find_alloca_root(*ptr) {
-                                        let cur = alloca_stored_align.get(&root).copied().flatten();
-                                        let next = state.get(val).copied().flatten();
+                                let stored_st = if matches!(
+                                    self.air.get_type(v.ty),
+                                    Ok(AirType::Pointer { .. })
+                                ) {
+                                    Some(state.get(val).copied().flatten())
+                                } else if Self::type_contains_pointer(self.air, v.ty, 0) {
+                                    Some(
+                                        agg_align
+                                            .get(val)
+                                            .copied()
+                                            .flatten()
+                                            .or(Some(PtrAlign4::Unknown)),
+                                    )
+                                } else {
+                                    None
+                                };
+                                if let Some(next) = stored_st {
+                                    let (roots, _) = find_alloca_roots(*ptr);
+                                    for root in roots {
+                                        let cur =
+                                            alloca_stored_align.get(&root).copied().flatten();
                                         let merged = join(cur, next);
                                         if merged != cur {
                                             alloca_stored_align.insert(root, merged);
@@ -742,17 +904,75 @@ impl<'a> LowerCtx<'a> {
                         }
                         AirInst::Load {
                             result, ty, ptr, ..
-                        } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
-                            let next = if let Some(root) = find_alloca_root(*ptr) {
-                                alloca_stored_align.get(&root).copied().flatten()
-                            } else {
-                                Some(PtrAlign4::Unknown)
-                            };
-                            let cur = state.get(result).copied().flatten();
-                            let merged = join(cur, next);
-                            if merged != cur {
-                                state.insert(*result, merged);
-                                changed = true;
+                        } => {
+                            let is_ptr =
+                                matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. }));
+                            if is_ptr || Self::type_contains_pointer(self.air, *ty, 0) {
+                                let (roots, has_non_alloca) = find_alloca_roots(*ptr);
+                                let mut next = if has_non_alloca || roots.is_empty() {
+                                    Some(PtrAlign4::Unknown)
+                                } else {
+                                    None
+                                };
+                                for root in roots {
+                                    next = join(
+                                        next,
+                                        alloca_stored_align.get(&root).copied().flatten(),
+                                    );
+                                }
+                                if is_ptr {
+                                    let cur = state.get(result).copied().flatten();
+                                    let merged = join(cur, next);
+                                    if merged != cur {
+                                        state.insert(*result, merged);
+                                        changed = true;
+                                    }
+                                } else {
+                                    let cur = agg_align.get(result).copied().flatten();
+                                    let merged = join(cur, next);
+                                    if merged != cur {
+                                        agg_align.insert(*result, merged);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        AirInst::Call { callee, args, .. } => {
+                            if let Some(cname) = self.callee_name(*callee) {
+                                if (cname.starts_with("llvm.memcpy.")
+                                    || cname.starts_with("llvm.memmove."))
+                                    && args.len() >= 2
+                                {
+                                    let (dst_roots, _) = find_alloca_roots(args[0]);
+                                    if !dst_roots.is_empty() {
+                                        let (src_roots, src_non_alloca) =
+                                            find_alloca_roots(args[1]);
+                                        let mut src_st = if src_non_alloca || src_roots.is_empty() {
+                                            Some(PtrAlign4::Unknown)
+                                        } else {
+                                            None
+                                        };
+                                        for sr in src_roots {
+                                            src_st = join(
+                                                src_st,
+                                                alloca_stored_align.get(&sr).copied().flatten(),
+                                            );
+                                        }
+                                        if src_st.is_some() {
+                                            for dr in dst_roots {
+                                                let cur = alloca_stored_align
+                                                    .get(&dr)
+                                                    .copied()
+                                                    .flatten();
+                                                let merged = join(cur, src_st);
+                                                if merged != cur {
+                                                    alloca_stored_align.insert(dr, merged);
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         _ => {}
@@ -760,6 +980,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             if !changed {
+                converged = true;
                 break;
             }
         }
@@ -768,13 +989,16 @@ impl<'a> LowerCtx<'a> {
         let mut misaligned4 = BTreeSet::new();
         for (vid, st) in state {
             match st {
-                Some(PtrAlign4::Exact(0)) => {
+                Some(PtrAlign4::Exact(0)) if converged => {
                     align4.insert(vid);
                 }
-                Some(PtrAlign4::Exact(_) | PtrAlign4::Misaligned) => {
+                Some(PtrAlign4::Exact(r)) if r != 0 => {
                     misaligned4.insert(vid);
                 }
-                Some(PtrAlign4::Unknown) | None => {}
+                Some(PtrAlign4::Misaligned) => {
+                    misaligned4.insert(vid);
+                }
+                _ => {}
             }
         }
         (align4, misaligned4)
@@ -861,9 +1085,9 @@ impl<'a> LowerCtx<'a> {
         }
 
         // Track pointer provenance through pointer-bearing aggregates (`InsertValue`/`ExtractValue`,
-        // `Phi`, `Select`) and pointer stores/loads through allocas.
-        let has_unknown_write_provenance =
-            !Self::propagate_agg_and_alloca_ptr_parents(self.air, self.func, &mut parent);
+        // `Phi`, `Select`, aggregate `Load`/`Store`) and pointer stores/loads/copies through allocas.
+        let propagation_complete =
+            Self::propagate_agg_and_alloca_ptr_parents(self.air, self.func, &mut parent);
 
         let find_roots = |start: ValueId| -> Vec<ValueId> {
             let mut roots = Vec::new();
@@ -901,13 +1125,19 @@ impl<'a> LowerCtx<'a> {
             accessed: BTreeSet::new(),
             written: BTreeSet::new(),
             atomic: BTreeSet::new(),
-            has_unknown_write_provenance,
+            has_unknown_write_provenance: !propagation_complete,
+            has_unknown_atomic_provenance: false,
         };
         let record_write =
             |usage: &mut MemoryUsagePrescan, dst_ptr: ValueId, is_atomic_write: bool| {
                 let roots = find_roots(dst_ptr);
-                if roots.is_empty() || roots.iter().any(|&r| !is_known_or_null_root(r)) {
+                let has_unknown =
+                    roots.is_empty() || roots.iter().any(|&r| !is_known_or_null_root(r));
+                if has_unknown {
                     usage.has_unknown_write_provenance = true;
+                }
+                if is_atomic_write && (has_unknown || !propagation_complete) {
+                    usage.has_unknown_atomic_provenance = true;
                 }
                 for r in roots {
                     usage.accessed.insert(r);
@@ -928,12 +1158,13 @@ impl<'a> LowerCtx<'a> {
                     }
                     AirInst::Store { ptr, val, align } => {
                         let aligned4 = self.is_ptr_word_aligned(*ptr, *align);
-                        let subword = self
-                            .air
-                            .resolve_value(self.func, *val)
-                            .ok()
-                            .map(|v| self.type_has_subword_stores(v.ty, aligned4, 0))
-                            .unwrap_or(false);
+                        let subword = self.ptr_misaligned4.contains(ptr)
+                            || self
+                                .air
+                                .resolve_value(self.func, *val)
+                                .ok()
+                                .map(|v| self.type_has_subword_stores(v.ty, aligned4, 0))
+                                .unwrap_or(false);
                         record_write(&mut usage, *ptr, subword);
                     }
                     AirInst::AtomicRmw { ptr, .. } => {
@@ -945,51 +1176,63 @@ impl<'a> LowerCtx<'a> {
                                 usage.accessed.insert(r);
                             }
                         }
-                        if let Some(cname) = self.callee_name(*callee) {
-                            if cname.starts_with("air.atomic.") && !args.is_empty() {
-                                record_write(&mut usage, args[0], true);
-                                if cname.contains(".cmpxchg.") && args.len() >= 2 {
-                                    record_write(&mut usage, args[1], false);
-                                }
-                            } else if (cname.starts_with("llvm.memset")
-                                || cname.starts_with("llvm.memcpy")
-                                || cname.starts_with("llvm.memmove"))
-                                && !args.is_empty()
-                            {
-                                // Only mark destination root atomic when sub-word byte writes can
-                                // actually occur (unaligned destination or non-4B-multiple length).
-                                // Aligned full-word copies/fills write complete 32-bit words and
-                                // never need atomic read-modify-write masking.
-                                let aligned_word_memop = self.ptr_align4.contains(&args[0])
-                                    && args
-                                        .get(2)
-                                        .and_then(|&l| self.const_u32(l))
-                                        .is_some_and(|len| (len & 3) == 0);
-                                record_write(&mut usage, args[0], !aligned_word_memop);
-                            } else if cname.starts_with("air.simdgroup_matrix_8x8_store")
-                                && args.len() >= 2
-                            {
-                                let subword = self
-                                    .air
-                                    .resolve_value(self.func, args[0])
-                                    .ok()
-                                    .and_then(|v| self.simdgroup_mat_elem_type(v.ty).ok())
-                                    .map(|(elem_ty, _)| {
-                                        self.type_has_subword_stores(elem_ty, false, 0)
-                                    })
-                                    .unwrap_or(false);
-                                record_write(&mut usage, args[1], subword);
+                        match self.air.resolve_value(self.func, *callee) {
+                            Ok(AirValue {
+                                kind: AirValueKind::Function(ci),
+                                ..
+                            }) if self.helpers.contains_key(ci) => {
+                                // Outlined helpers are verified read-only on `addr_space 1..=3`
+                                // pointer params by `helper_pointer_params_are_safe` in `inline.rs`.
                             }
-                        } else {
-                            let is_outlined_helper = matches!(
-                                self.air.resolve_value(self.func, *callee),
-                                Ok(AirValue {
-                                    kind: AirValueKind::Function(ci),
-                                    ..
-                                }) if self.helpers.contains_key(ci)
-                            );
-                            if !is_outlined_helper {
+                            Ok(AirValue {
+                                kind: AirValueKind::Function(ci),
+                                ..
+                            }) if !self.air.functions[*ci].is_proto
+                                && !self.air.functions[*ci].blocks.is_empty() =>
+                            {
                                 usage.has_unknown_write_provenance = true;
+                                usage.has_unknown_atomic_provenance = true;
+                            }
+                            _ => {
+                                if let Some(cname) = self.callee_name(*callee) {
+                                    if cname.starts_with("air.atomic.") && !args.is_empty() {
+                                        record_write(&mut usage, args[0], true);
+                                        if cname.contains(".cmpxchg.") && args.len() >= 2 {
+                                            record_write(&mut usage, args[1], false);
+                                        }
+                                    } else if (cname.starts_with("llvm.memset")
+                                        || cname.starts_with("llvm.memcpy")
+                                        || cname.starts_with("llvm.memmove"))
+                                        && !args.is_empty()
+                                    {
+                                        // Only mark destination root atomic when sub-word byte writes can
+                                        // actually occur (unaligned destination or non-4B-multiple length).
+                                        // Aligned full-word copies/fills write complete 32-bit words and
+                                        // never need atomic read-modify-write masking.
+                                        let aligned_word_memop = self.ptr_align4.contains(&args[0])
+                                            && args
+                                                .get(2)
+                                                .and_then(|&l| self.const_u32(l))
+                                                .is_some_and(|len| (len & 3) == 0);
+                                        record_write(&mut usage, args[0], !aligned_word_memop);
+                                    } else if cname.starts_with("air.simdgroup_matrix_8x8_store")
+                                        && args.len() >= 2
+                                    {
+                                        let subword = self
+                                            .air
+                                            .resolve_value(self.func, args[0])
+                                            .ok()
+                                            .and_then(|v| self.simdgroup_mat_elem_type(v.ty).ok())
+                                            .map(|(elem_ty, _)| {
+                                                self.type_has_subword_stores(elem_ty, false, 0)
+                                            })
+                                            .unwrap_or(false);
+                                        record_write(&mut usage, args[1], subword);
+                                    }
+                                } else {
+                                    usage.has_unknown_write_provenance = true;
+                                    usage.has_unknown_atomic_provenance = true;
+                                }
                             }
                         }
                     }
@@ -1009,9 +1252,84 @@ impl<'a> LowerCtx<'a> {
         usage
     }
 
+    /// Returns true if `ty_id` is a pointer or recursively contains any pointer field/element.
+    fn type_contains_pointer(air: &AirModule, ty_id: TypeId, depth: u32) -> bool {
+        if depth > MAX_RECURSION_DEPTH {
+            return true;
+        }
+        match air.get_type(ty_id) {
+            Ok(AirType::Pointer { .. }) => true,
+            Ok(AirType::Struct { fields, .. }) => fields
+                .iter()
+                .any(|&fty| Self::type_contains_pointer(air, fty, depth + 1)),
+            Ok(AirType::Array { elem, len }) => {
+                *len > 0 && Self::type_contains_pointer(air, *elem, depth + 1)
+            }
+            Ok(AirType::Vector { elem, len }) => {
+                *len > 0 && Self::type_contains_pointer(air, *elem, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Enumerate every `InsertValue`/`ExtractValue` index path to pointer leaves inside `ty_id`.
+    /// Returns `false` if traversal hit recursion/size limits (caller treats provenance incomplete).
+    fn collect_agg_ptr_paths(
+        air: &AirModule,
+        ty_id: TypeId,
+        prefix: &mut Vec<u32>,
+        depth: u32,
+        out: &mut Vec<Vec<u32>>,
+    ) -> bool {
+        if depth > MAX_RECURSION_DEPTH {
+            return false;
+        }
+        match air.get_type(ty_id) {
+            Ok(AirType::Pointer { .. }) => {
+                if out.len() >= MAX_AGG_PTR_PATHS {
+                    return false;
+                }
+                out.push(prefix.clone());
+                true
+            }
+            Ok(AirType::Struct { fields, .. }) => {
+                for (i, &fty) in fields.iter().enumerate() {
+                    prefix.push(i as u32);
+                    let ok = Self::collect_agg_ptr_paths(air, fty, prefix, depth + 1, out);
+                    prefix.pop();
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            }
+            Ok(AirType::Array { elem, len }) => {
+                if *len == 0 || !Self::type_contains_pointer(air, *elem, depth + 1) {
+                    return true;
+                }
+                if *len > MAX_AGG_PTR_ARRAY_LEN {
+                    return false;
+                }
+                for i in 0..(*len as u32) {
+                    prefix.push(i);
+                    let ok = Self::collect_agg_ptr_paths(air, *elem, prefix, depth + 1, out);
+                    prefix.pop();
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            }
+            Ok(AirType::Vector { elem, len }) => {
+                *len == 0 || !Self::type_contains_pointer(air, *elem, depth + 1)
+            }
+            _ => true,
+        }
+    }
+
     /// Propagate pointer provenance through pointer-bearing aggregates (`InsertValue`/`ExtractValue`,
-    /// aggregate `Phi`/`Select`) and pointer/aggregate stores & loads through allocas.
-    /// Returns `true` if fixed-point propagation converged within the iteration bound.
+    /// aggregate `Phi`/`Select`), pointer/aggregate stores & loads, and alloca-to-alloca copies.
+    /// Returns `true` if fixed-point propagation converged completely within bounds.
     pub(crate) fn propagate_agg_and_alloca_ptr_parents(
         air: &AirModule,
         func: &AirFunction,
@@ -1019,6 +1337,7 @@ impl<'a> LowerCtx<'a> {
     ) -> bool {
         let mut agg_fields: HashMap<(ValueId, Vec<u32>), Vec<ValueId>> = HashMap::new();
         let mut alloca_parents: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        let mut complete = true;
 
         let walk_to_roots = |start: ValueId, parent: &HashMap<ValueId, Vec<ValueId>>| -> Vec<ValueId> {
             let mut roots = Vec::new();
@@ -1194,11 +1513,61 @@ impl<'a> LowerCtx<'a> {
                         }
                         AirInst::Load {
                             result, ty, ptr, ..
-                        } if matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
-                            for root in walk_to_roots(*ptr, parent) {
-                                if let Some(vals) = alloca_parents.get(&root) {
-                                    let e = parent.entry(*result).or_default();
-                                    changed |= merge_vec(e, vals);
+                        } => {
+                            if matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                                for root in walk_to_roots(*ptr, parent) {
+                                    if let Some(vals) = alloca_parents.get(&root) {
+                                        let e = parent.entry(*result).or_default();
+                                        changed |= merge_vec(e, vals);
+                                    }
+                                }
+                            } else if Self::type_contains_pointer(air, *ty, 0) {
+                                let mut paths = Vec::new();
+                                if !Self::collect_agg_ptr_paths(
+                                    air,
+                                    *ty,
+                                    &mut Vec::new(),
+                                    0,
+                                    &mut paths,
+                                ) {
+                                    complete = false;
+                                }
+                                if !paths.is_empty() {
+                                    for root in walk_to_roots(*ptr, parent) {
+                                        if let Some(vals) = alloca_parents.get(&root) {
+                                            for path in &paths {
+                                                let e = agg_fields
+                                                    .entry((*result, path.clone()))
+                                                    .or_default();
+                                                changed |= merge_vec(e, vals);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        AirInst::Call { callee, args, .. } if args.len() >= 2 => {
+                            if let Ok(AirValue {
+                                kind: AirValueKind::Function(ci),
+                                ..
+                            }) = air.resolve_value(func, *callee)
+                            {
+                                let cname = air.functions[*ci].name.as_str();
+                                if cname.starts_with("llvm.memcpy.")
+                                    || cname.starts_with("llvm.memmove.")
+                                {
+                                    let mut src_vals = Vec::new();
+                                    for src_root in walk_to_roots(args[1], parent) {
+                                        if let Some(vals) = alloca_parents.get(&src_root) {
+                                            merge_vec(&mut src_vals, vals);
+                                        }
+                                    }
+                                    if !src_vals.is_empty() {
+                                        for dst_root in walk_to_roots(args[0], parent) {
+                                            let e = alloca_parents.entry(dst_root).or_default();
+                                            changed |= merge_vec(e, &src_vals);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1207,7 +1576,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             if !changed {
-                return true;
+                return complete;
             }
         }
         false
@@ -1325,6 +1694,14 @@ impl<'a> LowerCtx<'a> {
         }
         if meta.addr_space == 3 {
             // Dynamic threadgroup shared memory pointer parameter.
+            if !accessed_roots.contains(&arg_val_id) {
+                self.ptr_bases.insert(arg_val_id, PtrBase::DisabledFc);
+                self.ptr_info.insert(
+                    arg_val_id,
+                    PtrInfo::single(PtrBase::DisabledFc, ByteOffset::Const(0)),
+                );
+                return Ok(());
+            }
             self.has_user_workgroup_mem = true;
             let max_wg_bytes = self.options.effective_max_workgroup_memory();
             let bytes = self.options.dynamic_threadgroup_bytes.clamp(4, max_wg_bytes);
@@ -1339,7 +1716,8 @@ impl<'a> LowerCtx<'a> {
                 )));
             }
             let words = bytes.div_ceil(4).max(1);
-            let is_atomic = atomic_roots.contains(&arg_val_id);
+            let is_atomic =
+                atomic_roots.contains(&arg_val_id) || mem_usage.has_unknown_atomic_provenance;
             let elem_ty = if is_atomic {
                 add_type(
                     &mut self.module,
@@ -1448,7 +1826,10 @@ impl<'a> LowerCtx<'a> {
                     return Ok(());
                 }
             }
-            let is_atomic = atomic_roots.contains(&arg_val_id);
+            let is_atomic = atomic_roots.contains(&arg_val_id)
+                || (mem_usage.has_unknown_atomic_provenance
+                    && meta.addr_space == 1
+                    && meta.is_writable);
             let is_written = written_roots.contains(&arg_val_id);
             // Read-only storage buffers (`var<storage, read>` / SPIR-V `NonWritable`) are uniform
             // in WGSL, avoid unnecessary storage write barriers on Vulkan, and are required in
@@ -1737,7 +2118,7 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn setup_module_globals(
         &mut self,
-        atomic_roots: &BTreeSet<ValueId>,
+        mem_usage: &MemoryUsagePrescan,
     ) -> Result<(), AirError> {
         // Collect global ValueIds actually referenced by the kernel function so we don't emit
         // unused threadgroup arrays from other kernels in the same .metallib!
@@ -1798,7 +2179,9 @@ impl<'a> LowerCtx<'a> {
                 continue;
             }
             if gv.addr_space == 3 {
-                self.has_user_workgroup_mem = true;
+                if mem_usage.accessed.contains(&gv.value_id) {
+                    self.has_user_workgroup_mem = true;
+                }
                 let (sz, _) = self.air.type_layout(gv.value_ty, 0)?;
                 self.total_workgroup_bytes = self
                     .total_workgroup_bytes
@@ -1812,7 +2195,8 @@ impl<'a> LowerCtx<'a> {
                     )));
                 }
                 let words = sz.div_ceil(4).max(1);
-                let is_atomic = atomic_roots.contains(&gv.value_id);
+                let is_atomic = mem_usage.atomic.contains(&gv.value_id)
+                    || mem_usage.has_unknown_atomic_provenance;
                 let elem_ty = if is_atomic {
                     add_type(
                         &mut self.module,

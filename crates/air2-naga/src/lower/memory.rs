@@ -600,234 +600,10 @@ impl<'a> LowerCtx<'a> {
                 }
                 // Coalesced 4-byte-aligned full-word vector loads: load each 32-bit word once
                 // and unpack sub-word lanes (`<4k x i8>`, `<2k x i16>`, `<2k x half>`, `<2k x bfloat>`).
-                if Self::is_pinfo_word_aligned(pinfo) && self.is_coalesced_subword_vector(elem, len)
+                if let Some(loaded) =
+                    self.try_emit_coalesced_subword_vec_load(pinfo, ty_id, elem, len, out)?
                 {
-                    let nty = self.lower_value_type(ty_id)?;
-                    match self.air.get_type(elem)? {
-                        AirType::Half => {
-                            if len == 2 {
-                                let w = self.load_u32_word_aligned(pinfo, out)?;
-                                return Ok(self.emit_expr(
-                                    out,
-                                    naga::Expression::Math {
-                                        fun: naga::MathFunction::Unpack2x16float,
-                                        arg: w,
-                                        arg1: None,
-                                        arg2: None,
-                                        arg3: None,
-                                    },
-                                ));
-                            }
-                            let mut comps = Vec::with_capacity(len as usize);
-                            for wi in 0..(len / 2) {
-                                let wp = if wi == 0 {
-                                    pinfo
-                                } else {
-                                    self.add_byte_offset(
-                                        pinfo,
-                                        ByteOffset::Const(i64::from(wi * 4)),
-                                        out,
-                                    )
-                                };
-                                let w = self.load_u32_word_aligned(wp, out)?;
-                                let u = self.emit_expr(
-                                    out,
-                                    naga::Expression::Math {
-                                        fun: naga::MathFunction::Unpack2x16float,
-                                        arg: w,
-                                        arg1: None,
-                                        arg2: None,
-                                        arg3: None,
-                                    },
-                                );
-                                comps.push(self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex { base: u, index: 0 },
-                                ));
-                                comps.push(self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex { base: u, index: 1 },
-                                ));
-                            }
-                            return Ok(self.emit_expr(
-                                out,
-                                naga::Expression::Compose {
-                                    ty: nty,
-                                    components: comps,
-                                },
-                            ));
-                        }
-                        AirType::Int(8) => {
-                            let m8 = self.add_pre_emit(naga::Expression::Literal(
-                                naga::Literal::U32(U8_MASK),
-                            ));
-                            let s8 =
-                                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(8)));
-                            let s16 = self
-                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
-                            let s24 = self
-                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(24)));
-                            let mut comps = Vec::with_capacity(len as usize);
-                            for wi in 0..(len / 4) {
-                                let wp = if wi == 0 {
-                                    pinfo
-                                } else {
-                                    self.add_byte_offset(
-                                        pinfo,
-                                        ByteOffset::Const(i64::from(wi * 4)),
-                                        out,
-                                    )
-                                };
-                                let w = self.load_u32_word_aligned(wp, out)?;
-                                let b0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: w,
-                                        right: m8,
-                                    },
-                                );
-                                let w8 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftRight,
-                                        left: w,
-                                        right: s8,
-                                    },
-                                );
-                                let b1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: w8,
-                                        right: m8,
-                                    },
-                                );
-                                let w16 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftRight,
-                                        left: w,
-                                        right: s16,
-                                    },
-                                );
-                                let b2 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: w16,
-                                        right: m8,
-                                    },
-                                );
-                                let b3 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftRight,
-                                        left: w,
-                                        right: s24,
-                                    },
-                                );
-                                comps.extend([b0, b1, b2, b3]);
-                            }
-                            return Ok(self.emit_expr(
-                                out,
-                                naga::Expression::Compose {
-                                    ty: nty,
-                                    components: comps,
-                                },
-                            ));
-                        }
-                        AirType::Int(16) => {
-                            let m16 = self.add_pre_emit(naga::Expression::Literal(
-                                naga::Literal::U32(U16_MASK),
-                            ));
-                            let s16 = self
-                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
-                            let mut comps = Vec::with_capacity(len as usize);
-                            for wi in 0..(len / 2) {
-                                let wp = if wi == 0 {
-                                    pinfo
-                                } else {
-                                    self.add_byte_offset(
-                                        pinfo,
-                                        ByteOffset::Const(i64::from(wi * 4)),
-                                        out,
-                                    )
-                                };
-                                let w = self.load_u32_word_aligned(wp, out)?;
-                                let h0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: w,
-                                        right: m16,
-                                    },
-                                );
-                                let h1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftRight,
-                                        left: w,
-                                        right: s16,
-                                    },
-                                );
-                                comps.extend([h0, h1]);
-                            }
-                            return Ok(self.emit_expr(
-                                out,
-                                naga::Expression::Compose {
-                                    ty: nty,
-                                    components: comps,
-                                },
-                            ));
-                        }
-                        AirType::BFloat => {
-                            let m16 = self.add_pre_emit(naga::Expression::Literal(
-                                naga::Literal::U32(U16_MASK),
-                            ));
-                            let s16 = self
-                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
-                            let mut comps = Vec::with_capacity(len as usize);
-                            for wi in 0..(len / 2) {
-                                let wp = if wi == 0 {
-                                    pinfo
-                                } else {
-                                    self.add_byte_offset(
-                                        pinfo,
-                                        ByteOffset::Const(i64::from(wi * 4)),
-                                        out,
-                                    )
-                                };
-                                let w = self.load_u32_word_aligned(wp, out)?;
-                                let h0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: w,
-                                        right: m16,
-                                    },
-                                );
-                                let h1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftRight,
-                                        left: w,
-                                        right: s16,
-                                    },
-                                );
-                                comps.push(self.bf16_u16_to_f32_expr(h0, out));
-                                comps.push(self.bf16_u16_to_f32_expr(h1, out));
-                            }
-                            return Ok(self.emit_expr(
-                                out,
-                                naga::Expression::Compose {
-                                    ty: nty,
-                                    components: comps,
-                                },
-                            ));
-                        }
-                        _ => {}
-                    }
+                    return Ok(loaded);
                 }
                 let (es, _) = self.air.type_layout(elem, 0)?;
                 let nty = self.lower_value_type(ty_id)?;
@@ -837,20 +613,7 @@ impl<'a> LowerCtx<'a> {
                 // Hoist a single `byte_off >> 2u` before loading consecutive 4-byte lanes
                 // so vec4 loads emit `buf[w], buf[w+1], buf[w+2], buf[w+3]` instead of 4 shifts.
                 let base_pinfo = if es == 4 {
-                    if let ByteOffset::Dynamic(d) = pinfo.offset {
-                        let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
-                        let w = self.emit_expr(
-                            out,
-                            naga::Expression::Binary {
-                                op: naga::BinaryOperator::ShiftRight,
-                                left: d,
-                                right: c2,
-                            },
-                        );
-                        pinfo.with_offset(ByteOffset::WordDynamic(w))
-                    } else {
-                        pinfo
-                    }
+                    self.promote_word_dynamic_offset(pinfo, out)
                 } else {
                     pinfo
                 };
@@ -1043,329 +806,12 @@ impl<'a> LowerCtx<'a> {
                 // Coalesced 4-byte-aligned full-word vector stores: pack sub-word lanes into
                 // complete 32-bit words (`<4k x i8>`, `<2k x i16>`, `<2k x half>`, `<2k x bfloat>`)
                 // and emit plain aligned `u32` stores without sub-word atomic RMWs.
-                if Self::is_pinfo_word_aligned(pinfo) && self.is_coalesced_subword_vector(elem, len)
-                {
-                    match self.air.get_type(elem)? {
-                        AirType::Half => {
-                            if len == 2 {
-                                let packed = self.emit_expr(
-                                    out,
-                                    naga::Expression::Math {
-                                        fun: naga::MathFunction::Pack2x16float,
-                                        arg: val,
-                                        arg1: None,
-                                        arg2: None,
-                                        arg3: None,
-                                    },
-                                );
-                                return self.store_u32_word_aligned(pinfo, packed, out);
-                            }
-                            for wi in 0..(len / 2) {
-                                let l0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 2,
-                                    },
-                                );
-                                let l1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 2 + 1,
-                                    },
-                                );
-                                let v2 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Compose {
-                                        ty: self.ty_vec2_f32,
-                                        components: vec![l0, l1],
-                                    },
-                                );
-                                let packed = self.emit_expr(
-                                    out,
-                                    naga::Expression::Math {
-                                        fun: naga::MathFunction::Pack2x16float,
-                                        arg: v2,
-                                        arg1: None,
-                                        arg2: None,
-                                        arg3: None,
-                                    },
-                                );
-                                let wp = if wi == 0 {
-                                    pinfo
-                                } else {
-                                    self.add_byte_offset(
-                                        pinfo,
-                                        ByteOffset::Const(i64::from(wi * 4)),
-                                        out,
-                                    )
-                                };
-                                self.store_u32_word_aligned(wp, packed, out)?;
-                            }
-                            return Ok(());
-                        }
-                        AirType::Int(8) => {
-                            let m8 = self.add_pre_emit(naga::Expression::Literal(
-                                naga::Literal::U32(U8_MASK),
-                            ));
-                            let s8 =
-                                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(8)));
-                            let s16 = self
-                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
-                            let s24 = self
-                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(24)));
-                            for wi in 0..(len / 4) {
-                                let l0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 4,
-                                    },
-                                );
-                                let l1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 4 + 1,
-                                    },
-                                );
-                                let l2 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 4 + 2,
-                                    },
-                                );
-                                let l3 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 4 + 3,
-                                    },
-                                );
-                                let b0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: l0,
-                                        right: m8,
-                                    },
-                                );
-                                let b1m = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: l1,
-                                        right: m8,
-                                    },
-                                );
-                                let b1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftLeft,
-                                        left: b1m,
-                                        right: s8,
-                                    },
-                                );
-                                let b2m = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: l2,
-                                        right: m8,
-                                    },
-                                );
-                                let b2 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftLeft,
-                                        left: b2m,
-                                        right: s16,
-                                    },
-                                );
-                                let b3 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftLeft,
-                                        left: l3,
-                                        right: s24,
-                                    },
-                                );
-                                let lo = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::InclusiveOr,
-                                        left: b0,
-                                        right: b1,
-                                    },
-                                );
-                                let hi = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::InclusiveOr,
-                                        left: b2,
-                                        right: b3,
-                                    },
-                                );
-                                let packed = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::InclusiveOr,
-                                        left: lo,
-                                        right: hi,
-                                    },
-                                );
-                                let wp = if wi == 0 {
-                                    pinfo
-                                } else {
-                                    self.add_byte_offset(
-                                        pinfo,
-                                        ByteOffset::Const(i64::from(wi * 4)),
-                                        out,
-                                    )
-                                };
-                                self.store_u32_word_aligned(wp, packed, out)?;
-                            }
-                            return Ok(());
-                        }
-                        AirType::Int(16) => {
-                            let m16 = self.add_pre_emit(naga::Expression::Literal(
-                                naga::Literal::U32(U16_MASK),
-                            ));
-                            let s16 = self
-                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
-                            for wi in 0..(len / 2) {
-                                let l0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 2,
-                                    },
-                                );
-                                let l1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 2 + 1,
-                                    },
-                                );
-                                let h0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: l0,
-                                        right: m16,
-                                    },
-                                );
-                                let h1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftLeft,
-                                        left: l1,
-                                        right: s16,
-                                    },
-                                );
-                                let packed = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::InclusiveOr,
-                                        left: h0,
-                                        right: h1,
-                                    },
-                                );
-                                let wp = if wi == 0 {
-                                    pinfo
-                                } else {
-                                    self.add_byte_offset(
-                                        pinfo,
-                                        ByteOffset::Const(i64::from(wi * 4)),
-                                        out,
-                                    )
-                                };
-                                self.store_u32_word_aligned(wp, packed, out)?;
-                            }
-                            return Ok(());
-                        }
-                        AirType::BFloat => {
-                            let m16 = self.add_pre_emit(naga::Expression::Literal(
-                                naga::Literal::U32(U16_MASK),
-                            ));
-                            let s16 = self
-                                .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
-                            for wi in 0..(len / 2) {
-                                let l0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 2,
-                                    },
-                                );
-                                let l1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::AccessIndex {
-                                        base: val,
-                                        index: wi * 2 + 1,
-                                    },
-                                );
-                                let b0 = self.f32_to_bf16_u16_expr(l0, out);
-                                let b1 = self.f32_to_bf16_u16_expr(l1, out);
-                                let h0 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::And,
-                                        left: b0,
-                                        right: m16,
-                                    },
-                                );
-                                let h1 = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::ShiftLeft,
-                                        left: b1,
-                                        right: s16,
-                                    },
-                                );
-                                let packed = self.emit_expr(
-                                    out,
-                                    naga::Expression::Binary {
-                                        op: naga::BinaryOperator::InclusiveOr,
-                                        left: h0,
-                                        right: h1,
-                                    },
-                                );
-                                let wp = if wi == 0 {
-                                    pinfo
-                                } else {
-                                    self.add_byte_offset(
-                                        pinfo,
-                                        ByteOffset::Const(i64::from(wi * 4)),
-                                        out,
-                                    )
-                                };
-                                self.store_u32_word_aligned(wp, packed, out)?;
-                            }
-                            return Ok(());
-                        }
-                        _ => {}
-                    }
+                if self.try_emit_coalesced_subword_vec_store(pinfo, elem, len, val, out)? {
+                    return Ok(());
                 }
                 let (es, _) = self.air.type_layout(elem, 0)?;
                 let base_pinfo = if es == 4 {
-                    if let ByteOffset::Dynamic(d) = pinfo.offset {
-                        let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
-                        let w = self.emit_expr(
-                            out,
-                            naga::Expression::Binary {
-                                op: naga::BinaryOperator::ShiftRight,
-                                left: d,
-                                right: c2,
-                            },
-                        );
-                        pinfo.with_offset(ByteOffset::WordDynamic(w))
-                    } else {
-                        pinfo
-                    }
+                    self.promote_word_dynamic_offset(pinfo, out)
                 } else {
                     pinfo
                 };
@@ -1695,6 +1141,286 @@ impl<'a> LowerCtx<'a> {
         self.store_u32_word_aligned(pinfo, val, out)
     }
 
+    fn promote_word_dynamic_offset(&mut self, pinfo: PtrInfo, out: &mut naga::Block) -> PtrInfo {
+        if let ByteOffset::Dynamic(d) = pinfo.offset {
+            let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
+            let w = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::ShiftRight,
+                    left: d,
+                    right: c2,
+                },
+            );
+            pinfo.with_offset(ByteOffset::WordDynamic(w))
+        } else {
+            pinfo
+        }
+    }
+
+    fn word_offset_pinfo(&mut self, base: PtrInfo, word_idx: u32, out: &mut naga::Block) -> PtrInfo {
+        if word_idx == 0 {
+            base
+        } else {
+            self.add_byte_offset(base, ByteOffset::Const(i64::from(word_idx * 4)), out)
+        }
+    }
+
+    fn emit_u32_bin(
+        &mut self,
+        op: naga::BinaryOperator,
+        left: naga::Handle<naga::Expression>,
+        right: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        self.emit_expr(out, naga::Expression::Binary { op, left, right })
+    }
+
+    fn try_emit_coalesced_subword_vec_load(
+        &mut self,
+        pinfo: PtrInfo,
+        ty_id: TypeId,
+        elem: TypeId,
+        len: u32,
+        out: &mut naga::Block,
+    ) -> Result<Option<naga::Handle<naga::Expression>>, AirError> {
+        if !Self::is_pinfo_word_aligned(pinfo) || !self.is_coalesced_subword_vector(elem, len) {
+            return Ok(None);
+        }
+        let nty = self.lower_value_type(ty_id)?;
+        let elem_kind = self.air.get_type(elem)?.clone();
+        match elem_kind {
+            AirType::Half => {
+                if len == 2 {
+                    let w = self.load_u32_word_aligned(pinfo, out)?;
+                    return Ok(Some(self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Unpack2x16float,
+                            arg: w,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    )));
+                }
+                let mut comps = Vec::with_capacity(len as usize);
+                for wi in 0..(len / 2) {
+                    let wp = self.word_offset_pinfo(pinfo, wi, out);
+                    let w = self.load_u32_word_aligned(wp, out)?;
+                    let u = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Unpack2x16float,
+                            arg: w,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    for lane in 0..2 {
+                        comps.push(self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: u,
+                                index: lane,
+                            },
+                        ));
+                    }
+                }
+                Ok(Some(self.emit_expr(
+                    out,
+                    naga::Expression::Compose {
+                        ty: nty,
+                        components: comps,
+                    },
+                )))
+            }
+            AirType::Int(8) => {
+                let m8 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(U8_MASK)));
+                let shifts = [8u32, 16, 24]
+                    .map(|s| self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(s))));
+                let mut comps = Vec::with_capacity(len as usize);
+                for wi in 0..(len / 4) {
+                    let wp = self.word_offset_pinfo(pinfo, wi, out);
+                    let w = self.load_u32_word_aligned(wp, out)?;
+                    let b0 = self.emit_u32_bin(naga::BinaryOperator::And, w, m8, out);
+                    let w8 = self.emit_u32_bin(naga::BinaryOperator::ShiftRight, w, shifts[0], out);
+                    let b1 = self.emit_u32_bin(naga::BinaryOperator::And, w8, m8, out);
+                    let w16 =
+                        self.emit_u32_bin(naga::BinaryOperator::ShiftRight, w, shifts[1], out);
+                    let b2 = self.emit_u32_bin(naga::BinaryOperator::And, w16, m8, out);
+                    let b3 = self.emit_u32_bin(naga::BinaryOperator::ShiftRight, w, shifts[2], out);
+                    comps.extend([b0, b1, b2, b3]);
+                }
+                Ok(Some(self.emit_expr(
+                    out,
+                    naga::Expression::Compose {
+                        ty: nty,
+                        components: comps,
+                    },
+                )))
+            }
+            AirType::Int(16) | AirType::BFloat => {
+                let is_bf16 = matches!(elem_kind, AirType::BFloat);
+                let m16 =
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(U16_MASK)));
+                let s16 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
+                let mut comps = Vec::with_capacity(len as usize);
+                for wi in 0..(len / 2) {
+                    let wp = self.word_offset_pinfo(pinfo, wi, out);
+                    let w = self.load_u32_word_aligned(wp, out)?;
+                    let h0 = self.emit_u32_bin(naga::BinaryOperator::And, w, m16, out);
+                    let h1 = self.emit_u32_bin(naga::BinaryOperator::ShiftRight, w, s16, out);
+                    if is_bf16 {
+                        comps.push(self.bf16_u16_to_f32_expr(h0, out));
+                        comps.push(self.bf16_u16_to_f32_expr(h1, out));
+                    } else {
+                        comps.extend([h0, h1]);
+                    }
+                }
+                Ok(Some(self.emit_expr(
+                    out,
+                    naga::Expression::Compose {
+                        ty: nty,
+                        components: comps,
+                    },
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn try_emit_coalesced_subword_vec_store(
+        &mut self,
+        pinfo: PtrInfo,
+        elem: TypeId,
+        len: u32,
+        val: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> Result<bool, AirError> {
+        if !Self::is_pinfo_word_aligned(pinfo) || !self.is_coalesced_subword_vector(elem, len) {
+            return Ok(false);
+        }
+        let elem_kind = self.air.get_type(elem)?.clone();
+        match elem_kind {
+            AirType::Half => {
+                if len == 2 {
+                    let packed = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Pack2x16float,
+                            arg: val,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    self.store_u32_word_aligned(pinfo, packed, out)?;
+                    return Ok(true);
+                }
+                for wi in 0..(len / 2) {
+                    let l0 = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: val,
+                            index: wi * 2,
+                        },
+                    );
+                    let l1 = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: val,
+                            index: wi * 2 + 1,
+                        },
+                    );
+                    let v2 = self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: self.ty_vec2_f32,
+                            components: vec![l0, l1],
+                        },
+                    );
+                    let packed = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Pack2x16float,
+                            arg: v2,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    let wp = self.word_offset_pinfo(pinfo, wi, out);
+                    self.store_u32_word_aligned(wp, packed, out)?;
+                }
+                Ok(true)
+            }
+            AirType::Int(8) => {
+                let m8 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(U8_MASK)));
+                let shifts = [8u32, 16, 24]
+                    .map(|s| self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(s))));
+                for wi in 0..(len / 4) {
+                    let lanes = [0u32, 1, 2, 3].map(|li| {
+                        self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: val,
+                                index: wi * 4 + li,
+                            },
+                        )
+                    });
+                    let b0 = self.emit_u32_bin(naga::BinaryOperator::And, lanes[0], m8, out);
+                    let b1m = self.emit_u32_bin(naga::BinaryOperator::And, lanes[1], m8, out);
+                    let b1 = self.emit_u32_bin(naga::BinaryOperator::ShiftLeft, b1m, shifts[0], out);
+                    let b2m = self.emit_u32_bin(naga::BinaryOperator::And, lanes[2], m8, out);
+                    let b2 = self.emit_u32_bin(naga::BinaryOperator::ShiftLeft, b2m, shifts[1], out);
+                    let b3 =
+                        self.emit_u32_bin(naga::BinaryOperator::ShiftLeft, lanes[3], shifts[2], out);
+                    let lo = self.emit_u32_bin(naga::BinaryOperator::InclusiveOr, b0, b1, out);
+                    let hi = self.emit_u32_bin(naga::BinaryOperator::InclusiveOr, b2, b3, out);
+                    let packed = self.emit_u32_bin(naga::BinaryOperator::InclusiveOr, lo, hi, out);
+                    let wp = self.word_offset_pinfo(pinfo, wi, out);
+                    self.store_u32_word_aligned(wp, packed, out)?;
+                }
+                Ok(true)
+            }
+            AirType::Int(16) | AirType::BFloat => {
+                let is_bf16 = matches!(elem_kind, AirType::BFloat);
+                let m16 =
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(U16_MASK)));
+                let s16 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(16)));
+                for wi in 0..(len / 2) {
+                    let mut l0 = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: val,
+                            index: wi * 2,
+                        },
+                    );
+                    let mut l1 = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: val,
+                            index: wi * 2 + 1,
+                        },
+                    );
+                    if is_bf16 {
+                        l0 = self.f32_to_bf16_u16_expr(l0, out);
+                        l1 = self.f32_to_bf16_u16_expr(l1, out);
+                    }
+                    let h0 = self.emit_u32_bin(naga::BinaryOperator::And, l0, m16, out);
+                    let h1 = self.emit_u32_bin(naga::BinaryOperator::ShiftLeft, l1, s16, out);
+                    let packed = self.emit_u32_bin(naga::BinaryOperator::InclusiveOr, h0, h1, out);
+                    let wp = self.word_offset_pinfo(pinfo, wi, out);
+                    self.store_u32_word_aligned(wp, packed, out)?;
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(super) fn is_pinfo_word_aligned(pinfo: PtrInfo) -> bool {
         matches!(pinfo.offset, ByteOffset::Const(c) if (c & 3) == 0)
             || matches!(pinfo.offset, ByteOffset::WordDynamic(_))
@@ -1738,6 +1464,16 @@ impl<'a> LowerCtx<'a> {
         ) {
             return Err(AirError::Lower(
                 "store into read-only buffer/constant".to_string(),
+            ));
+        }
+        // Fail closed: never emit a non-atomic read-modify-write into shared Storage or
+        // Workgroup memory; sub-word stores into shared memory require an atomic u32 array.
+        if matches!(
+            pinfo.base,
+            PtrBase::Storage { atomic: false, .. } | PtrBase::Workgroup { atomic: false, .. }
+        ) {
+            return Err(AirError::Lower(
+                "sub-word store into non-atomic storage or workgroup memory".to_string(),
             ));
         }
         let shift = self.byte_shift_expr(pinfo.offset, sub_mask, out);

@@ -460,6 +460,11 @@ fn helper_pointer_params_are_safe(air: &AirModule, f: &AirFunction) -> bool {
                             changed = true;
                         }
                     }
+                    AirInst::Freeze { result, val, .. } => {
+                        if derived.contains(val) && derived.insert(*result) {
+                            changed = true;
+                        }
+                    }
                     AirInst::Phi {
                         result, incoming, ..
                     } => {
@@ -515,6 +520,11 @@ fn helper_pointer_params_are_safe(air: &AirModule, f: &AirFunction) -> bool {
                                 return false;
                             }
                         }
+                    }
+                }
+                AirInst::InsertValue { elem, .. } => {
+                    if ro_derived.contains(elem) || local_derived.contains(elem) {
+                        return false;
                     }
                 }
                 AirInst::Cast {
