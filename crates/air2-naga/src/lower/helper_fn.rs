@@ -28,6 +28,8 @@ use super::{
 pub(super) enum HelperParamBinding {
     /// Passed directly as a Naga value argument.
     Value,
+    /// Scalar `AirType::Int(64)` passed as two `u32` arguments `(lo, hi)`.
+    I64Pair,
     /// Pointer parameter specialized to a fixed module-global `PtrBase` and constant byte offset.
     FixedConstOffset(PtrBase, u32),
     /// Pointer parameter specialized to a fixed module-global `PtrBase` with a 4B-aligned word offset argument.
@@ -85,6 +87,7 @@ struct SavedFnState<'a> {
     alloca_dyn_ptr_accesses: BTreeSet<naga::Handle<naga::LocalVariable>>,
     agg_ptr_bases: HashMap<(ValueId, Vec<u32>), PtrBase>,
     arg_values: HashMap<ValueId, naga::Handle<naga::Expression>>,
+    arg_i64_hi: HashMap<ValueId, naga::Handle<naga::Expression>>,
     nonfinite_tmp_var: Option<naga::Handle<naga::LocalVariable>>,
     spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
     i64_hi_spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
@@ -125,6 +128,7 @@ impl<'a> LowerCtx<'a> {
             ))
         })?;
         let param_tys = callee_fn.param_tys.clone();
+        let ret_air_ty = callee_fn.ret_ty;
         if args.len() < param_tys.len() {
             return Err(AirError::Lower(format!(
                 "helper '{}' expected {} arguments, got {}",
@@ -303,6 +307,13 @@ impl<'a> LowerCtx<'a> {
                         }
                     },
                 }
+            } else if matches!(self.air.get_type(param_ty)?, AirType::Int(64)) {
+                bindings.push(HelperParamBinding::I64Pair);
+                let raw_lo = self.eval_value(args[ai], out)?;
+                let lo = self.coerce_helper_value_expr(raw_lo, param_ty, out)?;
+                let hi = self.eval_i64_hi_or_zero(args[ai], out)?;
+                call_args.push(lo);
+                call_args.push(hi);
             } else {
                 bindings.push(HelperParamBinding::Value);
                 let raw = self.eval_value(args[ai], out)?;
@@ -323,6 +334,7 @@ impl<'a> LowerCtx<'a> {
             h
         };
 
+        let ret_is_i64 = matches!(self.air.get_type(ret_air_ty)?, AirType::Int(64));
         let has_result = self.module.functions[fn_handle].result.is_some();
         if has_result {
             if let Some(res_vid) = result {
@@ -338,7 +350,25 @@ impl<'a> LowerCtx<'a> {
                     },
                     naga::Span::UNDEFINED,
                 );
-                self.bind_val(res_vid, call_res, out);
+                if ret_is_i64 {
+                    let lo = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: call_res,
+                            index: 0,
+                        },
+                    );
+                    let hi = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: call_res,
+                            index: 1,
+                        },
+                    );
+                    self.bind_val_i64(res_vid, lo, Some(hi), out);
+                } else {
+                    self.bind_val(res_vid, call_res, out);
+                }
             } else {
                 out.push(
                     naga::Statement::Call {
@@ -384,6 +414,16 @@ impl<'a> LowerCtx<'a> {
         let ret_air_ty = callee_fn.ret_ty;
         let helper_ret = if matches!(self.air.get_type(ret_air_ty)?, AirType::Void) {
             None
+        } else if matches!(self.air.get_type(ret_air_ty)?, AirType::Int(64)) {
+            let ty_vec2_u32 = add_type(
+                &mut self.module,
+                naga::TypeInner::Vector {
+                    size: naga::VectorSize::Bi,
+                    scalar: naga::Scalar::U32,
+                },
+                None,
+            );
+            Some((ret_air_ty, ty_vec2_u32))
         } else {
             Some((ret_air_ty, self.lower_value_type(ret_air_ty)?))
         };
@@ -409,6 +449,7 @@ impl<'a> LowerCtx<'a> {
         }
 
         let mut new_arg_values = HashMap::new();
+        let mut new_arg_i64_hi = HashMap::new();
         for (ai, &binding) in key.bindings.iter().enumerate() {
             let param_vid = callee_fn.arg_value_base + ai;
             match binding {
@@ -425,6 +466,30 @@ impl<'a> LowerCtx<'a> {
                         naga::Span::UNDEFINED,
                     );
                     new_arg_values.insert(param_vid, expr);
+                }
+                HelperParamBinding::I64Pair => {
+                    let lo_idx = new_fn.arguments.len() as u32;
+                    new_fn.arguments.push(naga::FunctionArgument {
+                        name: Some(format!("p{ai}_lo")),
+                        ty: self.ty_u32,
+                        binding: None,
+                    });
+                    let lo_expr = new_fn.expressions.append(
+                        naga::Expression::FunctionArgument(lo_idx),
+                        naga::Span::UNDEFINED,
+                    );
+                    let hi_idx = new_fn.arguments.len() as u32;
+                    new_fn.arguments.push(naga::FunctionArgument {
+                        name: Some(format!("p{ai}_hi")),
+                        ty: self.ty_u32,
+                        binding: None,
+                    });
+                    let hi_expr = new_fn.expressions.append(
+                        naga::Expression::FunctionArgument(hi_idx),
+                        naga::Span::UNDEFINED,
+                    );
+                    new_arg_values.insert(param_vid, lo_expr);
+                    new_arg_i64_hi.insert(param_vid, hi_expr);
                 }
                 HelperParamBinding::FixedConstOffset(base, off) => {
                     mod_ptr_bases.insert(param_vid, base);
@@ -714,6 +779,7 @@ impl<'a> LowerCtx<'a> {
             alloca_dyn_ptr_accesses: std::mem::take(&mut self.alloca_dyn_ptr_accesses),
             agg_ptr_bases: std::mem::take(&mut self.agg_ptr_bases),
             arg_values: std::mem::replace(&mut self.arg_values, new_arg_values.clone()),
+            arg_i64_hi: std::mem::replace(&mut self.arg_i64_hi, new_arg_i64_hi.clone()),
             nonfinite_tmp_var: self.nonfinite_tmp_var.take(),
             spill_vars: std::mem::take(&mut self.spill_vars),
             i64_hi_spill_vars: std::mem::take(&mut self.i64_hi_spill_vars),
@@ -726,7 +792,7 @@ impl<'a> LowerCtx<'a> {
             scope_stack: std::mem::replace(&mut self.scope_stack, vec![new_arg_values]),
             i64_hi_scope_stack: std::mem::replace(
                 &mut self.i64_hi_scope_stack,
-                vec![HashMap::new()],
+                vec![new_arg_i64_hi],
             ),
             ptr_scope_stack: std::mem::replace(&mut self.ptr_scope_stack, vec![HashMap::new()]),
             agg_ptr_scope_stack: std::mem::replace(
@@ -762,6 +828,7 @@ impl<'a> LowerCtx<'a> {
         self.alloca_dyn_ptr_accesses = saved.alloca_dyn_ptr_accesses;
         self.agg_ptr_bases = saved.agg_ptr_bases;
         self.arg_values = saved.arg_values;
+        self.arg_i64_hi = saved.arg_i64_hi;
         self.nonfinite_tmp_var = saved.nonfinite_tmp_var;
         self.spill_vars = saved.spill_vars;
         self.i64_hi_spill_vars = saved.i64_hi_spill_vars;
@@ -884,6 +951,18 @@ impl<'a> LowerCtx<'a> {
         let Some(rv_id) = ret_val else {
             return Ok(self.add_pre_emit(naga::Expression::ZeroValue(ret_naga_ty)));
         };
+        if matches!(self.air.get_type(ret_air_ty)?, AirType::Int(64)) {
+            let raw_lo = self.eval_value(rv_id, out)?;
+            let lo = self.coerce_helper_value_expr(raw_lo, ret_air_ty, out)?;
+            let hi = self.eval_i64_hi_or_zero(rv_id, out)?;
+            return Ok(self.emit_expr(
+                out,
+                naga::Expression::Compose {
+                    ty: ret_naga_ty,
+                    components: vec![lo, hi],
+                },
+            ));
+        }
         let raw = self.eval_value(rv_id, out)?;
         self.coerce_helper_value_expr(raw, ret_air_ty, out)
     }

@@ -4240,3 +4240,341 @@ fn integer_cube_texture_sample_selects_exact_nearest_texel_gpu_e2e() {
         }
     }
 }
+
+#[test]
+fn outlined_helper_i64_params_and_return_gpu_numerical_e2e() {
+    use air2_core::air_ir::{
+        AirBasicBlock, AirConst, AirFunction, AirInst, AirMd, AirModule, AirType, AirValue,
+        AirValueKind, BinOp, CmpPred, MdId, TypeId, ValueId,
+    };
+    use std::collections::BTreeMap;
+
+    let mut m = AirModule {
+        types: Vec::new(),
+        globals: Vec::new(),
+        functions: Vec::new(),
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx15.0.0".to_string(),
+        data_layout: String::new(),
+    };
+    let mut push_ty = |t: AirType| -> TypeId {
+        let id = m.types.len();
+        m.types.push(t);
+        id
+    };
+    let ty_void = push_ty(AirType::Void);
+    let ty_i1 = push_ty(AirType::Int(1));
+    let ty_i32 = push_ty(AirType::Int(32));
+    let ty_i64 = push_ty(AirType::Int(64));
+    let ty_ptr_ro = push_ty(AirType::Pointer {
+        pointee: Some(ty_i64),
+        addr_space: 1,
+    });
+    let ty_ptr_rw = push_ty(AirType::Pointer {
+        pointee: Some(ty_i64),
+        addr_space: 1,
+    });
+    let ty_kfn = push_ty(AirType::Function {
+        ret: ty_void,
+        params: vec![ty_ptr_ro, ty_ptr_rw, ty_i32],
+        vararg: false,
+    });
+    let ty_hfn = push_ty(AirType::Function {
+        ret: ty_i64,
+        params: vec![ty_i64, ty_i64],
+        vararg: false,
+    });
+
+    const K_ADD: u64 = 0x0000_0005_8000_0003;
+    const K_SHL: u64 = 13;
+    const K_SHR: u64 = 17;
+
+    // Module values:
+    // 0: kernel, 1: helper, 2: i32 0, 3: i32 1, 4: i32 2,
+    // 5: i64 K_SHL, 6: i64 K_SHR, 7: i64 K_ADD
+    m.module_values = vec![
+        AirValue { ty: ty_kfn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_hfn, kind: AirValueKind::Function(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(K_SHL)) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(K_SHR)) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(K_ADD)) },
+    ];
+    let base = m.module_values.len();
+
+    // Helper `mix_i64(a, b)`: 7 rounds (28 insts >= HELPER_MIN_INSTS) + signed compare + select.
+    let mut h_locals = vec![
+        AirValue { ty: ty_i64, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Arg(1) },
+    ];
+    let mut h_insts = Vec::new();
+    let mut cur = base;
+    let b_param = base + 1;
+    for step in 0..7usize {
+        let v_add = base + h_locals.len();
+        h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::BinOp {
+            result: v_add,
+            ty: ty_i64,
+            op: BinOp::Add,
+            lhs: cur,
+            rhs: if step % 2 == 0 { b_param } else { 7 },
+        });
+        let v_shl = base + h_locals.len();
+        h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::BinOp {
+            result: v_shl,
+            ty: ty_i64,
+            op: BinOp::Shl,
+            lhs: v_add,
+            rhs: 5,
+        });
+        let v_shr = base + h_locals.len();
+        h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::BinOp {
+            result: v_shr,
+            ty: ty_i64,
+            op: BinOp::LShr,
+            lhs: v_add,
+            rhs: 6,
+        });
+        let v_xor = base + h_locals.len();
+        h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::BinOp {
+            result: v_xor,
+            ty: ty_i64,
+            op: BinOp::Xor,
+            lhs: v_shl,
+            rhs: v_shr,
+        });
+        cur = v_xor;
+    }
+    let v_cmp = base + h_locals.len();
+    h_locals.push(AirValue { ty: ty_i1, kind: AirValueKind::Inst });
+    h_insts.push(AirInst::Cmp {
+        result: v_cmp,
+        ty: ty_i1,
+        pred: CmpPred::ISlt,
+        lhs: base,
+        rhs: b_param,
+    });
+    let v_alt = base + h_locals.len();
+    h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+    h_insts.push(AirInst::BinOp {
+        result: v_alt,
+        ty: ty_i64,
+        op: BinOp::Sub,
+        lhs: cur,
+        rhs: b_param,
+    });
+    let v_sel = base + h_locals.len();
+    h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+    h_insts.push(AirInst::Select {
+        result: v_sel,
+        ty: ty_i64,
+        cond: v_cmp,
+        true_val: cur,
+        false_val: v_alt,
+    });
+    h_insts.push(AirInst::Ret { val: Some(v_sel) });
+
+    // Kernel: for each thread i, loads (a, b) = (in[2*i], in[2*i+1]),
+    // computes r1 = mix_i64(a, b), r2 = mix_i64(r1, b), writes r2 to out[i].
+    let mut k_locals = vec![
+        AirValue { ty: ty_ptr_ro, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_rw, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+    ];
+    let mut push_k = |ty: TypeId| -> ValueId {
+        let id = base + k_locals.len();
+        k_locals.push(AirValue { ty, kind: AirValueKind::Inst });
+        id
+    };
+    let v_idx0 = push_k(ty_i32);
+    let v_idx1 = push_k(ty_i32);
+    let vp0 = push_k(ty_ptr_ro);
+    let vp1 = push_k(ty_ptr_ro);
+    let va = push_k(ty_i64);
+    let vb = push_k(ty_i64);
+    let vr1 = push_k(ty_i64);
+    let vr2 = push_k(ty_i64);
+    let vout = push_k(ty_ptr_rw);
+
+    m.functions = vec![
+        AirFunction {
+            name: "outlined_i64_e2e".to_string(),
+            value_id: 0,
+            func_ty: ty_kfn,
+            ret_ty: ty_void,
+            param_tys: vec![ty_ptr_ro, ty_ptr_rw, ty_i32],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: k_locals,
+            blocks: vec![AirBasicBlock {
+                insts: vec![
+                    AirInst::BinOp {
+                        result: v_idx0,
+                        ty: ty_i32,
+                        op: BinOp::Mul,
+                        lhs: base + 2,
+                        rhs: 4,
+                    },
+                    AirInst::BinOp {
+                        result: v_idx1,
+                        ty: ty_i32,
+                        op: BinOp::Add,
+                        lhs: v_idx0,
+                        rhs: 3,
+                    },
+                    AirInst::Gep {
+                        result: vp0,
+                        ty: ty_ptr_ro,
+                        source_elem_ty: Some(ty_i64),
+                        base,
+                        indices: vec![v_idx0],
+                    },
+                    AirInst::Gep {
+                        result: vp1,
+                        ty: ty_ptr_ro,
+                        source_elem_ty: Some(ty_i64),
+                        base,
+                        indices: vec![v_idx1],
+                    },
+                    AirInst::Load { result: va, ty: ty_i64, ptr: vp0, align: 8 },
+                    AirInst::Load { result: vb, ty: ty_i64, ptr: vp1, align: 8 },
+                    AirInst::Call {
+                        result: Some(vr1),
+                        ty: ty_i64,
+                        callee: 1,
+                        args: vec![va, vb],
+                    },
+                    AirInst::Call {
+                        result: Some(vr2),
+                        ty: ty_i64,
+                        callee: 1,
+                        args: vec![vr1, vb],
+                    },
+                    AirInst::Gep {
+                        result: vout,
+                        ty: ty_ptr_rw,
+                        source_elem_ty: Some(ty_i64),
+                        base: base + 1,
+                        indices: vec![base + 2],
+                    },
+                    AirInst::Store { ptr: vout, val: vr2, align: 8 },
+                    AirInst::Ret { val: None },
+                ],
+            }],
+        },
+        AirFunction {
+            name: "mix_i64_helper".to_string(),
+            value_id: 1,
+            func_ty: ty_hfn,
+            ret_ty: ty_i64,
+            param_tys: vec![ty_i64, ty_i64],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: h_locals,
+            blocks: vec![AirBasicBlock { insts: h_insts }],
+        },
+    ];
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_kfn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_ro = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_1), Some(m_ro)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_1), Some(m_rw)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let empty_md = add_md(AirMd::Node(vec![]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty_md), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let cases: &[(u64, u64)] = &[
+        (0x0000_0001_FFFF_FFFF, 0x0000_0002_0000_0001),
+        (0xFFFF_FFFF_FFFF_FFFB, 0x0000_0000_0000_0005), // negative vs positive signed cmp
+        (0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF), // i64::MIN vs i64::MAX
+        (0xDEAD_BEEF_CAFE_BABE, 0x1234_5678_9ABC_DEF0),
+        (0x0000_0000_FFFF_FFFF, 0x0000_0000_0000_0001), // bit 31 -> 32 carry
+        (0xFFFF_FFFE_1234_5678, 0xFFFF_FFFF_8765_4321), // both negative
+    ];
+    let ref_mix = |a: u64, b: u64| -> u64 {
+        let mut cur = a;
+        for step in 0..7usize {
+            let add = cur.wrapping_add(if step % 2 == 0 { b } else { K_ADD });
+            cur = (add << K_SHL) ^ (add >> K_SHR);
+        }
+        if (a as i64) < (b as i64) {
+            cur
+        } else {
+            cur.wrapping_sub(b)
+        }
+    };
+
+    let opts = CompileOptions {
+        workgroup_size: [cases.len() as u32, 1, 1],
+        ..Default::default()
+    };
+    let lowered = air2_naga::lower_kernel(&m, "outlined_i64_e2e", &opts)
+        .expect("outlined i64 helper kernel must lower cleanly");
+    assert!(
+        !lowered.module.functions.is_empty(),
+        "expected mix_i64_helper to remain outlined in module.functions"
+    );
+    let wgsl = to_wgsl(&lowered).expect("to_wgsl");
+    validate_pure_baseline_wgsl(&wgsl, "outlined_i64_e2e");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = WgpuHarness::try_new_with_subgroups(false) {
+        let mut in_words = Vec::with_capacity(cases.len() * 4);
+        for &(a, b) in cases {
+            in_words.extend_from_slice(&[
+                a as u32,
+                (a >> 32) as u32,
+                b as u32,
+                (b >> 32) as u32,
+            ]);
+        }
+        let out_init = vec![0u32; cases.len() * 2];
+        let res = gpu.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &u32_slice_to_bytes(&in_words), false),
+                (1, &u32_slice_to_bytes(&out_init), true),
+            ],
+            [1, 1, 1],
+        );
+        let got = bytes_to_u32_vec(&res[&1]);
+        for (i, &(a, b)) in cases.iter().enumerate() {
+            let exp = ref_mix(ref_mix(a, b), b);
+            let actual = u64::from(got[i * 2]) | (u64::from(got[i * 2 + 1]) << 32);
+            assert_eq!(
+                actual, exp,
+                "case {i} outlined i64 helper mismatch: got 0x{actual:016x}, expected 0x{exp:016x}"
+            );
+        }
+    }
+}

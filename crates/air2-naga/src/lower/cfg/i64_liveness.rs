@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use air2_core::air_ir::{AirConst, AirInst, AirType, AirValueKind, BinOp, CastOp, ValueId};
+use air2_core::air_ir::{AirConst, AirInst, AirType, AirValue, AirValueKind, BinOp, CastOp, ValueId};
 use air2_core::caps::SubgroupMatrixTier;
 
 use crate::lower::{LowerCtx, PtrBase};
@@ -272,6 +272,9 @@ impl<'a> LowerCtx<'a> {
         }
 
         // Seed direct producers of potentially non-zero upper 32 bits.
+        for &vid in self.arg_i64_hi.keys() {
+            self.i64_needs_hi.insert(vid);
+        }
         for bb in &self.func.blocks {
             for inst in &bb.insts {
                 match inst {
@@ -281,7 +284,16 @@ impl<'a> LowerCtx<'a> {
                         callee,
                         ..
                     } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
-                        if let Some(cname) = self.callee_name(*callee) {
+                        let is_outlined_helper = matches!(
+                            self.air.resolve_value(self.func, *callee),
+                            Ok(AirValue {
+                                kind: AirValueKind::Function(ci),
+                                ..
+                            }) if self.helpers.contains_key(ci)
+                        );
+                        if is_outlined_helper {
+                            self.i64_needs_hi.insert(*res);
+                        } else if let Some(cname) = self.callee_name(*callee) {
                             let is_ballot = !baseline
                                 && (cname == "air.simd_ballot"
                                     || cname.starts_with("air.simd_ballot."));

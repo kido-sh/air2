@@ -557,6 +557,7 @@ pub(crate) struct LowerCtx<'a> {
     // Entry point builtin argument handles.
     pub(crate) builtin_args: HashMap<AirBuiltin, naga::Handle<naga::Expression>>,
     pub(crate) arg_values: HashMap<ValueId, naga::Handle<naga::Expression>>,
+    pub(crate) arg_i64_hi: HashMap<ValueId, naga::Handle<naga::Expression>>,
 
     // Runtime helper local for materializing non-finite float bitcasts (WebGPU spec compliance).
     nonfinite_tmp_var: Option<naga::Handle<naga::LocalVariable>>,
@@ -792,6 +793,7 @@ impl<'a> LowerCtx<'a> {
             fc_overrides: HashMap::new(),
             builtin_args: HashMap::new(),
             arg_values: HashMap::new(),
+            arg_i64_hi: HashMap::new(),
             nonfinite_tmp_var: None,
             spill_vars: HashMap::new(),
             i64_hi_spill_vars: HashMap::new(),

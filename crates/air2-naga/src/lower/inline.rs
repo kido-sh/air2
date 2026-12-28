@@ -290,6 +290,10 @@ fn is_helper_value_type(air: &AirModule, ty_id: TypeId, depth: u32) -> bool {
         return false;
     }
     match air.get_type(ty_id) {
+        // Top-level scalar `i64` params/returns are lowered as `(lo, hi)` / `vec2<u32>`
+        // across outlined helper calls; aggregate-nested `i64` fields stay inlined so
+        // upper 32 bits are never truncated inside Naga structs/arrays/vectors.
+        Ok(AirType::Int(64)) => depth == 0,
         Ok(
             AirType::Int(_)
             | AirType::Half

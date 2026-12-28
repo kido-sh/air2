@@ -249,7 +249,7 @@ impl<'a> LowerCtx<'a> {
             let saved_ptr_scopes = std::mem::take(&mut self.ptr_scope_stack);
             let saved_agg_ptr_scopes = std::mem::take(&mut self.agg_ptr_scope_stack);
             self.scope_stack = vec![self.arg_values.clone()];
-            self.i64_hi_scope_stack = vec![HashMap::new()];
+            self.i64_hi_scope_stack = vec![self.arg_i64_hi.clone()];
             self.ptr_scope_stack = vec![HashMap::new()];
             self.agg_ptr_scope_stack = vec![HashMap::new()];
 
