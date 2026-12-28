@@ -24,7 +24,7 @@ endif
 LLVM_LINK_FLAGS := $(shell $(LLVM_CONFIG) --ldflags --libs core bitreader scalaropts transformutils analysis passes support)
 LIBS_PRIVATE := $(LLVM_LINK_FLAGS) $(CXXSTDLIB) -lm -lpthread
 
-.PHONY: all build release test clippy capi-test wasm-check install clean
+.PHONY: all build release test clippy capi-test airn-c-test wasm-check install clean
 
 all: build
 
@@ -41,7 +41,38 @@ test:
 	$(CARGO) test --workspace
 
 wasm-check:
-	$(CARGO) check -p air2-core -p air2-lower -p air2-naga --target wasm32-unknown-unknown
+	$(CARGO) check -p air2-core -p air2-lower -p air2-spirv -p air2-nir -p air2-naga --target wasm32-unknown-unknown
+
+airn-c-test:
+	$(CARGO) build -p air2-cli
+	mkdir -p target/debug/airn_test
+	./target/debug/air2 compile crates/air2-naga/tests/fixtures/real_apple_kernels.metallib --kernel vec_add --target airn -o target/debug/airn_test/vec_add.airn
+	./target/debug/air2 compile crates/air2-naga/tests/fixtures/real_apple_kernels.metallib --kernel saxpy_fc --target airn -o target/debug/airn_test/saxpy_fc.airn
+	./target/debug/air2 compile crates/air2-naga/tests/fixtures/real_apple_kernels.metallib --kernel matmul_tiled --target airn -o target/debug/airn_test/matmul_tiled.airn
+	./target/debug/air2 compile crates/air2-naga/tests/fixtures/real_apple_kernels.metallib --kernel mandelbrot --target airn -o target/debug/airn_test/mandelbrot.airn
+	./target/debug/air2 compile crates/air2-naga/tests/fixtures/real_apple_kernels.metallib --kernel math_intrinsics --target airn -o target/debug/airn_test/math_intrinsics.airn
+	./target/debug/air2 compile crates/air2-naga/tests/fixtures/real_apple_kernels.metallib --kernel half_scale_add --target airn -o target/debug/airn_test/half_scale_add.airn
+	./target/debug/air2 compile crates/air2-naga/tests/fixtures/real_metal40_shaders.metallib --kernel atomics_tg_and_ballot --target airn -o target/debug/airn_test/atomics_tg_and_ballot.airn
+	$(CC) -std=c11 -Wall -Wextra -Werror -Wtype-limits -fsanitize=address,undefined -Imesa \
+		mesa/airn_to_nir.c mesa/airn_to_nir_test.c -o target/debug/airn_to_nir_test
+	./target/debug/airn_to_nir_test \
+		target/debug/airn_test/vec_add.airn \
+		target/debug/airn_test/saxpy_fc.airn \
+		target/debug/airn_test/matmul_tiled.airn \
+		target/debug/airn_test/mandelbrot.airn \
+		target/debug/airn_test/math_intrinsics.airn \
+		target/debug/airn_test/half_scale_add.airn
+	$(CC) -std=c11 -Wall -Wextra -Werror -Wtype-limits -fsanitize=address,undefined \
+		-DAIRN_MESA_BUILD=1 -DAIRN_TEST_STUB_NIR=1 -Imesa \
+		mesa/airn_to_nir.c mesa/airn_mesa_build_test.c -o target/debug/airn_mesa_build_test
+	./target/debug/airn_mesa_build_test \
+		target/debug/airn_test/vec_add.airn \
+		target/debug/airn_test/saxpy_fc.airn \
+		target/debug/airn_test/matmul_tiled.airn \
+		target/debug/airn_test/mandelbrot.airn \
+		target/debug/airn_test/math_intrinsics.airn \
+		target/debug/airn_test/half_scale_add.airn \
+		target/debug/airn_test/atomics_tg_and_ballot.airn
 
 capi-test:
 	$(CARGO) build -p air2-capi

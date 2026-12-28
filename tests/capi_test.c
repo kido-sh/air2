@@ -49,7 +49,14 @@ typedef char chk_ptr_tags[(AIR2_PTR_TAG_BYTES == 0x80000000u &&
                            AIR2_PTR_TAG_TG == 0x40000000u &&
                            AIR2_PTR_TAG_FN == 0x20000000u &&
                            AIR2_PTR_TAG_LUT == 0x10000000u &&
-                           AIR2_TARGET_GLSL == 3u)
+                           AIR2_TARGET_GLSL == 3u &&
+                           AIR2_TARGET_AIRN == 4u &&
+                           AIR2_TARGET_SPIRV_BDA == 5u &&
+                           AIR2_AIRN_MAGIC == 0x4E524941u &&
+                           AIR2_AIRN_SPV_COMPAT_VERSION == 0x00010500u &&
+                           AIR2_ROOT_PUSH_CONST_BYTES == 16u &&
+                           AIR2_ROOT_BLOCK_BYTES == 1296u &&
+                           AIR2_ROOT_BLOCK_ALIGNED_BYTES == 1344u)
                               ? 1
                               : -1];
 
@@ -57,6 +64,7 @@ typedef char chk_ptr_tags[(AIR2_PTR_TAG_BYTES == 0x80000000u &&
 #define SPV_OP_CAPABILITY  17u
 #define SPV_OP_DECORATE    71u
 #define SPV_DEC_SPEC_ID    1u
+#define SPV_CAP_PHYS_BUF   5347u
 #define SPV_CAP_COOP_MAT   6022u
 #define MACHO_64_MAGIC     0xFEEDFACFu
 #define CPU_TYPE_APPLEGPU  0x01000013u
@@ -517,6 +525,30 @@ int main(int argc, char **argv) {
   assert(ctx_res.target_format == AIR2_TARGET_WGSL && ctx_res.data_len > 32);
   air2_result_free(&ctx_res);
   assert(mctx.lower_calls == 4 && mctx.free_calls == 4);
+
+  /* Direct AIRN and SPIR-V BDA targets via air2_context_compile */
+  assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN,
+                              "vec_add", &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+  assert(ctx_res.target_format == AIR2_TARGET_AIRN);
+  assert(ctx_res.data != NULL && ctx_res.data_len >= 64u && (ctx_res.data_len & 3u) == 0u);
+  {
+    uint32_t w0 = 0, w1 = 0;
+    memcpy(&w0, ctx_res.data, 4);
+    memcpy(&w1, ctx_res.data + 4, 4);
+    assert(w0 == AIR2_AIRN_MAGIC && w1 == AIR2_AIRN_SPV_COMPAT_VERSION);
+    air2_graphics_info_t ginfo;
+    memset(&ginfo, 0, sizeof(ginfo));
+    assert(air2_result_get_graphics_info(&ctx_res, &ginfo) == AIR2_OK);
+    assert(ginfo.fn_type == AIR2_FN_COMPUTE);
+  }
+  air2_result_free(&ctx_res);
+
+  assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                              "matmul_tiled", &g18_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+  assert(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA);
+  assert(spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
+  assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_G18_LOCAL_SIZE_ID));
+  air2_result_free(&ctx_res);
 
   air2_context_destroy(ctx);
   free(mlib);

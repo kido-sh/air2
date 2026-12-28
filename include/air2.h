@@ -41,7 +41,25 @@ extern "C" {
 #define AIR2_TARGET_SPIRV       1u
 #define AIR2_TARGET_WGSL        2u
 #define AIR2_TARGET_GLSL        3u
+#define AIR2_TARGET_AIRN        4u
+#define AIR2_TARGET_SPIRV_BDA   5u
 #define AIR2_TARGET_CUSTOM_BASE 0x10000u
+
+/* Versioned AIRN binary blob identification and locked Root Block BDA layout constants. */
+#define AIR2_AIRN_MAGIC                0x4E524941u
+#define AIR2_AIRN_SPV_COMPAT_VERSION   0x00010500u
+#define AIR2_ROOT_PUSH_CONST_BYTES     16u
+#define AIR2_ROOT_PUSH_FLAG_HAS_TG     (1u << 0)
+#define AIR2_ROOT_BLOCK_MAX_BUFFERS    32u
+#define AIR2_ROOT_BLOCK_BUF_STRIDE     32u
+#define AIR2_ROOT_BUF_ACCESS_READ      (1u << 0)
+#define AIR2_ROOT_BUF_ACCESS_WRITE     (1u << 1)
+#define AIR2_ROOT_BLOCK_TG_BASE_OFF    1024u
+#define AIR2_ROOT_BLOCK_TG_LEN_OFF     1152u
+#define AIR2_ROOT_BLOCK_GRID_SIZE_OFF  1280u
+#define AIR2_ROOT_BLOCK_TG_TOTAL_OFF   1292u
+#define AIR2_ROOT_BLOCK_BYTES          1296u
+#define AIR2_ROOT_BLOCK_ALIGNED_BYTES  1344u
 
 /* Metal library function types. */
 #define AIR2_FN_VERTEX   0u

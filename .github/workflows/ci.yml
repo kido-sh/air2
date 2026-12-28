@@ -13,8 +13,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust wasm32 target
         run: rustup target add wasm32-unknown-unknown
-      - name: Check air2-core, air2-lower, and air2-naga for wasm32-unknown-unknown
-        run: cargo check -p air2-core -p air2-lower -p air2-naga --target wasm32-unknown-unknown
+      - name: Check pure-Rust crates for wasm32-unknown-unknown
+        run: cargo check -p air2-core -p air2-lower -p air2-spirv -p air2-nir -p air2-naga --target wasm32-unknown-unknown
 
   linux:
     name: Linux build, clippy, tests, C ABI, and CMake
@@ -32,7 +32,7 @@ jobs:
           AIR2_REQUIRE_WEBGPU: "1"
         run: cargo test --workspace -- --nocapture
       - name: Standalone C99 ABI test via Makefile
-        run: make capi-test
+        run: make capi-test && make airn-c-test
       - name: CMake wrapper integration test
         run: |
           cmake -S . -B build-cmake -DAIR2_BUILD_TESTS=ON
@@ -51,4 +51,4 @@ jobs:
       - name: Workspace tests
         run: cargo test --workspace -- --nocapture
       - name: Standalone C99 ABI test via Makefile
-        run: make capi-test
+        run: make capi-test && make airn-c-test

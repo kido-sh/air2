@@ -1,0 +1,62 @@
+diff --git a/src/compiler/spirv/meson.build b/src/compiler/spirv/meson.build
+index 80531bf..642b317 100644
+--- a/src/compiler/spirv/meson.build
++++ b/src/compiler/spirv/meson.build
+@@ -44,4 +44,7 @@ files_libvtn = files(
+   'vtn_subgroup.c',
+   'vtn_variables.c',
++  'airn_format.h',
++  'airn_nir_emit.h',
++  'airn_to_nir.c',
+ )
+
+@@ -54,5 +57,5 @@ libvtn = static_library(
+   ],
+   include_directories : [inc_include, inc_src, inc_mapi, inc_mesa],
+-  c_args : [c_msvc_compat_args, no_override_init_args],
++  c_args : [c_msvc_compat_args, no_override_init_args, '-DAIRN_MESA_BUILD=1'],
+   gnu_symbol_visibility : 'hidden',
+   dependencies : [dep_spirv_tools, idep_nir, dep_valgrind],
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index e185167..afba632 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -33,4 +33,5 @@
+ #include "nir/nir_deref.h"
+ #include "spirv_info.h"
++#include "airn_format.h"
+
+ #include "util/format/u_format.h"
+@@ -6904,4 +6905,9 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
+    mesa_spirv_debug_init();
+
++   if (words && word_count >= (AIRN_HEADER_BYTES / 4u) && words[0] == AIRN_MAGIC) {
++      return airn_to_nir(words, word_count, spec, num_spec, stage,
++                         entry_point_name, options, nir_options);
++   }
++
+    if (MESA_SPIRV_DEBUG(ASM))
+       spirv_print_asm(stderr, words, word_count);
+diff --git a/src/vulkan/util/vk_physical_device_properties_gen.py b/src/vulkan/util/vk_physical_device_properties_gen.py
+index 683d4cb..5b727e6 100644
+--- a/src/vulkan/util/vk_physical_device_properties_gen.py
++++ b/src/vulkan/util/vk_physical_device_properties_gen.py
+@@ -195,4 +195,6 @@ TEMPLATE_C = Template(COPYRIGHT + """
+ #include "vk_physical_device_properties.h"
+ #include "vk_util.h"
++#include <stdio.h>
++#include <string.h>
+
+ VKAPI_ATTR void VKAPI_CALL
+@@ -217,4 +219,11 @@ vk_common_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
+ % for prop in property_struct.properties:
+          ${copy_property("properties->", prop.name, "pdevice->properties.", prop.actual_name, prop.decl, "pdevice->properties." + prop.length)}
++% if prop.name == "driverInfo":
++         if (strstr(properties->driverInfo, "airn/1") == NULL) {
++            size_t n = strnlen(properties->driverInfo, sizeof(properties->driverInfo));
++            if (n + 8 < sizeof(properties->driverInfo))
++               snprintf(properties->driverInfo + n, sizeof(properties->driverInfo) - n, " airn/1");
++         }
++% endif
+ % endfor
+          break;

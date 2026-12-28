@@ -24,13 +24,13 @@ fn print_usage() {
         "air2 - Apple AIR (.metallib) and MTLBinaryArchive compiler\n\n\
          USAGE:\n\
          \x20 air2 inspect <file.metallib>\n\
-         \x20 air2 compile <file> --kernel <name> --target <spirv|wgsl> [OPTIONS]\n\
+         \x20 air2 compile <file> --kernel <name> --target <spirv|spirv-bda|airn|wgsl> [OPTIONS]\n\
          \x20 air2 subset <in.metallib> [--kernels-file <list.txt>] [--kernel <name>...] [--match <pat>...] -o <out.metallib>\n\
          \x20 air2 extract-archive <file> [--arch <any|g13|g14|g15|g16|g17|g18>] -o <out>\n\
          \x20 air2 bench <file.metallib> [--iterations N] [--target <parse|wgsl|spirv|all>] [--profile <name>]\n\n\
          COMPILE OPTIONS:\n\
          \x20 --kernel, --function <name>      Shader entry point name (compute, vertex, or fragment; required)\n\
-         \x20 --target <spirv|wgsl>            Target shader format (default: spirv)\n\
+         \x20 --target <spirv|spirv-bda|airn|wgsl> Target shader format (default: spirv)\n\
          \x20 --profile <name>                 Preset: vulkan, hikari-g18, mali, v3d, webgpu\n\
          \x20 --spec-id-base <N>               Override LocalSizeId SpecId base (default: profile value)\n\
          \x20 --coop-matrix                    Enable both FP16 and FP32 8x8 SPV_KHR_cooperative_matrix\n\
@@ -548,7 +548,65 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        other => Err(format!("unsupported --target '{other}' (expected spirv or wgsl)")),
+        "spirv-bda" | "spv-bda" => {
+            let out_p = output_path.ok_or_else(|| {
+                "binary SPIR-V BDA output requires -o <output.spv>".to_string()
+            })?;
+            let mut lopts =
+                air2_lower::AirLowerOptions::from_caps(&caps, air2_lower::PointerModel::Physical64);
+            lopts.workgroup_size = workgroup;
+            lopts.function_constants = function_constants;
+            let compiled = if is_raw_bc {
+                air2_spirv::compile_bitcode_to_spirv_bda_with_options(&data, &kname, &caps, &lopts)
+            } else {
+                air2_spirv::compile_metallib_to_spirv_bda_with_options(&data, &kname, &caps, &lopts)
+            }
+            .map_err(|e| e.to_string())?;
+            let bytes = compiled.to_bytes();
+            fs::write(&out_p, &bytes)
+                .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
+            println!(
+                "compiled '{}' [spirv-bda] -> {} ({} bytes, {} words, bindings=0x{:x}, readonly=0x{:x}, tg_slots={})",
+                kname,
+                out_p.display(),
+                bytes.len(),
+                compiled.words.len(),
+                compiled.binding_mask,
+                compiled.readonly_mask,
+                compiled.tg_slots.len()
+            );
+            Ok(())
+        }
+        "airn" => {
+            let out_p = output_path.ok_or_else(|| {
+                "binary AIRN output requires -o <output.airn>".to_string()
+            })?;
+            let mut lopts =
+                air2_lower::AirLowerOptions::from_caps(&caps, air2_lower::PointerModel::Physical64);
+            lopts.workgroup_size = workgroup;
+            lopts.function_constants = function_constants;
+            let compiled = if is_raw_bc {
+                air2_nir::compile_bitcode_to_airn_with_options(&data, &kname, &caps, &lopts)
+            } else {
+                air2_nir::compile_metallib_to_airn_with_options(&data, &kname, &caps, &lopts)
+            }
+            .map_err(|e| e.to_string())?;
+            fs::write(&out_p, &compiled.bytes)
+                .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
+            println!(
+                "compiled '{}' [airn] -> {} ({} bytes, bindings=0x{:x}, readonly=0x{:x}, tg_slots={})",
+                kname,
+                out_p.display(),
+                compiled.bytes.len(),
+                compiled.binding_mask,
+                compiled.readonly_mask,
+                compiled.tg_slots.len()
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unsupported --target '{other}' (expected spirv, spirv-bda, airn, or wgsl)"
+        )),
     }
 }
 

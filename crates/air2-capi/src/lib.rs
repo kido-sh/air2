@@ -22,15 +22,17 @@ mod msl;
 use air2_core::{
     detect_air_entry_stage, extract_native_binary, parse_air_entry, unwrap_bitcode_slice, AirError,
     AirPayload, ArchiveError, Backend, CompiledOutput, CompilerContext, Frontend, GpuArch,
-    MetallibArchive, ShaderArgKind, ShaderStageKind, TargetCaps, TargetProfile, G18_LOCAL_SIZE_ID,
-    INPUT_AIR_BITCODE, INPUT_ATT_BIND_BASE, INPUT_METALLIB, INPUT_MSL_SOURCE, LOCAL_SIZE_ID_BASE,
-    MAX_FC_SPEC_ID, MAX_IMMEDIATE_BYTES, PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG,
-    SAMP_BIND_BASE, TARGET_GLSL, TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
+    MetallibArchive, ShaderArgKind, ShaderStageKind, TargetCaps, TargetProfile, AIRN_MAGIC,
+    AIRN_SPV_COMPAT_VERSION, G18_LOCAL_SIZE_ID, INPUT_AIR_BITCODE, INPUT_ATT_BIND_BASE,
+    INPUT_METALLIB, INPUT_MSL_SOURCE, LOCAL_SIZE_ID_BASE, MAX_FC_SPEC_ID, MAX_IMMEDIATE_BYTES,
+    METALLIB_FN_COMPUTE, PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG,
+    ROOT_BLOCK_ALIGNED_BYTES, ROOT_BLOCK_BYTES, ROOT_PUSH_CONST_BYTES, SAMP_BIND_BASE,
+    TARGET_AIRN, TARGET_GLSL, TARGET_SPIRV, TARGET_SPIRV_BDA, TARGET_WGSL, TEX_BIND_BASE,
 };
-#[cfg(any(feature = "llvm", test))]
-use air2_core::METALLIB_FN_COMPUTE;
 use air2_lower::{inspect_input_dynamic_tg_slots, LirTgSlot, MAX_TG_SLOTS};
 use air2_naga::{CompileOptions, GraphicsReflection, ImmediateBufferInfo, WgslBackend};
+use air2_nir::AirnBackend;
+use air2_spirv::SpirvBdaBackend;
 
 pub const AIR2_ABI_VERSION: u32 = 1;
 
@@ -51,6 +53,13 @@ const _: () = {
     assert!(PTR_TAG_FN == 0x2000_0000);
     assert!(PTR_TAG_LUT == 0x1000_0000);
     assert!(MAX_TG_SLOTS == 32);
+    assert!(TARGET_AIRN == 4);
+    assert!(TARGET_SPIRV_BDA == 5);
+    assert!(AIRN_MAGIC == 0x4E52_4941);
+    assert!(AIRN_SPV_COMPAT_VERSION == 0x0001_0500);
+    assert!(ROOT_PUSH_CONST_BYTES == 16);
+    assert!(ROOT_BLOCK_BYTES == 1296);
+    assert!(ROOT_BLOCK_ALIGNED_BYTES == 1344);
     assert!(std::mem::size_of::<Air2TgSlotInfo>() == 32);
     assert!(std::mem::align_of::<Air2TgSlotInfo>() == 4);
     assert!(std::mem::size_of::<Air2GraphicsInfo>() == 72);
@@ -244,7 +253,6 @@ fn graphics_info_from_reflection(
     }
 }
 
-#[cfg(feature = "llvm")]
 fn default_compute_graphics_info(tg_slots: &[LirTgSlot]) -> Air2GraphicsInfo {
     Air2GraphicsInfo {
         struct_size: std::mem::size_of::<Air2GraphicsInfo>() as u32,
@@ -1125,6 +1133,64 @@ fn compile_wgsl_impl(
     ))
 }
 
+fn compile_airn_impl(
+    input: &[u8],
+    is_metallib: bool,
+    kernel_name: &str,
+    caps: &TargetCaps,
+) -> Result<(CompiledOutput, ResultReflectionMeta), AirError> {
+    let compiled = if is_metallib {
+        air2_nir::compile_metallib_to_airn(input, kernel_name, caps)?
+    } else {
+        air2_nir::compile_bitcode_to_airn(input, kernel_name, caps)?
+    };
+    let ginfo = default_compute_graphics_info(&compiled.tg_slots);
+    let tg_slots = compiled.tg_slots.iter().map(tg_slot_info_from_lir).collect();
+    Ok((
+        CompiledOutput {
+            bytes: compiled.bytes,
+            target_format: TARGET_AIRN,
+            binding_mask: compiled.binding_mask,
+            readonly_mask: compiled.readonly_mask,
+            workgroup_size: compiled.workgroup_size,
+            entry_point: compiled.entry_point,
+        },
+        ResultReflectionMeta {
+            info: ginfo,
+            tg_slots,
+        },
+    ))
+}
+
+fn compile_spirv_bda_impl(
+    input: &[u8],
+    is_metallib: bool,
+    kernel_name: &str,
+    caps: &TargetCaps,
+) -> Result<(CompiledOutput, ResultReflectionMeta), AirError> {
+    let compiled = if is_metallib {
+        air2_spirv::compile_metallib_to_spirv_bda(input, kernel_name, caps)?
+    } else {
+        air2_spirv::compile_bitcode_to_spirv_bda(input, kernel_name, caps)?
+    };
+    let ginfo = default_compute_graphics_info(&compiled.tg_slots);
+    let tg_slots = compiled.tg_slots.iter().map(tg_slot_info_from_lir).collect();
+    Ok((
+        CompiledOutput {
+            bytes: compiled.to_bytes(),
+            target_format: TARGET_SPIRV_BDA,
+            binding_mask: compiled.binding_mask,
+            readonly_mask: compiled.readonly_mask,
+            workgroup_size: compiled.workgroup_size,
+            entry_point: compiled.entry_point,
+        },
+        ResultReflectionMeta {
+            info: ginfo,
+            tg_slots,
+        },
+    ))
+}
+
 #[no_mangle]
 pub extern "C" fn air2_abi_version() -> u32 {
     AIR2_ABI_VERSION
@@ -1714,6 +1780,8 @@ pub extern "C" fn air2_context_create() -> *mut Air2Context {
         let ctx = CompilerContext::new();
         let _ = ctx.register_backend(Arc::new(WgslBackend::default()));
         let _ = ctx.register_backend(Arc::new(HybridSpirvBackend));
+        let _ = ctx.register_backend(Arc::new(AirnBackend));
+        let _ = ctx.register_backend(Arc::new(SpirvBdaBackend));
         Box::into_raw(Box::new(Air2Context { inner: ctx }))
     }));
     res.unwrap_or(ptr::null_mut())
@@ -1825,6 +1893,16 @@ pub unsafe extern "C" fn air2_context_compile(
                     compile_spirv_impl(data, input_format == INPUT_METALLIB, name, &tc)?;
                 return write_compile_output_with_meta(out, res, Some(meta));
             }
+            if target_format == TARGET_AIRN {
+                let (res, meta) =
+                    compile_airn_impl(data, input_format == INPUT_METALLIB, name, &tc)?;
+                return write_compile_output_with_meta(out, res, Some(meta));
+            }
+            if target_format == TARGET_SPIRV_BDA {
+                let (res, meta) =
+                    compile_spirv_bda_impl(data, input_format == INPUT_METALLIB, name, &tc)?;
+                return write_compile_output_with_meta(out, res, Some(meta));
+            }
         }
 
         // Built-in MSL source frontend (when no custom AIR-emitting MSL frontend is registered).
@@ -1861,14 +1939,24 @@ pub unsafe extern "C" fn air2_context_compile(
         // If a registered custom frontend produces AIR for a built-in target (WGSL/SPIR-V),
         // route through the built-in compiler path so graphics & threadgroup reflection metadata
         // remain available via air2_result_get_graphics_info / air2_result_get_tg_slots.
-        if (target_format == TARGET_WGSL || target_format == TARGET_SPIRV)
-            && ctx_ref.has_frontend(input_format)
+        if matches!(
+            target_format,
+            TARGET_WGSL | TARGET_SPIRV | TARGET_AIRN | TARGET_SPIRV_BDA
+        ) && ctx_ref.has_frontend(input_format)
         {
             tc.validate()?;
             if let Some(air) = ctx_ref.lower_with_frontend(data, input_format, name)? {
                 let is_metallib = air.format == INPUT_METALLIB;
                 if target_format == TARGET_WGSL {
                     let (res, meta) = compile_wgsl_impl(&air.data, is_metallib, name, &tc, wg)?;
+                    return write_compile_output_with_meta(out, res, Some(meta));
+                }
+                if target_format == TARGET_AIRN {
+                    let (res, meta) = compile_airn_impl(&air.data, is_metallib, name, &tc)?;
+                    return write_compile_output_with_meta(out, res, Some(meta));
+                }
+                if target_format == TARGET_SPIRV_BDA {
+                    let (res, meta) = compile_spirv_bda_impl(&air.data, is_metallib, name, &tc)?;
                     return write_compile_output_with_meta(out, res, Some(meta));
                 }
                 let (res, meta) = compile_spirv_impl(&air.data, is_metallib, name, &tc)?;
