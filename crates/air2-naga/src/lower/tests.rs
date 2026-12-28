@@ -12318,3 +12318,1140 @@ fn sample_uint_texturecube_lowers_to_per_channel_gather() {
         "cube integer texture sample should lower via textureGather:\n{wgsl}"
     );
 }
+
+fn collect_spv_opcodes(words: &[u32]) -> Vec<u16> {
+    let mut ops = Vec::new();
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let wc = (words[pos] >> 16) as usize;
+        let op = (words[pos] & 0xFFFF) as u16;
+        assert!(wc > 0 && pos + wc <= words.len(), "corrupt SPIR-V instruction");
+        ops.push(op);
+        pos += wc;
+    }
+    ops
+}
+
+fn build_device_only_barrier_module(kernel_name: &str, barrier_flags: u64) -> AirModule {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_ptr_dev = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn_k = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_dev, ty_i32],
+            vararg: false,
+        },
+    );
+    let ty_fn_bar = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_i32, ty_i32, ty_i32],
+            vararg: false,
+        },
+    );
+
+    // Module values: 0 = kernel, 1 = air.wg.barrier, 2 = 0, 3 = 1, 4 = flags, 5 = 5 (mem_scope)
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn_k,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_fn_bar,
+            kind: AirValueKind::Function(1),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(1)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(barrier_flags)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(5)),
+        },
+    ];
+    let mv_len = m.module_values.len();
+    let v_buf = mv_len;
+    let v_tid = mv_len + 1;
+    let v_p0 = mv_len + 2;
+    let v_p1 = mv_len + 3;
+    let v_other = mv_len + 4;
+    let v_loaded = mv_len + 5;
+    let v_sum = mv_len + 6;
+    let local_values = vec![
+        AirValue {
+            ty: ty_ptr_dev,
+            kind: AirValueKind::Arg(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Arg(1),
+        },
+        AirValue {
+            ty: ty_ptr_dev,
+            kind: AirValueKind::Inst,
+        },
+        AirValue {
+            ty: ty_ptr_dev,
+            kind: AirValueKind::Inst,
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Inst,
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Inst,
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Inst,
+        },
+    ];
+    m.functions.push(AirFunction {
+        name: kernel_name.to_string(),
+        value_id: 0,
+        func_ty: ty_fn_k,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_dev, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        arg_value_base: mv_len,
+        local_values,
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Gep {
+                    result: v_p0,
+                    ty: ty_ptr_dev,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_buf,
+                    indices: vec![v_tid],
+                },
+                AirInst::Store {
+                    ptr: v_p0,
+                    val: v_tid,
+                    align: 4,
+                },
+                AirInst::Call {
+                    result: None,
+                    ty: ty_void,
+                    callee: 1,
+                    args: vec![4, 5, 3],
+                },
+                AirInst::BinOp {
+                    result: v_other,
+                    ty: ty_i32,
+                    op: BinOp::Xor,
+                    lhs: v_tid,
+                    rhs: 3,
+                },
+                AirInst::Gep {
+                    result: v_p1,
+                    ty: ty_ptr_dev,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_buf,
+                    indices: vec![v_other],
+                },
+                AirInst::Load {
+                    result: v_loaded,
+                    ty: ty_i32,
+                    ptr: v_p1,
+                    align: 4,
+                },
+                AirInst::BinOp {
+                    result: v_sum,
+                    ty: ty_i32,
+                    op: BinOp::Add,
+                    lhs: v_tid,
+                    rhs: v_loaded,
+                },
+                AirInst::Store {
+                    ptr: v_p0,
+                    val: v_sum,
+                    align: 4,
+                },
+                AirInst::Ret { val: None },
+            ],
+        }],
+        strtab_range: None,
+    });
+    m.functions.push(AirFunction {
+        name: "air.wg.barrier".to_string(),
+        value_id: 1,
+        func_ty: ty_fn_bar,
+        ret_ty: ty_void,
+        param_tys: vec![ty_i32, ty_i32, ty_i32],
+        is_proto: true,
+        section: String::new(),
+        arg_value_base: mv_len,
+        local_values: Vec::new(),
+        blocks: Vec::new(),
+        strtab_range: None,
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn_k, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let arg0 = add_md(AirMd::Node(vec![
+        Some(m_0),
+        Some(m_buf),
+        Some(m_loc),
+        Some(m_0),
+        Some(m_rw),
+        Some(m_as),
+        Some(m_1),
+    ]));
+    let arg1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(arg0), Some(arg1)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+    m
+}
+
+#[test]
+fn workgroup_barrier_without_workgroup_memory_emits_control_barrier() {
+    // Kernel has zero addrspace(3) variables and calls `@air.wg.barrier(i32 2, i32 5, i32 1)`
+    // (`mem_threadgroup`) to synchronize device-buffer reduction across the workgroup.
+    let m_tg = build_device_only_barrier_module("device_reduce_wg_barrier", 2);
+    let lowered_tg = lower_kernel(&m_tg, "device_reduce_wg_barrier", &CompileOptions::default())
+        .expect("device-only barrier kernel must lower cleanly");
+    assert!(
+        !lowered_tg
+            .module
+            .global_variables
+            .iter()
+            .any(|(_, gv)| gv.space == naga::AddressSpace::WorkGroup),
+        "test kernel must have zero WorkGroup variables"
+    );
+    let wgsl_tg = assert_valid_wgsl_and_spirv(
+        &lowered_tg,
+        naga::ShaderStage::Compute,
+        &lowered_tg.entry_point,
+    );
+    assert!(
+        wgsl_tg.contains("workgroupBarrier();"),
+        "air.wg.barrier(2, 5, 1) without addrspace(3) vars must still emit workgroupBarrier():\n{wgsl_tg}"
+    );
+    assert!(
+        wgsl_tg.contains("storageBarrier();"),
+        "air.wg.barrier(2, 5, 1) must include storageBarrier() for device-buffer visibility:\n{wgsl_tg}"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words = crate::to_spirv(&lowered_tg).expect("SPIR-V emit");
+        let ops = collect_spv_opcodes(&words);
+        assert!(
+            ops.contains(&224),
+            "SPIR-V must emit OpControlBarrier (224), got opcodes: {ops:?}"
+        );
+    }
+
+    // Texture flag (`flags = 6`: mem_threadgroup | mem_texture) must preserve TEXTURE barrier.
+    let m_tex = build_device_only_barrier_module("device_reduce_tex_barrier", 6);
+    let lowered_tex = lower_kernel(&m_tex, "device_reduce_tex_barrier", &CompileOptions::default())
+        .expect("texture barrier kernel must lower cleanly");
+    let wgsl_tex = assert_valid_wgsl_and_spirv(
+        &lowered_tex,
+        naga::ShaderStage::Compute,
+        &lowered_tex.entry_point,
+    );
+    assert!(
+        wgsl_tex.contains("workgroupBarrier();")
+            && wgsl_tex.contains("storageBarrier();")
+            && wgsl_tex.contains("textureBarrier();"),
+        "air.wg.barrier(6, 5, 1) must emit workgroup, storage, and texture barriers:\n{wgsl_tex}"
+    );
+}
+
+#[test]
+fn i64_mul_add_sub_barrett_divmod_and_borrow_preserve_upper_bits() {
+    // Tests:
+    //  1. Barrett fast_divmod across basic blocks:
+    //     mul nuw i64 (zext magic), (zext n) -> lshr 32 -> add (carry across 2^32) -> lshr shift
+    //  2. 64-bit sub borrow from two zero-extended 32-bit inputs across 2^32 boundary -> lshr 32
+    //  3. Signed i64 compare on zero-extended i32 value with bit 31 set (`icmp sgt i64 n64, 0`)
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_i64 = push_ty(&mut m, AirType::Int(64));
+    let ty_ptr_u32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_u32, ty_ptr_u32, ty_i32],
+            vararg: false,
+        },
+    );
+
+    // Module values:
+    // 0: kernel fn
+    // 1..5: i32 0, 1, 2, 3, 4
+    // 6: i64 0, 7: i64 32, 8: i64 2
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(1)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(2)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(3)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(4)),
+        },
+        AirValue {
+            ty: ty_i64,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_i64,
+            kind: AirValueKind::Const(AirConst::Int(32)),
+        },
+        AirValue {
+            ty: ty_i64,
+            kind: AirValueKind::Const(AirConst::Int(2)),
+        },
+    ];
+    let mv_len = m.module_values.len();
+    let mut local_values = vec![
+        AirValue {
+            ty: ty_ptr_u32,
+            kind: AirValueKind::Arg(0),
+        },
+        AirValue {
+            ty: ty_ptr_u32,
+            kind: AirValueKind::Arg(1),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Arg(2),
+        },
+    ];
+    let v_in = mv_len;
+    let v_out = mv_len + 1;
+    let v_gid = mv_len + 2;
+    let mut add_inst_val = |ty: TypeId| -> ValueId {
+        let id = mv_len + local_values.len();
+        local_values.push(AirValue {
+            ty,
+            kind: AirValueKind::Inst,
+        });
+        id
+    };
+
+    let v_p_n = add_inst_val(ty_ptr_u32);
+    let v_n = add_inst_val(ty_i32);
+    let v_p_magic = add_inst_val(ty_ptr_u32);
+    let v_magic = add_inst_val(ty_i32);
+    let v_p_rhs = add_inst_val(ty_ptr_u32);
+    let v_rhs = add_inst_val(ty_i32);
+    let v_n64 = add_inst_val(ty_i64);
+    let v_magic64 = add_inst_val(ty_i64);
+    let v_rhs64 = add_inst_val(ty_i64);
+    let v_prod = add_inst_val(ty_i64);
+    let v_mul_hi = add_inst_val(ty_i64);
+    let v_sum = add_inst_val(ty_i64);
+    let v_q64 = add_inst_val(ty_i64);
+    let v_q32 = add_inst_val(ty_i32);
+    let v_diff = add_inst_val(ty_i64);
+    let v_diff_hi64 = add_inst_val(ty_i64);
+    let v_diff_hi32 = add_inst_val(ty_i32);
+    let v_sgt_b = add_inst_val(ty_i1);
+    let v_sgt_u32 = add_inst_val(ty_i32);
+    let v_o0 = add_inst_val(ty_ptr_u32);
+    let v_o1 = add_inst_val(ty_ptr_u32);
+    let v_o2 = add_inst_val(ty_ptr_u32);
+    let v_cond = add_inst_val(ty_i1);
+
+    // Split across two blocks (`bb0 -> bb1`) so cross-block `i64_hi_spill_vars` is also tested.
+    let bb0 = AirBasicBlock {
+        insts: vec![
+            AirInst::Gep {
+                result: v_p_n,
+                ty: ty_ptr_u32,
+                source_elem_ty: Some(ty_i32),
+                base: v_in,
+                indices: vec![1],
+            },
+            AirInst::Load {
+                result: v_n,
+                ty: ty_i32,
+                ptr: v_p_n,
+                align: 4,
+            },
+            AirInst::Gep {
+                result: v_p_magic,
+                ty: ty_ptr_u32,
+                source_elem_ty: Some(ty_i32),
+                base: v_in,
+                indices: vec![2],
+            },
+            AirInst::Load {
+                result: v_magic,
+                ty: ty_i32,
+                ptr: v_p_magic,
+                align: 4,
+            },
+            AirInst::Gep {
+                result: v_p_rhs,
+                ty: ty_ptr_u32,
+                source_elem_ty: Some(ty_i32),
+                base: v_in,
+                indices: vec![3],
+            },
+            AirInst::Load {
+                result: v_rhs,
+                ty: ty_i32,
+                ptr: v_p_rhs,
+                align: 4,
+            },
+            AirInst::Cast {
+                result: v_n64,
+                ty: ty_i64,
+                op: CastOp::ZExt,
+                operand: v_n,
+            },
+            AirInst::Cast {
+                result: v_magic64,
+                ty: ty_i64,
+                op: CastOp::ZExt,
+                operand: v_magic,
+            },
+            AirInst::Cast {
+                result: v_rhs64,
+                ty: ty_i64,
+                op: CastOp::ZExt,
+                operand: v_rhs,
+            },
+            AirInst::BinOp {
+                result: v_prod,
+                ty: ty_i64,
+                op: BinOp::Mul,
+                lhs: v_magic64,
+                rhs: v_n64,
+            },
+            AirInst::BinOp {
+                result: v_diff,
+                ty: ty_i64,
+                op: BinOp::Sub,
+                lhs: v_n64,
+                rhs: v_rhs64,
+            },
+            AirInst::Cmp {
+                result: v_cond,
+                ty: ty_i1,
+                pred: CmpPred::IUlt,
+                lhs: v_gid,
+                rhs: 5,
+            },
+            AirInst::CondBr {
+                cond: v_cond,
+                true_dest: 1,
+                false_dest: 2,
+            },
+        ],
+    };
+    let bb1 = AirBasicBlock {
+        insts: vec![
+            AirInst::BinOp {
+                result: v_mul_hi,
+                ty: ty_i64,
+                op: BinOp::LShr,
+                lhs: v_prod,
+                rhs: 7,
+            },
+            AirInst::BinOp {
+                result: v_sum,
+                ty: ty_i64,
+                op: BinOp::Add,
+                lhs: v_mul_hi,
+                rhs: v_n64,
+            },
+            AirInst::BinOp {
+                result: v_q64,
+                ty: ty_i64,
+                op: BinOp::LShr,
+                lhs: v_sum,
+                rhs: 8,
+            },
+            AirInst::Cast {
+                result: v_q32,
+                ty: ty_i32,
+                op: CastOp::Trunc,
+                operand: v_q64,
+            },
+            AirInst::BinOp {
+                result: v_diff_hi64,
+                ty: ty_i64,
+                op: BinOp::LShr,
+                lhs: v_diff,
+                rhs: 7,
+            },
+            AirInst::Cast {
+                result: v_diff_hi32,
+                ty: ty_i32,
+                op: CastOp::Trunc,
+                operand: v_diff_hi64,
+            },
+            AirInst::Cmp {
+                result: v_sgt_b,
+                ty: ty_i1,
+                pred: CmpPred::ISgt,
+                lhs: v_n64,
+                rhs: 6,
+            },
+            AirInst::Cast {
+                result: v_sgt_u32,
+                ty: ty_i32,
+                op: CastOp::ZExt,
+                operand: v_sgt_b,
+            },
+            AirInst::Gep {
+                result: v_o0,
+                ty: ty_ptr_u32,
+                source_elem_ty: Some(ty_i32),
+                base: v_out,
+                indices: vec![1],
+            },
+            AirInst::Store {
+                ptr: v_o0,
+                val: v_q32,
+                align: 4,
+            },
+            AirInst::Gep {
+                result: v_o1,
+                ty: ty_ptr_u32,
+                source_elem_ty: Some(ty_i32),
+                base: v_out,
+                indices: vec![2],
+            },
+            AirInst::Store {
+                ptr: v_o1,
+                val: v_diff_hi32,
+                align: 4,
+            },
+            AirInst::Gep {
+                result: v_o2,
+                ty: ty_ptr_u32,
+                source_elem_ty: Some(ty_i32),
+                base: v_out,
+                indices: vec![3],
+            },
+            AirInst::Store {
+                ptr: v_o2,
+                val: v_sgt_u32,
+                align: 4,
+            },
+            AirInst::Br { dest: 2 },
+        ],
+    };
+    let bb2 = AirBasicBlock {
+        insts: vec![AirInst::Ret { val: None }],
+    };
+
+    m.functions.push(AirFunction {
+        name: "barrett_divmod_and_borrow".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_u32, ty_ptr_u32, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        arg_value_base: mv_len,
+        local_values,
+        blocks: vec![bb0, bb1, bb2],
+        strtab_range: None,
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rd = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tpg = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0),
+        Some(m_buf),
+        Some(m_loc),
+        Some(m_0),
+        Some(m_rd),
+        Some(m_as),
+        Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1),
+        Some(m_buf),
+        Some(m_loc),
+        Some(m_1),
+        Some(m_rw),
+        Some(m_as),
+        Some(m_1),
+    ]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tpg)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_kernel(&m, "barrett_divmod_and_borrow", &CompileOptions::default())
+        .expect("Barrett i64 kernel must lower cleanly");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("65535u") && wgsl.contains(">> 16u"),
+        "64-bit mul upper half must use 16-bit split and not be DCE'd away:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("<< 30u") && wgsl.contains("select(0u, 1u,"),
+        "64-bit add carry across 2^32 boundary and lshr 2 must preserve bit 32 carry:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("(0u - "),
+        "64-bit sub borrow from two zero-extended inputs must compute upper-word borrow:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("bitcast<i32>("),
+        "signed i64 compare on zero-extended values must use unsigned 32-bit compare:\n{wgsl}"
+    );
+}
+
+#[test]
+fn bool_xor_and_cmp_avoid_spirv_logical_not_equal() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_v4i1 = push_ty(&mut m, AirType::Vector { elem: ty_i1, len: 4 });
+    let ty_ptr_u32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_u32, ty_ptr_u32],
+            vararg: false,
+        },
+    );
+
+    // Module values:
+    // 0: kernel fn
+    // 1..6: i32 0..5
+    // 7: i1 true, 8: i1 false
+    // 9: <4 x i1> splat true
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(1)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(2)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(3)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(4)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(5)),
+        },
+        AirValue {
+            ty: ty_i1,
+            kind: AirValueKind::Const(AirConst::Int(1)),
+        },
+        AirValue {
+            ty: ty_i1,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_v4i1,
+            kind: AirValueKind::Const(AirConst::Aggregate(vec![7, 7, 7, 7])),
+        },
+    ];
+    let mv_len = m.module_values.len();
+    let mut local_values = vec![
+        AirValue {
+            ty: ty_ptr_u32,
+            kind: AirValueKind::Arg(0),
+        },
+        AirValue {
+            ty: ty_ptr_u32,
+            kind: AirValueKind::Arg(1),
+        },
+    ];
+    let v_in = mv_len;
+    let v_out = mv_len + 1;
+    let mut add_inst_val = |ty: TypeId| -> ValueId {
+        let id = mv_len + local_values.len();
+        local_values.push(AirValue {
+            ty,
+            kind: AirValueKind::Inst,
+        });
+        id
+    };
+
+    let v_pa = add_inst_val(ty_ptr_u32);
+    let v_a_u = add_inst_val(ty_i32);
+    let v_pb = add_inst_val(ty_ptr_u32);
+    let v_b_u = add_inst_val(ty_i32);
+    let v_a = add_inst_val(ty_i1);
+    let v_b = add_inst_val(ty_i1);
+
+    // 1. xor i1 %a, true -> LogicalNot(%a)
+    let v_not_a = add_inst_val(ty_i1);
+    // 2. xor i1 %a, %b -> Select { cond: %b, accept: !%a, reject: %a }
+    let v_xor_ab = add_inst_val(ty_i1);
+    // 3. icmp ne i1 %a, %b -> Select
+    let v_ne_ab = add_inst_val(ty_i1);
+    // 4. icmp eq i1 %b, false -> LogicalNot(%b)
+    let v_eq_false = add_inst_val(ty_i1);
+    // 5. icmp eq i1 %a, %b -> Select
+    let v_eq_ab = add_inst_val(ty_i1);
+    // 6. vector <4 x i1> xor with runtime vec and with true-splat
+    let v_va0 = add_inst_val(ty_v4i1);
+    let v_va = add_inst_val(ty_v4i1);
+    let v_vb0 = add_inst_val(ty_v4i1);
+    let v_vb = add_inst_val(ty_v4i1);
+    let v_vxor = add_inst_val(ty_v4i1);
+    let v_vnot = add_inst_val(ty_v4i1);
+    let v_vlane = add_inst_val(ty_i1);
+
+    let v_r0 = add_inst_val(ty_i32);
+    let v_r1 = add_inst_val(ty_i32);
+    let v_r2 = add_inst_val(ty_i32);
+    let v_r3 = add_inst_val(ty_i32);
+    let v_r4 = add_inst_val(ty_i32);
+    let v_r5 = add_inst_val(ty_i32);
+    let v_o0 = add_inst_val(ty_ptr_u32);
+    let v_o1 = add_inst_val(ty_ptr_u32);
+    let v_o2 = add_inst_val(ty_ptr_u32);
+    let v_o3 = add_inst_val(ty_ptr_u32);
+    let v_o4 = add_inst_val(ty_ptr_u32);
+    let v_o5 = add_inst_val(ty_ptr_u32);
+
+    m.functions.push(AirFunction {
+        name: "bool_xor_and_cmp_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_u32, ty_ptr_u32],
+        is_proto: false,
+        section: String::new(),
+        arg_value_base: mv_len,
+        local_values,
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Gep {
+                    result: v_pa,
+                    ty: ty_ptr_u32,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_in,
+                    indices: vec![1],
+                },
+                AirInst::Load {
+                    result: v_a_u,
+                    ty: ty_i32,
+                    ptr: v_pa,
+                    align: 4,
+                },
+                AirInst::Gep {
+                    result: v_pb,
+                    ty: ty_ptr_u32,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_in,
+                    indices: vec![2],
+                },
+                AirInst::Load {
+                    result: v_b_u,
+                    ty: ty_i32,
+                    ptr: v_pb,
+                    align: 4,
+                },
+                AirInst::Cmp {
+                    result: v_a,
+                    ty: ty_i1,
+                    pred: CmpPred::INe,
+                    lhs: v_a_u,
+                    rhs: 1,
+                },
+                AirInst::Cmp {
+                    result: v_b,
+                    ty: ty_i1,
+                    pred: CmpPred::INe,
+                    lhs: v_b_u,
+                    rhs: 1,
+                },
+                AirInst::BinOp {
+                    result: v_not_a,
+                    ty: ty_i1,
+                    op: BinOp::Xor,
+                    lhs: v_a,
+                    rhs: 7,
+                },
+                AirInst::BinOp {
+                    result: v_xor_ab,
+                    ty: ty_i1,
+                    op: BinOp::Xor,
+                    lhs: v_a,
+                    rhs: v_b,
+                },
+                AirInst::Cmp {
+                    result: v_ne_ab,
+                    ty: ty_i1,
+                    pred: CmpPred::INe,
+                    lhs: v_a,
+                    rhs: v_b,
+                },
+                AirInst::Cmp {
+                    result: v_eq_false,
+                    ty: ty_i1,
+                    pred: CmpPred::IEq,
+                    lhs: v_b,
+                    rhs: 8,
+                },
+                AirInst::Cmp {
+                    result: v_eq_ab,
+                    ty: ty_i1,
+                    pred: CmpPred::IEq,
+                    lhs: v_a,
+                    rhs: v_b,
+                },
+                AirInst::InsertElement {
+                    result: v_va0,
+                    ty: ty_v4i1,
+                    vec: 9,
+                    elem: v_a,
+                    index: 1,
+                },
+                AirInst::InsertElement {
+                    result: v_va,
+                    ty: ty_v4i1,
+                    vec: v_va0,
+                    elem: v_b,
+                    index: 2,
+                },
+                AirInst::InsertElement {
+                    result: v_vb0,
+                    ty: ty_v4i1,
+                    vec: 9,
+                    elem: v_b,
+                    index: 1,
+                },
+                AirInst::InsertElement {
+                    result: v_vb,
+                    ty: ty_v4i1,
+                    vec: v_vb0,
+                    elem: v_a,
+                    index: 2,
+                },
+                AirInst::BinOp {
+                    result: v_vxor,
+                    ty: ty_v4i1,
+                    op: BinOp::Xor,
+                    lhs: v_va,
+                    rhs: v_vb,
+                },
+                AirInst::BinOp {
+                    result: v_vnot,
+                    ty: ty_v4i1,
+                    op: BinOp::Xor,
+                    lhs: v_vxor,
+                    rhs: 9,
+                },
+                AirInst::ExtractElement {
+                    result: v_vlane,
+                    ty: ty_i1,
+                    vec: v_vnot,
+                    index: 1,
+                },
+                AirInst::Cast {
+                    result: v_r0,
+                    ty: ty_i32,
+                    op: CastOp::ZExt,
+                    operand: v_not_a,
+                },
+                AirInst::Cast {
+                    result: v_r1,
+                    ty: ty_i32,
+                    op: CastOp::ZExt,
+                    operand: v_xor_ab,
+                },
+                AirInst::Cast {
+                    result: v_r2,
+                    ty: ty_i32,
+                    op: CastOp::ZExt,
+                    operand: v_ne_ab,
+                },
+                AirInst::Cast {
+                    result: v_r3,
+                    ty: ty_i32,
+                    op: CastOp::ZExt,
+                    operand: v_eq_false,
+                },
+                AirInst::Cast {
+                    result: v_r4,
+                    ty: ty_i32,
+                    op: CastOp::ZExt,
+                    operand: v_eq_ab,
+                },
+                AirInst::Cast {
+                    result: v_r5,
+                    ty: ty_i32,
+                    op: CastOp::ZExt,
+                    operand: v_vlane,
+                },
+                AirInst::Gep {
+                    result: v_o0,
+                    ty: ty_ptr_u32,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_out,
+                    indices: vec![1],
+                },
+                AirInst::Store {
+                    ptr: v_o0,
+                    val: v_r0,
+                    align: 4,
+                },
+                AirInst::Gep {
+                    result: v_o1,
+                    ty: ty_ptr_u32,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_out,
+                    indices: vec![2],
+                },
+                AirInst::Store {
+                    ptr: v_o1,
+                    val: v_r1,
+                    align: 4,
+                },
+                AirInst::Gep {
+                    result: v_o2,
+                    ty: ty_ptr_u32,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_out,
+                    indices: vec![3],
+                },
+                AirInst::Store {
+                    ptr: v_o2,
+                    val: v_r2,
+                    align: 4,
+                },
+                AirInst::Gep {
+                    result: v_o3,
+                    ty: ty_ptr_u32,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_out,
+                    indices: vec![4],
+                },
+                AirInst::Store {
+                    ptr: v_o3,
+                    val: v_r3,
+                    align: 4,
+                },
+                AirInst::Gep {
+                    result: v_o4,
+                    ty: ty_ptr_u32,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_out,
+                    indices: vec![5],
+                },
+                AirInst::Store {
+                    ptr: v_o4,
+                    val: v_r4,
+                    align: 4,
+                },
+                AirInst::Gep {
+                    result: v_o5,
+                    ty: ty_ptr_u32,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_out,
+                    indices: vec![6],
+                },
+                AirInst::Store {
+                    ptr: v_o5,
+                    val: v_r5,
+                    align: 4,
+                },
+                AirInst::Ret { val: None },
+            ],
+        }],
+        strtab_range: None,
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rd = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0),
+        Some(m_buf),
+        Some(m_loc),
+        Some(m_0),
+        Some(m_rd),
+        Some(m_as),
+        Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1),
+        Some(m_buf),
+        Some(m_loc),
+        Some(m_1),
+        Some(m_rw),
+        Some(m_as),
+        Some(m_1),
+    ]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let mali_caps = air2_core::TargetCaps::from_profile(air2_core::TargetProfile::MaliPanvk);
+    let cases = [
+        ("default", CompileOptions::default()),
+        (
+            "opt_none",
+            CompileOptions {
+                opt_passes: Some(crate::OptPasses::none()),
+                ..Default::default()
+            },
+        ),
+        (
+            "mali_profile",
+            CompileOptions {
+                max_workgroup_memory: mali_caps.max_workgroup_memory,
+                local_size_spec_id_base: mali_caps.effective_local_size_spec_id_base(),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (label, opts) in cases {
+        let lowered = lower_kernel(&m, "bool_xor_and_cmp_kernel", &opts)
+            .unwrap_or_else(|e| panic!("{label}: lowering failed: {e}"));
+        let wgsl = assert_valid_wgsl_and_spirv(
+            &lowered,
+            naga::ShaderStage::Compute,
+            &lowered.entry_point,
+        );
+        assert!(
+            wgsl.contains("!("),
+            "{label}: xor i1 x, true must emit logical negation in WGSL:\n{wgsl}"
+        );
+        assert!(
+            !wgsl.contains("!= true") && !wgsl.contains("== false"),
+            "{label}: WGSL must not compare bool against constant true/false:\n{wgsl}"
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let words = crate::to_spirv_with_local_size_id(&lowered, opts.local_size_spec_id_base)
+                .unwrap_or_else(|e| panic!("{label}: SPIR-V emit failed: {e}"));
+            let ops = collect_spv_opcodes(&words);
+            assert!(
+                ops.contains(&168),
+                "{label}: SPIR-V must emit OpLogicalNot (168)"
+            );
+            assert!(
+                !ops.contains(&165),
+                "{label}: SPIR-V must NEVER emit OpLogicalNotEqual (165), found in {ops:?}"
+            );
+            assert!(
+                !ops.contains(&164),
+                "{label}: SPIR-V must NEVER emit OpLogicalEqual (164), found in {ops:?}"
+            );
+        }
+    }
+}

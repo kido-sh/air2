@@ -1429,6 +1429,27 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    pub(crate) fn splat_bool_like(
+        &mut self,
+        ty_id: TypeId,
+        val: bool,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(val)));
+        if let AirType::Vector { len, .. } = self.air.get_type(ty_id)? {
+            let vs = to_vec_size(*len)?;
+            Ok(self.emit_expr(
+                out,
+                naga::Expression::Splat {
+                    size: vs,
+                    value: lit,
+                },
+            ))
+        } else {
+            Ok(lit)
+        }
+    }
+
     pub(super) fn mask_narrow_uint(
         &mut self,
         expr: naga::Handle<naga::Expression>,
@@ -1735,6 +1756,29 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    pub(super) fn try_eval_const_bool_or_splat(
+        &self,
+        h: naga::Handle<naga::Expression>,
+    ) -> Option<bool> {
+        match self.naga_fn.expressions[h] {
+            naga::Expression::Literal(naga::Literal::Bool(b)) => Some(b),
+            naga::Expression::ZeroValue(ty)
+                if matches!(
+                    self.module.types[ty].inner,
+                    naga::TypeInner::Scalar(naga::Scalar::BOOL)
+                        | naga::TypeInner::Vector {
+                            scalar: naga::Scalar::BOOL,
+                            ..
+                        }
+                ) =>
+            {
+                Some(false)
+            }
+            naga::Expression::Splat { value, .. } => self.try_eval_const_bool_expr(value),
+            _ => None,
+        }
+    }
+
     pub(crate) fn emit_expr(
         &mut self,
         out: &mut naga::Block,
@@ -1931,6 +1975,30 @@ impl<'a> LowerCtx<'a> {
                             _,
                             Some(false),
                         ) => return left,
+                        (naga::BinaryOperator::NotEqual, Some(false), _)
+                        | (naga::BinaryOperator::Equal, Some(true), _) => return right,
+                        (naga::BinaryOperator::NotEqual, _, Some(false))
+                        | (naga::BinaryOperator::Equal, _, Some(true)) => return left,
+                        (naga::BinaryOperator::NotEqual, Some(true), _)
+                        | (naga::BinaryOperator::Equal, Some(false), _) => {
+                            return self.emit_expr(
+                                out,
+                                naga::Expression::Unary {
+                                    op: naga::UnaryOperator::LogicalNot,
+                                    expr: right,
+                                },
+                            );
+                        }
+                        (naga::BinaryOperator::NotEqual, _, Some(true))
+                        | (naga::BinaryOperator::Equal, _, Some(false)) => {
+                            return self.emit_expr(
+                                out,
+                                naga::Expression::Unary {
+                                    op: naga::UnaryOperator::LogicalNot,
+                                    expr: left,
+                                },
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -1941,6 +2009,13 @@ impl<'a> LowerCtx<'a> {
             } => {
                 if let Some(b) = self.try_eval_const_bool_expr(inner) {
                     return self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(!b)));
+                }
+                if let naga::Expression::Unary {
+                    op: naga::UnaryOperator::LogicalNot,
+                    expr: orig,
+                } = self.naga_fn.expressions[inner]
+                {
+                    return orig;
                 }
             }
             naga::Expression::Select {

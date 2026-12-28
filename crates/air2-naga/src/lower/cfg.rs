@@ -1449,11 +1449,102 @@ impl<'a> LowerCtx<'a> {
                                 || cname.contains("reverse_bits");
                             if is_bit_op && !args.is_empty() {
                                 i64_hi_consumers.insert(args[0]);
+                            } else if !cname.starts_with("air.") && !cname.starts_with("llvm.") {
+                                for &a in args {
+                                    if self
+                                        .air
+                                        .resolve_value(self.func, a)
+                                        .ok()
+                                        .is_some_and(|v| {
+                                            matches!(self.air.get_type(v.ty), Ok(AirType::Int(64)))
+                                        })
+                                    {
+                                        i64_hi_consumers.insert(a);
+                                    }
+                                }
                             }
+                        }
+                    }
+                    AirInst::Ret { val: Some(v) } => {
+                        if self
+                            .air
+                            .resolve_value(self.func, *v)
+                            .ok()
+                            .is_some_and(|val| {
+                                matches!(self.air.get_type(val.ty), Ok(AirType::Int(64)))
+                            })
+                        {
+                            i64_hi_consumers.insert(*v);
                         }
                     }
                     _ => {}
                 }
+            }
+        }
+
+        // Propagate `i64_hi_consumers` backward through i64 PHIs, Selects, and BinOps so
+        // upstream producers (such as `mul`, `add`, `sub`, `sext`, and `load`) retain upper
+        // 32-bit spill variables across basic blocks whenever their high bits are observed.
+        let max_consumer_iters = (self.func.blocks.len() * 4).clamp(16, 128);
+        for _ in 0..max_consumer_iters {
+            let mut changed = false;
+            for bb in &self.func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        AirInst::Phi {
+                            result,
+                            ty,
+                            incoming,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                            && i64_hi_consumers.contains(result) =>
+                        {
+                            for &(v, _) in incoming {
+                                changed |= i64_hi_consumers.insert(v);
+                            }
+                        }
+                        AirInst::Select {
+                            result,
+                            ty,
+                            true_val,
+                            false_val,
+                            ..
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                            && i64_hi_consumers.contains(result) =>
+                        {
+                            changed |= i64_hi_consumers.insert(*true_val);
+                            changed |= i64_hi_consumers.insert(*false_val);
+                        }
+                        AirInst::BinOp {
+                            result,
+                            ty,
+                            op,
+                            lhs,
+                            rhs,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                            && i64_hi_consumers.contains(result) =>
+                        {
+                            match op {
+                                BinOp::Add
+                                | BinOp::Sub
+                                | BinOp::Mul
+                                | BinOp::And
+                                | BinOp::Or
+                                | BinOp::Xor => {
+                                    changed |= i64_hi_consumers.insert(*lhs);
+                                    changed |= i64_hi_consumers.insert(*rhs);
+                                }
+                                BinOp::LShr | BinOp::AShr | BinOp::Shl => {
+                                    changed |= i64_hi_consumers.insert(*lhs);
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
             }
         }
 
@@ -1516,6 +1607,16 @@ impl<'a> LowerCtx<'a> {
                             self.i64_needs_hi.insert(*result);
                         }
                     }
+                    AirInst::BinOp {
+                        result,
+                        ty,
+                        op: BinOp::Mul | BinOp::Add | BinOp::Sub,
+                        ..
+                    } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                        && i64_hi_consumers.contains(result) =>
+                    {
+                        self.i64_needs_hi.insert(*result);
+                    }
                     _ => {}
                 }
             }
@@ -1573,12 +1674,15 @@ impl<'a> LowerCtx<'a> {
                             let r_hi = self.i64_needs_hi.contains(rhs) || self.const_has_i64_hi(*rhs);
                             let produces_hi = match op {
                                 BinOp::And => l_hi && r_hi,
-                                BinOp::Or | BinOp::Xor | BinOp::Add | BinOp::Sub => l_hi || r_hi,
+                                BinOp::Or | BinOp::Xor => l_hi || r_hi,
+                                BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                                    l_hi || r_hi || i64_hi_consumers.contains(result)
+                                }
                                 BinOp::LShr => {
                                     l_hi && !matches!(self.const_u64(*rhs), Some(c) if c >= 32)
                                 }
                                 BinOp::AShr => l_hi,
-                                BinOp::Shl => true,
+                                BinOp::Shl => self.const_u64(*rhs) != Some(0) || l_hi,
                                 _ => false,
                             };
                             if produces_hi {

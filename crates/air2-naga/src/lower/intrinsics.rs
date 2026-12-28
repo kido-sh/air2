@@ -107,33 +107,14 @@ impl<'a> LowerCtx<'a> {
                     "workgroup barrier inside irreducible control flow is unsupported".to_string(),
                 ));
             }
-            let has_workgroup_mem = self.has_simdgroup_matrix
-                || self
-                    .module
-                    .global_variables
-                    .iter()
-                    .any(|(_, gv)| gv.space == naga::AddressSpace::WorkGroup);
-            let barrier = match args.first().and_then(|&a| self.const_u32(a)) {
-                Some(flags) => {
-                    let mut b = naga::Barrier::empty();
-                    if (flags & 1) != 0 {
-                        b |= naga::Barrier::STORAGE;
-                    }
-                    if has_workgroup_mem && (flags == 0 || (flags & 2) != 0) {
-                        b |= naga::Barrier::WORK_GROUP;
-                    }
-                    b
+            // Metal `threadgroup_barrier` always synchronizes execution across the
+            // workgroup and is used by kernels with zero `addrspace(3)` variables to
+            // synchronize device-buffer workgroup reductions. Never drop the barrier.
+            let mut barrier = naga::Barrier::WORK_GROUP | naga::Barrier::STORAGE;
+            if let Some(flags) = args.first().and_then(|&a| self.const_u32(a)) {
+                if (flags & 4) != 0 {
+                    barrier |= naga::Barrier::TEXTURE;
                 }
-                None => {
-                    if has_workgroup_mem {
-                        naga::Barrier::WORK_GROUP | naga::Barrier::STORAGE
-                    } else {
-                        naga::Barrier::STORAGE
-                    }
-                }
-            };
-            if barrier.is_empty() {
-                return Ok(());
             }
             out.push(
                 naga::Statement::ControlBarrier(barrier),

@@ -544,7 +544,8 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
         writes_stencil: lowered.graphics.writes_stencil,
     };
     let words = spv_patch::patch_graphics_spirv(&words, &patch_info)?;
-    spv_patch::patch_storage_image_unknown_format(&words)
+    let words = spv_patch::patch_storage_image_unknown_format(&words)?;
+    spv_patch::patch_logical_not_equal(&words)
 }
 
 /// Emit validated Vulkan 1.3 SPIR-V words, rewriting compute `OpExecutionMode LocalSize`

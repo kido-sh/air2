@@ -2176,6 +2176,24 @@ fn run_algebra(module: &Module, func: &mut Function, shapes: &mut Vec<ScalarShap
                     {
                         repl[h.index()] = Some(target);
                         any_repl = true;
+                    } else if matches!(op, BinaryOperator::NotEqual | BinaryOperator::Equal)
+                        && shape_of(shapes, l) == Some((None, Scalar::BOOL))
+                        && shape_of(shapes, r) == Some((None, Scalar::BOOL))
+                    {
+                        let invert_const = op == BinaryOperator::NotEqual;
+                        if eval_const_bool(module, func, l) == Some(invert_const) {
+                            func.expressions[h] = Expression::Unary {
+                                op: UnaryOperator::LogicalNot,
+                                expr: r,
+                            };
+                            in_place_changed = true;
+                        } else if eval_const_bool(module, func, r) == Some(invert_const) {
+                            func.expressions[h] = Expression::Unary {
+                                op: UnaryOperator::LogicalNot,
+                                expr: l,
+                            };
+                            in_place_changed = true;
+                        }
                     }
                 }
 
@@ -2453,11 +2471,15 @@ fn simplify_binary(
                     ));
                 }
                 (BinaryOperator::LogicalAnd | BinaryOperator::And, Some(true), _)
-                | (BinaryOperator::LogicalOr | BinaryOperator::InclusiveOr, Some(false), _) => {
+                | (BinaryOperator::LogicalOr | BinaryOperator::InclusiveOr, Some(false), _)
+                | (BinaryOperator::NotEqual, Some(false), _)
+                | (BinaryOperator::Equal, Some(true), _) => {
                     return Some(r);
                 }
                 (BinaryOperator::LogicalAnd | BinaryOperator::And, _, Some(true))
-                | (BinaryOperator::LogicalOr | BinaryOperator::InclusiveOr, _, Some(false)) => {
+                | (BinaryOperator::LogicalOr | BinaryOperator::InclusiveOr, _, Some(false))
+                | (BinaryOperator::NotEqual, _, Some(false))
+                | (BinaryOperator::Equal, _, Some(true)) => {
                     return Some(l);
                 }
                 (BinaryOperator::LogicalOr | BinaryOperator::InclusiveOr, Some(true), _)
@@ -3710,6 +3732,145 @@ mod tests {
         assert!(
             !opt.contains("} else {"),
             "empty-then if/else should invert cleanly to single if (!cond):\n{opt}"
+        );
+    }
+
+    #[test]
+    fn algebra_folds_bool_equality_against_constants_to_logical_not_or_identity() {
+        let (module, gv, _, _) = make_storage_u32_module();
+        let mut f = Function::default();
+        let mut body = Block::new();
+        let gv_e = f
+            .expressions
+            .append(Expression::GlobalVariable(gv), Span::UNDEFINED);
+        let c0 = f
+            .expressions
+            .append(Expression::Literal(Literal::U32(0)), Span::UNDEFINED);
+        let c1 = f
+            .expressions
+            .append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
+        let c_true = f
+            .expressions
+            .append(Expression::Literal(Literal::Bool(true)), Span::UNDEFINED);
+        let c_false = f
+            .expressions
+            .append(Expression::Literal(Literal::Bool(false)), Span::UNDEFINED);
+
+        let s0 = f.expressions.len();
+        let ptr0 = f.expressions.append(
+            Expression::AccessIndex {
+                base: gv_e,
+                index: 0,
+            },
+            Span::UNDEFINED,
+        );
+        let ptr1 = f.expressions.append(
+            Expression::AccessIndex {
+                base: gv_e,
+                index: 1,
+            },
+            Span::UNDEFINED,
+        );
+        let v0 = f
+            .expressions
+            .append(Expression::Load { pointer: ptr0 }, Span::UNDEFINED);
+        let cond = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::NotEqual,
+                left: v0,
+                right: c0,
+            },
+            Span::UNDEFINED,
+        );
+        // `cond != true` -> `!cond`; `(!cond) == false` -> `!!cond` -> `cond`;
+        // `(cond != false) == true` -> `cond`.
+        let ne_true = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::NotEqual,
+                left: cond,
+                right: c_true,
+            },
+            Span::UNDEFINED,
+        );
+        let eq_false = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::Equal,
+                left: cond,
+                right: c_false,
+            },
+            Span::UNDEFINED,
+        );
+        let ne_false = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::NotEqual,
+                left: ne_true,
+                right: c_false,
+            },
+            Span::UNDEFINED,
+        );
+        let id_chain = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::Equal,
+                left: ne_false,
+                right: c_true,
+            },
+            Span::UNDEFINED,
+        );
+        let sel0 = f.expressions.append(
+            Expression::Select {
+                condition: id_chain,
+                accept: c1,
+                reject: c0,
+            },
+            Span::UNDEFINED,
+        );
+        let sel1 = f.expressions.append(
+            Expression::Select {
+                condition: eq_false,
+                accept: c1,
+                reject: c0,
+            },
+            Span::UNDEFINED,
+        );
+        body.push(
+            Statement::Emit(f.expressions.range_from(s0)),
+            Span::UNDEFINED,
+        );
+        body.push(
+            Statement::Store {
+                pointer: ptr0,
+                value: sel0,
+            },
+            Span::UNDEFINED,
+        );
+        body.push(
+            Statement::Store {
+                pointer: ptr1,
+                value: sel1,
+            },
+            Span::UNDEFINED,
+        );
+        body.push(Statement::Return { value: None }, Span::UNDEFINED);
+        f.body = body;
+
+        let opt = validate_and_emit_wgsl(
+            module,
+            f,
+            OptPasses {
+                algebra: true,
+                ..OptPasses::none()
+            },
+        );
+        assert!(
+            !opt.contains("!= true")
+                && !opt.contains("== false")
+                && !opt.contains("!= false")
+                && !opt.contains("== true"),
+            "boolean constant equality/inequality must fold cleanly:\n{opt}"
+        );
+        assert!(
+            opt.contains("!("),
+            "x != true and x == false must fold to logical not:\n{opt}"
         );
     }
 }

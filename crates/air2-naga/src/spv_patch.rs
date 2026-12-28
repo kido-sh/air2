@@ -43,6 +43,8 @@ const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_PTR: u16 = 32;
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_SPEC_CONST: u16 = 50;
 const OP_SPEC_COMP: u16 = 51;
@@ -78,6 +80,9 @@ const OP_IMAGE_GATHER: u16 = 96;
 const OP_IMAGE_DREF_GATHER: u16 = 97;
 const OP_IMAGE_READ: u16 = 98;
 const OP_IMAGE_WRITE: u16 = 99;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_NOT: u16 = 168;
+const OP_SELECT: u16 = 169;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
@@ -1373,6 +1378,96 @@ pub fn patch_storage_image_unknown_format(words: &[u32]) -> Result<Vec<u32>, Air
         }
     }
 
+    Ok(out)
+}
+
+/// Rewrite any residual `OpLogicalNotEqual` instructions into `OpLogicalNot`,
+/// `OpCopyObject`, or `OpLogicalNot` + `OpSelect` to avoid driver miscompilation
+/// of `OpLogicalNotEqual` on Mali Vulkan drivers.
+pub fn patch_logical_not_equal(words: &[u32]) -> Result<Vec<u32>, AirError> {
+    if words.len() < SPV_HDR_WORDS || words[0] != SPV_MAGIC {
+        return Err(AirError::Backend("invalid SPIR-V header".to_string()));
+    }
+    let mut const_bools: HashMap<u32, bool> = HashMap::new();
+    let mut has_lne = false;
+
+    let mut pos = SPV_HDR_WORDS;
+    while pos < words.len() {
+        let hdr = words[pos];
+        let wc = (hdr >> 16) as usize;
+        let op = (hdr & 0xFFFF) as u16;
+        if wc == 0 || pos + wc > words.len() {
+            return Err(AirError::Backend("corrupt SPIR-V instruction stream".to_string()));
+        }
+        let inst = &words[pos..pos + wc];
+        match op {
+            OP_CONSTANT_TRUE if wc == 3 => {
+                const_bools.insert(inst[2], true);
+            }
+            OP_CONSTANT_FALSE if wc == 3 => {
+                const_bools.insert(inst[2], false);
+            }
+            OP_LOGICAL_NOT_EQUAL if wc == 5 => {
+                has_lne = true;
+            }
+            _ => {}
+        }
+        pos += wc;
+    }
+
+    if !has_lne {
+        return Ok(words.to_vec());
+    }
+
+    let mut next_id = words[3];
+    let mut alloc_id = || -> Result<u32, AirError> {
+        let id = next_id;
+        next_id = next_id
+            .checked_add(1)
+            .ok_or_else(|| AirError::Backend("SPIR-V ID space exhausted".to_string()))?;
+        Ok(id)
+    };
+
+    let mut out = Vec::with_capacity(words.len() + 16);
+    out.extend_from_slice(&words[..SPV_HDR_WORDS]);
+
+    let mut pos = SPV_HDR_WORDS;
+    while pos < words.len() {
+        let hdr = words[pos];
+        let wc = (hdr >> 16) as usize;
+        let op = (hdr & 0xFFFF) as u16;
+        let inst = &words[pos..pos + wc];
+        pos += wc;
+
+        if op == OP_LOGICAL_NOT_EQUAL && wc == 5 {
+            let ty = inst[1];
+            let res = inst[2];
+            let a = inst[3];
+            let b = inst[4];
+            match (const_bools.get(&a).copied(), const_bools.get(&b).copied()) {
+                (Some(true), _) => {
+                    out.extend_from_slice(&[pack_hdr(4, OP_LOGICAL_NOT), ty, res, b]);
+                }
+                (_, Some(true)) => {
+                    out.extend_from_slice(&[pack_hdr(4, OP_LOGICAL_NOT), ty, res, a]);
+                }
+                (Some(false), _) => {
+                    out.extend_from_slice(&[pack_hdr(4, OP_COPY_OBJECT), ty, res, b]);
+                }
+                (_, Some(false)) => {
+                    out.extend_from_slice(&[pack_hdr(4, OP_COPY_OBJECT), ty, res, a]);
+                }
+                _ => {
+                    let not_a = alloc_id()?;
+                    out.extend_from_slice(&[pack_hdr(4, OP_LOGICAL_NOT), ty, not_a, a]);
+                    out.extend_from_slice(&[pack_hdr(6, OP_SELECT), ty, res, b, not_a, a]);
+                }
+            }
+        } else {
+            out.extend_from_slice(inst);
+        }
+    }
+    out[3] = next_id;
     Ok(out)
 }
 
@@ -2967,6 +3062,88 @@ mod tests {
             err_find_msb.to_string().contains("opcode 344"),
             "expected opcode 344 error, got: {err_find_msb}"
         );
+    }
+
+    #[test]
+    fn patch_logical_not_equal_rewrites_const_and_dynamic_operands() {
+        const OP_TYPE_VOID: u16 = 19;
+        const OP_TYPE_BOOL: u16 = 20;
+        const OP_TYPE_FN: u16 = 33;
+        const OP_LABEL: u16 = 248;
+
+        let mut w = vec![SPV_MAGIC, 0x0001_0500, 0, 40, 0];
+        w.extend_from_slice(&[pack_hdr(2, OP_CAPABILITY), 1]);
+        w.extend_from_slice(&[pack_hdr(3, OP_MEM_MODEL), 0, 1]);
+        let ep_name = encode_spv_string("main");
+        w.push(pack_hdr(3 + ep_name.len(), OP_ENTRY_POINT));
+        w.push(5); // GLCompute
+        w.push(10);
+        w.extend_from_slice(&ep_name);
+        w.extend_from_slice(&[pack_hdr(6, OP_EXEC_MODE), 10, EXEC_LOCAL_SIZE, 1, 1, 1]);
+        // Types: %1=void, %2=bool, %3=fn()->void
+        w.extend_from_slice(&[pack_hdr(2, OP_TYPE_VOID), 1]);
+        w.extend_from_slice(&[pack_hdr(2, OP_TYPE_BOOL), 2]);
+        w.extend_from_slice(&[pack_hdr(3, OP_TYPE_FN), 3, 1]);
+        // Constants: %4=true, %5=false
+        w.extend_from_slice(&[pack_hdr(3, OP_CONSTANT_TRUE), 2, 4]);
+        w.extend_from_slice(&[pack_hdr(3, OP_CONSTANT_FALSE), 2, 5]);
+        // Function %10
+        w.extend_from_slice(&[pack_hdr(5, OP_FUNCTION), 1, 10, 0, 3]);
+        w.extend_from_slice(&[pack_hdr(2, OP_LABEL), 11]);
+        // %20 = OpLogicalNot %2 %4 (runtime-like SSA bool)
+        w.extend_from_slice(&[pack_hdr(4, OP_LOGICAL_NOT), 2, 20, 4]);
+        // %21 = OpLogicalNotEqual %2 %20 %4 (x != true -> OpLogicalNot)
+        w.extend_from_slice(&[pack_hdr(5, OP_LOGICAL_NOT_EQUAL), 2, 21, 20, 4]);
+        // %22 = OpLogicalNotEqual %2 %20 %5 (x != false -> OpCopyObject)
+        w.extend_from_slice(&[pack_hdr(5, OP_LOGICAL_NOT_EQUAL), 2, 22, 20, 5]);
+        // %23 = OpLogicalNotEqual %2 %21 %22 (dynamic -> OpLogicalNot + OpSelect)
+        w.extend_from_slice(&[pack_hdr(5, OP_LOGICAL_NOT_EQUAL), 2, 23, 21, 22]);
+        w.extend_from_slice(&[pack_hdr(1, OP_RETURN)]);
+        w.extend_from_slice(&[pack_hdr(1, OP_FUNCTION_END)]);
+
+        let patched = patch_logical_not_equal(&w).expect("patch_logical_not_equal");
+        let mut saw_lne = false;
+        let mut saw_select = false;
+        let mut saw_copy = false;
+        let mut pos = SPV_HDR_WORDS;
+        while pos < patched.len() {
+            let wc = (patched[pos] >> 16) as usize;
+            let op = (patched[pos] & 0xFFFF) as u16;
+            if op == OP_LOGICAL_NOT_EQUAL {
+                saw_lne = true;
+            } else if op == OP_SELECT {
+                saw_select = true;
+            } else if op == OP_COPY_OBJECT {
+                saw_copy = true;
+            }
+            pos += wc;
+        }
+        assert!(!saw_lne, "zero OpLogicalNotEqual may remain after patching");
+        assert!(saw_select, "dynamic OpLogicalNotEqual must rewrite via OpSelect");
+        assert!(saw_copy, "OpLogicalNotEqual with false must rewrite via OpCopyObject");
+        assert_eq!(patched[3], 41, "SPIR-V ID bound must advance for allocated temp");
+
+        // Validate patched SPIR-V via naga::front::spv + naga::valid::Validator.
+        let mut bytes = Vec::with_capacity(patched.len() * 4);
+        for &word in &patched {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let parsed = naga::front::spv::parse_u8_slice(
+            &bytes,
+            &naga::front::spv::Options {
+                adjust_coordinate_space: false,
+                strict_capabilities: false,
+                block_ctx_dump_prefix: None,
+            },
+        )
+        .expect("patched SPIR-V must parse cleanly");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&parsed)
+        .expect("patched SPIR-V must validate cleanly");
+        maybe_run_spirv_val(&patched, "patch_logical_not_equal");
     }
 }
 
