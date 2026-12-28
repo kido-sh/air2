@@ -13455,3 +13455,263 @@ fn bool_xor_and_cmp_avoid_spirv_logical_not_equal() {
         }
     }
 }
+
+#[test]
+fn signed_i64_producers_and_long_chain_liveness_validate_wgsl_and_spirv() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_i64 = push_ty(&mut m, AirType::Int(64));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_ptr_u32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_u32, ty_ptr_u32, ty_i32],
+            vararg: false,
+        },
+    );
+    let ty_conv_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_i64,
+            params: vec![ty_f32],
+            vararg: false,
+        },
+    );
+    let ty_min_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_i64,
+            params: vec![ty_i64, ty_i64],
+            vararg: false,
+        },
+    );
+
+    // Module values:
+    // 0: kernel fn, 1: air.convert.s.i64.f.f32, 2: air.min.s.i64
+    // 3: i32 0, 4: i32 1, 5: i32 2, 6: i32 3, 7: i32 4, 8: i32 5
+    // 9: i64 0, 10: i64 2, 11: i64 5, 12: i64 32, 13: i64 0x8000_0000
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_conv_fn, kind: AirValueKind::Function(1) },
+        AirValue { ty: ty_min_fn, kind: AirValueKind::Function(2) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(3)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(4)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(5)) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(5)) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(32)) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(0x8000_0000)) },
+    ];
+    let mv_len = m.module_values.len();
+    let mut local_values = vec![
+        AirValue { ty: ty_ptr_u32, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_u32, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+    ];
+    let v_in = mv_len;
+    let v_out = mv_len + 1;
+    let v_gid = mv_len + 2;
+    let mut push_v = |ty: TypeId| -> ValueId {
+        let id = mv_len + local_values.len();
+        local_values.push(AirValue { ty, kind: AirValueKind::Inst });
+        id
+    };
+
+    let v_raw_s = push_v(ty_i32);
+    let v_raw_f_bits = push_v(ty_i32);
+    let v_p_f = push_v(ty_ptr_u32);
+    let v_f = push_v(ty_f32);
+    let v_sext = push_v(ty_i64);
+    let v_sdiv = push_v(ty_i64);
+    let v_srem = push_v(ty_i64);
+    let v_fptosi = push_v(ty_i64);
+    let v_conv = push_v(ty_i64);
+    let v_frozen = push_v(ty_i64);
+    let v_smin = push_v(ty_i64);
+    let v_cond = push_v(ty_i1);
+
+    // 24-op single-block i64 addition chain before cross-block branch (exceeds 16 passes).
+    let mut chain_vals = Vec::with_capacity(24);
+    let v_seed = push_v(ty_i64);
+    for _ in 0..24 {
+        chain_vals.push(push_v(ty_i64));
+    }
+
+    let v_c0 = push_v(ty_i1);
+    let v_c1 = push_v(ty_i1);
+    let v_c2 = push_v(ty_i1);
+    let v_c3 = push_v(ty_i1);
+    let v_c4 = push_v(ty_i1);
+    let v_c5 = push_v(ty_i1);
+    let v_u0 = push_v(ty_i32);
+    let v_u1 = push_v(ty_i32);
+    let v_u2 = push_v(ty_i32);
+    let v_u3 = push_v(ty_i32);
+    let v_u4 = push_v(ty_i32);
+    let v_u5 = push_v(ty_i32);
+    let v_chain_hi64 = push_v(ty_i64);
+    let v_chain_hi32 = push_v(ty_i32);
+    let v_o1 = push_v(ty_ptr_u32);
+    let v_o2 = push_v(ty_ptr_u32);
+    let v_o3 = push_v(ty_ptr_u32);
+    let v_o4 = push_v(ty_ptr_u32);
+    let v_o5 = push_v(ty_ptr_u32);
+    let v_o6 = push_v(ty_ptr_u32);
+
+    let mut bb0_insts = vec![
+        AirInst::Load { result: v_raw_s, ty: ty_i32, ptr: v_in, align: 4 },
+        AirInst::Gep { result: v_p_f, ty: ty_ptr_u32, source_elem_ty: Some(ty_i32), base: v_in, indices: vec![4] },
+        AirInst::Load { result: v_raw_f_bits, ty: ty_i32, ptr: v_p_f, align: 4 },
+        AirInst::Cast { result: v_f, ty: ty_f32, op: CastOp::BitCast, operand: v_raw_f_bits },
+        AirInst::Cast { result: v_sext, ty: ty_i64, op: CastOp::SExt, operand: v_raw_s },
+        AirInst::BinOp { result: v_sdiv, ty: ty_i64, op: BinOp::SDiv, lhs: v_sext, rhs: 10 },
+        AirInst::BinOp { result: v_srem, ty: ty_i64, op: BinOp::SRem, lhs: v_sext, rhs: 11 },
+        AirInst::Cast { result: v_fptosi, ty: ty_i64, op: CastOp::FpToSi, operand: v_f },
+        AirInst::Call { result: Some(v_conv), ty: ty_i64, callee: 1, args: vec![v_f] },
+        AirInst::Freeze { result: v_frozen, ty: ty_i64, val: v_sdiv },
+        AirInst::Call { result: Some(v_smin), ty: ty_i64, callee: 2, args: vec![v_sdiv, 11] },
+        AirInst::Cast { result: v_seed, ty: ty_i64, op: CastOp::ZExt, operand: v_raw_s },
+    ];
+    let mut prev = v_seed;
+    for &cv in &chain_vals {
+        bb0_insts.push(AirInst::BinOp {
+            result: cv,
+            ty: ty_i64,
+            op: BinOp::Add,
+            lhs: prev,
+            rhs: 13,
+        });
+        prev = cv;
+    }
+    bb0_insts.push(AirInst::Cmp { result: v_cond, ty: ty_i1, pred: CmpPred::IUlt, lhs: v_gid, rhs: 8 });
+    bb0_insts.push(AirInst::CondBr { cond: v_cond, true_dest: 1, false_dest: 2 });
+
+    let bb1 = AirBasicBlock {
+        insts: vec![
+            AirInst::Cmp { result: v_c0, ty: ty_i1, pred: CmpPred::ISlt, lhs: v_sdiv, rhs: 11 },
+            AirInst::Cmp { result: v_c1, ty: ty_i1, pred: CmpPred::ISlt, lhs: v_srem, rhs: 11 },
+            AirInst::Cmp { result: v_c2, ty: ty_i1, pred: CmpPred::ISlt, lhs: v_fptosi, rhs: 9 },
+            AirInst::Cmp { result: v_c3, ty: ty_i1, pred: CmpPred::ISlt, lhs: v_conv, rhs: 11 },
+            AirInst::Cmp { result: v_c4, ty: ty_i1, pred: CmpPred::ISlt, lhs: v_frozen, rhs: 11 },
+            AirInst::Cmp { result: v_c5, ty: ty_i1, pred: CmpPred::ISlt, lhs: v_smin, rhs: 9 },
+            AirInst::Cast { result: v_u0, ty: ty_i32, op: CastOp::ZExt, operand: v_c0 },
+            AirInst::Cast { result: v_u1, ty: ty_i32, op: CastOp::ZExt, operand: v_c1 },
+            AirInst::Cast { result: v_u2, ty: ty_i32, op: CastOp::ZExt, operand: v_c2 },
+            AirInst::Cast { result: v_u3, ty: ty_i32, op: CastOp::ZExt, operand: v_c3 },
+            AirInst::Cast { result: v_u4, ty: ty_i32, op: CastOp::ZExt, operand: v_c4 },
+            AirInst::Cast { result: v_u5, ty: ty_i32, op: CastOp::ZExt, operand: v_c5 },
+            AirInst::BinOp { result: v_chain_hi64, ty: ty_i64, op: BinOp::LShr, lhs: prev, rhs: 12 },
+            AirInst::Cast { result: v_chain_hi32, ty: ty_i32, op: CastOp::Trunc, operand: v_chain_hi64 },
+            AirInst::Gep { result: v_o1, ty: ty_ptr_u32, source_elem_ty: Some(ty_i32), base: v_out, indices: vec![4] },
+            AirInst::Gep { result: v_o2, ty: ty_ptr_u32, source_elem_ty: Some(ty_i32), base: v_out, indices: vec![5] },
+            AirInst::Gep { result: v_o3, ty: ty_ptr_u32, source_elem_ty: Some(ty_i32), base: v_out, indices: vec![6] },
+            AirInst::Gep { result: v_o4, ty: ty_ptr_u32, source_elem_ty: Some(ty_i32), base: v_out, indices: vec![7] },
+            AirInst::Gep { result: v_o5, ty: ty_ptr_u32, source_elem_ty: Some(ty_i32), base: v_out, indices: vec![8] },
+            AirInst::Gep { result: v_o6, ty: ty_ptr_u32, source_elem_ty: Some(ty_i32), base: v_out, indices: vec![3] },
+            AirInst::Store { ptr: v_o6, val: v_u0, align: 4 },
+            AirInst::Store { ptr: v_o1, val: v_u1, align: 4 },
+            AirInst::Store { ptr: v_o2, val: v_u2, align: 4 },
+            AirInst::Store { ptr: v_o3, val: v_u3, align: 4 },
+            AirInst::Store { ptr: v_o4, val: v_u4, align: 4 },
+            AirInst::Store { ptr: v_o5, val: v_u5, align: 4 },
+            AirInst::Store { ptr: v_out, val: v_chain_hi32, align: 4 },
+            AirInst::Br { dest: 2 },
+        ],
+    };
+    let bb2 = AirBasicBlock {
+        insts: vec![AirInst::Ret { val: None }],
+    };
+
+    m.functions = vec![
+        AirFunction {
+            name: "signed_i64_kernel".to_string(),
+            value_id: 0,
+            func_ty: ty_fn,
+            ret_ty: ty_void,
+            param_tys: vec![ty_ptr_u32, ty_ptr_u32, ty_i32],
+            is_proto: false,
+            section: String::new(),
+            blocks: vec![AirBasicBlock { insts: bb0_insts }, bb1, bb2],
+            local_values,
+            arg_value_base: mv_len,
+            strtab_range: None,
+        },
+        AirFunction {
+            name: "air.convert.s.i64.f.f32".to_string(),
+            value_id: 1,
+            func_ty: ty_conv_fn,
+            ret_ty: ty_i64,
+            param_tys: vec![ty_f32],
+            is_proto: true,
+            section: String::new(),
+            blocks: Vec::new(),
+            local_values: Vec::new(),
+            arg_value_base: mv_len,
+            strtab_range: None,
+        },
+        AirFunction {
+            name: "air.min.s.i64".to_string(),
+            value_id: 2,
+            func_ty: ty_min_fn,
+            ret_ty: ty_i64,
+            param_tys: vec![ty_i64, ty_i64],
+            is_proto: true,
+            section: String::new(),
+            blocks: Vec::new(),
+            local_values: Vec::new(),
+            arg_value_base: mv_len,
+            strtab_range: None,
+        },
+    ];
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let empty = add_md(AirMd::Node(vec![]));
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 5 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rd = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rd), Some(m_as), Some(m_1)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_kernel(&m, "signed_i64_kernel", &CompileOptions::default())
+        .expect("signed i64 producers + long chain must lower cleanly");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("bitcast<i32>(") && wgsl.contains(">> 31u"),
+        "signed i64 producers must preserve sign-extended upper 32-bit words:\n{wgsl}"
+    );
+}

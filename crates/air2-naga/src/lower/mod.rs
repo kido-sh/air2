@@ -568,6 +568,8 @@ pub(crate) struct LowerCtx<'a> {
     i64_hi_spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
     /// `AirType::Int(64)` SSA values in the current function that may carry non-zero upper 32 bits.
     i64_needs_hi: BTreeSet<ValueId>,
+    /// `AirType::Int(64)` SSA values in the current function whose upper 32 bits are provably zero.
+    i64_zero_hi_vals: BTreeSet<ValueId>,
     /// Known scalar constant values currently held in non-loop-header `spill_vars`
     /// (propagates specialized function constants through folded-If merge PHIs).
     const_spill_vals: HashMap<naga::Handle<naga::LocalVariable>, naga::Literal>,
@@ -794,6 +796,7 @@ impl<'a> LowerCtx<'a> {
             spill_vars: HashMap::new(),
             i64_hi_spill_vars: HashMap::new(),
             i64_needs_hi: BTreeSet::new(),
+            i64_zero_hi_vals: BTreeSet::new(),
             const_spill_vals: HashMap::new(),
             loop_header_blocks: BTreeSet::new(),
             cur_block: 0,

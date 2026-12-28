@@ -1118,6 +1118,27 @@ impl<'a> LowerCtx<'a> {
                 }
                 Ok((lo_r, Some(hi_r)))
             }
+            BinOp::SDiv | BinOp::SRem => {
+                let r_lo = self.eval_value(rhs, out)?;
+                let sl = self.bitcast_kind(l_lo, naga::ScalarKind::Sint, out);
+                let sr = self.bitcast_kind(r_lo, naga::ScalarKind::Sint, out);
+                let nop = if op == BinOp::SDiv {
+                    naga::BinaryOperator::Divide
+                } else {
+                    naga::BinaryOperator::Modulo
+                };
+                let sv = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: nop,
+                        left: sl,
+                        right: sr,
+                    },
+                );
+                let lo_u = self.bitcast_kind(sv, naga::ScalarKind::Uint, out);
+                let hi_u = self.emit_i32_sign_word(sv, out);
+                Ok((lo_u, Some(hi_u)))
+            }
             _ => {
                 let r_lo = self.eval_value(rhs, out)?;
                 let ty_id = self.air.resolve_value(self.func, lhs)?.ty;
@@ -1125,6 +1146,21 @@ impl<'a> LowerCtx<'a> {
                 Ok((v, None))
             }
         }
+    }
+
+    /// Return true if an `AirType::Int(64)` value is provably in `[0, 2^32 - 1]`
+    /// (upper 32 bits are statically guaranteed to be zero).
+    pub(super) fn is_i64_provably_zero_hi(&self, vid: ValueId) -> bool {
+        if let Ok(v) = self.air.resolve_value(self.func, vid) {
+            if matches!(self.air.get_type(v.ty), Ok(AirType::Int(64))) {
+                match v.kind {
+                    AirValueKind::Const(AirConst::Null) => return true,
+                    AirValueKind::Const(AirConst::Int(n)) => return (n >> 32) == 0,
+                    _ => {}
+                }
+            }
+        }
+        self.i64_zero_hi_vals.contains(&vid)
     }
 
     pub(super) fn emit_i64_cmp_operands(
@@ -1139,29 +1175,47 @@ impl<'a> LowerCtx<'a> {
         let r_lo = self.eval_value(rhs, out)?;
         let l_hi = self.eval_i64_hi_opt(lhs, out)?;
         let r_hi = self.eval_i64_hi_opt(rhs, out)?;
-        if l_hi.is_some() || r_hi.is_some() {
-            let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
-            self.emit_i64_cmp(
-                pred,
-                l_lo,
-                l_hi.unwrap_or(c0),
-                r_lo,
-                r_hi.unwrap_or(c0),
-                out,
-            )
-        } else {
-            // Both upper 32-bit halves are statically zero, so both 64-bit
-            // operands lie in [0, 2^32 - 1] and signed 64-bit ordering is
-            // identical to unsigned 32-bit ordering.
-            let u32_pred = match pred {
-                CmpPred::ISlt => CmpPred::IUlt,
-                CmpPred::ISle => CmpPred::IUle,
-                CmpPred::ISgt => CmpPred::IUgt,
-                CmpPred::ISge => CmpPred::IUge,
-                other => other,
-            };
-            self.emit_cmp(u32_pred, op_ty, l_lo, r_lo, out)
+        let l_zero = self.is_i64_provably_zero_hi(lhs);
+        let r_zero = self.is_i64_provably_zero_hi(rhs);
+        if l_hi.is_none() && r_hi.is_none() {
+            if l_zero && r_zero {
+                // Both upper 32-bit halves are provably zero, so both 64-bit
+                // operands lie in [0, 2^32 - 1] and signed 64-bit ordering is
+                // identical to unsigned 32-bit ordering.
+                let u32_pred = match pred {
+                    CmpPred::ISlt => CmpPred::IUlt,
+                    CmpPred::ISle => CmpPred::IUle,
+                    CmpPred::ISgt => CmpPred::IUgt,
+                    CmpPred::ISge => CmpPred::IUge,
+                    other => other,
+                };
+                return self.emit_cmp(u32_pred, op_ty, l_lo, r_lo, out);
+            }
+            if !l_zero && !r_zero {
+                // Neither operand is provably zero-extended; both represent
+                // sign-extended 32-bit values, so 32-bit comparison preserves
+                // both signed and unsigned ordering.
+                return self.emit_cmp(pred, op_ty, l_lo, r_lo, out);
+            }
         }
+        let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+        let lh = match l_hi {
+            Some(h) => h,
+            None if l_zero => c0,
+            None => {
+                let ls = self.bitcast_kind(l_lo, naga::ScalarKind::Sint, out);
+                self.emit_i32_sign_word(ls, out)
+            }
+        };
+        let rh = match r_hi {
+            Some(h) => h,
+            None if r_zero => c0,
+            None => {
+                let rs = self.bitcast_kind(r_lo, naga::ScalarKind::Sint, out);
+                self.emit_i32_sign_word(rs, out)
+            }
+        };
+        self.emit_i64_cmp(pred, l_lo, lh, r_lo, rh, out)
     }
 
     pub(super) fn emit_i64_cmp(
@@ -1364,13 +1418,11 @@ impl<'a> LowerCtx<'a> {
         Ok(false)
     }
 
-    pub(super) fn emit_i64_sext_from_i32_signed(
+    pub(super) fn emit_i32_sign_word(
         &mut self,
-        result: ValueId,
-        lo: naga::Handle<naga::Expression>,
         signed_src: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
-    ) {
+    ) -> naga::Handle<naga::Expression> {
         let c31 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(31)));
         let sign_s = self.emit_expr(
             out,
@@ -1380,7 +1432,17 @@ impl<'a> LowerCtx<'a> {
                 right: c31,
             },
         );
-        let sign_u = self.bitcast_kind(sign_s, naga::ScalarKind::Uint, out);
+        self.bitcast_kind(sign_s, naga::ScalarKind::Uint, out)
+    }
+
+    pub(super) fn emit_i64_sext_from_i32_signed(
+        &mut self,
+        result: ValueId,
+        lo: naga::Handle<naga::Expression>,
+        signed_src: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) {
+        let sign_u = self.emit_i32_sign_word(signed_src, out);
         self.bind_val_i64(result, lo, Some(sign_u), out);
     }
 }

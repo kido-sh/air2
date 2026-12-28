@@ -89,6 +89,7 @@ struct SavedFnState<'a> {
     spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
     i64_hi_spill_vars: HashMap<ValueId, naga::Handle<naga::LocalVariable>>,
     i64_needs_hi: BTreeSet<ValueId>,
+    i64_zero_hi_vals: BTreeSet<ValueId>,
     const_spill_vals: HashMap<naga::Handle<naga::LocalVariable>, naga::Literal>,
     loop_header_blocks: BTreeSet<BlockId>,
     cur_block: BlockId,
@@ -716,6 +717,7 @@ impl<'a> LowerCtx<'a> {
             spill_vars: std::mem::take(&mut self.spill_vars),
             i64_hi_spill_vars: std::mem::take(&mut self.i64_hi_spill_vars),
             i64_needs_hi: std::mem::take(&mut self.i64_needs_hi),
+            i64_zero_hi_vals: std::mem::take(&mut self.i64_zero_hi_vals),
             const_spill_vals: std::mem::take(&mut self.const_spill_vals),
             loop_header_blocks: std::mem::take(&mut self.loop_header_blocks),
             cur_block: std::mem::replace(&mut self.cur_block, 0),
@@ -763,6 +765,7 @@ impl<'a> LowerCtx<'a> {
         self.spill_vars = saved.spill_vars;
         self.i64_hi_spill_vars = saved.i64_hi_spill_vars;
         self.i64_needs_hi = saved.i64_needs_hi;
+        self.i64_zero_hi_vals = saved.i64_zero_hi_vals;
         self.const_spill_vals = saved.const_spill_vals;
         self.loop_header_blocks = saved.loop_header_blocks;
         self.cur_block = saved.cur_block;

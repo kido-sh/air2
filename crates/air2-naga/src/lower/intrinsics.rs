@@ -3,7 +3,9 @@
 
 //! AIR/LLVM call dispatch and math, relational, pack/unpack, barrier, and memory intrinsic lowering.
 
-use air2_core::air_ir::{AirBuiltin, AirType, AirValue, AirValueKind, AtomicRmwOp, TypeId, ValueId};
+use air2_core::air_ir::{
+    AirBuiltin, AirType, AirValue, AirValueKind, AtomicRmwOp, CmpPred, TypeId, ValueId,
+};
 use air2_core::error::AirError;
 
 use super::{
@@ -416,6 +418,9 @@ impl<'a> LowerCtx<'a> {
                 let src_ty = self.air.resolve_value(self.func, args[0])?.ty;
                 let dst_is_bool = self.int_elem_bits(ret_ty) == Some(1);
                 let src_is_bool = self.int_elem_bits(src_ty) == Some(1);
+                let dst_is_i64 = matches!(self.air.get_type(ret_ty), Ok(AirType::Int(64)));
+                let src_is_i64 = matches!(self.air.get_type(src_ty), Ok(AirType::Int(64)));
+                let mut conv_hi: Option<naga::Handle<naga::Expression>> = None;
                 let v = if dst_is_bool {
                     if src_k == "f" {
                         let fz = self.splat_f32_like(src_ty, 0.0, out)?;
@@ -512,28 +517,52 @@ impl<'a> LowerCtx<'a> {
                                 },
                             );
                             let u = self.bitcast_kind(s, naga::ScalarKind::Uint, out);
-                            self.mask_narrow_uint(u, ret_ty, out)?
+                            let res = self.mask_narrow_uint(u, ret_ty, out)?;
+                            if dst_is_i64 {
+                                conv_hi = Some(self.emit_i32_sign_word(s, out));
+                            }
+                            res
                         }
                         ("s", "s") | ("u", "s") => {
                             let u = if src_is_bool {
                                 let cond = self.coerce_to_bool_like(src, out);
                                 let all_ones = self.splat_u32_like(ret_ty, u32::MAX, out)?;
                                 let zero = self.splat_u32_like(ret_ty, 0, out)?;
-                                self.emit_expr(
+                                let sel = self.emit_expr(
                                     out,
                                     naga::Expression::Select {
                                         condition: cond,
                                         accept: all_ones,
                                         reject: zero,
                                     },
-                                )
+                                );
+                                if dst_is_i64 {
+                                    conv_hi = Some(sel);
+                                }
+                                sel
+                            } else if dst_is_i64 && src_is_i64 {
+                                conv_hi = match self.eval_i64_hi_opt(args[0], out)? {
+                                    Some(h) => Some(h),
+                                    None if self.is_i64_provably_zero_hi(args[0]) => None,
+                                    None => {
+                                        let s = self.bitcast_kind(src, naga::ScalarKind::Sint, out);
+                                        Some(self.emit_i32_sign_word(s, out))
+                                    }
+                                };
+                                src
                             } else {
                                 let s = self.as_signed(src, src_ty, out)?;
+                                if dst_is_i64 {
+                                    conv_hi = Some(self.emit_i32_sign_word(s, out));
+                                }
                                 self.bitcast_kind(s, naga::ScalarKind::Uint, out)
                             };
                             self.mask_narrow_uint(u, ret_ty, out)?
                         }
                         _ => {
+                            if dst_is_i64 && src_is_i64 {
+                                conv_hi = self.eval_i64_hi_opt(args[0], out)?;
+                            }
                             let m = if src_is_bool {
                                 let cond = self.coerce_to_bool_like(src, out);
                                 let one = self.splat_u32_like(ret_ty, 1, out)?;
@@ -554,7 +583,11 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
                 if let Some(r) = result {
-                    self.bind_val(r, v, out);
+                    if dst_is_i64 {
+                        self.bind_val_i64(r, v, conv_hi, out);
+                    } else {
+                        self.bind_val(r, v, out);
+                    }
                 }
                 return Ok(());
             }
@@ -706,6 +739,215 @@ impl<'a> LowerCtx<'a> {
                 )));
             }
             let a0 = self.eval_value(args[0], out)?;
+            if matches!(self.air.get_type(ret_ty), Ok(AirType::Int(64))) {
+                let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                let resolve_signed_hi = |this: &mut Self,
+                                         vid: ValueId,
+                                         lo: naga::Handle<naga::Expression>,
+                                         out: &mut naga::Block|
+                 -> Result<naga::Handle<naga::Expression>, AirError> {
+                    match this.eval_i64_hi_opt(vid, out)? {
+                        Some(h) => Ok(h),
+                        None if this.is_i64_provably_zero_hi(vid) => Ok(c0),
+                        None => {
+                            let s = this.bitcast_kind(lo, naga::ScalarKind::Sint, out);
+                            Ok(this.emit_i32_sign_word(s, out))
+                        }
+                    }
+                };
+                let h0 = resolve_signed_hi(self, args[0], a0, out)?;
+                if is_signed_unary {
+                    let h0_s = self.bitcast_kind(h0, naga::ScalarKind::Sint, out);
+                    let zero_s =
+                        self.add_pre_emit(naga::Expression::Literal(naga::Literal::I32(0)));
+                    let is_neg = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Less,
+                            left: h0_s,
+                            right: zero_s,
+                        },
+                    );
+                    if base == "sign" {
+                        let any_nz_u = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::InclusiveOr,
+                                left: a0,
+                                right: h0,
+                            },
+                        );
+                        let is_pos = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::NotEqual,
+                                left: any_nz_u,
+                                right: c0,
+                            },
+                        );
+                        let c1 =
+                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                        let all_ones = self
+                            .add_pre_emit(naga::Expression::Literal(naga::Literal::U32(u32::MAX)));
+                        let pos_lo = self.emit_expr(
+                            out,
+                            naga::Expression::Select {
+                                condition: is_pos,
+                                accept: c1,
+                                reject: c0,
+                            },
+                        );
+                        let res_lo = self.emit_expr(
+                            out,
+                            naga::Expression::Select {
+                                condition: is_neg,
+                                accept: all_ones,
+                                reject: pos_lo,
+                            },
+                        );
+                        let res_hi = self.emit_expr(
+                            out,
+                            naga::Expression::Select {
+                                condition: is_neg,
+                                accept: all_ones,
+                                reject: c0,
+                            },
+                        );
+                        *out_i64_hi = Some(res_hi);
+                        return Ok(Some(res_lo));
+                    } else {
+                        // 64-bit two's-complement abs: negate `(0 - lo, 0 - hi - borrow)` when negative.
+                        let neg_lo = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::Subtract,
+                                left: c0,
+                                right: a0,
+                            },
+                        );
+                        let lo_nz = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::NotEqual,
+                                left: a0,
+                                right: c0,
+                            },
+                        );
+                        let c1 =
+                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                        let borrow = self.emit_expr(
+                            out,
+                            naga::Expression::Select {
+                                condition: lo_nz,
+                                accept: c1,
+                                reject: c0,
+                            },
+                        );
+                        let neg_hi_raw = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::Subtract,
+                                left: c0,
+                                right: h0,
+                            },
+                        );
+                        let neg_hi = self.emit_expr(
+                            out,
+                            naga::Expression::Binary {
+                                op: naga::BinaryOperator::Subtract,
+                                left: neg_hi_raw,
+                                right: borrow,
+                            },
+                        );
+                        let res_lo = self.emit_expr(
+                            out,
+                            naga::Expression::Select {
+                                condition: is_neg,
+                                accept: neg_lo,
+                                reject: a0,
+                            },
+                        );
+                        let res_hi = self.emit_expr(
+                            out,
+                            naga::Expression::Select {
+                                condition: is_neg,
+                                accept: neg_hi,
+                                reject: h0,
+                            },
+                        );
+                        *out_i64_hi = Some(res_hi);
+                        return Ok(Some(res_lo));
+                    }
+                } else if is_signed_binary {
+                    let a1 = self.eval_value(args[1], out)?;
+                    let h1 = resolve_signed_hi(self, args[1], a1, out)?;
+                    let pred = if base == "smin" || stem.starts_with("min.s.") {
+                        CmpPred::ISlt
+                    } else {
+                        CmpPred::ISgt
+                    };
+                    let pick_0 = self.emit_i64_cmp(pred, a0, h0, a1, h1, out)?;
+                    let res_lo = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: pick_0,
+                            accept: a0,
+                            reject: a1,
+                        },
+                    );
+                    let res_hi = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: pick_0,
+                            accept: h0,
+                            reject: h1,
+                        },
+                    );
+                    *out_i64_hi = Some(res_hi);
+                    return Ok(Some(res_lo));
+                } else {
+                    let a1 = self.eval_value(args[1], out)?;
+                    let a2 = self.eval_value(args[2], out)?;
+                    let h1 = resolve_signed_hi(self, args[1], a1, out)?;
+                    let h2 = resolve_signed_hi(self, args[2], a2, out)?;
+                    let lt_lo = self.emit_i64_cmp(CmpPred::ISlt, a0, h0, a1, h1, out)?;
+                    let c_lo1 = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: lt_lo,
+                            accept: a1,
+                            reject: a0,
+                        },
+                    );
+                    let c_hi1 = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: lt_lo,
+                            accept: h1,
+                            reject: h0,
+                        },
+                    );
+                    let gt_hi = self.emit_i64_cmp(CmpPred::ISgt, c_lo1, c_hi1, a2, h2, out)?;
+                    let res_lo = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: gt_hi,
+                            accept: a2,
+                            reject: c_lo1,
+                        },
+                    );
+                    let res_hi = self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: gt_hi,
+                            accept: h2,
+                            reject: c_hi1,
+                        },
+                    );
+                    *out_i64_hi = Some(res_hi);
+                    return Ok(Some(res_lo));
+                }
+            }
             let s0 = self.as_signed(a0, ret_ty, out)?;
             let sv = if is_signed_unary {
                 let fun = if base == "sign" {

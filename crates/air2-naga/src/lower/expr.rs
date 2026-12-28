@@ -945,6 +945,10 @@ impl<'a> LowerCtx<'a> {
                 if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
                     let p = self.eval_ptr(*val, out)?;
                     self.bind_ptr(*result, p, out)?;
+                } else if matches!(self.air.get_type(*ty)?, AirType::Int(64)) {
+                    let v = self.eval_value(*val, out)?;
+                    let hi = self.eval_i64_hi_opt(*val, out)?;
+                    self.bind_val_i64(*result, v, hi, out);
                 } else {
                     let v = self.eval_value(*val, out)?;
                     self.bind_val(*result, v, out);
@@ -1793,7 +1797,14 @@ impl<'a> LowerCtx<'a> {
                         },
                     )
                 } else {
-                    self.mask_narrow_uint(u, dst_ty, out)?
+                    let res = self.mask_narrow_uint(u, dst_ty, out)?;
+                    if matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
+                        && self.i64_needs_hi.contains(&result)
+                    {
+                        self.emit_i64_sext_from_i32_signed(result, res, s, out);
+                        return Ok(());
+                    }
+                    res
                 }
             }
             CastOp::FpTrunc | CastOp::FpExt => {

@@ -1387,7 +1387,52 @@ impl<'a> LowerCtx<'a> {
 
     fn compute_i64_needs_hi(&mut self) {
         self.i64_needs_hi.clear();
+        self.i64_zero_hi_vals.clear();
         let baseline = self.options.effective_matrix_tier() == SubgroupMatrixTier::Baseline;
+
+        let is_signed_i64_math_intrinsic = |cname: &str| -> bool {
+            let stem = cname
+                .strip_prefix("air.fast_")
+                .or_else(|| cname.strip_prefix("air."))
+                .or_else(|| cname.strip_prefix("llvm."))
+                .unwrap_or("");
+            let base = stem.split('.').next().unwrap_or("");
+            (base == "abs" && (stem.starts_with("abs.s.") || cname.starts_with("llvm.abs.")))
+                || stem.starts_with("sign.s.")
+                || base == "smin"
+                || base == "smax"
+                || stem.starts_with("min.s.")
+                || stem.starts_with("max.s.")
+                || stem.starts_with("clamp.s.")
+        };
+        let is_unsigned_i64_math_intrinsic = |cname: &str| -> bool {
+            let stem = cname
+                .strip_prefix("air.fast_")
+                .or_else(|| cname.strip_prefix("air."))
+                .or_else(|| cname.strip_prefix("llvm."))
+                .unwrap_or("");
+            let base = stem.split('.').next().unwrap_or("");
+            base == "umin"
+                || base == "umax"
+                || stem.starts_with("min.u.")
+                || stem.starts_with("max.u.")
+                || stem.starts_with("clamp.u.")
+        };
+        let is_signed_i64_convert = |cname: &str| -> bool {
+            if !cname.starts_with("air.convert.") {
+                return false;
+            }
+            let parts: Vec<&str> = cname.split('.').collect();
+            parts.len() >= 6
+                && matches!((parts[2], parts[4]), ("s", "f") | ("s", "s") | ("u", "s"))
+        };
+        let is_zero_hi_i64_convert = |cname: &str| -> bool {
+            if !cname.starts_with("air.convert.") {
+                return false;
+            }
+            let parts: Vec<&str> = cname.split('.').collect();
+            parts.len() >= 6 && matches!((parts[2], parts[4]), ("u", "f") | ("u", "u"))
+        };
 
         // Track `i64` values consumed by operations that inspect upper 32 bits.
         let mut i64_hi_consumers: BTreeSet<ValueId> = BTreeSet::new();
@@ -1482,14 +1527,13 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        // Propagate `i64_hi_consumers` backward through i64 PHIs, Selects, and BinOps so
-        // upstream producers (such as `mul`, `add`, `sub`, `sext`, and `load`) retain upper
-        // 32-bit spill variables across basic blocks whenever their high bits are observed.
-        let max_consumer_iters = (self.func.blocks.len() * 4).clamp(16, 128);
-        for _ in 0..max_consumer_iters {
+        // Propagate `i64_hi_consumers` backward in reverse instruction order to a
+        // full fixed point so chains of arbitrary length retain upper 32-bit spill
+        // variables across basic blocks whenever their high bits are observed.
+        loop {
             let mut changed = false;
-            for bb in &self.func.blocks {
-                for inst in &bb.insts {
+            for bb in self.func.blocks.iter().rev() {
+                for inst in bb.insts.iter().rev() {
                     match inst {
                         AirInst::Phi {
                             result,
@@ -1514,6 +1558,12 @@ impl<'a> LowerCtx<'a> {
                             changed |= i64_hi_consumers.insert(*true_val);
                             changed |= i64_hi_consumers.insert(*false_val);
                         }
+                        AirInst::Freeze { result, ty, val }
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                                && i64_hi_consumers.contains(result) =>
+                        {
+                            changed |= i64_hi_consumers.insert(*val);
+                        }
                         AirInst::BinOp {
                             result,
                             ty,
@@ -1529,7 +1579,11 @@ impl<'a> LowerCtx<'a> {
                                 | BinOp::Mul
                                 | BinOp::And
                                 | BinOp::Or
-                                | BinOp::Xor => {
+                                | BinOp::Xor
+                                | BinOp::SDiv
+                                | BinOp::SRem
+                                | BinOp::UDiv
+                                | BinOp::URem => {
                                     changed |= i64_hi_consumers.insert(*lhs);
                                     changed |= i64_hi_consumers.insert(*rhs);
                                 }
@@ -1537,6 +1591,39 @@ impl<'a> LowerCtx<'a> {
                                     changed |= i64_hi_consumers.insert(*lhs);
                                 }
                                 _ => {}
+                            }
+                        }
+                        AirInst::Call {
+                            result: Some(result),
+                            ty,
+                            callee,
+                            args,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                            && i64_hi_consumers.contains(result) =>
+                        {
+                            if let Some(cname) = self.callee_name(*callee) {
+                                if is_signed_i64_math_intrinsic(cname)
+                                    || is_unsigned_i64_math_intrinsic(cname)
+                                    || cname.starts_with("air.convert.")
+                                    || cname.starts_with("air.simd_")
+                                    || cname.starts_with("air.quad_")
+                                {
+                                    for &a in args {
+                                        if self
+                                            .air
+                                            .resolve_value(self.func, a)
+                                            .ok()
+                                            .is_some_and(|v| {
+                                                matches!(
+                                                    self.air.get_type(v.ty),
+                                                    Ok(AirType::Int(64))
+                                                )
+                                            })
+                                        {
+                                            changed |= i64_hi_consumers.insert(a);
+                                        }
+                                    }
+                                }
                             }
                         }
                         _ => {}
@@ -1564,7 +1651,12 @@ impl<'a> LowerCtx<'a> {
                                     || cname.starts_with("air.simd_ballot."));
                             let is_bitrev =
                                 cname.contains("bitreverse") || cname.contains("reverse_bits");
-                            if is_ballot || is_bitrev {
+                            let is_signed_prod = is_signed_i64_convert(cname)
+                                || is_signed_i64_math_intrinsic(cname);
+                            if is_ballot
+                                || is_bitrev
+                                || (is_signed_prod && i64_hi_consumers.contains(res))
+                            {
                                 self.i64_needs_hi.insert(*res);
                             }
                         }
@@ -1580,7 +1672,7 @@ impl<'a> LowerCtx<'a> {
                     AirInst::Cast {
                         result,
                         ty,
-                        op: CastOp::SExt,
+                        op: CastOp::SExt | CastOp::FpToSi,
                         ..
                     } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
                         && i64_hi_consumers.contains(result) =>
@@ -1610,7 +1702,7 @@ impl<'a> LowerCtx<'a> {
                     AirInst::BinOp {
                         result,
                         ty,
-                        op: BinOp::Mul | BinOp::Add | BinOp::Sub,
+                        op: BinOp::Mul | BinOp::Add | BinOp::Sub | BinOp::SDiv | BinOp::SRem,
                         ..
                     } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
                         && i64_hi_consumers.contains(result) =>
@@ -1622,9 +1714,8 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        // Fixed-point propagation through i64 PHIs, Selects, and BinOps.
-        let max_iters = (self.func.blocks.len() * 4).clamp(16, 128);
-        for _ in 0..max_iters {
+        // Fixed-point forward propagation through i64 PHIs, Selects, Freezes, BinOps, and Calls.
+        loop {
             let mut changed = false;
             for bb in &self.func.blocks {
                 for inst in &bb.insts {
@@ -1661,6 +1752,15 @@ impl<'a> LowerCtx<'a> {
                                 changed = true;
                             }
                         }
+                        AirInst::Freeze { result, ty, val }
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                                && !self.i64_needs_hi.contains(result) =>
+                        {
+                            if self.i64_needs_hi.contains(val) || self.const_has_i64_hi(*val) {
+                                self.i64_needs_hi.insert(*result);
+                                changed = true;
+                            }
+                        }
                         AirInst::BinOp {
                             result,
                             ty,
@@ -1678,6 +1778,7 @@ impl<'a> LowerCtx<'a> {
                                 BinOp::Add | BinOp::Sub | BinOp::Mul => {
                                     l_hi || r_hi || i64_hi_consumers.contains(result)
                                 }
+                                BinOp::SDiv | BinOp::SRem => i64_hi_consumers.contains(result),
                                 BinOp::LShr => {
                                     l_hi && !matches!(self.const_u64(*rhs), Some(c) if c >= 32)
                                 }
@@ -1688,6 +1789,151 @@ impl<'a> LowerCtx<'a> {
                             if produces_hi {
                                 self.i64_needs_hi.insert(*result);
                                 changed = true;
+                            }
+                        }
+                        AirInst::Call {
+                            result: Some(result),
+                            ty,
+                            callee,
+                            args,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                            && !self.i64_needs_hi.contains(result) =>
+                        {
+                            if let Some(cname) = self.callee_name(*callee) {
+                                if is_signed_i64_math_intrinsic(cname)
+                                    || is_unsigned_i64_math_intrinsic(cname)
+                                    || cname.starts_with("air.convert.")
+                                    || cname.starts_with("air.simd_")
+                                    || cname.starts_with("air.quad_")
+                                {
+                                    let any_arg_hi = args.iter().any(|&a| {
+                                        self.i64_needs_hi.contains(&a) || self.const_has_i64_hi(a)
+                                    });
+                                    if any_arg_hi {
+                                        self.i64_needs_hi.insert(*result);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Compute `i64_zero_hi_vals`: SSA values whose upper 32 bits are provably
+        // zero ([0, 2^32 - 1]), used so signed 64-bit comparisons only rewrite to
+        // unsigned 32-bit comparisons when both operands are genuinely non-negative.
+        loop {
+            let mut changed = false;
+            for bb in &self.func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        AirInst::Cast {
+                            result,
+                            ty,
+                            op: CastOp::ZExt | CastOp::FpToUi,
+                            ..
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
+                            changed |= self.i64_zero_hi_vals.insert(*result);
+                        }
+                        AirInst::BinOp {
+                            result,
+                            ty,
+                            op,
+                            lhs,
+                            rhs,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
+                            let is_zero = match op {
+                                BinOp::UDiv | BinOp::URem => true,
+                                BinOp::LShr => {
+                                    self.const_u64(*rhs).is_some_and(|c| c >= 32)
+                                        || self.is_i64_provably_zero_hi(*lhs)
+                                }
+                                BinOp::AShr => self.is_i64_provably_zero_hi(*lhs),
+                                BinOp::And => {
+                                    self.is_i64_provably_zero_hi(*lhs)
+                                        || self.is_i64_provably_zero_hi(*rhs)
+                                }
+                                BinOp::Or | BinOp::Xor => {
+                                    self.is_i64_provably_zero_hi(*lhs)
+                                        && self.is_i64_provably_zero_hi(*rhs)
+                                }
+                                _ => false,
+                            };
+                            if is_zero {
+                                changed |= self.i64_zero_hi_vals.insert(*result);
+                            }
+                        }
+                        AirInst::Freeze { result, ty, val }
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) =>
+                        {
+                            if self.is_i64_provably_zero_hi(*val) {
+                                changed |= self.i64_zero_hi_vals.insert(*result);
+                            }
+                        }
+                        AirInst::Select {
+                            result,
+                            ty,
+                            true_val,
+                            false_val,
+                            ..
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
+                            if self.is_i64_provably_zero_hi(*true_val)
+                                && self.is_i64_provably_zero_hi(*false_val)
+                            {
+                                changed |= self.i64_zero_hi_vals.insert(*result);
+                            }
+                        }
+                        AirInst::Phi {
+                            result,
+                            ty,
+                            incoming,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64)))
+                            && !incoming.is_empty() =>
+                        {
+                            if incoming
+                                .iter()
+                                .all(|&(v, _)| self.is_i64_provably_zero_hi(v))
+                            {
+                                changed |= self.i64_zero_hi_vals.insert(*result);
+                            }
+                        }
+                        AirInst::Call {
+                            result: Some(result),
+                            ty,
+                            callee,
+                            args,
+                        } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
+                            if let Some(cname) = self.callee_name(*callee) {
+                                let is_bit_count = cname.contains("ctpop")
+                                    || cname.contains("popcount")
+                                    || cname.contains("cttz")
+                                    || cname.contains("ctz")
+                                    || cname.contains("ctlz")
+                                    || cname.contains("clz");
+                                let is_u_conv = is_zero_hi_i64_convert(cname)
+                                    && args.first().is_none_or(|&a| {
+                                        self.air
+                                            .resolve_value(self.func, a)
+                                            .ok()
+                                            .is_none_or(|v| {
+                                                !matches!(
+                                                    self.air.get_type(v.ty),
+                                                    Ok(AirType::Int(64))
+                                                ) || self.is_i64_provably_zero_hi(a)
+                                            })
+                                    });
+                                let is_u_math = is_unsigned_i64_math_intrinsic(cname)
+                                    && !args.is_empty()
+                                    && args.iter().all(|&a| self.is_i64_provably_zero_hi(a));
+                                if is_bit_count || is_u_conv || is_u_math {
+                                    changed |= self.i64_zero_hi_vals.insert(*result);
+                                }
                             }
                         }
                         _ => {}
