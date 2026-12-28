@@ -449,6 +449,11 @@ fn air_types_compatible_inner(
             }
             match (p1, p2) {
                 (Some(pt1), Some(pt2)) => {
+                    if matches!(m1.types.get(*pt1), Some(AirType::Opaque))
+                        || matches!(m2.types.get(*pt2), Some(AirType::Opaque))
+                    {
+                        return true;
+                    }
                     air_types_compatible_inner(m1, *pt1, m2, *pt2, depth + 1, visited)
                 }
                 _ => true,
@@ -1648,5 +1653,74 @@ mod tests {
             expected
         );
         assert!(parse_visible_function_refs_for_entry(&m, Some("plain_sibling")).is_empty());
+    }
+
+    #[test]
+    fn air_types_compatible_allows_opaque_pointee_in_matching_addr_space() {
+        let m_caller = AirModule {
+            types: vec![
+                AirType::Struct {
+                    name: Some("struct.metal::texture2d_array.1230".to_string()),
+                    packed: false,
+                    fields: vec![],
+                },
+                AirType::Pointer {
+                    pointee: Some(0),
+                    addr_space: 8,
+                },
+                AirType::Struct {
+                    name: Some("struct._MPSKernelInOut".to_string()),
+                    packed: false,
+                    fields: vec![1],
+                },
+                AirType::Pointer {
+                    pointee: Some(2),
+                    addr_space: 0,
+                },
+                AirType::Pointer {
+                    pointee: Some(0),
+                    addr_space: 1,
+                },
+            ],
+            globals: Vec::new(),
+            functions: Vec::new(),
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            sections: Vec::new(),
+            target_triple: String::new(),
+            data_layout: String::new(),
+        };
+        let m_callee = AirModule {
+            types: vec![
+                AirType::Opaque,
+                AirType::Pointer {
+                    pointee: Some(0),
+                    addr_space: 8,
+                },
+                AirType::Struct {
+                    name: Some("struct._MPSKernelInOut".to_string()),
+                    packed: false,
+                    fields: vec![1],
+                },
+                AirType::Pointer {
+                    pointee: Some(2),
+                    addr_space: 0,
+                },
+            ],
+            globals: Vec::new(),
+            functions: Vec::new(),
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            sections: Vec::new(),
+            target_triple: String::new(),
+            data_layout: String::new(),
+        };
+
+        assert!(air_types_compatible(&m_caller, 3, &m_callee, 3));
+        assert!(air_types_compatible(&m_callee, 3, &m_caller, 3));
+        // Different address spaces must still be rejected even with opaque pointee.
+        assert!(!air_types_compatible(&m_caller, 4, &m_callee, 1));
     }
 }
