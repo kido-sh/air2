@@ -115,10 +115,14 @@ pub fn link_visible_functions(
             continue;
         };
 
-        // Ensure parameter arity matches before replacing the declaration.
-        if callee_mod.functions[callee_entry_idx].param_tys.len()
-            != module.functions[decl_idx].param_tys.len()
-        {
+        // Stitched visible callees may omit unused trailing parameters declared on
+        // the `*.MTL_VISIBLE_FN_REF` stub (for example softmax write callbacks that
+        // ignore a trailing reduction count); reject only if the callee expects
+        // more parameters than the caller declaration supplies.
+        if !visible_callee_arity_compatible(
+            module.functions[decl_idx].param_tys.len(),
+            callee_mod.functions[callee_entry_idx].param_tys.len(),
+        ) {
             continue;
         }
 
@@ -127,6 +131,11 @@ pub fn link_visible_functions(
     }
 
     Ok(linked_count)
+}
+
+#[inline]
+fn visible_callee_arity_compatible(caller_decl_params: usize, callee_params: usize) -> bool {
+    callee_params <= caller_decl_params
 }
 
 fn merge_visible_module(
@@ -872,5 +881,13 @@ mod tests {
         );
         // No unresolved visible function refs remain.
         assert!(parse_visible_function_refs(&caller).is_empty());
+    }
+
+    #[test]
+    fn visible_callee_allows_omitted_trailing_parameters_and_rejects_extra() {
+        assert!(visible_callee_arity_compatible(3, 3));
+        assert!(visible_callee_arity_compatible(3, 2));
+        assert!(visible_callee_arity_compatible(2, 0));
+        assert!(!visible_callee_arity_compatible(2, 3));
     }
 }
