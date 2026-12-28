@@ -52,6 +52,7 @@ impl<'a> LowerCtx<'a> {
         let mut used_buf_slots: BTreeSet<u32> = BTreeSet::new();
         let mut used_tex_slots: BTreeSet<u32> = BTreeSet::new();
         let mut used_samp_slots: BTreeSet<u32> = BTreeSet::new();
+        let mut used_color_input_slots: BTreeSet<u32> = BTreeSet::new();
         let mut dyn_wg_counter = 0u32;
 
         let args_meta = self.entry_meta.args.clone();
@@ -465,6 +466,11 @@ impl<'a> LowerCtx<'a> {
                     if *index >= MAX_COLOR_ATTACHMENTS {
                         return Err(AirError::Lower(format!(
                             "fragment color input attachment index {index} out of range (max {MAX_COLOR_ATTACHMENTS})"
+                        )));
+                    }
+                    if !used_color_input_slots.insert(*index) {
+                        return Err(AirError::Lower(format!(
+                            "duplicate fragment color input attachment index {index}"
                         )));
                     }
                     let binding = INPUT_ATT_BINDING_BASE + *index;

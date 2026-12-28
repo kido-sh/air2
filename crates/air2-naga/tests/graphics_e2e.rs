@@ -1779,6 +1779,79 @@ fn wgsl_framebuffer_fetch_emits_texture_load_at_frag_coord() {
 }
 
 #[test]
+fn default_lower_shader_framebuffer_fetch_to_spirv_uses_zero_subpass_coord() {
+    let archive = MetallibArchive::parse(COMPOSITOR_METALLIB).expect("parse compositor metallib");
+    let mf = archive
+        .find_function("fbfetch_invert_fs")
+        .expect("find fbfetch_invert_fs");
+    let air = air2_core::bitcode::parse_bitcode(mf.bitcode).expect("parse bitcode");
+    let lowered = air2_naga::lower_shader(
+        &air,
+        "fbfetch_invert_fs",
+        Some(ShaderStageKind::Fragment),
+        &CompileOptions::default(),
+    )
+    .expect("lower fbfetch_invert_fs with default options");
+
+    // WGSL backend must still emit frag_pos-based textureLoad.
+    let wgsl = air2_naga::to_wgsl(&lowered).expect("to_wgsl");
+    assert!(wgsl.contains("textureLoad("), "WGSL must keep textureLoad:\n{wgsl}");
+    assert!(wgsl.contains("@builtin(position)"), "WGSL must keep @builtin(position):\n{wgsl}");
+
+    // SPIR-V backend must rewrite SubpassData OpImageRead to use constant `(0, 0)` ivec2 coords.
+    let words = air2_naga::to_spirv(&lowered).expect("to_spirv");
+    maybe_run_spirv_val(&words, "default_lower_fbfetch_invert_fs");
+
+    let mut i32_ty = None;
+    let mut ivec2_ty = None;
+    let mut i32_zeros = std::collections::HashSet::new();
+    let mut ivec2_zeros = std::collections::HashSet::new();
+    let mut image_read_coords = Vec::new();
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let wc = (words[pos] >> 16) as usize;
+        let op = (words[pos] & 0xFFFF) as u16;
+        let inst = &words[pos..pos + wc];
+        match op {
+            21 if wc == 4 && inst[2] == 32 && inst[3] == 1 => {
+                i32_ty.get_or_insert(inst[1]);
+            }
+            23 if wc == 4 && inst[3] == 2 && i32_ty == Some(inst[2]) => {
+                ivec2_ty.get_or_insert(inst[1]);
+            }
+            43 if wc == 4 && i32_ty == Some(inst[1]) && inst[3] == 0 => {
+                i32_zeros.insert(inst[2]);
+            }
+            44 if wc == 5
+                && ivec2_ty == Some(inst[1])
+                && i32_zeros.contains(&inst[3])
+                && i32_zeros.contains(&inst[4]) =>
+            {
+                ivec2_zeros.insert(inst[2]);
+            }
+            46 if wc == 3 && ivec2_ty == Some(inst[1]) => {
+                ivec2_zeros.insert(inst[2]);
+            }
+            98 if wc >= 5 => {
+                image_read_coords.push(inst[4]);
+            }
+            _ => {}
+        }
+        pos += wc;
+    }
+    assert!(
+        !image_read_coords.is_empty(),
+        "expected OpImageRead in patched SPIR-V"
+    );
+    for coord_id in image_read_coords {
+        assert!(
+            ivec2_zeros.contains(&coord_id),
+            "SubpassData OpImageRead coord %{coord_id} must be constant ivec2(0, 0), zeros={ivec2_zeros:?}"
+        );
+    }
+}
+
+#[test]
 fn wgsl_storage_texture_format_specialization() {
     use air2_naga::{storage_format_from_mtl_pixel_format, StorageFormat};
 

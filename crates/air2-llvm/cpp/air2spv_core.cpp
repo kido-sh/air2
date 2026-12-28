@@ -861,6 +861,8 @@ Compiler::Compiler(llvm::Module &m, llvm::Function &f, const air2spv_caps_t &c)
               {v3u, spv.wg_size_v3, spv.spec_lx, spv.spec_ly, spv.spec_lz});
 }
 
+namespace {
+
 bool validate_function_tree_prepass(llvm::Function &root, std::string &err) {
   std::unordered_map<const llvm::Function *, uint8_t> state; /* 1 = active, 2 = done */
   size_t total_switch_cases = 0;
@@ -1347,6 +1349,7 @@ llvm::MDNode *find_kernel_metadata(llvm::Module &mod,
   return nullptr;
 }
 
+} // namespace
 
 } // namespace air2spv_detail
 

@@ -14774,39 +14774,466 @@ fn outlined_helper_preserves_i64_hi_words_and_inlines_nested_i64_aggregates() {
         "expected outlined i64 helper to pass (lo, hi) pairs and return vec2<u32>:\n{wgsl}"
     );
 
-    // Part 2: A helper whose signature passes a struct containing an `i64` field must
-    // be forced inline so aggregate lowering never truncates the upper 32 bits.
-    let ty_struct_i64 = air.types.len();
-    air.types.push(AirType::Struct {
+    // Part 2: A real multi-instruction helper whose signature returns a struct containing
+    // an `i64` field must be kept inline (never selected for outlining).
+    let mut air2 = air.clone();
+    let ty_struct_i64 = air2.types.len();
+    air2.types.push(AirType::Struct {
         name: Some("pair_i64".to_string()),
         fields: vec![ty_i64, ty_i32],
         packed: false,
     });
-    let ty_sfn = air.types.len();
-    air.types.push(AirType::Function {
-        ret: ty_i64,
-        params: vec![ty_struct_i64],
+    let ty_sfn = air2.types.len();
+    air2.types.push(AirType::Function {
+        ret: ty_struct_i64,
+        params: vec![ty_i64, ty_i64],
         vararg: false,
     });
-    let helper_s = AirFunction {
+    let v_undef_struct = air2.module_values.len();
+    air2.module_values.push(AirValue {
+        ty: ty_struct_i64,
+        kind: AirValueKind::Const(AirConst::Undef),
+    });
+    air2.module_values[1].ty = ty_sfn;
+
+    // Shift caller local IDs by +1 because we appended 1 module value (`v_undef_struct`).
+    let base2 = air2.module_values.len();
+    let mut s_locals = vec![
+        AirValue { ty: ty_i64, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Arg(1) },
+    ];
+    let mut s_insts = Vec::new();
+    let mut cur_s = base2;
+    let b_param_s = base2 + 1;
+    for _ in 0..8 {
+        let v_add = base2 + s_locals.len();
+        s_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        s_insts.push(AirInst::BinOp {
+            result: v_add,
+            ty: ty_i64,
+            op: BinOp::Add,
+            lhs: cur_s,
+            rhs: b_param_s,
+        });
+        let v_shl = base2 + s_locals.len();
+        s_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        s_insts.push(AirInst::BinOp {
+            result: v_shl,
+            ty: ty_i64,
+            op: BinOp::Shl,
+            lhs: v_add,
+            rhs: 5,
+        });
+        let v_shr = base2 + s_locals.len();
+        s_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        s_insts.push(AirInst::BinOp {
+            result: v_shr,
+            ty: ty_i64,
+            op: BinOp::LShr,
+            lhs: v_add,
+            rhs: 6,
+        });
+        let v_xor = base2 + s_locals.len();
+        s_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        s_insts.push(AirInst::BinOp {
+            result: v_xor,
+            ty: ty_i64,
+            op: BinOp::Xor,
+            lhs: v_shl,
+            rhs: v_shr,
+        });
+        cur_s = v_xor;
+    }
+    let v_ins0 = base2 + s_locals.len();
+    s_locals.push(AirValue { ty: ty_struct_i64, kind: AirValueKind::Inst });
+    s_insts.push(AirInst::InsertValue {
+        result: v_ins0,
+        ty: ty_struct_i64,
+        agg: v_undef_struct,
+        elem: cur_s,
+        indices: vec![0],
+    });
+    let v_ins1 = base2 + s_locals.len();
+    s_locals.push(AirValue { ty: ty_struct_i64, kind: AirValueKind::Inst });
+    s_insts.push(AirInst::InsertValue {
+        result: v_ins1,
+        ty: ty_struct_i64,
+        agg: v_ins0,
+        elem: 3,
+        indices: vec![1],
+    });
+    s_insts.push(AirInst::Ret { val: Some(v_ins1) });
+
+    air2.functions[1] = AirFunction {
         name: "struct_i64_helper".to_string(),
         value_id: 1,
         func_ty: ty_sfn,
-        ret_ty: ty_i64,
-        param_tys: vec![ty_struct_i64],
+        ret_ty: ty_struct_i64,
+        param_tys: vec![ty_i64, ty_i64],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base2,
+        local_values: s_locals,
+        blocks: vec![AirBasicBlock { insts: s_insts }],
+    };
+
+    let mut k2_locals = vec![
+        AirValue { ty: ty_ptr_rw, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_rw, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+    ];
+    let mut push_k2 = |ty: TypeId| -> ValueId {
+        let id = base2 + k2_locals.len();
+        k2_locals.push(AirValue { ty, kind: AirValueKind::Inst });
+        id
+    };
+    let vp0_2 = push_k2(ty_ptr_rw);
+    let vp1_2 = push_k2(ty_ptr_rw);
+    let va_2 = push_k2(ty_i64);
+    let vb_2 = push_k2(ty_i64);
+    let vs1_2 = push_k2(ty_struct_i64);
+    let vr1_2 = push_k2(ty_i64);
+    let vs2_2 = push_k2(ty_struct_i64);
+    let vr2_2 = push_k2(ty_i64);
+    let vout_2 = push_k2(ty_ptr_rw);
+    air2.functions[0].arg_value_base = base2;
+    air2.functions[0].local_values = k2_locals;
+    air2.functions[0].blocks = vec![AirBasicBlock {
+        insts: vec![
+            AirInst::Gep {
+                result: vp0_2,
+                ty: ty_ptr_rw,
+                source_elem_ty: Some(ty_i64),
+                base: base2,
+                indices: vec![base2 + 2],
+            },
+            AirInst::Gep {
+                result: vp1_2,
+                ty: ty_ptr_rw,
+                source_elem_ty: Some(ty_i64),
+                base: vp0_2,
+                indices: vec![3],
+            },
+            AirInst::Load { result: va_2, ty: ty_i64, ptr: vp0_2, align: 8 },
+            AirInst::Load { result: vb_2, ty: ty_i64, ptr: vp1_2, align: 8 },
+            AirInst::Call {
+                result: Some(vs1_2),
+                ty: ty_struct_i64,
+                callee: 1,
+                args: vec![va_2, vb_2],
+            },
+            AirInst::ExtractValue {
+                result: vr1_2,
+                ty: ty_i64,
+                agg: vs1_2,
+                indices: vec![0],
+            },
+            AirInst::Call {
+                result: Some(vs2_2),
+                ty: ty_struct_i64,
+                callee: 1,
+                args: vec![vr1_2, va_2],
+            },
+            AirInst::ExtractValue {
+                result: vr2_2,
+                ty: ty_i64,
+                agg: vs2_2,
+                indices: vec![0],
+            },
+            AirInst::Gep {
+                result: vout_2,
+                ty: ty_ptr_rw,
+                source_elem_ty: Some(ty_i64),
+                base: base2 + 1,
+                indices: vec![base2 + 2],
+            },
+            AirInst::Store { ptr: vout_2, val: vr2_2, align: 8 },
+            AirInst::Ret { val: None },
+        ],
+    }];
+
+    let prep = super::inline::prepare_program(&air2, 0)
+        .expect("struct-nested i64 helper program must prepare cleanly");
+    assert!(
+        prep.helpers.is_empty(),
+        "struct-nested i64 helper must be kept inline, not selected for outlining"
+    );
+}
+
+#[test]
+fn user_helper_with_bitop_name_preserves_i64_high_halves() {
+    let mut air = empty_air_module();
+    let ty_void = air.types.len();
+    air.types.push(AirType::Void);
+    let ty_i1 = air.types.len();
+    air.types.push(AirType::Int(1));
+    let ty_i32 = air.types.len();
+    air.types.push(AirType::Int(32));
+    let ty_i64 = air.types.len();
+    air.types.push(AirType::Int(64));
+    let ty_ptr_rw = air.types.len();
+    air.types.push(AirType::Pointer {
+        pointee: Some(ty_i64),
+        addr_space: 1,
+    });
+    let ty_hfn = air.types.len();
+    air.types.push(AirType::Function {
+        ret: ty_i64,
+        params: vec![ty_i64, ty_i64],
+        vararg: false,
+    });
+    let ty_kfn = air.types.len();
+    air.types.push(AirType::Function {
+        ret: ty_void,
+        params: vec![ty_ptr_rw, ty_ptr_rw, ty_i32],
+        vararg: false,
+    });
+
+    // Module values: 0 = kernel, 1 = my_popcount_helper, 2..4 = i32 0,1,2, 5..7 = i64 consts
+    air.module_values.push(AirValue { ty: ty_kfn, kind: AirValueKind::Function(0) });
+    air.module_values.push(AirValue { ty: ty_hfn, kind: AirValueKind::Function(1) });
+    for c in [0u64, 1, 2] {
+        air.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(c)) });
+    }
+    for c in [13u64, 7u64, 0u64] {
+        air.module_values.push(AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(c)) });
+    }
+    let c_i64_zero = 7usize;
+
+    let base = air.module_values.len();
+    let mut h_locals = vec![
+        AirValue { ty: ty_i64, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_i64, kind: AirValueKind::Arg(1) },
+    ];
+    let mut h_insts = Vec::new();
+    let mut cur = base;
+    let b_param = base + 1;
+    for _ in 0..8 {
+        let v_add = base + h_locals.len();
+        h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::BinOp { result: v_add, ty: ty_i64, op: BinOp::Add, lhs: cur, rhs: b_param });
+        let v_shl = base + h_locals.len();
+        h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::BinOp { result: v_shl, ty: ty_i64, op: BinOp::Shl, lhs: v_add, rhs: 5 });
+        let v_shr = base + h_locals.len();
+        h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::BinOp { result: v_shr, ty: ty_i64, op: BinOp::LShr, lhs: v_add, rhs: 6 });
+        let v_xor = base + h_locals.len();
+        h_locals.push(AirValue { ty: ty_i64, kind: AirValueKind::Inst });
+        h_insts.push(AirInst::BinOp { result: v_xor, ty: ty_i64, op: BinOp::Xor, lhs: v_shl, rhs: v_shr });
+        cur = v_xor;
+    }
+    h_insts.push(AirInst::Ret { val: Some(cur) });
+
+    let mut k_locals = vec![
+        AirValue { ty: ty_ptr_rw, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_rw, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+    ];
+    let mut push_k = |ty: TypeId| -> ValueId {
+        let id = base + k_locals.len();
+        k_locals.push(AirValue { ty, kind: AirValueKind::Inst });
+        id
+    };
+    let vp0 = push_k(ty_ptr_rw);
+    let vp1 = push_k(ty_ptr_rw);
+    let va = push_k(ty_i64);
+    let vb = push_k(ty_i64);
+    let vr1 = push_k(ty_i64);
+    let vr2 = push_k(ty_i64);
+    let v_neg = push_k(ty_i1);
+    let v_res = push_k(ty_i64);
+    let vout = push_k(ty_ptr_rw);
+
+    air.functions.push(AirFunction {
+        name: "popcount_helper_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_kfn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_rw, ty_ptr_rw, ty_i32],
         is_proto: false,
         section: String::new(),
         strtab_range: None,
         arg_value_base: base,
-        local_values: vec![AirValue { ty: ty_struct_i64, kind: AirValueKind::Arg(0) }],
-        blocks: vec![],
+        local_values: k_locals,
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Gep { result: vp0, ty: ty_ptr_rw, source_elem_ty: Some(ty_i64), base, indices: vec![base + 2] },
+                AirInst::Gep { result: vp1, ty: ty_ptr_rw, source_elem_ty: Some(ty_i64), base: vp0, indices: vec![3] },
+                AirInst::Load { result: va, ty: ty_i64, ptr: vp0, align: 8 },
+                AirInst::Load { result: vb, ty: ty_i64, ptr: vp1, align: 8 },
+                AirInst::Call { result: Some(vr1), ty: ty_i64, callee: 1, args: vec![va, vb] },
+                AirInst::Call { result: Some(vr2), ty: ty_i64, callee: 1, args: vec![vr1, vb] },
+                AirInst::Cmp { result: v_neg, ty: ty_i1, pred: CmpPred::ISlt, lhs: vr2, rhs: c_i64_zero },
+                AirInst::Select { result: v_res, ty: ty_i64, cond: v_neg, true_val: vr1, false_val: vr2 },
+                AirInst::Gep { result: vout, ty: ty_ptr_rw, source_elem_ty: Some(ty_i64), base: base + 1, indices: vec![base + 2] },
+                AirInst::Store { ptr: vout, val: v_res, align: 8 },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+    air.functions.push(AirFunction {
+        name: "my_popcount_helper".to_string(),
+        value_id: 1,
+        func_ty: ty_hfn,
+        ret_ty: ty_i64,
+        param_tys: vec![ty_i64, ty_i64],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: h_locals,
+        blocks: vec![AirBasicBlock { insts: h_insts }],
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
     };
-    let mut air2 = air.clone();
-    air2.functions[1] = helper_s;
-    let prep = super::inline::prepare_program(&air2, 0);
-    // `helper_signature_is_supported` rejects aggregate-nested i64 so it is never outlined.
+    let m_fn = add_md(AirMd::Value { ty: ty_kfn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_1), Some(m_rw)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_1), Some(m_rw)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let empty_md = add_md(AirMd::Node(vec![]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty_md), Some(args_md)]));
+    air.metadata = md;
+    air.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_shader(
+        &air,
+        "popcount_helper_kernel",
+        Some(ShaderStageKind::Compute),
+        &CompileOptions::default(),
+    )
+    .expect("my_popcount_helper kernel must lower cleanly");
     assert!(
-        prep.is_err() || prep.unwrap().helpers.is_empty(),
-        "struct-nested i64 helper must never be selected for outlining"
+        !lowered.module.functions.is_empty(),
+        "expected my_popcount_helper to be outlined"
+    );
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        "popcount_helper_kernel",
+    );
+    // Both call sites must pass the real loaded high word for `vb` (second i64 arg), never `0u`.
+    let call_lines: Vec<&str> = wgsl
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with("fn ") && t.contains("air_fn_0_my_popcount_helper(")
+        })
+        .collect();
+    assert_eq!(
+        call_lines.len(),
+        2,
+        "expected 2 calls to outlined air_fn_0_my_popcount_helper:\n{wgsl}"
+    );
+    for line in &call_lines {
+        assert!(
+            !line.contains(", 0u)"),
+            "second i64 arg to user helper named my_popcount_helper must preserve its high word:\n{wgsl}"
+        );
+    }
+    // Signed i64 `< 0` on the helper return value must inspect the signed high word (`bitcast<i32>`),
+    // not treat the return value as provably-zero high half.
+    assert!(
+        wgsl.contains("bitcast<i32>("),
+        "signed comparison on my_popcount_helper i64 return must inspect signed high word:\n{wgsl}"
+    );
+}
+
+#[test]
+fn duplicate_fragment_color_input_slot_is_rejected() {
+    let mut air = empty_air_module();
+    let ty_i32 = air.types.len();
+    air.types.push(AirType::Int(32));
+    let ty_f32 = air.types.len();
+    air.types.push(AirType::Float);
+    let ty_v4f = air.types.len();
+    air.types.push(AirType::Vector { elem: ty_f32, len: 4 });
+    let ty_fn = air.types.len();
+    air.types.push(AirType::Function {
+        ret: ty_v4f,
+        params: vec![ty_v4f, ty_v4f],
+        vararg: false,
+    });
+
+    air.module_values.push(AirValue { ty: ty_fn, kind: AirValueKind::Function(0) });
+    air.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) });
+    air.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) });
+
+    let base = air.module_values.len();
+    let v_sum = base + 2;
+    air.functions.push(AirFunction {
+        name: "dup_color_in_fs".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_v4f,
+        param_tys: vec![ty_v4f, ty_v4f],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_v4f, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_v4f, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_v4f, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::BinOp {
+                    result: v_sum,
+                    ty: ty_v4f,
+                    op: BinOp::FAdd,
+                    lhs: base,
+                    rhs: base + 1,
+                },
+                AirInst::Ret { val: Some(v_sum) },
+            ],
+        }],
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_rt = add_md(AirMd::String("air.render_target".to_string()));
+    let m_out = add_md(AirMd::Node(vec![Some(m_rt), Some(m_0)]));
+    let outs_md = add_md(AirMd::Node(vec![Some(m_out)]));
+    // Both arg 0 and arg 1 bind `[[color(0)]]`.
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_rt), Some(m_0)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_rt), Some(m_0)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(outs_md), Some(args_md)]));
+    air.metadata = md;
+    air.named_metadata.insert("air.fragment".to_string(), vec![root]);
+
+    let err = lower_shader(
+        &air,
+        "dup_color_in_fs",
+        Some(ShaderStageKind::Fragment),
+        &CompileOptions::default(),
+    )
+    .expect_err("duplicate [[color(0)]] input attachment must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("duplicate fragment color input attachment index 0"),
+        "unexpected error message: {msg}"
     );
 }

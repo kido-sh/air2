@@ -119,6 +119,7 @@ fn main() {
     build
         .flag_if_supported("-std=c++17")
         .flag_if_supported("-fno-exceptions")
+        .flag_if_supported("-fvisibility=hidden")
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")
         .flag_if_supported("-Wno-unused-parameter")

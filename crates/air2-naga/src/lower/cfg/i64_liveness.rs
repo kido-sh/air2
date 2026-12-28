@@ -70,6 +70,13 @@ impl<'a> LowerCtx<'a> {
             parts.len() >= 6 && matches!((parts[2], parts[4]), ("u", "f") | ("u", "u"))
         };
 
+        let is_outlined_helper = |callee: ValueId| -> bool {
+            matches!(
+                self.air.resolve_value(self.func, callee).ok().map(|v| &v.kind),
+                Some(AirValueKind::Function(ci)) if self.helpers.contains_key(ci)
+            )
+        };
+
         // Track `i64` values consumed by operations that inspect upper 32 bits.
         let mut i64_hi_consumers: BTreeSet<ValueId> = BTreeSet::new();
         for bb in &self.func.blocks {
@@ -120,17 +127,20 @@ impl<'a> LowerCtx<'a> {
                     }
                     AirInst::Call { callee, args, .. } => {
                         if let Some(cname) = self.callee_name(*callee) {
-                            let is_bit_op = cname.contains("ctpop")
-                                || cname.contains("popcount")
-                                || cname.contains("cttz")
-                                || cname.contains("ctz")
-                                || cname.contains("ctlz")
-                                || cname.contains("clz")
-                                || cname.contains("bitreverse")
-                                || cname.contains("reverse_bits");
+                            let is_intrinsic = !is_outlined_helper(*callee)
+                                && (cname.starts_with("air.") || cname.starts_with("llvm."));
+                            let is_bit_op = is_intrinsic
+                                && (cname.contains("ctpop")
+                                    || cname.contains("popcount")
+                                    || cname.contains("cttz")
+                                    || cname.contains("ctz")
+                                    || cname.contains("ctlz")
+                                    || cname.contains("clz")
+                                    || cname.contains("bitreverse")
+                                    || cname.contains("reverse_bits"));
                             if is_bit_op && !args.is_empty() {
                                 i64_hi_consumers.insert(args[0]);
-                            } else if !cname.starts_with("air.") && !cname.starts_with("llvm.") {
+                            } else if !is_intrinsic {
                                 for &a in args {
                                     if self
                                         .air
@@ -558,13 +568,17 @@ impl<'a> LowerCtx<'a> {
                             args,
                         } if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) => {
                             if let Some(cname) = self.callee_name(*callee) {
-                                let is_bit_count = cname.contains("ctpop")
-                                    || cname.contains("popcount")
-                                    || cname.contains("cttz")
-                                    || cname.contains("ctz")
-                                    || cname.contains("ctlz")
-                                    || cname.contains("clz");
-                                let is_u_conv = is_zero_hi_i64_convert(cname)
+                                let is_intrinsic = !is_outlined_helper(*callee)
+                                    && (cname.starts_with("air.") || cname.starts_with("llvm."));
+                                let is_bit_count = is_intrinsic
+                                    && (cname.contains("ctpop")
+                                        || cname.contains("popcount")
+                                        || cname.contains("cttz")
+                                        || cname.contains("ctz")
+                                        || cname.contains("ctlz")
+                                        || cname.contains("clz"));
+                                let is_u_conv = is_intrinsic
+                                    && is_zero_hi_i64_convert(cname)
                                     && args.first().is_none_or(|&a| {
                                         self.air
                                             .resolve_value(self.func, a)
@@ -576,7 +590,8 @@ impl<'a> LowerCtx<'a> {
                                                 ) || self.is_i64_provably_zero_hi(a)
                                             })
                                     });
-                                let is_u_math = is_unsigned_i64_math_intrinsic(cname)
+                                let is_u_math = is_intrinsic
+                                    && is_unsigned_i64_math_intrinsic(cname)
                                     && !args.is_empty()
                                     && args.iter().all(|&a| self.is_i64_provably_zero_hi(a));
                                 if is_bit_count || is_u_conv || is_u_math {

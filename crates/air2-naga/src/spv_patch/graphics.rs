@@ -29,6 +29,9 @@ struct GraphicsSpvTargets {
     /// Map from global variable ID -> (input_attachment_index, original OpTypeImage ID).
     input_att_vars: HashMap<u32, (u32, u32)>,
     orig_img_tys_needed: Vec<u32>,
+    i32_ty: Option<u32>,
+    ivec2_ty: Option<u32>,
+    ivec2_zero: Option<u32>,
 }
 
 fn scan_graphics_spirv_targets(
@@ -45,6 +48,10 @@ fn scan_graphics_spirv_targets(
     let mut var_binding: HashMap<u32, u32> = HashMap::new();
     let mut layer_vars: HashSet<u32> = HashSet::new();
     let mut stencil_vars: HashSet<u32> = HashSet::new();
+    let mut i32_ty: Option<u32> = None;
+    let mut ivec2_ty: Option<u32> = None;
+    let mut i32_zero_ids: HashSet<u32> = HashSet::new();
+    let mut ivec2_zero: Option<u32> = None;
 
     let mut pos = SPV_HDR_WORDS;
     let mut in_funcs = false;
@@ -86,6 +93,26 @@ fn scan_graphics_spirv_targets(
                 }
                 _ => {}
             },
+            OP_TYPE_INT if wc == 4 && inst[2] == 32 && inst[3] == 1 => {
+                i32_ty.get_or_insert(inst[1]);
+            }
+            OP_TYPE_VEC if wc == 4 && inst[3] == 2 && i32_ty == Some(inst[2]) => {
+                ivec2_ty.get_or_insert(inst[1]);
+            }
+            OP_CONSTANT if wc == 4 && i32_ty == Some(inst[1]) && inst[3] == 0 => {
+                i32_zero_ids.insert(inst[2]);
+            }
+            OP_CONSTANT_COMPOSITE
+                if wc == 5
+                    && ivec2_ty == Some(inst[1])
+                    && i32_zero_ids.contains(&inst[3])
+                    && i32_zero_ids.contains(&inst[4]) =>
+            {
+                ivec2_zero.get_or_insert(inst[2]);
+            }
+            OP_CONSTANT_NULL if wc == 3 && ivec2_ty == Some(inst[1]) => {
+                ivec2_zero.get_or_insert(inst[2]);
+            }
             OP_TYPE_IMAGE if wc >= 9 => {
                 image_sampled_ty.insert(inst[1], inst[2]);
             }
@@ -152,6 +179,9 @@ fn scan_graphics_spirv_targets(
         stencil_vars,
         input_att_vars,
         orig_img_tys_needed,
+        i32_ty,
+        ivec2_ty,
+        ivec2_zero,
     })
 }
 
@@ -197,6 +227,39 @@ pub fn patch_graphics_spirv(words: &[u32], info: &GraphicsPatchInfo) -> Result<V
         subpass_types.insert(orig_img_ty, (sub_img, sub_ptr));
     }
 
+    // Ensure a constant `(0, 0)` `ivec2` exists for Vulkan `SubpassData` `OpImageRead`
+    // relative coordinates, even when the module was lowered with WGSL-style `frag_pos.xy` coords.
+    let mut synth_i32_ty: Option<u32> = None;
+    let mut synth_ivec2_ty: Option<(u32, u32)> = None;
+    let mut synth_ivec2_zero: Option<(u32, u32)> = None;
+    let subpass_zero_coord = if !targets.input_att_vars.is_empty() {
+        if let Some(id) = targets.ivec2_zero {
+            Some(id)
+        } else {
+            let i32_id = match targets.i32_ty {
+                Some(id) => id,
+                None => {
+                    let id = alloc_id()?;
+                    synth_i32_ty = Some(id);
+                    id
+                }
+            };
+            let ivec2_id = match targets.ivec2_ty {
+                Some(id) => id,
+                None => {
+                    let id = alloc_id()?;
+                    synth_ivec2_ty = Some((id, i32_id));
+                    id
+                }
+            };
+            let zero_id = alloc_id()?;
+            synth_ivec2_zero = Some((zero_id, ivec2_id));
+            Some(zero_id)
+        }
+    } else {
+        None
+    };
+
     let mut caps_to_add: Vec<u32> = Vec::new();
     if !targets.input_att_vars.is_empty() && !targets.existing_caps.contains(&CAP_INPUT_ATT) {
         caps_to_add.push(CAP_INPUT_ATT);
@@ -230,6 +293,7 @@ pub fn patch_graphics_spirv(words: &[u32], info: &GraphicsPatchInfo) -> Result<V
     let mut seen_entry_point = false;
     let mut emitted_exec_modes = !add_stencil_mode;
     let mut emitted_input_decs = sorted_input_atts.is_empty();
+    let mut emitted_zero_coord = synth_ivec2_zero.is_none();
     let mut subpass_loaded_ids: HashSet<u32> = HashSet::new();
 
     let mut in_funcs = false;
@@ -280,6 +344,26 @@ pub fn patch_graphics_spirv(words: &[u32], info: &GraphicsPatchInfo) -> Result<V
         if op == OP_ENTRY_POINT {
             seen_entry_point = true;
         } else if op == OP_FUNCTION {
+            if !emitted_zero_coord {
+                if let Some(i32_id) = synth_i32_ty {
+                    out.push(pack_hdr(4, OP_TYPE_INT));
+                    out.push(i32_id);
+                    out.push(32);
+                    out.push(1);
+                }
+                if let Some((ivec2_id, i32_id)) = synth_ivec2_ty {
+                    out.push(pack_hdr(4, OP_TYPE_VEC));
+                    out.push(ivec2_id);
+                    out.push(i32_id);
+                    out.push(2);
+                }
+                if let Some((zero_id, ivec2_id)) = synth_ivec2_zero {
+                    out.push(pack_hdr(3, OP_CONSTANT_NULL));
+                    out.push(ivec2_id);
+                    out.push(zero_id);
+                }
+                emitted_zero_coord = true;
+            }
             in_funcs = true;
         }
 
@@ -355,12 +439,13 @@ pub fn patch_graphics_spirv(words: &[u32], info: &GraphicsPatchInfo) -> Result<V
                 }
             }
             OP_IMAGE_FETCH if in_funcs && wc >= 5 && subpass_loaded_ids.contains(&inst[3]) => {
-                // Rewrite OpImageFetch %res_ty %res %img %coord [Lod %0] -> OpImageRead %res_ty %res %img %coord
+                // Rewrite OpImageFetch %res_ty %res %img %coord [Lod %0] ->
+                // OpImageRead %res_ty %res %img %ivec2_zero (Vulkan SubpassData uses relative (0, 0)).
                 out.push(pack_hdr(5, OP_IMAGE_READ));
                 out.push(inst[1]);
                 out.push(inst[2]);
                 out.push(inst[3]);
-                out.push(inst[4]);
+                out.push(subpass_zero_coord.unwrap_or(inst[4]));
             }
             _ => out.extend_from_slice(inst),
         }
