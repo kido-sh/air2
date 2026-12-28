@@ -1285,19 +1285,24 @@ impl<'a> LowerCtx<'a> {
             return Ok(p);
         }
         if let Some(&ppv) = self.ptr_phi_vars.get(&val_id) {
-            let lptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
-            let off = self.emit_expr(out, naga::Expression::Load { pointer: lptr });
+            let offset = if let Some(c) = ppv.const_offset {
+                ByteOffset::Const(c)
+            } else {
+                let lptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
+                let off = self.emit_expr(out, naga::Expression::Load { pointer: lptr });
+                if ppv.word_aligned {
+                    ByteOffset::WordDynamic(off)
+                } else {
+                    ByteOffset::Dynamic(off)
+                }
+            };
             let tag = ppv.tag_var.map(|tv| {
                 let tptr = self.add_pre_emit(naga::Expression::LocalVariable(tv));
                 self.emit_expr(out, naga::Expression::Load { pointer: tptr })
             });
             return Ok(PtrInfo {
                 base: ppv.base,
-                offset: if ppv.word_aligned {
-                    ByteOffset::WordDynamic(off)
-                } else {
-                    ByteOffset::Dynamic(off)
-                },
+                offset,
                 tag,
             });
         }

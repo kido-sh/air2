@@ -455,6 +455,25 @@ pub(super) enum MmaScratchMode {
     SingleTile,
 }
 
+/// Monotone constant-offset lattice for pointer provenance analysis.
+/// Absence in a map represents lattice bottom (not yet observed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstOffset {
+    /// Every observed definition or store carries this exact byte offset.
+    Const(u32),
+    /// Multiple distinct offsets, runtime offset, or clobbered storage.
+    Dynamic,
+}
+
+impl ConstOffset {
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) if a == b => Self::Const(a),
+            _ => Self::Dynamic,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PtrPhiVar {
     base: PtrBase,
@@ -463,6 +482,8 @@ pub(super) struct PtrPhiVar {
     tag_var: Option<naga::Handle<naga::LocalVariable>>,
     /// True when statically proven 4-byte aligned (`offset_var` stores u32 word offsets).
     word_aligned: bool,
+    /// Statically proven constant byte offset across all incoming/spilled definitions, if any.
+    const_offset: Option<u32>,
 }
 
 pub(crate) struct LowerCtx<'a> {
@@ -517,6 +538,11 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) ray_intersect_results: HashMap<ValueId, crate::raytracing::RayIntersectResult>,
     /// Keyed by `(local_var, const_byte_offset)` (None = dynamic offset slot).
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
+    /// Constant byte offsets of pointers stored into `(local_var, const_byte_offset)` slots.
+    alloca_stored_ptr_off: HashMap<(naga::Handle<naga::LocalVariable>, u32), ConstOffset>,
+    /// Allocas with dynamic-offset writes, escaping calls, or multi-origin writes whose stored
+    /// pointer offsets cannot be treated as statically constant.
+    alloca_clobbered_locals: BTreeSet<naga::Handle<naga::LocalVariable>>,
     /// Allocas that receive at least one dynamic-offset pointer load or store (must unify all slot tags).
     alloca_dyn_ptr_accesses: BTreeSet<naga::Handle<naga::LocalVariable>>,
     /// Static pointer provenance for fields of pointer-bearing aggregates (`InsertValue`/`ExtractValue`).
@@ -753,6 +779,8 @@ impl<'a> LowerCtx<'a> {
             ptr_align4: BTreeSet::new(),
             ray_intersect_results: HashMap::new(),
             alloca_stored_ptr_base: HashMap::new(),
+            alloca_stored_ptr_off: HashMap::new(),
+            alloca_clobbered_locals: BTreeSet::new(),
             alloca_dyn_ptr_accesses: BTreeSet::new(),
             agg_ptr_bases: HashMap::new(),
             fc_overrides: HashMap::new(),

@@ -386,8 +386,18 @@ impl<'a> LowerCtx<'a> {
                 // Load current value from the PHI's `LocalVariable` into current lexical scope!
                 if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
                     if let Some(&ppv) = self.ptr_phi_vars.get(result) {
-                        let ptr = self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
-                        let off = self.emit_expr(out, naga::Expression::Load { pointer: ptr });
+                        let offset = if let Some(c) = ppv.const_offset {
+                            ByteOffset::Const(c)
+                        } else {
+                            let ptr =
+                                self.add_pre_emit(naga::Expression::LocalVariable(ppv.offset_var));
+                            let off = self.emit_expr(out, naga::Expression::Load { pointer: ptr });
+                            if ppv.word_aligned {
+                                ByteOffset::WordDynamic(off)
+                            } else {
+                                ByteOffset::Dynamic(off)
+                            }
+                        };
                         let tag = ppv.tag_var.map(|tv| {
                             let tptr = self.add_pre_emit(naga::Expression::LocalVariable(tv));
                             self.emit_expr(out, naga::Expression::Load { pointer: tptr })
@@ -397,11 +407,7 @@ impl<'a> LowerCtx<'a> {
                                 *result,
                                 PtrInfo {
                                     base: ppv.base,
-                                    offset: if ppv.word_aligned {
-                                        ByteOffset::WordDynamic(off)
-                                    } else {
-                                        ByteOffset::Dynamic(off)
-                                    },
+                                    offset,
                                     tag,
                                 },
                             );
@@ -479,12 +485,28 @@ impl<'a> LowerCtx<'a> {
                         }
                         _ => self.ptr_bases.get(result).copied().unwrap_or(PtrBase::Null),
                     };
-                    let off = self.load_u32_word(pinfo, out)?;
-                    let loaded_offset = if self.ptr_align4.contains(result) {
-                        let w = self.offset_to_word_u32_expr(ByteOffset::Dynamic(off), out);
-                        ByteOffset::WordDynamic(w)
+                    let const_slot_off = match (pinfo.base, slot_off) {
+                        (PtrBase::Local { local }, Some(so))
+                            if !self.alloca_dyn_ptr_accesses.contains(&local)
+                                && !self.alloca_clobbered_locals.contains(&local) =>
+                        {
+                            match self.alloca_stored_ptr_off.get(&(local, so)) {
+                                Some(&super::ConstOffset::Const(c)) => Some(c),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let loaded_offset = if let Some(c) = const_slot_off {
+                        ByteOffset::Const(c)
                     } else {
-                        ByteOffset::Dynamic(off)
+                        let off = self.load_u32_word(pinfo, out)?;
+                        if self.ptr_align4.contains(result) {
+                            let w = self.offset_to_word_u32_expr(ByteOffset::Dynamic(off), out);
+                            ByteOffset::WordDynamic(w)
+                        } else {
+                            ByteOffset::Dynamic(off)
+                        }
                     };
                     let loaded_ptr = if let PtrBase::Multi(id) = loaded_base {
                         let tag_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);

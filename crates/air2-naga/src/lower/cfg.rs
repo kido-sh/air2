@@ -15,8 +15,8 @@ use air2_core::error::AirError;
 use air2_core::graphics_ir::ShaderArgKind;
 
 use super::{
-    add_type, for_each_inst_operand, ByteOffset, LowerCtx, PtrBase, PtrInfo, PtrPhiVar,
-    MAX_ALLOCA_BYTES, MAX_NAGA_EXPRS, MAX_RECURSION_DEPTH, MAX_TOTAL_ALLOCA_BYTES,
+    add_type, for_each_inst_operand, ByteOffset, ConstOffset, LowerCtx, PtrBase, PtrInfo,
+    PtrPhiVar, MAX_ALLOCA_BYTES, MAX_NAGA_EXPRS, MAX_RECURSION_DEPTH, MAX_TOTAL_ALLOCA_BYTES,
 };
 
 impl<'a> LowerCtx<'a> {
@@ -106,12 +106,18 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        // Propagate pointer bases through module ConstGep/ConstCast, GEP, BitCast,
-        // AddrSpaceCast, Pointer PHIs, Select, and Store+Load through alloca (`LocalVariable`).
-        let mut const_gep_off: HashMap<ValueId, Option<u32>> = HashMap::new();
+        // Propagate pointer bases and constant byte offsets through module ConstGep/ConstCast,
+        // GEP, BitCast, AddrSpaceCast, Pointer PHIs, Select, and Store+Load through local allocas.
+        let mut const_gep_off: HashMap<ValueId, ConstOffset> = HashMap::new();
+        let mut alloca_clobbered_ranges: HashMap<
+            naga::Handle<naga::LocalVariable>,
+            BTreeSet<(u32, u32)>,
+        > = HashMap::new();
         for (&vid, pinfo) in &self.ptr_info {
             if let ByteOffset::Const(c) = pinfo.offset {
-                const_gep_off.insert(vid, Some(c));
+                const_gep_off.insert(vid, ConstOffset::Const(c));
+            } else {
+                const_gep_off.insert(vid, ConstOffset::Dynamic);
             }
         }
         let phi_count: usize = self.block_phis.values().map(Vec::len).sum();
@@ -129,15 +135,49 @@ impl<'a> LowerCtx<'a> {
                 .chain(self.func.local_values.iter().enumerate().map(|(i, v)| (mod_len + i, v)))
             {
                 let vid = idx;
-                let src = match &v.kind {
-                    AirValueKind::Const(AirConst::ConstGep { base, .. }) => Some(*base),
-                    AirValueKind::Const(AirConst::ConstCast { val, .. }) => Some(*val),
-                    _ => None,
-                };
-                if let Some(src_id) = src {
-                    if let Some(b) = self.static_ptr_base(src_id) {
-                        self.merge_ptr_base_into(vid, b, &mut changed)?;
+                match &v.kind {
+                    AirValueKind::Const(AirConst::ConstGep {
+                        source_elem_ty,
+                        base,
+                        indices,
+                    }) => {
+                        if let Some(b) = self.static_ptr_base(*base) {
+                            self.merge_ptr_base_into(vid, b, &mut changed)?;
+                        }
+                        if let Some(base_off) = self.static_const_off(&const_gep_off, *base) {
+                            let next_off = match base_off {
+                                ConstOffset::Const(c) => {
+                                    if let Some(delta) =
+                                        self.try_const_gep_delta(*base, *source_elem_ty, indices)
+                                    {
+                                        ConstOffset::Const(c.wrapping_add(delta))
+                                    } else {
+                                        ConstOffset::Dynamic
+                                    }
+                                }
+                                ConstOffset::Dynamic => ConstOffset::Dynamic,
+                            };
+                            Self::merge_const_off(&mut const_gep_off, vid, next_off, &mut changed);
+                        }
                     }
+                    AirValueKind::Const(AirConst::ConstCast { op, val }) => {
+                        if let Some(b) = self.static_ptr_base(*val) {
+                            self.merge_ptr_base_into(vid, b, &mut changed)?;
+                        }
+                        if matches!(op, CastOp::BitCast | CastOp::AddrSpaceCast) {
+                            if let Some(off) = self.static_const_off(&const_gep_off, *val) {
+                                Self::merge_const_off(&mut const_gep_off, vid, off, &mut changed);
+                            }
+                        } else if matches!(self.air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
+                            Self::merge_const_off(
+                                &mut const_gep_off,
+                                vid,
+                                ConstOffset::Dynamic,
+                                &mut changed,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
             for bb in &self.func.blocks {
@@ -153,17 +193,27 @@ impl<'a> LowerCtx<'a> {
                             if let Some(b) = self.static_ptr_base(*base) {
                                 self.merge_ptr_base_into(*result, b, &mut changed)?;
                             }
-                            if !const_gep_off.contains_key(result) {
-                                if let Some(Some(base_off)) = const_gep_off.get(base).copied() {
-                                    if let Some(delta) =
-                                        self.try_const_gep_delta(*base, *source_elem_ty, indices)
-                                    {
-                                        const_gep_off
-                                            .insert(*result, Some(base_off.wrapping_add(delta)));
-                                    } else {
-                                        const_gep_off.insert(*result, None);
+                            if let Some(base_off) = self.static_const_off(&const_gep_off, *base) {
+                                let next_off = match base_off {
+                                    ConstOffset::Const(c) => {
+                                        if let Some(delta) = self.try_const_gep_delta(
+                                            *base,
+                                            *source_elem_ty,
+                                            indices,
+                                        ) {
+                                            ConstOffset::Const(c.wrapping_add(delta))
+                                        } else {
+                                            ConstOffset::Dynamic
+                                        }
                                     }
-                                }
+                                    ConstOffset::Dynamic => ConstOffset::Dynamic,
+                                };
+                                Self::merge_const_off(
+                                    &mut const_gep_off,
+                                    *result,
+                                    next_off,
+                                    &mut changed,
+                                );
                             }
                         }
                         AirInst::Cast {
@@ -175,21 +225,37 @@ impl<'a> LowerCtx<'a> {
                             if let Some(b) = self.static_ptr_base(*operand) {
                                 self.merge_ptr_base_into(*result, b, &mut changed)?;
                             }
-                            if !const_gep_off.contains_key(result) {
-                                if let Some(&off) = const_gep_off.get(operand) {
-                                    const_gep_off.insert(*result, off);
-                                }
+                            if let Some(off) = self.static_const_off(&const_gep_off, *operand) {
+                                Self::merge_const_off(
+                                    &mut const_gep_off,
+                                    *result,
+                                    off,
+                                    &mut changed,
+                                );
                             }
+                        }
+                        AirInst::Cast { result, ty, .. }
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) =>
+                        {
+                            Self::merge_const_off(
+                                &mut const_gep_off,
+                                *result,
+                                ConstOffset::Dynamic,
+                                &mut changed,
+                            );
                         }
                         AirInst::Freeze { result, ty, val } => {
                             if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
                                 if let Some(b) = self.static_ptr_base(*val) {
                                     self.merge_ptr_base_into(*result, b, &mut changed)?;
                                 }
-                                if !const_gep_off.contains_key(result) {
-                                    if let Some(&off) = const_gep_off.get(val) {
-                                        const_gep_off.insert(*result, off);
-                                    }
+                                if let Some(off) = self.static_const_off(&const_gep_off, *val) {
+                                    Self::merge_const_off(
+                                        &mut const_gep_off,
+                                        *result,
+                                        off,
+                                        &mut changed,
+                                    );
                                 }
                             } else {
                                 let sub_entries: Vec<(Vec<u32>, PtrBase)> = self
@@ -258,6 +324,12 @@ impl<'a> LowerCtx<'a> {
                                 {
                                     self.merge_ptr_base_into(*result, b, &mut changed)?;
                                 }
+                                Self::merge_const_off(
+                                    &mut const_gep_off,
+                                    *result,
+                                    ConstOffset::Dynamic,
+                                    &mut changed,
+                                );
                             } else {
                                 let sub_entries: Vec<(Vec<u32>, PtrBase)> = self
                                     .agg_ptr_bases
@@ -269,6 +341,16 @@ impl<'a> LowerCtx<'a> {
                                     self.merge_agg_ptr_base_into(*result, sub, b, &mut changed)?;
                                 }
                             }
+                        }
+                        AirInst::ExtractElement { result, ty, .. }
+                            if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) =>
+                        {
+                            Self::merge_const_off(
+                                &mut const_gep_off,
+                                *result,
+                                ConstOffset::Dynamic,
+                                &mut changed,
+                            );
                         }
                         AirInst::Select {
                             result,
@@ -286,6 +368,29 @@ impl<'a> LowerCtx<'a> {
                             };
                             if let Some(m) = merged {
                                 self.merge_ptr_base_into(*result, m, &mut changed)?;
+                            }
+                            let ot = if self.is_undef_or_poison(*true_val) {
+                                None
+                            } else {
+                                self.static_const_off(&const_gep_off, *true_val)
+                            };
+                            let of = if self.is_undef_or_poison(*false_val) {
+                                None
+                            } else {
+                                self.static_const_off(&const_gep_off, *false_val)
+                            };
+                            let merged_off = match (ot, of) {
+                                (Some(a), Some(b)) => Some(a.merge(b)),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                            if let Some(mo) = merged_off {
+                                Self::merge_const_off(
+                                    &mut const_gep_off,
+                                    *result,
+                                    mo,
+                                    &mut changed,
+                                );
                             }
                         }
                         AirInst::Select {
@@ -308,56 +413,289 @@ impl<'a> LowerCtx<'a> {
                             }
                         }
                         AirInst::Store { ptr, val, .. } => {
-                            if let Some(&PtrBase::Local { local }) = self.ptr_bases.get(ptr) {
-                                let slot_off = const_gep_off.get(ptr).copied().flatten();
-                                if let Some(stored_base) = self.static_ptr_base(*val) {
-                                    if slot_off.is_none()
-                                        && self.mark_alloca_dyn_ptr_access(local)?
-                                    {
-                                        changed = true;
-                                    }
-                                    let key = if self.alloca_dyn_ptr_accesses.contains(&local) {
-                                        (local, None)
-                                    } else {
-                                        (local, slot_off)
-                                    };
-                                    self.merge_alloca_slot_base(key, stored_base, &mut changed)?;
-                                } else if let Ok(val_air) = self.air.resolve_value(self.func, *val)
-                                {
-                                    let val_ty = val_air.ty;
-                                    let mut agg_entries: Vec<(Vec<u32>, PtrBase)> = self
-                                        .agg_ptr_bases
-                                        .iter()
-                                        .filter(|((vid, _), _)| *vid == *val)
-                                        .map(|((_, p), &b)| (p.clone(), b))
-                                        .collect();
-                                    agg_entries.sort_by(|a, b| a.0.cmp(&b.0));
-                                    if !agg_entries.is_empty() {
-                                        if slot_off.is_none()
-                                            && self.mark_alloca_dyn_ptr_access(local)?
-                                        {
-                                            changed = true;
-                                        }
-                                        for (path, stored_base) in agg_entries {
-                                            if self.alloca_dyn_ptr_accesses.contains(&local) {
-                                                self.merge_alloca_slot_base(
-                                                    (local, None),
-                                                    stored_base,
-                                                    &mut changed,
-                                                )?;
-                                            } else if let (Some(base_off), Some(field_off)) = (
-                                                slot_off,
-                                                self.agg_path_byte_offset(val_ty, &path),
-                                            ) {
-                                                let key =
-                                                    (local, Some(base_off.wrapping_add(field_off)));
-                                                self.merge_alloca_slot_base(
-                                                    key,
-                                                    stored_base,
-                                                    &mut changed,
-                                                )?;
+                            let val_air = self.air.resolve_value(self.func, *val).ok();
+                            let val_is_ptr = val_air.as_ref().is_some_and(|v| {
+                                matches!(self.air.get_type(v.ty), Ok(AirType::Pointer { .. }))
+                            });
+                            match self.ptr_bases.get(ptr).copied() {
+                                Some(PtrBase::Local { local }) => {
+                                    match self.static_const_off(&const_gep_off, *ptr) {
+                                        Some(ConstOffset::Const(slot_off)) => {
+                                            if val_is_ptr {
+                                                if let Some(stored_base) =
+                                                    self.static_ptr_base(*val)
+                                                {
+                                                    let key = if self
+                                                        .alloca_dyn_ptr_accesses
+                                                        .contains(&local)
+                                                    {
+                                                        (local, None)
+                                                    } else {
+                                                        (local, Some(slot_off))
+                                                    };
+                                                    self.merge_alloca_slot_base(
+                                                        key,
+                                                        stored_base,
+                                                        &mut changed,
+                                                    )?;
+                                                }
+                                                if !self.is_undef_or_poison(*val) {
+                                                    if let Some(co) = self
+                                                        .static_const_off(&const_gep_off, *val)
+                                                    {
+                                                        let eff = if Self::slot_overlaps_clobbered(
+                                                            &alloca_clobbered_ranges,
+                                                            local,
+                                                            slot_off,
+                                                        ) {
+                                                            ConstOffset::Dynamic
+                                                        } else {
+                                                            co
+                                                        };
+                                                        self.merge_alloca_slot_off(
+                                                            local,
+                                                            slot_off,
+                                                            eff,
+                                                            &mut changed,
+                                                        );
+                                                    }
+                                                }
+                                            } else if let Some(val_air) = val_air {
+                                                let val_ty = val_air.ty;
+                                                match self.air.type_layout(val_ty, 0) {
+                                                    Ok((sz, _)) => {
+                                                        self.record_clobbered_range(
+                                                            &mut alloca_clobbered_ranges,
+                                                            local,
+                                                            slot_off,
+                                                            sz,
+                                                            &mut changed,
+                                                        );
+                                                    }
+                                                    Err(_) => {
+                                                        if self
+                                                            .alloca_clobbered_locals
+                                                            .insert(local)
+                                                        {
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                }
+                                                let mut agg_entries: Vec<(Vec<u32>, PtrBase)> =
+                                                    self.agg_ptr_bases
+                                                        .iter()
+                                                        .filter(|((vid, _), _)| *vid == *val)
+                                                        .map(|((_, p), &b)| (p.clone(), b))
+                                                        .collect();
+                                                agg_entries.sort_by(|a, b| a.0.cmp(&b.0));
+                                                for (path, stored_base) in agg_entries {
+                                                    if self
+                                                        .alloca_dyn_ptr_accesses
+                                                        .contains(&local)
+                                                    {
+                                                        self.merge_alloca_slot_base(
+                                                            (local, None),
+                                                            stored_base,
+                                                            &mut changed,
+                                                        )?;
+                                                    } else if let Some(field_off) =
+                                                        self.agg_path_byte_offset(val_ty, &path)
+                                                    {
+                                                        let key = (
+                                                            local,
+                                                            Some(slot_off.wrapping_add(field_off)),
+                                                        );
+                                                        self.merge_alloca_slot_base(
+                                                            key,
+                                                            stored_base,
+                                                            &mut changed,
+                                                        )?;
+                                                    }
+                                                }
                                             }
                                         }
+                                        Some(ConstOffset::Dynamic) => {
+                                            if self.alloca_clobbered_locals.insert(local) {
+                                                changed = true;
+                                            }
+                                            if val_is_ptr {
+                                                if self.mark_alloca_dyn_ptr_access(local)? {
+                                                    changed = true;
+                                                }
+                                                if let Some(stored_base) =
+                                                    self.static_ptr_base(*val)
+                                                {
+                                                    self.merge_alloca_slot_base(
+                                                        (local, None),
+                                                        stored_base,
+                                                        &mut changed,
+                                                    )?;
+                                                }
+                                            } else if val_air.is_some() {
+                                                let mut agg_entries: Vec<(Vec<u32>, PtrBase)> =
+                                                    self.agg_ptr_bases
+                                                        .iter()
+                                                        .filter(|((vid, _), _)| *vid == *val)
+                                                        .map(|((_, p), &b)| (p.clone(), b))
+                                                        .collect();
+                                                agg_entries.sort_by(|a, b| a.0.cmp(&b.0));
+                                                if !agg_entries.is_empty() {
+                                                    if self.mark_alloca_dyn_ptr_access(local)? {
+                                                        changed = true;
+                                                    }
+                                                    for (_, stored_base) in agg_entries {
+                                                        self.merge_alloca_slot_base(
+                                                            (local, None),
+                                                            stored_base,
+                                                            &mut changed,
+                                                        )?;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                Some(PtrBase::Multi(id)) => {
+                                    self.clobber_multi_locals(id, &mut changed);
+                                }
+                                _ => {}
+                            }
+                        }
+                        AirInst::AtomicRmw { ptr, ty, .. } => match self.ptr_bases.get(ptr).copied()
+                        {
+                            Some(PtrBase::Local { local }) => {
+                                match self.static_const_off(&const_gep_off, *ptr) {
+                                    Some(ConstOffset::Const(slot_off)) => {
+                                        match self.air.type_layout(*ty, 0) {
+                                            Ok((sz, _)) => {
+                                                self.record_clobbered_range(
+                                                    &mut alloca_clobbered_ranges,
+                                                    local,
+                                                    slot_off,
+                                                    sz,
+                                                    &mut changed,
+                                                );
+                                            }
+                                            Err(_) => {
+                                                if self.alloca_clobbered_locals.insert(local) {
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(ConstOffset::Dynamic) => {
+                                        if self.alloca_clobbered_locals.insert(local) {
+                                            changed = true;
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            Some(PtrBase::Multi(id)) => {
+                                self.clobber_multi_locals(id, &mut changed);
+                            }
+                            _ => {}
+                        },
+                        AirInst::Call {
+                            result,
+                            ty,
+                            callee,
+                            args,
+                        } => {
+                            let callee_name = self
+                                .air
+                                .resolve_value(self.func, *callee)
+                                .ok()
+                                .and_then(|v| match v.kind {
+                                    AirValueKind::Function(fi) => {
+                                        Some(self.air.functions[fi].name.as_str())
+                                    }
+                                    _ => None,
+                                });
+                            if let Some(res) = result {
+                                if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
+                                    if callee_name.is_some_and(|n| {
+                                        n.starts_with("air.get_null_texture_")
+                                            || n.starts_with("air.get_null_depth_")
+                                            || n == "air.get_read_sampler"
+                                            || n.starts_with("air.get_read_sampler.")
+                                    }) {
+                                        self.merge_ptr_base_into(*res, PtrBase::Null, &mut changed)?;
+                                        Self::merge_const_off(
+                                            &mut const_gep_off,
+                                            *res,
+                                            ConstOffset::Const(0),
+                                            &mut changed,
+                                        );
+                                    } else {
+                                        Self::merge_const_off(
+                                            &mut const_gep_off,
+                                            *res,
+                                            ConstOffset::Dynamic,
+                                            &mut changed,
+                                        );
+                                    }
+                                }
+                            }
+                            let is_noop_intrinsic = callee_name.is_some_and(|n| {
+                                n.starts_with("llvm.lifetime.")
+                                    || n.starts_with("llvm.dbg.")
+                                    || n.starts_with("llvm.invariant.")
+                                    || n == "llvm.assume"
+                            });
+                            if is_noop_intrinsic {
+                                // Metadata/lifetime markers do not write to memory.
+                            } else if callee_name.is_some_and(|n| {
+                                n.starts_with("llvm.memset.")
+                                    || n.starts_with("llvm.memcpy.")
+                                    || n.starts_with("llvm.memmove.")
+                            }) && args.len() >= 3
+                            {
+                                let dst = args[0];
+                                match self.ptr_bases.get(&dst).copied() {
+                                    Some(PtrBase::Local { local }) => {
+                                        match (
+                                            self.static_const_off(&const_gep_off, dst),
+                                            self.const_u32(args[2]),
+                                        ) {
+                                            (Some(ConstOffset::Const(dst_off)), Some(len)) => {
+                                                self.record_clobbered_range(
+                                                    &mut alloca_clobbered_ranges,
+                                                    local,
+                                                    dst_off,
+                                                    len,
+                                                    &mut changed,
+                                                );
+                                            }
+                                            (Some(ConstOffset::Dynamic), _)
+                                            | (Some(ConstOffset::Const(_)), None) => {
+                                                if self.alloca_clobbered_locals.insert(local) {
+                                                    changed = true;
+                                                }
+                                            }
+                                            (None, _) => {}
+                                        }
+                                    }
+                                    Some(PtrBase::Multi(id)) => {
+                                        self.clobber_multi_locals(id, &mut changed);
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                // Any other call receiving a local pointer conservatively clobbers
+                                // that local's stored constant offsets.
+                                for &arg in args {
+                                    match self.ptr_bases.get(&arg).copied() {
+                                        Some(PtrBase::Local { local }) => {
+                                            if self.alloca_clobbered_locals.insert(local) {
+                                                changed = true;
+                                            }
+                                        }
+                                        Some(PtrBase::Multi(id)) => {
+                                            self.clobber_multi_locals(id, &mut changed);
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -366,22 +704,65 @@ impl<'a> LowerCtx<'a> {
                             result, ty, ptr, ..
                         } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
                             if let Some(&PtrBase::Local { local }) = self.ptr_bases.get(ptr) {
-                                let slot_off = const_gep_off.get(ptr).copied().flatten();
-                                if slot_off.is_none() && self.mark_alloca_dyn_ptr_access(local)? {
-                                    changed = true;
+                                match self.static_const_off(&const_gep_off, *ptr) {
+                                    Some(ConstOffset::Const(slot_off)) => {
+                                        let is_dyn = self.alloca_dyn_ptr_accesses.contains(&local);
+                                        let lookup_off = if is_dyn { None } else { Some(slot_off) };
+                                        if let Some(&b) =
+                                            self.alloca_stored_ptr_base.get(&(local, lookup_off))
+                                        {
+                                            self.merge_ptr_base_into(*result, b, &mut changed)?;
+                                        }
+                                        if is_dyn
+                                            || self.alloca_clobbered_locals.contains(&local)
+                                            || Self::slot_overlaps_clobbered(
+                                                &alloca_clobbered_ranges,
+                                                local,
+                                                slot_off,
+                                            )
+                                        {
+                                            Self::merge_const_off(
+                                                &mut const_gep_off,
+                                                *result,
+                                                ConstOffset::Dynamic,
+                                                &mut changed,
+                                            );
+                                        } else if let Some(&co) =
+                                            self.alloca_stored_ptr_off.get(&(local, slot_off))
+                                        {
+                                            Self::merge_const_off(
+                                                &mut const_gep_off,
+                                                *result,
+                                                co,
+                                                &mut changed,
+                                            );
+                                        }
+                                    }
+                                    Some(ConstOffset::Dynamic) => {
+                                        if self.mark_alloca_dyn_ptr_access(local)? {
+                                            changed = true;
+                                        }
+                                        if let Some(&b) =
+                                            self.alloca_stored_ptr_base.get(&(local, None))
+                                        {
+                                            self.merge_ptr_base_into(*result, b, &mut changed)?;
+                                        }
+                                        Self::merge_const_off(
+                                            &mut const_gep_off,
+                                            *result,
+                                            ConstOffset::Dynamic,
+                                            &mut changed,
+                                        );
+                                    }
+                                    None => {}
                                 }
-                                let lookup_off = if self.alloca_dyn_ptr_accesses.contains(&local) {
-                                    None
-                                } else {
-                                    slot_off
-                                };
-                                let loaded_base = self
-                                    .alloca_stored_ptr_base
-                                    .get(&(local, lookup_off))
-                                    .copied();
-                                if let Some(b) = loaded_base {
-                                    self.merge_ptr_base_into(*result, b, &mut changed)?;
-                                }
+                            } else if self.ptr_bases.contains_key(ptr) {
+                                Self::merge_const_off(
+                                    &mut const_gep_off,
+                                    *result,
+                                    ConstOffset::Dynamic,
+                                    &mut changed,
+                                );
                             }
                         }
                         AirInst::Load {
@@ -401,29 +782,46 @@ impl<'a> LowerCtx<'a> {
                                     &mut ptr_fields,
                                 );
                                 if !ptr_fields.is_empty() {
-                                    let slot_off = const_gep_off.get(ptr).copied().flatten();
-                                    if slot_off.is_none()
-                                        && self.mark_alloca_dyn_ptr_access(local)?
-                                    {
-                                        changed = true;
-                                    }
-                                    let is_dyn = self.alloca_dyn_ptr_accesses.contains(&local);
-                                    for (path, field_off) in ptr_fields {
-                                        let key = if is_dyn {
-                                            (local, None)
-                                        } else if let Some(base_off) = slot_off {
-                                            (local, Some(base_off.wrapping_add(field_off)))
-                                        } else {
-                                            (local, None)
-                                        };
-                                        if let Some(&b) = self.alloca_stored_ptr_base.get(&key) {
-                                            self.merge_agg_ptr_base_into(
-                                                *result,
-                                                path,
-                                                b,
-                                                &mut changed,
-                                            )?;
+                                    match self.static_const_off(&const_gep_off, *ptr) {
+                                        Some(ConstOffset::Const(base_off)) => {
+                                            let is_dyn =
+                                                self.alloca_dyn_ptr_accesses.contains(&local);
+                                            for (path, field_off) in ptr_fields {
+                                                let key = if is_dyn {
+                                                    (local, None)
+                                                } else {
+                                                    (local, Some(base_off.wrapping_add(field_off)))
+                                                };
+                                                if let Some(&b) =
+                                                    self.alloca_stored_ptr_base.get(&key)
+                                                {
+                                                    self.merge_agg_ptr_base_into(
+                                                        *result,
+                                                        path,
+                                                        b,
+                                                        &mut changed,
+                                                    )?;
+                                                }
+                                            }
                                         }
+                                        Some(ConstOffset::Dynamic) => {
+                                            if self.mark_alloca_dyn_ptr_access(local)? {
+                                                changed = true;
+                                            }
+                                            for (path, _) in ptr_fields {
+                                                if let Some(&b) =
+                                                    self.alloca_stored_ptr_base.get(&(local, None))
+                                                {
+                                                    self.merge_agg_ptr_base_into(
+                                                        *result,
+                                                        path,
+                                                        b,
+                                                        &mut changed,
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                        None => {}
                                     }
                                 }
                             }
@@ -434,6 +832,7 @@ impl<'a> LowerCtx<'a> {
                             incoming,
                         } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
                             let mut merged = self.ptr_bases.get(result).copied();
+                            let mut merged_off = const_gep_off.get(result).copied();
                             for &(v, _) in incoming {
                                 if let Some(b) = self.static_ptr_base(v) {
                                     merged = Some(match merged {
@@ -441,12 +840,28 @@ impl<'a> LowerCtx<'a> {
                                         None => b,
                                     });
                                 }
+                                if !self.is_undef_or_poison(v) {
+                                    if let Some(o) = self.static_const_off(&const_gep_off, v) {
+                                        merged_off = Some(match merged_off {
+                                            Some(prev) => prev.merge(o),
+                                            None => o,
+                                        });
+                                    }
+                                }
                             }
                             if let Some(m) = merged {
                                 if self.ptr_bases.get(result).copied() != Some(m) {
                                     self.ptr_bases.insert(*result, m);
                                     changed = true;
                                 }
+                            }
+                            if let Some(mo) = merged_off {
+                                Self::merge_const_off(
+                                    &mut const_gep_off,
+                                    *result,
+                                    mo,
+                                    &mut changed,
+                                );
                             }
                         }
                         AirInst::Phi {
@@ -491,8 +906,71 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             if !changed {
-                converged = true;
-                break;
+                // Any pointer still at lattice bottom when dereferenced on a tracked local alloca
+                // (for example loaded from an uninitialized slot) conservatively becomes Dynamic.
+                for bb in &self.func.blocks {
+                    for inst in &bb.insts {
+                        let deref_ptr = match inst {
+                            AirInst::Load { ptr, .. }
+                            | AirInst::Store { ptr, .. }
+                            | AirInst::AtomicRmw { ptr, .. } => Some(*ptr),
+                            AirInst::Call { callee, args, .. } => {
+                                let is_memop = self
+                                    .air
+                                    .resolve_value(self.func, *callee)
+                                    .ok()
+                                    .and_then(|v| match v.kind {
+                                        AirValueKind::Function(fi) => {
+                                            Some(self.air.functions[fi].name.as_str())
+                                        }
+                                        _ => None,
+                                    })
+                                    .is_some_and(|n| {
+                                        n.starts_with("llvm.memset.")
+                                            || n.starts_with("llvm.memcpy.")
+                                            || n.starts_with("llvm.memmove.")
+                                    });
+                                if is_memop {
+                                    args.first().copied()
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(p) = deref_ptr {
+                            if matches!(self.ptr_bases.get(&p), Some(PtrBase::Local { .. }))
+                                && self.static_const_off(&const_gep_off, p).is_none()
+                            {
+                                const_gep_off.insert(p, ConstOffset::Dynamic);
+                                changed = true;
+                            }
+                        }
+                        if let AirInst::Store { ptr, val, .. } = inst {
+                            if matches!(self.ptr_bases.get(ptr), Some(PtrBase::Local { .. }))
+                                && !self.is_undef_or_poison(*val)
+                                && self
+                                    .air
+                                    .resolve_value(self.func, *val)
+                                    .ok()
+                                    .is_some_and(|v| {
+                                        matches!(
+                                            self.air.get_type(v.ty),
+                                            Ok(AirType::Pointer { .. })
+                                        )
+                                    })
+                                && self.static_const_off(&const_gep_off, *val).is_none()
+                            {
+                                const_gep_off.insert(*val, ConstOffset::Dynamic);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    converged = true;
+                    break;
+                }
             }
         }
         if !converged {
@@ -541,6 +1019,10 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     None
                 };
+                let const_offset = match const_gep_off.get(&res).copied() {
+                    Some(ConstOffset::Const(c)) => Some(c),
+                    _ => None,
+                };
                 self.ptr_phi_vars.insert(
                     res,
                     PtrPhiVar {
@@ -548,6 +1030,7 @@ impl<'a> LowerCtx<'a> {
                         offset_var: lv,
                         tag_var,
                         word_aligned: self.ptr_align4.contains(&res),
+                        const_offset,
                     },
                 );
             } else {
@@ -616,6 +1099,10 @@ impl<'a> LowerCtx<'a> {
                     } else {
                         None
                     };
+                    let const_offset = match const_gep_off.get(&vid).copied() {
+                        Some(ConstOffset::Const(c)) => Some(c),
+                        _ => None,
+                    };
                     self.ptr_phi_vars.insert(
                         vid,
                         PtrPhiVar {
@@ -623,6 +1110,7 @@ impl<'a> LowerCtx<'a> {
                             offset_var: lv,
                             tag_var,
                             word_aligned: self.ptr_align4.contains(&vid),
+                            const_offset,
                         },
                     );
                 }
@@ -692,6 +1180,153 @@ impl<'a> LowerCtx<'a> {
             *changed = true;
         }
         Ok(())
+    }
+
+    fn static_const_off(
+        &self,
+        const_gep_off: &HashMap<ValueId, ConstOffset>,
+        vid: ValueId,
+    ) -> Option<ConstOffset> {
+        if let Some(&co) = const_gep_off.get(&vid) {
+            return Some(co);
+        }
+        if let Ok(v) = self.air.resolve_value(self.func, vid) {
+            if matches!(v.kind, AirValueKind::Const(AirConst::Null)) {
+                return Some(ConstOffset::Const(0));
+            }
+        }
+        None
+    }
+
+    fn merge_const_off(
+        map: &mut HashMap<ValueId, ConstOffset>,
+        vid: ValueId,
+        val: ConstOffset,
+        changed: &mut bool,
+    ) {
+        let prev = map.get(&vid).copied();
+        let next = match prev {
+            Some(p) => p.merge(val),
+            None => val,
+        };
+        if prev != Some(next) {
+            map.insert(vid, next);
+            *changed = true;
+        }
+    }
+
+    fn ranges_overlap(a_start: u32, a_len: u32, b_start: u32, b_len: u32) -> bool {
+        if a_len == 0 || b_len == 0 {
+            return false;
+        }
+        let a_end = (a_start as u64).saturating_add(a_len as u64);
+        let b_end = (b_start as u64).saturating_add(b_len as u64);
+        (a_start as u64) < b_end && (b_start as u64) < a_end
+    }
+
+    fn slot_overlaps_clobbered(
+        clobbered: &HashMap<naga::Handle<naga::LocalVariable>, BTreeSet<(u32, u32)>>,
+        local: naga::Handle<naga::LocalVariable>,
+        slot_off: u32,
+    ) -> bool {
+        clobbered.get(&local).is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|&(w_off, w_len)| Self::ranges_overlap(slot_off, 8, w_off, w_len))
+        })
+    }
+
+    fn record_clobbered_range(
+        &mut self,
+        clobbered: &mut HashMap<naga::Handle<naga::LocalVariable>, BTreeSet<(u32, u32)>>,
+        local: naga::Handle<naga::LocalVariable>,
+        w_off: u32,
+        w_len: u32,
+        changed: &mut bool,
+    ) {
+        if w_len == 0 {
+            return;
+        }
+        clobbered.entry(local).or_default().insert((w_off, w_len));
+        let affected: Vec<u32> = self
+            .alloca_stored_ptr_off
+            .keys()
+            .filter_map(|&(loc, s_off)| {
+                if loc == local && Self::ranges_overlap(s_off, 8, w_off, w_len) {
+                    Some(s_off)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for s_off in affected {
+            if self
+                .alloca_stored_ptr_off
+                .insert((local, s_off), ConstOffset::Dynamic)
+                != Some(ConstOffset::Dynamic)
+            {
+                *changed = true;
+            }
+        }
+    }
+
+    fn merge_alloca_slot_off(
+        &mut self,
+        local: naga::Handle<naga::LocalVariable>,
+        slot_off: u32,
+        co: ConstOffset,
+        changed: &mut bool,
+    ) {
+        let overlapping: Vec<u32> = self
+            .alloca_stored_ptr_off
+            .keys()
+            .filter_map(|&(loc, other)| {
+                if loc == local && other != slot_off && Self::ranges_overlap(other, 8, slot_off, 8)
+                {
+                    Some(other)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut next_co = co;
+        if !overlapping.is_empty() {
+            next_co = ConstOffset::Dynamic;
+            for other in overlapping {
+                if self
+                    .alloca_stored_ptr_off
+                    .insert((local, other), ConstOffset::Dynamic)
+                    != Some(ConstOffset::Dynamic)
+                {
+                    *changed = true;
+                }
+            }
+        }
+        let key = (local, slot_off);
+        let prev = self.alloca_stored_ptr_off.get(&key).copied();
+        let next = match prev {
+            Some(p) => p.merge(next_co),
+            None => next_co,
+        };
+        if prev != Some(next) {
+            self.alloca_stored_ptr_off.insert(key, next);
+            *changed = true;
+        }
+    }
+
+    fn clobber_multi_locals(&mut self, multi_id: u32, changed: &mut bool) {
+        let locals: Vec<_> = self.multi_ptr_sets[multi_id as usize]
+            .iter()
+            .filter_map(|b| match *b {
+                PtrBase::Local { local } => Some(local),
+                _ => None,
+            })
+            .collect();
+        for local in locals {
+            if self.alloca_clobbered_locals.insert(local) {
+                *changed = true;
+            }
+        }
     }
 
     fn merge_alloca_slot_base(

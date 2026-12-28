@@ -80,6 +80,8 @@ struct SavedFnState<'a> {
     ptr_align4: BTreeSet<ValueId>,
     ray_intersect_results: HashMap<ValueId, RayIntersectResult>,
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
+    alloca_stored_ptr_off: HashMap<(naga::Handle<naga::LocalVariable>, u32), super::ConstOffset>,
+    alloca_clobbered_locals: BTreeSet<naga::Handle<naga::LocalVariable>>,
     alloca_dyn_ptr_accesses: BTreeSet<naga::Handle<naga::LocalVariable>>,
     agg_ptr_bases: HashMap<(ValueId, Vec<u32>), PtrBase>,
     arg_values: HashMap<ValueId, naga::Handle<naga::Expression>>,
@@ -705,6 +707,8 @@ impl<'a> LowerCtx<'a> {
             ptr_align4: std::mem::take(&mut self.ptr_align4),
             ray_intersect_results: std::mem::take(&mut self.ray_intersect_results),
             alloca_stored_ptr_base: std::mem::take(&mut self.alloca_stored_ptr_base),
+            alloca_stored_ptr_off: std::mem::take(&mut self.alloca_stored_ptr_off),
+            alloca_clobbered_locals: std::mem::take(&mut self.alloca_clobbered_locals),
             alloca_dyn_ptr_accesses: std::mem::take(&mut self.alloca_dyn_ptr_accesses),
             agg_ptr_bases: std::mem::take(&mut self.agg_ptr_bases),
             arg_values: std::mem::replace(&mut self.arg_values, new_arg_values.clone()),
@@ -750,6 +754,8 @@ impl<'a> LowerCtx<'a> {
         self.ptr_align4 = saved.ptr_align4;
         self.ray_intersect_results = saved.ray_intersect_results;
         self.alloca_stored_ptr_base = saved.alloca_stored_ptr_base;
+        self.alloca_stored_ptr_off = saved.alloca_stored_ptr_off;
+        self.alloca_clobbered_locals = saved.alloca_clobbered_locals;
         self.alloca_dyn_ptr_accesses = saved.alloca_dyn_ptr_accesses;
         self.agg_ptr_bases = saved.agg_ptr_bases;
         self.arg_values = saved.arg_values;
