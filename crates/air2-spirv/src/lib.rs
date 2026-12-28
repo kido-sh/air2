@@ -1,0 +1,212 @@
+// Copyright (c) 2026 The air2 authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Direct Vulkan 1.3 `PhysicalStorageBuffer64` SPIR-V emitter (`air2-spirv`).
+//!
+//! Consumes canonical [`air2_lower::LirProgram`] directly with zero dependency on
+//! `air2-naga`, `air2-nir`, or `air2-llvm`, compiling cleanly on native targets and
+//! `wasm32-unknown-unknown`.
+
+pub mod emit;
+pub(crate) mod emit_helpers;
+pub mod mem;
+pub(crate) mod mem_atomic;
+pub mod ops;
+pub mod root_block;
+pub mod spv;
+pub mod validator;
+
+#[cfg(test)]
+mod tests;
+
+use air2_core::caps::TargetCaps;
+use air2_core::error::AirError;
+use air2_core::graphics_ir::ShaderStageKind;
+use air2_core::{
+    unwrap_bitcode_slice, Backend, CompiledOutput, MetallibArchive, INPUT_AIR_BITCODE,
+    INPUT_METALLIB, TARGET_SPIRV_BDA,
+};
+use air2_lower::{
+    lower_air_to_lir, AirLowerOptions, LirEmitter, LirProgram, LirTgSlot, PointerModel,
+};
+
+pub use emit::emit_spirv_bda_module;
+pub use validator::validate_spirv_bda;
+
+/// Compiled direct BDA SPIR-V artifact and reflection metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpirvBdaOutput {
+    pub words: Vec<u32>,
+    pub entry_point: String,
+    pub binding_mask: u32,
+    pub readonly_mask: u32,
+    pub workgroup_size: [u32; 3],
+    pub tg_slots: Vec<LirTgSlot>,
+}
+
+impl SpirvBdaOutput {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.words.len() * 4);
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Canonical [`LirEmitter`] emitting Vulkan 1.3 `PhysicalStorageBuffer64` SPIR-V.
+#[derive(Debug, Clone, Default)]
+pub struct SpirvBdaEmitter {
+    pub caps: TargetCaps,
+}
+
+impl SpirvBdaEmitter {
+    pub fn new(caps: TargetCaps) -> Self {
+        Self { caps }
+    }
+}
+
+impl LirEmitter for SpirvBdaEmitter {
+    type Output = SpirvBdaOutput;
+
+    fn name(&self) -> &str {
+        "air2-spirv-bda"
+    }
+
+    fn pointer_model(&self) -> PointerModel {
+        PointerModel::Physical64
+    }
+
+    fn emit(
+        &self,
+        module: &LirProgram,
+        options: &AirLowerOptions,
+    ) -> Result<Self::Output, AirError> {
+        if !self.caps.has_int64 {
+            return Err(AirError::Unsupported(
+                "PhysicalStorageBuffer64 SPIR-V target requires shaderInt64 capability".to_string(),
+            ));
+        }
+        let words = emit_spirv_bda_module(module, &self.caps, options)?;
+        validate_spirv_bda(&words).map_err(|e| AirError::Lower(format!("SPIR-V BDA validation failed: {e}")))?;
+        let mut binding_mask = 0u32;
+        let mut readonly_mask = 0u32;
+        for b in &module.bindings {
+            if b.binding < 32 {
+                binding_mask |= 1u32 << b.binding;
+                if b.read_only {
+                    readonly_mask |= 1u32 << b.binding;
+                }
+            }
+        }
+        Ok(SpirvBdaOutput {
+            words,
+            entry_point: module.entry_point.clone(),
+            binding_mask,
+            readonly_mask,
+            workgroup_size: module.workgroup_size,
+            tg_slots: module.tg_slots.clone(),
+        })
+    }
+}
+
+/// Emit Vulkan 1.3 `PhysicalStorageBuffer64` SPIR-V directly from a [`LirProgram`].
+pub fn emit_spirv_bda(
+    program: &LirProgram,
+    caps: &TargetCaps,
+    options: &AirLowerOptions,
+) -> Result<SpirvBdaOutput, AirError> {
+    SpirvBdaEmitter::new(*caps).emit(program, options)
+}
+
+/// Compile a named compute kernel from a `.metallib` archive to direct BDA SPIR-V.
+pub fn compile_metallib_to_spirv_bda(
+    mlib: &[u8],
+    kernel_name: &str,
+    caps: &TargetCaps,
+) -> Result<SpirvBdaOutput, AirError> {
+    let opts = AirLowerOptions::from_caps(caps, PointerModel::Physical64);
+    compile_metallib_to_spirv_bda_with_options(mlib, kernel_name, caps, &opts)
+}
+
+/// Compile a named compute kernel from a `.metallib` archive to direct BDA SPIR-V with custom options.
+pub fn compile_metallib_to_spirv_bda_with_options(
+    mlib: &[u8],
+    kernel_name: &str,
+    caps: &TargetCaps,
+    options: &AirLowerOptions,
+) -> Result<SpirvBdaOutput, AirError> {
+    caps.validate()?;
+    let archive = MetallibArchive::parse(mlib)?;
+    let mf = archive
+        .find_compute(kernel_name)
+        .or_else(|| archive.find_function(kernel_name))
+        .ok_or_else(|| {
+            AirError::Metallib(format!("kernel '{kernel_name}' not found in metallib"))
+        })?;
+    compile_bitcode_to_spirv_bda_with_options(mf.bitcode, kernel_name, caps, options)
+}
+
+/// Compile a named compute kernel from raw Apple AIR bitcode to direct BDA SPIR-V.
+pub fn compile_bitcode_to_spirv_bda(
+    bc: &[u8],
+    kernel_name: &str,
+    caps: &TargetCaps,
+) -> Result<SpirvBdaOutput, AirError> {
+    let opts = AirLowerOptions::from_caps(caps, PointerModel::Physical64);
+    compile_bitcode_to_spirv_bda_with_options(bc, kernel_name, caps, &opts)
+}
+
+/// Compile a named compute kernel from raw Apple AIR bitcode to direct BDA SPIR-V with custom options.
+pub fn compile_bitcode_to_spirv_bda_with_options(
+    bc: &[u8],
+    kernel_name: &str,
+    caps: &TargetCaps,
+    options: &AirLowerOptions,
+) -> Result<SpirvBdaOutput, AirError> {
+    caps.validate()?;
+    let raw = unwrap_bitcode_slice(bc)?;
+    let air = air2_core::bitcode::parse_bitcode(raw)?;
+    let lir = lower_air_to_lir(&air, kernel_name, Some(ShaderStageKind::Compute), options)?;
+    emit_spirv_bda(&lir, caps, options)
+}
+
+/// Hub-and-spoke [`Backend`] implementation for `TARGET_SPIRV_BDA` (`AIR2_TARGET_SPIRV_BDA`).
+#[derive(Debug, Default)]
+pub struct SpirvBdaBackend;
+
+impl Backend for SpirvBdaBackend {
+    fn name(&self) -> &str {
+        "air2-spirv-bda"
+    }
+
+    fn target_format(&self) -> u32 {
+        TARGET_SPIRV_BDA
+    }
+
+    fn compile_air(
+        &self,
+        air: &[u8],
+        input_format: u32,
+        kernel_name: &str,
+        caps: &TargetCaps,
+    ) -> Result<CompiledOutput, AirError> {
+        let out = match input_format {
+            INPUT_METALLIB => compile_metallib_to_spirv_bda(air, kernel_name, caps)?,
+            INPUT_AIR_BITCODE => compile_bitcode_to_spirv_bda(air, kernel_name, caps)?,
+            other => {
+                return Err(AirError::InvalidInput(format!(
+                    "air2-spirv expects AIR or metallib input, got 0x{other:x}"
+                )));
+            }
+        };
+        Ok(CompiledOutput {
+            bytes: out.to_bytes(),
+            target_format: TARGET_SPIRV_BDA,
+            binding_mask: out.binding_mask,
+            readonly_mask: out.readonly_mask,
+            workgroup_size: out.workgroup_size,
+            entry_point: out.entry_point,
+        })
+    }
+}

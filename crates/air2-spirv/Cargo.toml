@@ -1,0 +1,12 @@
+[package]
+name = "air2-spirv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Direct Vulkan 1.3 PhysicalStorageBuffer64 SPIR-V emitter consuming canonical air2-lower LIR"
+
+[dependencies]
+air2-core = { path = "../air2-core" }
+air2-lower = { path = "../air2-lower" }
