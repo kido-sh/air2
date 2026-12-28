@@ -298,7 +298,7 @@ fn emit_airn_rejects_flat_pointer_and_preserves_global_offset() {
         name: "g_shared".to_string(),
         space: PtrSpace::Workgroup,
         ty: LirType::Array {
-            elem: Box::new(LirType::Int {
+            elem: std::sync::Arc::new(LirType::Int {
                 bits: 32,
                 signed: false,
             }),

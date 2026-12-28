@@ -434,7 +434,7 @@ fn spirv_bda_handles_64bit_switch_bitops_workgroup_size_struct_select_quad_and_f
     };
     let f32_ty = LirType::F32;
     let st_ty = LirType::Struct {
-        fields: vec![u32_ty.clone(), f32_ty.clone()],
+        fields: std::sync::Arc::from([u32_ty.clone(), f32_ty.clone()]),
         packed: false,
     };
     let dev_ptr = LirType::Ptr {
@@ -704,7 +704,7 @@ fn spirv_bda_handles_bool_fc_pingpong_phi_i33_const_and_bf16_bitcast() {
                 name: "wg_a".to_string(),
                 space: PtrSpace::Workgroup,
                 ty: LirType::Array {
-                    elem: Box::new(u32_ty.clone()),
+                    elem: std::sync::Arc::new(u32_ty.clone()),
                     len: 4,
                 },
                 byte_size: 16,
@@ -718,7 +718,7 @@ fn spirv_bda_handles_bool_fc_pingpong_phi_i33_const_and_bf16_bitcast() {
                 name: "wg_b".to_string(),
                 space: PtrSpace::Workgroup,
                 ty: LirType::Array {
-                    elem: Box::new(u32_ty.clone()),
+                    elem: std::sync::Arc::new(u32_ty.clone()),
                     len: 4,
                 },
                 byte_size: 16,

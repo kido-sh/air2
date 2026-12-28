@@ -4,7 +4,8 @@
 //! Backend-agnostic canonical LIR structures, pointer provenance types, lowering options,
 //! and the [`LirEmitter`] trait for pluggable shader emitters.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use air2_core::air_ir::{AirBuiltin, AtomicRmwOp, BlockId, FunctionConstantValue};
 use air2_core::caps::{SubgroupMatrixTier, TargetCaps};
@@ -222,9 +223,9 @@ pub enum LirType {
     BF16,
     F32,
     F64,
-    Vec { elem: Box<LirType>, len: u8 },
-    Array { elem: Box<LirType>, len: u32 },
-    Struct { fields: Vec<LirType>, packed: bool },
+    Vec { elem: Arc<LirType>, len: u8 },
+    Array { elem: Arc<LirType>, len: u32 },
+    Struct { fields: Arc<[LirType]>, packed: bool },
     Ptr { space: PtrSpace },
     Matrix8x8 { elem: LirMatrixElem },
     Opaque,
@@ -792,7 +793,17 @@ pub struct LirModule {
 pub type LirProgram = LirModule;
 
 /// Compute canonical `(byte_size, align)` of a [`LirType`] matching `AirModule::type_layout`.
-pub fn lir_type_layout(ty: &LirType) -> (u32, u32) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LayoutCacheKey {
+    Vec(usize, u8),
+    Array(usize, u32),
+    Struct(usize, usize, bool),
+}
+
+fn lir_type_layout_cached(
+    ty: &LirType,
+    cache: &mut HashMap<LayoutCacheKey, (u32, u32)>,
+) -> (u32, u32) {
     match ty {
         LirType::Void | LirType::Opaque => (0, 1),
         LirType::Bool => (1, 1),
@@ -810,22 +821,38 @@ pub fn lir_type_layout(ty: &LirType) -> (u32, u32) {
         LirType::F32 => (4, 4),
         LirType::F64 | LirType::Ptr { .. } => (8, 8),
         LirType::Vec { elem, len } => {
-            let (es, _) = lir_type_layout(elem);
+            let key = LayoutCacheKey::Vec(Arc::as_ptr(elem) as usize, *len);
+            if let Some(&res) = cache.get(&key) {
+                return res;
+            }
+            let (es, _) = lir_type_layout_cached(elem, cache);
             let n = u32::from(*len);
             let alloc_n = if n == 3 { 4 } else { n };
             let sz = es.saturating_mul(alloc_n);
             let align = sz.checked_next_power_of_two().unwrap_or(16).clamp(1, 16);
-            (sz, align)
+            let res = (sz, align);
+            cache.insert(key, res);
+            res
         }
         LirType::Array { elem, len } => {
-            let (es, ea) = lir_type_layout(elem);
-            (es.saturating_mul(*len), ea)
+            let key = LayoutCacheKey::Array(Arc::as_ptr(elem) as usize, *len);
+            if let Some(&res) = cache.get(&key) {
+                return res;
+            }
+            let (es, ea) = lir_type_layout_cached(elem, cache);
+            let res = (es.saturating_mul(*len), ea);
+            cache.insert(key, res);
+            res
         }
         LirType::Struct { fields, packed } => {
+            let key = LayoutCacheKey::Struct(fields.as_ptr() as usize, fields.len(), *packed);
+            if let Some(&res) = cache.get(&key) {
+                return res;
+            }
             let mut off = 0u32;
             let mut max_al = 1u32;
-            for f in fields {
-                let (fs, fa) = lir_type_layout(f);
+            for f in fields.iter() {
+                let (fs, fa) = lir_type_layout_cached(f, cache);
                 let eff_al = if *packed { 1 } else { fa };
                 max_al = max_al.max(eff_al);
                 if eff_al > 1 {
@@ -842,7 +869,9 @@ pub fn lir_type_layout(ty: &LirType) -> (u32, u32) {
                     off = off.saturating_add(max_al - rem);
                 }
             }
-            (off, max_al)
+            let res = (off, max_al);
+            cache.insert(key, res);
+            res
         }
         LirType::Matrix8x8 { elem } => {
             let es = match elem {
@@ -850,6 +879,50 @@ pub fn lir_type_layout(ty: &LirType) -> (u32, u32) {
                 _ => 2,
             };
             (64 * es, 16)
+        }
+    }
+}
+
+pub fn lir_type_layout(ty: &LirType) -> (u32, u32) {
+    match ty {
+        LirType::Void | LirType::Opaque => (0, 1),
+        LirType::Bool => (1, 1),
+        LirType::Int { bits, .. } => {
+            let bytes = u32::from(*bits).div_ceil(8).max(1);
+            let align = bytes.checked_next_power_of_two().unwrap_or(8).min(8);
+            let alloc_sz = if bytes <= 8 {
+                bytes.checked_next_power_of_two().unwrap_or(8)
+            } else {
+                bytes
+            };
+            (alloc_sz, align)
+        }
+        LirType::F16 | LirType::BF16 => (2, 2),
+        LirType::F32 => (4, 4),
+        LirType::F64 | LirType::Ptr { .. } => (8, 8),
+        LirType::Vec { elem, len }
+            if !matches!(
+                elem.as_ref(),
+                LirType::Vec { .. } | LirType::Array { .. } | LirType::Struct { .. }
+            ) =>
+        {
+            let (es, _) = lir_type_layout(elem);
+            let n = u32::from(*len);
+            let alloc_n = if n == 3 { 4 } else { n };
+            let sz = es.saturating_mul(alloc_n);
+            let align = sz.checked_next_power_of_two().unwrap_or(16).clamp(1, 16);
+            (sz, align)
+        }
+        LirType::Matrix8x8 { elem } => {
+            let es = match elem {
+                LirMatrixElem::F32 => 4,
+                _ => 2,
+            };
+            (64 * es, 16)
+        }
+        _ => {
+            let mut cache = HashMap::new();
+            lir_type_layout_cached(ty, &mut cache)
         }
     }
 }

@@ -4,6 +4,7 @@
 //! Structured CFG, SSA, pointer-select, builtin, and function emitter for `air2-spirv`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use air2_core::air_ir::AirBuiltin;
 use air2_core::caps::TargetCaps;
@@ -91,6 +92,25 @@ struct LoopTargets {
     merge_lbl: Id,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FastSpvTypePtr {
+    Vec(usize, u8),
+    Array(usize, u32),
+    Struct(usize, usize, bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StructOffsetKey {
+    pub(crate) ptr: usize,
+    pub(crate) len: usize,
+    pub(crate) packed: bool,
+}
+
+pub(crate) struct StructOffsetEntry {
+    pub(crate) _fields: Arc<[LirType]>,
+    pub(crate) offsets: Vec<u32>,
+}
+
 pub(crate) struct FuncEmitCtx<'a> {
     pub(crate) b: &'a mut SpvBuilder,
     pub(crate) caps: &'a TargetCaps,
@@ -119,6 +139,10 @@ pub(crate) struct FuncEmitCtx<'a> {
     pub(crate) global_ptrs: HashMap<RootId, SpvPtrVal>,
     pub(crate) builtin_vars: HashMap<AirBuiltin, Id>,
     pub(crate) fc_spec_ids: HashMap<u32, Id>,
+    // Pointer-identity caches for Arc-shared composites; strong Arc handles are stored in values
+    // so cached addresses remain valid for the entire FuncEmitCtx lifetime.
+    pub(crate) spv_type_cache: HashMap<FastSpvTypePtr, (LirType, Id)>,
+    pub(crate) struct_field_offsets: HashMap<StructOffsetKey, StructOffsetEntry>,
     loop_stack: Vec<LoopTargets>,
     block_terminated: bool,
 }
@@ -293,6 +317,8 @@ pub fn emit_spirv_bda_module(
         global_ptrs,
         builtin_vars: HashMap::new(),
         fc_spec_ids: HashMap::new(),
+        spv_type_cache: HashMap::new(),
+        struct_field_offsets: HashMap::new(),
         loop_stack: Vec::new(),
         block_terminated: false,
     };
@@ -418,25 +444,43 @@ impl<'a> FuncEmitCtx<'a> {
             LirType::BF16 | LirType::F32 => Ok(self.b.ty_f32()),
             LirType::F64 => Ok(self.b.ty_float(64)),
             LirType::Vec { elem, len } => {
+                let key = FastSpvTypePtr::Vec(Arc::as_ptr(elem) as usize, *len);
+                if let Some(&(_, id)) = self.spv_type_cache.get(&key) {
+                    return Ok(id);
+                }
                 let e = self.lower_type(elem)?;
-                if (2..=4).contains(len) {
-                    Ok(self.b.ty_vec(e, u32::from(*len)))
+                let id = if (2..=4).contains(len) {
+                    self.b.ty_vec(e, u32::from(*len))
                 } else {
                     let c_len = self.b.const_u32(u32::from(*len));
-                    Ok(self.b.ty_array(e, c_len))
-                }
+                    self.b.ty_array(e, c_len)
+                };
+                self.spv_type_cache.insert(key, (ty.clone(), id));
+                Ok(id)
             }
             LirType::Array { elem, len } => {
+                let key = FastSpvTypePtr::Array(Arc::as_ptr(elem) as usize, *len);
+                if let Some(&(_, id)) = self.spv_type_cache.get(&key) {
+                    return Ok(id);
+                }
                 let e = self.lower_type(elem)?;
                 let c_len = self.b.const_u32((*len).max(1));
-                Ok(self.b.ty_array(e, c_len))
+                let id = self.b.ty_array(e, c_len);
+                self.spv_type_cache.insert(key, (ty.clone(), id));
+                Ok(id)
             }
-            LirType::Struct { fields, .. } => {
+            LirType::Struct { fields, packed } => {
+                let key = FastSpvTypePtr::Struct(fields.as_ptr() as usize, fields.len(), *packed);
+                if let Some(&(_, id)) = self.spv_type_cache.get(&key) {
+                    return Ok(id);
+                }
                 let mut fids = Vec::with_capacity(fields.len());
-                for f in fields {
+                for f in fields.iter() {
                     fids.push(self.lower_type(f)?);
                 }
-                Ok(self.b.ty_struct(&fids))
+                let id = self.b.ty_struct(&fids);
+                self.spv_type_cache.insert(key, (ty.clone(), id));
+                Ok(id)
             }
             LirType::Ptr { .. } => Ok(self.b.ty_u64()),
             LirType::Matrix8x8 { .. } => Err(AirError::Unsupported(
@@ -777,7 +821,7 @@ impl<'a> FuncEmitCtx<'a> {
                 let lhs_ty = self.type_of_val(*lhs);
                 let res_ty = match &lhs_ty {
                     LirType::Vec { len, .. } => LirType::Vec {
-                        elem: Box::new(LirType::Bool),
+                        elem: Arc::new(LirType::Bool),
                         len: *len,
                     },
                     _ => LirType::Bool,

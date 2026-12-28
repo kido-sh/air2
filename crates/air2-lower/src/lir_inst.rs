@@ -4,6 +4,7 @@
 //! Instruction, type, pointer-provenance, and structured-CFG lowering into canonical LIR.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use air2_core::air_ir::{
     AirConst, AirFunction, AirInst, AirModule, AirType, AirValueKind, BinOp, BlockId, CastOp,
@@ -33,7 +34,7 @@ struct TypeShapeMeta {
 
 /// Memoization cache for [`lower_air_type_cached`], enforcing strictly linear `O(V + E)`
 /// DAG shape validation (recursion depth, cycle, traversal step, per-type expanded-node,
-/// and module-wide materialized-node budgets) before materializing [`LirType`] trees.
+/// and module-wide unique-type node budgets) before materializing `Arc`-shared [`LirType`] DAGs.
 #[derive(Debug, Default)]
 pub(crate) struct LirTypeCache {
     shapes: HashMap<TypeId, TypeShapeMeta>,
@@ -229,7 +230,7 @@ fn materialize_air_type(
             }
         },
         AirType::Vector { elem, len } if *len >= 2 && *len <= 16 => LirType::Vec {
-            elem: Box::new(materialize_air_type(air, *elem, cache)?),
+            elem: Arc::new(materialize_air_type(air, *elem, cache)?),
             len: *len as u8,
         },
         AirType::Array { elem, len } => {
@@ -237,7 +238,7 @@ fn materialize_air_type(
                 AirError::Unsupported(format!("array length {len} exceeds u32 range in LIR"))
             })?;
             LirType::Array {
-                elem: Box::new(materialize_air_type(air, *elem, cache)?),
+                elem: Arc::new(materialize_air_type(air, *elem, cache)?),
                 len: len_u32,
             }
         }
@@ -247,7 +248,7 @@ fn materialize_air_type(
                 lfields.push(materialize_air_type(air, f, cache)?);
             }
             LirType::Struct {
-                fields: lfields,
+                fields: Arc::from(lfields),
                 packed: *packed,
             }
         }
@@ -279,9 +280,9 @@ pub(crate) fn lower_air_type_cached(
 ) -> Result<LirType, AirError> {
     let mut visiting = Vec::new();
     let mut visited_steps = 0usize;
-    let meta = check_air_type_shape(air, ty_id, depth, cache, &mut visiting, &mut visited_steps)?;
-    // Charge the returned LirType tree retained by the caller before cloning/materializing.
-    cache.charge_nodes(meta.expanded_nodes)?;
+    let _meta = check_air_type_shape(air, ty_id, depth, cache, &mut visiting, &mut visited_steps)?;
+    // LirType composites are Arc-shared, so cache hits clone in O(1) without heap amplification;
+    // unique TypeId materializations are bounded by MAX_MODULE_LIR_TYPE_NODES inside materialize_air_type.
     materialize_air_type(air, ty_id, cache)
 }
 

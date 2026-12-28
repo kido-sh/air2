@@ -4,6 +4,7 @@
 //! Encoder serializing canonical [`air2_lower::LirProgram`] into versioned binary `AIRN` v1.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use air2_core::caps::TargetCaps;
 use air2_core::error::AirError;
@@ -63,10 +64,33 @@ pub(crate) struct EncFunc {
     pub(crate) insts: Vec<EncInst>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FastTypePtr {
+    Vec(usize, u8),
+    Array(usize, u32),
+    Struct(usize, usize, bool),
+}
+
+fn fast_type_ptr(ty: &LirType) -> Option<FastTypePtr> {
+    match ty {
+        LirType::Vec { elem, len } => Some(FastTypePtr::Vec(Arc::as_ptr(elem) as usize, *len)),
+        LirType::Array { elem, len } => Some(FastTypePtr::Array(Arc::as_ptr(elem) as usize, *len)),
+        LirType::Struct { fields, packed } => Some(FastTypePtr::Struct(
+            fields.as_ptr() as usize,
+            fields.len(),
+            *packed,
+        )),
+        _ => None,
+    }
+}
+
 pub(crate) struct TypePool {
     descs: Vec<TypeDesc>,
     struct_fields: Vec<u32>,
     cache: HashMap<LirType, u32>,
+    // Pointer-identity fast cache for Arc-shared composites; every key's Arc is strongly retained
+    // inside `cache` for the lifetime of TypePool so addresses cannot be recycled.
+    ptr_cache: HashMap<FastTypePtr, u32>,
 }
 
 impl TypePool {
@@ -75,10 +99,17 @@ impl TypePool {
             descs: Vec::new(),
             struct_fields: Vec::new(),
             cache: HashMap::new(),
+            ptr_cache: HashMap::new(),
         }
     }
 
     pub(crate) fn intern(&mut self, ty: &LirType) -> u32 {
+        let fast_key = fast_type_ptr(ty);
+        if let Some(fk) = fast_key {
+            if let Some(&id) = self.ptr_cache.get(&fk) {
+                return id;
+            }
+        }
         let key = match ty {
             LirType::Ptr { .. } => &LirType::Ptr {
                 space: PtrSpace::Device,
@@ -231,6 +262,9 @@ impl TypePool {
         let id = self.descs.len() as u32;
         self.descs.push(desc);
         self.cache.insert(key.clone(), id);
+        if let Some(fk) = fast_key {
+            self.ptr_cache.insert(fk, id);
+        }
         id
     }
 }

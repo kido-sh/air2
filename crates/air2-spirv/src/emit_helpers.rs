@@ -3,11 +3,13 @@
 
 //! Pointer selection, builtin/function-constant reads, GEP offset math, and constant lowering.
 
+use std::sync::Arc;
+
 use air2_core::air_ir::AirBuiltin;
 use air2_core::error::AirError;
 use air2_lower::{func_const_to_lir_const, lir_type_layout, LirConst, LirType, LirValId, PtrRoot};
 
-use crate::emit::{FuncEmitCtx, SpvPtrVal};
+use crate::emit::{FuncEmitCtx, SpvPtrVal, StructOffsetEntry, StructOffsetKey};
 use crate::spv::{
     push_inst, Id, BI_GLOBAL_INVOCATION_ID, BI_LOCAL_INVOCATION_ID, BI_LOCAL_INVOCATION_INDEX,
     BI_NUM_SUBGROUPS, BI_NUM_WORKGROUPS, BI_SUBGROUP_ID, BI_SUBGROUP_LOCAL_INVOCATION_ID,
@@ -381,29 +383,42 @@ impl<'a> FuncEmitCtx<'a> {
                         let prod = self.b.alloc_id();
                         push_inst(&mut self.body, OP_I_MUL, &[ty_u64, prod, idx64, stride]);
                         acc = self.emit_add_u64(acc, prod);
-                        cur_ty = *elem;
+                        cur_ty = elem.as_ref().clone();
                     }
                     LirType::Struct { fields, packed } => {
                         let fi = self.const_u32_val(idx_val).unwrap_or(0) as usize;
-                        let mut foff = 0u32;
-                        for fty in fields.iter().take(fi) {
-                            let (fsz, fal) = lir_type_layout(fty);
-                            if !packed && fal > 1 {
-                                let rem = foff % fal;
-                                if rem != 0 {
-                                    foff += fal - rem;
-                                }
-                            }
-                            foff += fsz;
-                        }
                         if let Some(target_fty) = fields.get(fi) {
-                            let (_, fal) = lir_type_layout(target_fty);
-                            if !packed && fal > 1 {
-                                let rem = foff % fal;
-                                if rem != 0 {
-                                    foff += fal - rem;
+                            let key = StructOffsetKey {
+                                ptr: fields.as_ptr() as usize,
+                                len: fields.len(),
+                                packed,
+                            };
+                            let foff = if let Some(entry) = self.struct_field_offsets.get(&key) {
+                                entry.offsets[fi]
+                            } else {
+                                let mut off = 0u32;
+                                let mut offsets = Vec::with_capacity(fields.len());
+                                for fty in fields.iter() {
+                                    let (fsz, fal) = lir_type_layout(fty);
+                                    if !packed && fal > 1 {
+                                        let rem = off % fal;
+                                        if rem != 0 {
+                                            off = off.saturating_add(fal - rem);
+                                        }
+                                    }
+                                    offsets.push(off);
+                                    off = off.saturating_add(fsz);
                                 }
-                            }
+                                let foff = offsets[fi];
+                                self.struct_field_offsets.insert(
+                                    key,
+                                    StructOffsetEntry {
+                                        _fields: Arc::clone(&fields),
+                                        offsets,
+                                    },
+                                );
+                                foff
+                            };
                             let c_off = self.b.const_u64(u64::from(foff));
                             acc = self.emit_add_u64(acc, c_off);
                             cur_ty = target_fty.clone();
@@ -1333,7 +1348,7 @@ pub(crate) fn spv_inst_def_val(
         LirInst::Cmp { result, lhs, .. } => {
             let ty = match known.get(lhs) {
                 Some((_, LirType::Vec { len, .. })) => LirType::Vec {
-                    elem: Box::new(LirType::Bool),
+                    elem: Arc::new(LirType::Bool),
                     len: *len,
                 },
                 _ => LirType::Bool,

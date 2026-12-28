@@ -400,13 +400,30 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn find_glslang_validator() -> Result<PathBuf, AirError> {
-    if let Ok(explicit) = env::var("AIR2_GLSLANG_PATH") {
+fn resolve_executable_path(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd?.join(path)
+    };
+    if abs.is_absolute() && is_executable_file(&abs) {
+        Some(abs)
+    } else {
+        None
+    }
+}
+
+fn find_glslang_validator_with(
+    explicit: Option<&str>,
+    path_var: Option<&std::ffi::OsStr>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, AirError> {
+    if let Some(explicit) = explicit {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if is_executable_file(&p) {
-                return Ok(p);
+            let p = Path::new(trimmed);
+            if let Some(resolved) = resolve_executable_path(p, cwd) {
+                return Ok(resolved);
             }
             return Err(AirError::Unsupported(format!(
                 "AIR2_GLSLANG_PATH '{}' is not an executable file",
@@ -414,11 +431,11 @@ fn find_glslang_validator() -> Result<PathBuf, AirError> {
             )));
         }
     }
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
+    if let Some(path_var) = path_var {
+        for dir in env::split_paths(path_var) {
             let cand = dir.join("glslangValidator");
-            if is_executable_file(&cand) {
-                return Ok(cand);
+            if let Some(resolved) = resolve_executable_path(&cand, cwd) {
+                return Ok(resolved);
             }
         }
     }
@@ -434,6 +451,13 @@ fn find_glslang_validator() -> Result<PathBuf, AirError> {
     Err(AirError::Unsupported(
         "glslangValidator not found in PATH or AIR2_GLSLANG_PATH (use AIR2_TARGET_GLSL for in-process GLSL output)".to_string(),
     ))
+}
+
+fn find_glslang_validator() -> Result<PathBuf, AirError> {
+    let explicit = env::var("AIR2_GLSLANG_PATH").ok();
+    let path_var = env::var_os("PATH");
+    let cwd = env::current_dir().ok();
+    find_glslang_validator_with(explicit.as_deref(), path_var.as_deref(), cwd.as_deref())
 }
 
 /// Returns true when a usable `glslangValidator` binary is available for MSL -> SPIR-V.
@@ -735,20 +759,49 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
         assert!(compile_msl_to_glsl(bad_msl, &[], "k", &vk).is_err());
     }
 
+    #[cfg(unix)]
+    fn create_unique_test_file(
+        prefix: &str,
+        contents: &[u8],
+        mode: u32,
+    ) -> (PathBuf, TempFileGuard) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let pid = std::process::id();
+        let tmp_dir = env::temp_dir();
+        for attempt in 0..256u32 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = tmp_dir.join(format!("{prefix}_{pid}_{seq}_{attempt}.sh"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let guard = TempFileGuard(path.clone());
+                    file.write_all(contents).unwrap();
+                    let mut perms = file.metadata().unwrap().permissions();
+                    perms.set_mode(mode);
+                    file.set_permissions(perms).unwrap();
+                    drop(file);
+                    return (path, guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("failed to create unique test file {}: {e}", path.display()),
+            }
+        }
+        panic!("failed to allocate unique test file for {prefix}");
+    }
+
     #[test]
     fn spirv_subprocess_helper_validates_magic_and_error_paths() {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let pid = std::process::id();
-            let script_path = env::temp_dir().join(format!("air2_mock_glslang_{pid}.sh"));
-            let _guard = TempFileGuard(script_path.clone());
             // Minimal mock glslangValidator writing a valid 20-byte SPIR-V header to `-o <path>`.
-            let script = "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; else shift; fi\ndone\nprintf '\\003\\002\\043\\007\\000\\006\\001\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\000\\000\\000' > \"$out\"\n";
-            fs::write(&script_path, script).unwrap();
-            let mut perms = fs::metadata(&script_path).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&script_path, perms).unwrap();
+            let script = b"#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; else shift; fi\ndone\nprintf '\\003\\002\\043\\007\\000\\006\\001\\000\\000\\000\\000\\000\\001\\000\\000\\000\\000\\000\\000\\000' > \"$out\"\n";
+            let (script_path, _guard) =
+                create_unique_test_file("air2_mock_glslang", script, 0o755);
 
             let vk = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
             let (glsl_out, ginfo, _) =
@@ -761,14 +814,30 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
             assert!(is_executable_file(&script_path));
             assert!(!is_executable_file(&env::temp_dir()));
 
+            // Bare relative AIR2_GLSLANG_PATH must resolve to an absolute launchable path
+            // so probe and Command::new agree even when the executable is absent from PATH.
+            let script_name = script_path.file_name().unwrap().to_str().unwrap();
+            let resolved =
+                find_glslang_validator_with(Some(script_name), None, Some(&env::temp_dir()))
+                    .unwrap();
+            assert!(resolved.is_absolute());
+            assert_eq!(resolved, script_path);
+            let spv_via_resolved =
+                compile_glsl_to_spirv_with_bin(&resolved, &glsl_out.bytes, ginfo.fn_type).unwrap();
+            assert_eq!(spv_via_resolved.len(), 20);
+
+            // Relative AIR2_GLSLANG_PATH with unavailable cwd must fail closed cleanly.
+            assert!(find_glslang_validator_with(Some(script_name), None, None).is_err());
+
             // Regular file without execute permission for the current user must fail the probe.
-            let nonexec_path = env::temp_dir().join(format!("air2_nonexec_probe_{pid}.sh"));
-            let _nonexec_guard = TempFileGuard(nonexec_path.clone());
-            fs::write(&nonexec_path, "#!/bin/sh\n").unwrap();
-            let mut nonexec_perms = fs::metadata(&nonexec_path).unwrap().permissions();
-            nonexec_perms.set_mode(0o644);
-            fs::set_permissions(&nonexec_path, nonexec_perms).unwrap();
+            let (nonexec_path, _nonexec_guard) =
+                create_unique_test_file("air2_nonexec_probe", b"#!/bin/sh\n", 0o644);
             assert!(!is_executable_file(&nonexec_path));
+            let nonexec_name = nonexec_path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                find_glslang_validator_with(Some(nonexec_name), None, Some(&env::temp_dir()))
+                    .is_err()
+            );
         }
 
         // If a real glslangValidator is installed (e.g., Linux CI / Docker), verify full end-to-end SPIR-V!

@@ -1012,11 +1012,28 @@ fn memoized_type_walks_handle_deep_binary_and_wide_dags_in_linear_time() {
 }
 
 #[test]
-fn lir_module_wide_type_node_budget_blocks_repeated_large_struct_amplification() {
+fn lir_arc_sharing_allows_repeated_large_structs_while_budget_bounds_distinct_types() {
+    use std::sync::Arc;
+    use crate::lir::LirType;
+
     let mut air = empty_air_module();
     let ty_i32 = air.types.len();
     air.types.push(AirType::Int(32));
-    // Inner 255-field struct (256 nodes) x 31 fields = 7,937 nodes (<= per-type 8,192 cap).
+    let ty_f32 = air.types.len();
+    air.types.push(AirType::Float);
+    let ty_vec4 = air.types.len();
+    air.types.push(AirType::Vector {
+        elem: ty_f32,
+        len: 4,
+    });
+    // Realistic large compute struct: 200 float4 fields (401 expanded nodes).
+    let ty_large_valid = air.types.len();
+    air.types.push(AirType::Struct {
+        name: Some("large_valid_200xf4".to_string()),
+        packed: false,
+        fields: vec![ty_vec4; 200],
+    });
+    // Stress struct: 255-field inner struct (256 nodes) x 31 fields = 7,937 nodes (<= 8,192 cap).
     let ty_inner = air.types.len();
     air.types.push(AirType::Struct {
         name: Some("inner_255".to_string()),
@@ -1030,12 +1047,51 @@ fn lir_module_wide_type_node_budget_blocks_repeated_large_struct_amplification()
         fields: vec![ty_inner; 31],
     });
 
-    // Repeatedly lowering the same 7,937-node struct must trip MAX_MODULE_LIR_TYPE_NODES
-    // well before memory amplification occurs.
+    // 1. Repeated lowering of the same large struct shares the Arc<[LirType]> in O(1) without
+    //    tripping the module-wide budget or duplicating heap trees.
     let mut cache = LirTypeCache::default();
+    let first_valid = lower_air_type_cached(&air, ty_large_valid, 0, &mut cache).unwrap();
+    let first_outer = lower_air_type_cached(&air, ty_outer, 0, &mut cache).unwrap();
+    let t0 = Instant::now();
+    for _ in 0..4_200 {
+        let v = lower_air_type_cached(&air, ty_large_valid, 0, &mut cache).unwrap();
+        let o = lower_air_type_cached(&air, ty_outer, 0, &mut cache).unwrap();
+        match (&first_valid, &v) {
+            (LirType::Struct { fields: a, .. }, LirType::Struct { fields: b, .. }) => {
+                assert!(Arc::ptr_eq(a, b));
+            }
+            _ => panic!("expected LirType::Struct"),
+        }
+        match (&first_outer, &o) {
+            (LirType::Struct { fields: a, .. }, LirType::Struct { fields: b, .. }) => {
+                assert!(Arc::ptr_eq(a, b));
+            }
+            _ => panic!("expected LirType::Struct"),
+        }
+    }
+    assert!(
+        t0.elapsed().as_millis() < 50,
+        "4,200 Arc-shared large struct cache hits took {} ms",
+        t0.elapsed().as_millis()
+    );
+    assert_eq!(lir_type_layout(&first_valid), (200 * 16, 16));
+    assert_eq!(lir_type_layout(&first_outer), (31 * 255 * 4, 4));
+
+    // 2. Distinct large wrapper TypeIds (each 7,937 expanded nodes) still trip
+    //    MAX_MODULE_LIR_TYPE_NODES cleanly once unique materialized nodes exceed 262,144.
+    let mut distinct_outers = Vec::with_capacity(40);
+    for idx in 0..40usize {
+        let id = air.types.len();
+        air.types.push(AirType::Struct {
+            name: Some(format!("distinct_outer_{idx}")),
+            packed: false,
+            fields: vec![ty_inner; 31],
+        });
+        distinct_outers.push(id);
+    }
     let mut hit_budget = false;
-    for _ in 0..64 {
-        match lower_air_type_cached(&air, ty_outer, 0, &mut cache) {
+    for ty_id in distinct_outers {
+        match lower_air_type_cached(&air, ty_id, 0, &mut cache) {
             Ok(_) => {}
             Err(AirError::Unsupported(_)) => {
                 hit_budget = true;
@@ -1046,6 +1102,6 @@ fn lir_module_wide_type_node_budget_blocks_repeated_large_struct_amplification()
     }
     assert!(
         hit_budget,
-        "repeated lowering of 7,937-node struct must trip module-wide LIR type node budget"
+        "distinct 7,937-node structs must trip module-wide LIR type node budget"
     );
 }

@@ -4,6 +4,7 @@
 //! Function SSA renumbering and structured instruction stream encoder for `air2-nir`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use air2_core::error::AirError;
 use air2_lower::{
@@ -684,7 +685,7 @@ impl<'a> FuncEncCtx<'a> {
                 let r = self.lookup_ssa(*rhs)?;
                 let cmp_ty = match self.val_types.get(lhs) {
                     Some(LirType::Vec { len, .. }) => LirType::Vec {
-                        elem: Box::new(LirType::Bool),
+                        elem: Arc::new(LirType::Bool),
                         len: *len,
                     },
                     _ => LirType::Bool,
@@ -1368,7 +1369,7 @@ fn inst_def_val_and_ty(
         LirInst::Cmp { result, lhs, .. } => {
             let ty = match known.get(lhs) {
                 Some((_, LirType::Vec { len, .. })) => LirType::Vec {
-                    elem: Box::new(LirType::Bool),
+                    elem: Arc::new(LirType::Bool),
                     len: *len,
                 },
                 _ => LirType::Bool,

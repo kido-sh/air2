@@ -702,7 +702,7 @@ impl<'a> FuncEmitCtx<'a> {
             LirType::Struct { fields, packed } => {
                 let mut fvals = Vec::with_capacity(fields.len());
                 let mut off = 0u32;
-                for fty in fields {
+                for fty in fields.iter() {
                     let (fsz, fal) = lir_type_layout(fty);
                     if !*packed && fal > 1 {
                         let rem = off % fal;
