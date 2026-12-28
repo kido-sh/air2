@@ -225,6 +225,8 @@ impl<'a> LowerCtx<'a> {
                 };
                 if pci.is_signed {
                     val = self.bitcast_kind(val, naga::ScalarKind::Uint, out);
+                } else {
+                    val = self.adapt_f32_to_air_float(val, pci.param_ty, out);
                 }
                 self.arg_values.insert(pci.arg_val_id, val);
                 self.scope_stack[0].insert(pci.arg_val_id, val);
@@ -247,6 +249,15 @@ impl<'a> LowerCtx<'a> {
                     );
                     self.arg_values.insert(arg_val_id, b_expr);
                     self.scope_stack[0].insert(arg_val_id, b_expr);
+                }
+                continue;
+            }
+            if self.half_stage_in_args.contains(&arg_val_id) {
+                if let Some(&raw_expr) = self.arg_values.get(&arg_val_id) {
+                    let param_ty = self.func.param_tys[i];
+                    let h_expr = self.adapt_f32_to_air_float(raw_expr, param_ty, out);
+                    self.arg_values.insert(arg_val_id, h_expr);
+                    self.scope_stack[0].insert(arg_val_id, h_expr);
                 }
                 continue;
             }
@@ -468,7 +479,8 @@ impl<'a> LowerCtx<'a> {
                 }
                 if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
                     self.emit_ptr_load(*result, pinfo, out)?;
-                } else if matches!(self.air.get_type(*ty)?, AirType::Int(64))
+                } else if !self.use_native_i64()
+                    && matches!(self.air.get_type(*ty)?, AirType::Int(64))
                     && self.i64_needs_hi.contains(result)
                     && pinfo.base != PtrBase::DisabledFc
                 {
@@ -516,7 +528,9 @@ impl<'a> LowerCtx<'a> {
                 }
                 if matches!(self.air.get_type(val_ty)?, AirType::Pointer { .. }) {
                     self.emit_ptr_store(pinfo, *val, out)?;
-                } else if matches!(self.air.get_type(val_ty)?, AirType::Int(64)) {
+                } else if !self.use_native_i64()
+                    && matches!(self.air.get_type(val_ty)?, AirType::Int(64))
+                {
                     if pinfo.base != PtrBase::DisabledFc {
                         let rhs = self.eval_value(*val, out)?;
                         let rhs_hi = self.eval_i64_hi_or_zero(*val, out)?;
@@ -555,7 +569,7 @@ impl<'a> LowerCtx<'a> {
                 lhs,
                 rhs,
             } => {
-                if matches!(self.air.get_type(*ty)?, AirType::Int(64)) {
+                if !self.use_native_i64() && matches!(self.air.get_type(*ty)?, AirType::Int(64)) {
                     let (lo, hi_opt) = self.emit_i64_binop(*op, *lhs, *rhs, out)?;
                     self.bind_val_i64(*result, lo, hi_opt, out);
                 } else {
@@ -601,7 +615,9 @@ impl<'a> LowerCtx<'a> {
                     let pl = self.eval_ptr(*lhs, out)?;
                     let pr = self.eval_ptr(*rhs, out)?;
                     self.emit_ptr_cmp(*pred, pl, pr, out)?
-                } else if matches!(self.air.get_type(op_ty)?, AirType::Int(64)) {
+                } else if !self.use_native_i64()
+                    && matches!(self.air.get_type(op_ty)?, AirType::Int(64))
+                {
                     self.emit_i64_cmp_operands(*pred, op_ty, *lhs, *rhs, out)?
                 } else {
                     let l = self.eval_value(*lhs, out)?;
@@ -632,7 +648,8 @@ impl<'a> LowerCtx<'a> {
                             reject: f,
                         },
                     );
-                    if matches!(self.air.get_type(*ty)?, AirType::Int(64)) {
+                    if !self.use_native_i64() && matches!(self.air.get_type(*ty)?, AirType::Int(64))
+                    {
                         self.emit_i64_select_hi(*result, c, v, *true_val, *false_val, out)?;
                     } else {
                         self.bind_val(*result, v, out);
@@ -641,14 +658,14 @@ impl<'a> LowerCtx<'a> {
             }
             AirInst::ExtractElement {
                 result,
+                ty,
                 vec,
                 index,
-                ..
             } => {
                 let vec_ty = self.air.resolve_value(self.func, *vec)?.ty;
                 let v = self.eval_value(*vec, out)?;
                 let elem = if self.is_simdgroup_mat_type(vec_ty) {
-                    if let Some(ci) = self.const_u32(*index) {
+                    let raw = if let Some(ci) = self.const_u32(*index) {
                         if ci < 2 {
                             self.emit_expr(
                                 out,
@@ -658,7 +675,7 @@ impl<'a> LowerCtx<'a> {
                             self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)))
                         }
                     } else {
-                        let idx = self.eval_value(*index, out)?;
+                        let idx = self.eval_u32_index(*index, out)?;
                         let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
                         let clamped = self.emit_expr(
                             out,
@@ -675,14 +692,15 @@ impl<'a> LowerCtx<'a> {
                                 index: clamped,
                             },
                         )
-                    }
+                    };
+                    self.adapt_f32_to_air_float(raw, *ty, out)
                 } else if let Some(ci) = self.const_u32(*index) {
                     self.emit_expr(
                         out,
                         naga::Expression::AccessIndex { base: v, index: ci },
                     )
                 } else {
-                    let raw_idx = self.eval_value(*index, out)?;
+                    let raw_idx = self.eval_u32_index(*index, out)?;
                     let idx_ty = self.air.resolve_value(self.func, *index)?.ty;
                     let idx = if matches!(self.air.get_type(idx_ty), Ok(AirType::Int(1))) {
                         let one = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
@@ -714,14 +732,16 @@ impl<'a> LowerCtx<'a> {
                         "insertelement on non-vector".to_string(),
                     ));
                 };
-                let eff_len = if self.is_simdgroup_mat_type(*ty) {
-                    2
-                } else {
-                    *len
-                };
+                let is_sgm = self.is_simdgroup_mat_type(*ty);
+                let eff_len = if is_sgm { 2 } else { *len };
                 let nty = self.lower_value_type(*ty)?;
                 let base_v = self.eval_value(*vec, out)?;
-                let ins_e = self.eval_value(*elem, out)?;
+                let raw_ins_e = self.eval_value(*elem, out)?;
+                let ins_e = if is_sgm {
+                    self.ensure_f32_expr(raw_ins_e, out)
+                } else {
+                    raw_ins_e
+                };
                 if let Some(ci) = self.const_u32(*index) {
                     if ci >= eff_len {
                         self.bind_val(*result, base_v, out);
@@ -750,7 +770,7 @@ impl<'a> LowerCtx<'a> {
                         self.bind_val(*result, res, out);
                     }
                 } else {
-                    let raw_idx = self.eval_value(*index, out)?;
+                    let raw_idx = self.eval_u32_index(*index, out)?;
                     let idx_ty = self.air.resolve_value(self.func, *index)?.ty;
                     let idx = if matches!(self.air.get_type(idx_ty), Ok(AirType::Int(1))) {
                         let one = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
@@ -854,33 +874,38 @@ impl<'a> LowerCtx<'a> {
                         })?;
                         let mut comps = Vec::with_capacity(eff_out_len);
                         for &m in mask_lanes.iter().take(eff_out_len) {
-                            if let Some(idx) = m {
+                            let lane_expr = if let Some(idx) = m {
                                 if idx < v1_eff_len {
-                                    comps.push(self.emit_expr(
+                                    self.emit_expr(
                                         out,
                                         naga::Expression::AccessIndex {
                                             base: a,
                                             index: idx,
                                         },
-                                    ));
-                                } else if idx >= *len1 && idx < two_len1 && (idx - *len1) < v1_eff_len {
-                                    comps.push(self.emit_expr(
+                                    )
+                                } else if idx >= *len1
+                                    && idx < two_len1
+                                    && (idx - *len1) < v1_eff_len
+                                {
+                                    self.emit_expr(
                                         out,
                                         naga::Expression::AccessIndex {
                                             base: b,
                                             index: idx - *len1,
                                         },
-                                    ));
+                                    )
                                 } else {
-                                    comps.push(
-                                        self.add_pre_emit(naga::Expression::ZeroValue(elem_nty)),
-                                    );
+                                    self.add_pre_emit(naga::Expression::ZeroValue(elem_nty))
                                 }
                             } else {
-                                comps.push(
-                                    self.add_pre_emit(naga::Expression::ZeroValue(elem_nty)),
-                                );
-                            }
+                                self.add_pre_emit(naga::Expression::ZeroValue(elem_nty))
+                            };
+                            let adapted = if out_is_sgm {
+                                self.ensure_f32_expr(lane_expr, out)
+                            } else {
+                                self.adapt_f32_to_air_float(lane_expr, *out_elem, out)
+                            };
+                            comps.push(adapted);
                         }
                         let res = self.emit_expr(
                             out,
@@ -988,7 +1013,9 @@ impl<'a> LowerCtx<'a> {
                 if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
                     let p = self.eval_ptr(*val, out)?;
                     self.bind_ptr(*result, p, out)?;
-                } else if matches!(self.air.get_type(*ty)?, AirType::Int(64)) {
+                } else if !self.use_native_i64()
+                    && matches!(self.air.get_type(*ty)?, AirType::Int(64))
+                {
                     let v = self.eval_value(*val, out)?;
                     let hi = self.eval_i64_hi_opt(*val, out)?;
                     self.bind_val_i64(*result, v, hi, out);
@@ -1201,15 +1228,20 @@ impl<'a> LowerCtx<'a> {
                 Ok(scalar)
             }
         };
-        let one = make_int_like(
-            self,
-            if signed {
-                naga::Literal::I32(1)
-            } else {
-                naga::Literal::U32(1)
-            },
-            out,
-        )?;
+        let is_native_i64 = self.use_native_i64() && self.int_elem_bits(ty_id) == Some(64);
+        let one_lit = match (is_native_i64, signed) {
+            (true, true) => {
+                self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                naga::Literal::I64(1)
+            }
+            (true, false) => {
+                self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                naga::Literal::U64(1)
+            }
+            (false, true) => naga::Literal::I32(1),
+            (false, false) => naga::Literal::U32(1),
+        };
+        let one = make_int_like(self, one_lit, out)?;
         let safe_rhs = self.emit_expr(
             out,
             naga::Expression::Select {
@@ -1219,7 +1251,12 @@ impl<'a> LowerCtx<'a> {
             },
         );
         let safe_lhs = if signed {
-            let zero = make_int_like(self, naga::Literal::I32(0), out)?;
+            let zero_lit = if is_native_i64 {
+                naga::Literal::I64(0)
+            } else {
+                naga::Literal::I32(0)
+            };
+            let zero = make_int_like(self, zero_lit, out)?;
             self.emit_expr(
                 out,
                 naga::Expression::Select {
@@ -1351,8 +1388,9 @@ impl<'a> LowerCtx<'a> {
                 self.bitcast_kind(sv, naga::ScalarKind::Uint, out)
             }
             BinOp::Shl => {
-                // WGSL requires shift count < 32 (mask with 31u to prevent Chrome Tint validation error).
-                let sh_mask = self.splat_u32_like(ty_id, 31, out)?;
+                // WGSL/SPIR-V require shift count < bit_width (mask with 63 for native u64, 31 otherwise).
+                let is_native_i64 = self.use_native_i64() && elem_bits == Some(64);
+                let sh_mask = self.splat_int_like(ty_id, if is_native_i64 { 63 } else { 31 }, out)?;
                 let r_m = self.emit_expr(
                     out,
                     naga::Expression::Binary {
@@ -1372,7 +1410,8 @@ impl<'a> LowerCtx<'a> {
             }
             BinOp::LShr => {
                 let ml = self.mask_narrow_uint(lhs, ty_id, out)?;
-                let sh_mask = self.splat_u32_like(ty_id, 31, out)?;
+                let is_native_i64 = self.use_native_i64() && elem_bits == Some(64);
+                let sh_mask = self.splat_int_like(ty_id, if is_native_i64 { 63 } else { 31 }, out)?;
                 let r_m = self.emit_expr(
                     out,
                     naga::Expression::Binary {
@@ -1392,7 +1431,8 @@ impl<'a> LowerCtx<'a> {
             }
             BinOp::AShr => {
                 let sl = self.as_signed(lhs, ty_id, out)?;
-                let sh_mask = self.splat_u32_like(ty_id, 31, out)?;
+                let is_native_i64 = self.use_native_i64() && elem_bits == Some(64);
+                let sh_mask = self.splat_int_like(ty_id, if is_native_i64 { 63 } else { 31 }, out)?;
                 let r_m = self.emit_expr(
                     out,
                     naga::Expression::Binary {
@@ -1549,7 +1589,8 @@ impl<'a> LowerCtx<'a> {
                                ordered: bool,
                                out: &mut naga::Block|
          -> Result<naga::Handle<naga::Expression>, AirError> {
-            let bits = ctx.bitcast_kind(x, naga::ScalarKind::Uint, out);
+            let x_f32 = ctx.ensure_f32_expr(x, out);
+            let bits = ctx.bitcast_kind(x_f32, naga::ScalarKind::Uint, out);
             let abs_mask = make_u32_like(ctx, F32_ABS_MASK, out)?;
             let exp_mask = make_u32_like(ctx, F32_EXP_MASK, out)?;
             let abs_bits = ctx.emit_expr(
@@ -1724,10 +1765,12 @@ impl<'a> LowerCtx<'a> {
         let src = self.eval_value(operand, out)?;
         let res = match op {
             CastOp::Trunc => {
+                let src_is_native_i64 =
+                    self.use_native_i64() && self.int_elem_bits(src_ty) == Some(64);
                 let dst_bits = self.int_elem_bits(dst_ty);
                 if dst_bits == Some(1) {
-                    let one = self.splat_u32_like(src_ty, 1, out)?;
-                    let zero = self.splat_u32_like(src_ty, 0, out)?;
+                    let one = self.splat_int_like(src_ty, 1, out)?;
+                    let zero = self.splat_int_like(src_ty, 0, out)?;
                     let masked = self.emit_expr(
                         out,
                         naga::Expression::Binary {
@@ -1744,15 +1787,26 @@ impl<'a> LowerCtx<'a> {
                             right: zero,
                         },
                     )
+                } else if src_is_native_i64 && dst_bits != Some(64) {
+                    let u32_v = self.emit_expr(
+                        out,
+                        naga::Expression::As {
+                            expr: src,
+                            target: naga::Scalar::U32,
+                        },
+                    );
+                    self.mask_narrow_uint(u32_v, dst_ty, out)?
                 } else {
                     self.mask_narrow_uint(src, dst_ty, out)?
                 }
             }
             CastOp::ZExt => {
+                let dst_is_native_i64 =
+                    self.use_native_i64() && self.int_elem_bits(dst_ty) == Some(64);
                 if self.int_elem_bits(src_ty) == Some(1) {
                     let cond = self.coerce_to_bool_like(src, out);
-                    let one = self.splat_u32_like(dst_ty, 1, out)?;
-                    let zero = self.splat_u32_like(dst_ty, 0, out)?;
+                    let one = self.splat_int_like(dst_ty, 1, out)?;
+                    let zero = self.splat_int_like(dst_ty, 0, out)?;
                     self.emit_expr(
                         out,
                         naga::Expression::Select {
@@ -1762,14 +1816,28 @@ impl<'a> LowerCtx<'a> {
                         },
                     )
                 } else {
-                    self.mask_narrow_uint(src, src_ty, out)?
+                    let m = self.mask_narrow_uint(src, src_ty, out)?;
+                    if dst_is_native_i64 && self.int_elem_bits(src_ty) != Some(64) {
+                        self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                        self.emit_expr(
+                            out,
+                            naga::Expression::As {
+                                expr: m,
+                                target: naga::Scalar::U64,
+                            },
+                        )
+                    } else {
+                        m
+                    }
                 }
             }
             CastOp::SExt => {
+                let dst_is_native_i64 =
+                    self.use_native_i64() && self.int_elem_bits(dst_ty) == Some(64);
                 if self.int_elem_bits(src_ty) == Some(1) {
                     let cond = self.coerce_to_bool_like(src, out);
-                    let all_ones = self.splat_u32_like(dst_ty, u32::MAX, out)?;
-                    let zero = self.splat_u32_like(dst_ty, 0, out)?;
+                    let all_ones = self.splat_int_like(dst_ty, u64::MAX, out)?;
+                    let zero = self.splat_int_like(dst_ty, 0, out)?;
                     let ext = self.emit_expr(
                         out,
                         naga::Expression::Select {
@@ -1779,7 +1847,8 @@ impl<'a> LowerCtx<'a> {
                         },
                     );
                     let res = self.mask_narrow_uint(ext, dst_ty, out)?;
-                    if matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
+                    if !self.use_native_i64()
+                        && matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
                         && self.i64_needs_hi.contains(&result)
                     {
                         self.bind_val_i64(result, res, Some(res), out);
@@ -1788,18 +1857,32 @@ impl<'a> LowerCtx<'a> {
                     res
                 } else {
                     let s = self.as_signed(src, src_ty, out)?;
-                    let u = self.bitcast_kind(s, naga::ScalarKind::Uint, out);
-                    let res = self.mask_narrow_uint(u, dst_ty, out)?;
-                    if matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
-                        && self.i64_needs_hi.contains(&result)
-                    {
-                        self.emit_i64_sext_from_i32_signed(result, res, s, out);
-                        return Ok(());
+                    if dst_is_native_i64 && self.int_elem_bits(src_ty) != Some(64) {
+                        self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                        let s64 = self.emit_expr(
+                            out,
+                            naga::Expression::As {
+                                expr: s,
+                                target: naga::Scalar::I64,
+                            },
+                        );
+                        self.bitcast_kind(s64, naga::ScalarKind::Uint, out)
+                    } else {
+                        let u = self.bitcast_kind(s, naga::ScalarKind::Uint, out);
+                        let res = self.mask_narrow_uint(u, dst_ty, out)?;
+                        if !self.use_native_i64()
+                            && matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
+                            && self.i64_needs_hi.contains(&result)
+                        {
+                            self.emit_i64_sext_from_i32_signed(result, res, s, out);
+                            return Ok(());
+                        }
+                        res
                     }
-                    res
                 }
             }
             CastOp::UiToFp => {
+                let target = self.float_scalar_for_air_ty(dst_ty);
                 let m = if self.int_elem_bits(src_ty) == Some(1) {
                     let cond = self.coerce_to_bool_like(src, out);
                     let one = self.splat_u32_like(src_ty, 1, out)?;
@@ -1815,15 +1898,10 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     self.mask_narrow_uint(src, src_ty, out)?
                 };
-                self.emit_expr(
-                    out,
-                    naga::Expression::As {
-                        expr: m,
-                        target: naga::Scalar::F32,
-                    },
-                )
+                self.emit_expr(out, naga::Expression::As { expr: m, target })
             }
             CastOp::SiToFp => {
+                let target = self.float_scalar_for_air_ty(dst_ty);
                 let s = if self.int_elem_bits(src_ty) == Some(1) {
                     let cond = self.coerce_to_bool_like(src, out);
                     let all_ones = self.splat_u32_like(src_ty, u32::MAX, out)?;
@@ -1840,22 +1918,18 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     self.as_signed(src, src_ty, out)?
                 };
-                self.emit_expr(
-                    out,
-                    naga::Expression::As {
-                        expr: s,
-                        target: naga::Scalar::F32,
-                    },
-                )
+                self.emit_expr(out, naga::Expression::As { expr: s, target })
             }
             CastOp::FpToUi => {
-                let u = self.emit_expr(
-                    out,
-                    naga::Expression::As {
-                        expr: src,
-                        target: naga::Scalar::U32,
-                    },
-                );
+                let dst_is_native_i64 =
+                    self.use_native_i64() && self.int_elem_bits(dst_ty) == Some(64);
+                let target = if dst_is_native_i64 {
+                    self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                    naga::Scalar::U64
+                } else {
+                    naga::Scalar::U32
+                };
+                let u = self.emit_expr(out, naga::Expression::As { expr: src, target });
                 if self.int_elem_bits(dst_ty) == Some(1) {
                     let one = self.splat_u32_like(dst_ty, 1, out)?;
                     let zero = self.splat_u32_like(dst_ty, 0, out)?;
@@ -1880,13 +1954,15 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             CastOp::FpToSi => {
-                let s = self.emit_expr(
-                    out,
-                    naga::Expression::As {
-                        expr: src,
-                        target: naga::Scalar::I32,
-                    },
-                );
+                let dst_is_native_i64 =
+                    self.use_native_i64() && self.int_elem_bits(dst_ty) == Some(64);
+                let target = if dst_is_native_i64 {
+                    self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                    naga::Scalar::I64
+                } else {
+                    naga::Scalar::I32
+                };
+                let s = self.emit_expr(out, naga::Expression::As { expr: src, target });
                 let u = self.bitcast_kind(s, naga::ScalarKind::Uint, out);
                 if self.int_elem_bits(dst_ty) == Some(1) {
                     let one = self.splat_u32_like(dst_ty, 1, out)?;
@@ -1909,7 +1985,8 @@ impl<'a> LowerCtx<'a> {
                     )
                 } else {
                     let res = self.mask_narrow_uint(u, dst_ty, out)?;
-                    if matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
+                    if !self.use_native_i64()
+                        && matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
                         && self.i64_needs_hi.contains(&result)
                     {
                         self.emit_i64_sext_from_i32_signed(result, res, s, out);
@@ -1919,8 +1996,19 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             CastOp::FpTrunc | CastOp::FpExt => {
-                // Half/Float/Double are all represented as f32 in universal core WebGPU mode.
-                src
+                let src_s = self.float_scalar_for_air_ty(src_ty);
+                let dst_s = self.float_scalar_for_air_ty(dst_ty);
+                if src_s != dst_s {
+                    self.emit_expr(
+                        out,
+                        naga::Expression::As {
+                            expr: src,
+                            target: dst_s,
+                        },
+                    )
+                } else {
+                    src
+                }
             }
             CastOp::BitCast | CastOp::AddrSpaceCast | CastOp::PtrToInt | CastOp::IntToPtr => {
                 unreachable!()
@@ -1967,24 +2055,43 @@ impl<'a> LowerCtx<'a> {
             AirType::Int(8) => Ok(Some((8, vec![self.mask_u32_bits(val, 8, out)]))),
             AirType::Int(16) => Ok(Some((16, vec![self.mask_u32_bits(val, 16, out)]))),
             AirType::Half => {
-                let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
-                let v2 = self.emit_expr(
-                    out,
-                    naga::Expression::Compose {
-                        ty: self.ty_vec2_f32,
-                        components: vec![val, z],
-                    },
-                );
-                let packed = self.emit_expr(
-                    out,
-                    naga::Expression::Math {
-                        fun: naga::MathFunction::Pack2x16float,
-                        arg: v2,
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    },
-                );
+                let packed = if self.use_native_f16() {
+                    let z = self.emit_f16_bits_lit(0, out);
+                    let ty_v2h = self.ensure_ty_vec2_f16();
+                    let v2 = self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: ty_v2h,
+                            components: vec![val, z],
+                        },
+                    );
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Bitcast {
+                            expr: v2,
+                            ty: self.ty_u32,
+                        },
+                    )
+                } else {
+                    let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
+                    let v2 = self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: self.ty_vec2_f32,
+                            components: vec![val, z],
+                        },
+                    );
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Pack2x16float,
+                            arg: v2,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    )
+                };
                 let mask =
                     self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(U16_MASK)));
                 let lo = self.emit_expr(
@@ -2072,16 +2179,26 @@ impl<'a> LowerCtx<'a> {
                     Ok(Some((len * 16, words)))
                 }
                 (AirType::Half, 2) => {
-                    let w = self.emit_expr(
-                        out,
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::Pack2x16float,
-                            arg: val,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        },
-                    );
+                    let w = if self.use_native_f16() {
+                        self.emit_expr(
+                            out,
+                            naga::Expression::Bitcast {
+                                expr: val,
+                                ty: self.ty_u32,
+                            },
+                        )
+                    } else {
+                        self.emit_expr(
+                            out,
+                            naga::Expression::Math {
+                                fun: naga::MathFunction::Pack2x16float,
+                                arg: val,
+                                arg1: None,
+                                arg2: None,
+                                arg3: None,
+                            },
+                        )
+                    };
                     Ok(Some((32, vec![w])))
                 }
                 (AirType::Half, 4 | 8) => {
@@ -2102,23 +2219,41 @@ impl<'a> LowerCtx<'a> {
                                 index: (wi * 2 + 1) as u32,
                             },
                         );
-                        let pair = self.emit_expr(
-                            out,
-                            naga::Expression::Compose {
-                                ty: self.ty_vec2_f32,
-                                components: vec![lo, hi],
-                            },
-                        );
-                        let w = self.emit_expr(
-                            out,
-                            naga::Expression::Math {
-                                fun: naga::MathFunction::Pack2x16float,
-                                arg: pair,
-                                arg1: None,
-                                arg2: None,
-                                arg3: None,
-                            },
-                        );
+                        let w = if self.use_native_f16() {
+                            let ty_v2h = self.ensure_ty_vec2_f16();
+                            let pair = self.emit_expr(
+                                out,
+                                naga::Expression::Compose {
+                                    ty: ty_v2h,
+                                    components: vec![lo, hi],
+                                },
+                            );
+                            self.emit_expr(
+                                out,
+                                naga::Expression::Bitcast {
+                                    expr: pair,
+                                    ty: self.ty_u32,
+                                },
+                            )
+                        } else {
+                            let pair = self.emit_expr(
+                                out,
+                                naga::Expression::Compose {
+                                    ty: self.ty_vec2_f32,
+                                    components: vec![lo, hi],
+                                },
+                            );
+                            self.emit_expr(
+                                out,
+                                naga::Expression::Math {
+                                    fun: naga::MathFunction::Pack2x16float,
+                                    arg: pair,
+                                    arg1: None,
+                                    arg2: None,
+                                    arg3: None,
+                                },
+                            )
+                        };
                         words.push(w);
                     }
                     Ok(Some((len * 16, words)))
@@ -2191,16 +2326,27 @@ impl<'a> LowerCtx<'a> {
             AirType::Int(8) if total_bits == 8 => Ok(Some(self.mask_u32_bits(words[0], 8, out))),
             AirType::Int(16) if total_bits == 16 => Ok(Some(self.mask_u32_bits(words[0], 16, out))),
             AirType::Half if total_bits == 16 => {
-                let unpacked = self.emit_expr(
-                    out,
-                    naga::Expression::Math {
-                        fun: naga::MathFunction::Unpack2x16float,
-                        arg: words[0],
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    },
-                );
+                let unpacked = if self.use_native_f16() {
+                    let ty_v2h = self.ensure_ty_vec2_f16();
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Bitcast {
+                            expr: words[0],
+                            ty: ty_v2h,
+                        },
+                    )
+                } else {
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::Unpack2x16float,
+                            arg: words[0],
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    )
+                };
                 Ok(Some(self.emit_expr(
                     out,
                     naga::Expression::AccessIndex {
@@ -2272,30 +2418,54 @@ impl<'a> LowerCtx<'a> {
                         },
                     )))
                 }
-                (AirType::Half, 2) if total_bits == 32 => Ok(Some(self.emit_expr(
-                    out,
-                    naga::Expression::Math {
-                        fun: naga::MathFunction::Unpack2x16float,
-                        arg: words[0],
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    },
-                ))),
-                (AirType::Half, 4 | 8) if total_bits == len * 16 => {
-                    let d_nty = self.lower_value_type(dst_ty)?;
-                    let mut comps = Vec::with_capacity(len as usize);
-                    for &w in words {
-                        let pair = self.emit_expr(
+                (AirType::Half, 2) if total_bits == 32 => {
+                    if self.use_native_f16() {
+                        let ty_v2h = self.ensure_ty_vec2_f16();
+                        Ok(Some(self.emit_expr(
+                            out,
+                            naga::Expression::Bitcast {
+                                expr: words[0],
+                                ty: ty_v2h,
+                            },
+                        )))
+                    } else {
+                        Ok(Some(self.emit_expr(
                             out,
                             naga::Expression::Math {
                                 fun: naga::MathFunction::Unpack2x16float,
-                                arg: w,
+                                arg: words[0],
                                 arg1: None,
                                 arg2: None,
                                 arg3: None,
                             },
-                        );
+                        )))
+                    }
+                }
+                (AirType::Half, 4 | 8) if total_bits == len * 16 => {
+                    let d_nty = self.lower_value_type(dst_ty)?;
+                    let mut comps = Vec::with_capacity(len as usize);
+                    for &w in words {
+                        let pair = if self.use_native_f16() {
+                            let ty_v2h = self.ensure_ty_vec2_f16();
+                            self.emit_expr(
+                                out,
+                                naga::Expression::Bitcast {
+                                    expr: w,
+                                    ty: ty_v2h,
+                                },
+                            )
+                        } else {
+                            self.emit_expr(
+                                out,
+                                naga::Expression::Math {
+                                    fun: naga::MathFunction::Unpack2x16float,
+                                    arg: w,
+                                    arg1: None,
+                                    arg2: None,
+                                    arg3: None,
+                                },
+                            )
+                        };
                         comps.push(self.emit_expr(
                             out,
                             naga::Expression::AccessIndex {
@@ -2394,13 +2564,25 @@ impl<'a> LowerCtx<'a> {
                 return Ok(self.bitcast_kind(src, naga::ScalarKind::Uint, out));
             }
             (AirType::Int(64), _) => {
-                let z = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
-                if let Some(unpacked) = self.unpack_u32_words_to_value(&[src, z], 64, dst_ty, out)? {
+                let (lo, hi) = if self.use_native_i64() {
+                    self.split_u64_to_u32_pair(src, out)
+                } else {
+                    (
+                        src,
+                        self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0))),
+                    )
+                };
+                if let Some(unpacked) =
+                    self.unpack_u32_words_to_value(&[lo, hi], 64, dst_ty, out)?
+                {
                     return Ok(unpacked);
                 }
             }
             (_, AirType::Int(64)) => {
                 if let Some((64, words)) = self.pack_value_to_u32_words(src, src_ty, out)? {
+                    if self.use_native_i64() {
+                        return Ok(self.combine_u32_pair_to_u64(words[0], words[1], out));
+                    }
                     return Ok(words[0]);
                 }
             }

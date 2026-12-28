@@ -1018,8 +1018,11 @@ impl<'a> LowerCtx<'a> {
         self.collect_needed_spills(tree, &def_block, &mut scope_defs);
 
         // Identify `AirType::Int(64)` values that may hold non-zero bits in `[32..63]` so only
-        // those values allocate companion high-word spill slots or dual-word loads.
-        self.compute_i64_needs_hi();
+        // those values allocate companion high-word spill slots or dual-word loads when
+        // emulating 64-bit integers with split `u32` halves.
+        if !self.use_native_i64() {
+            self.compute_i64_needs_hi();
+        }
 
         // Allocate `LocalVariable` slots for PHIs and cross-block non-pointer values.
         let mut all_phis: BTreeSet<ValueId> = BTreeSet::new();

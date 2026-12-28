@@ -125,6 +125,18 @@ pub struct CompileOptions {
     /// Allow SPIR-V `SPV_EXT_shader_stencil_export` (`[[stencil]]` fragment output).
     /// Disabled by default until enabled by a host GPU advertising `VK_EXT_shader_stencil_export`.
     pub allow_stencil_export: bool,
+    /// Enable native 64-bit integer (`OpTypeInt 64` / `Capability Int64`) lowering on SPIR-V.
+    /// Disabled by default for WebGPU WGSL and GPUs without `shaderInt64`.
+    pub has_int64: bool,
+    /// Enable native 16-bit floating-point (`OpTypeFloat 16` / `Capability Float16`) lowering
+    /// on SPIR-V. Disabled by default for WebGPU WGSL and conservative targets.
+    pub has_float16: bool,
+    /// Target advertises 16-bit storage buffer access (`StorageBuffer16BitAccess`).
+    /// Disabled by default for WebGPU WGSL and conservative targets.
+    pub has_storage_16bit: bool,
+    /// Target advertises 8-bit storage buffer access (`StorageBuffer8BitAccess`).
+    /// Disabled by default for WebGPU WGSL and conservative targets.
+    pub has_storage_8bit: bool,
     /// Adaptive lowering tier for Apple `simdgroup_matrix_8x8` intrinsics.
     /// `Auto` defaults to Tier 1 (`Subgroups`) when compiling without explicit `TargetCaps`.
     pub matrix_tier: SubgroupMatrixTier,
@@ -165,6 +177,10 @@ impl Default for CompileOptions {
             storage_texture_formats: BTreeMap::new(),
             allow_non_wgsl_builtins: false,
             allow_stencil_export: false,
+            has_int64: false,
+            has_float16: false,
+            has_storage_16bit: false,
+            has_storage_8bit: false,
             matrix_tier: SubgroupMatrixTier::Auto,
             grid_size: None,
             local_size_spec_id_base: 0,
@@ -190,6 +206,22 @@ impl CompileOptions {
             DEFAULT_MAX_WORKGROUP_BYTES
         } else {
             self.max_workgroup_memory.min(HARD_MAX_WORKGROUP_BYTES)
+        }
+    }
+
+    /// Apply hardware capability flags from `TargetCaps` for Vulkan SPIR-V targets.
+    pub fn apply_spirv_target_caps(&mut self, caps: &air2_core::TargetCaps) {
+        self.has_int64 = caps.has_int64;
+        self.has_float16 = caps.has_float16;
+        self.has_storage_16bit = caps.has_storage_16bit;
+        self.has_storage_8bit = caps.has_storage_8bit;
+        self.allow_stencil_export = caps.has_stencil_export;
+        self.max_immediate_bytes = caps.max_immediate_bytes;
+        if caps.max_workgroup_memory > 0 {
+            self.max_workgroup_memory = caps.max_workgroup_memory;
+            self.dynamic_threadgroup_bytes = self
+                .dynamic_threadgroup_bytes
+                .min(caps.max_workgroup_memory);
         }
     }
 }
@@ -512,6 +544,7 @@ pub(crate) struct LowerCtx<'a> {
     helper_seq: usize,
     pub(crate) signed_stage_in_args: BTreeSet<ValueId>,
     pub(crate) bool_stage_in_args: BTreeSet<ValueId>,
+    pub(crate) half_stage_in_args: BTreeSet<ValueId>,
     pub(crate) pending_color_inputs: Vec<PendingColorInput>,
     pub(crate) constexpr_sampler_states: HashMap<naga::Handle<naga::GlobalVariable>, ConstexprSamplerState>,
     pub(crate) used_fc_ids: BTreeSet<u32>,
@@ -524,6 +557,9 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) ty_vec2_f32: naga::Handle<naga::Type>,
     pub(crate) ty_arr_u32_dyn: naga::Handle<naga::Type>,
     pub(crate) ty_arr_atomic_u32_dyn: naga::Handle<naga::Type>,
+    ty_u64: Option<naga::Handle<naga::Type>>,
+    ty_f16: Option<naga::Handle<naga::Type>>,
+    ty_vec2_f16: Option<naga::Handle<naga::Type>>,
 
     // Type lowering cache (AirType TypeId -> Naga Type Handle for non-pointer value types).
     type_cache: HashMap<TypeId, naga::Handle<naga::Type>>,
@@ -771,6 +807,7 @@ impl<'a> LowerCtx<'a> {
             helper_seq: 0,
             signed_stage_in_args: BTreeSet::new(),
             bool_stage_in_args: BTreeSet::new(),
+            half_stage_in_args: BTreeSet::new(),
             pending_color_inputs: Vec::new(),
             constexpr_sampler_states: HashMap::new(),
             used_fc_ids: BTreeSet::new(),
@@ -781,6 +818,9 @@ impl<'a> LowerCtx<'a> {
             ty_vec2_f32,
             ty_arr_u32_dyn,
             ty_arr_atomic_u32_dyn,
+            ty_u64: None,
+            ty_f16: None,
+            ty_vec2_f16: None,
             type_cache: HashMap::new(),
             naga_size_cache: HashMap::new(),
             ptr_bases: HashMap::new(),
@@ -847,6 +887,53 @@ impl<'a> LowerCtx<'a> {
         } else {
             self.options.workgroup_size
         }
+    }
+
+    #[inline]
+    pub(crate) fn use_native_i64(&self) -> bool {
+        self.options.has_int64
+    }
+
+    #[inline]
+    pub(crate) fn use_native_f16(&self) -> bool {
+        self.options.has_float16
+    }
+
+    pub(crate) fn ensure_ty_u64(&mut self) -> naga::Handle<naga::Type> {
+        self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+        if let Some(h) = self.ty_u64 {
+            return h;
+        }
+        let h = add_type(&mut self.module, naga::TypeInner::Scalar(naga::Scalar::U64), None);
+        self.ty_u64 = Some(h);
+        h
+    }
+
+    pub(crate) fn ensure_ty_f16(&mut self) -> naga::Handle<naga::Type> {
+        self.used_capabilities |= naga::valid::Capabilities::SHADER_FLOAT16;
+        if let Some(h) = self.ty_f16 {
+            return h;
+        }
+        let h = add_type(&mut self.module, naga::TypeInner::Scalar(naga::Scalar::F16), None);
+        self.ty_f16 = Some(h);
+        h
+    }
+
+    pub(crate) fn ensure_ty_vec2_f16(&mut self) -> naga::Handle<naga::Type> {
+        self.used_capabilities |= naga::valid::Capabilities::SHADER_FLOAT16;
+        if let Some(h) = self.ty_vec2_f16 {
+            return h;
+        }
+        let h = add_type(
+            &mut self.module,
+            naga::TypeInner::Vector {
+                size: naga::VectorSize::Bi,
+                scalar: naga::Scalar::F16,
+            },
+            None,
+        );
+        self.ty_vec2_f16 = Some(h);
+        h
     }
 
     pub(super) fn build_module(&mut self) -> Result<(), AirError> {

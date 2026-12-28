@@ -467,6 +467,12 @@ impl<'a> LowerCtx<'a> {
             }
             AirType::Int(bits) if bits <= 8 => self.load_u8(pinfo, out),
             AirType::Int(bits) if bits <= 16 => self.load_u16(pinfo, out),
+            AirType::Int(64) if self.use_native_i64() => {
+                let lo = self.load_u32_word(pinfo, out)?;
+                let hi_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
+                let hi = self.load_u32_word(hi_p, out)?;
+                Ok(self.combine_u32_pair_to_u64(lo, hi, out))
+            }
             AirType::Int(bits) if bits <= 64 => self.load_u32_word(pinfo, out),
             AirType::Float | AirType::Double => {
                 let w = self.load_u32_word(pinfo, out)?;
@@ -480,16 +486,7 @@ impl<'a> LowerCtx<'a> {
                 if let ByteOffset::Const(off) = pinfo.offset {
                     if (off & 1) != 0 {
                         let u16_val = self.load_u16(pinfo, out)?;
-                        let unpacked = self.emit_expr(
-                            out,
-                            naga::Expression::Math {
-                                fun: naga::MathFunction::Unpack2x16float,
-                                arg: u16_val,
-                                arg1: None,
-                                arg2: None,
-                                arg3: None,
-                            },
-                        );
+                        let unpacked = self.unpack_u32_to_half_pair(u16_val, out);
                         return Ok(self.emit_expr(
                             out,
                             naga::Expression::AccessIndex {
@@ -505,16 +502,7 @@ impl<'a> LowerCtx<'a> {
                     ByteOffset::Dynamic(d) => ByteOffset::Dynamic(d),
                 };
                 let w = self.load_u32_word(pinfo.with_offset(aligned_off), out)?;
-                let unpacked = self.emit_expr(
-                    out,
-                    naga::Expression::Math {
-                        fun: naga::MathFunction::Unpack2x16float,
-                        arg: w,
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    },
-                );
+                let unpacked = self.unpack_u32_to_half_pair(w, out);
                 match pinfo.offset {
                     ByteOffset::Const(off) => {
                         let lane = ((off >> 1) & 1) as u32;
@@ -748,6 +736,12 @@ impl<'a> LowerCtx<'a> {
             AirType::Int(bits) if bits <= 8 => self.store_u8(pinfo, val, out),
             AirType::Int(bits) if bits <= 16 => self.store_u16(pinfo, val, out),
             AirType::Int(bits) if bits <= 32 => self.store_u32_word(pinfo, val, out),
+            AirType::Int(64) if self.use_native_i64() => {
+                let (lo, hi) = self.split_u64_to_u32_pair(val, out);
+                self.store_u32_word(pinfo, lo, out)?;
+                let hi_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
+                self.store_u32_word(hi_p, hi, out)
+            }
             AirType::Int(bits) if bits <= 64 => {
                 self.store_u32_word(pinfo, val, out)?;
                 let hi_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
@@ -763,23 +757,7 @@ impl<'a> LowerCtx<'a> {
                 self.store_u16(pinfo, bf16_bits, out)
             }
             AirType::Half => {
-                let v2 = self.emit_expr(
-                    out,
-                    naga::Expression::Compose {
-                        ty: self.ty_vec2_f32,
-                        components: vec![val, val],
-                    },
-                );
-                let packed = self.emit_expr(
-                    out,
-                    naga::Expression::Math {
-                        fun: naga::MathFunction::Pack2x16float,
-                        arg: v2,
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    },
-                );
+                let packed = self.pack_half_pair_to_u32(val, val, out);
                 self.store_u16(pinfo, packed, out)
             }
             AirType::Vector { elem, len } => {
@@ -1176,6 +1154,82 @@ impl<'a> LowerCtx<'a> {
         self.emit_expr(out, naga::Expression::Binary { op, left, right })
     }
 
+    fn unpack_u32_to_half_pair(
+        &mut self,
+        word: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        if self.use_native_f16() {
+            let ty_v2h = self.ensure_ty_vec2_f16();
+            self.emit_expr(
+                out,
+                naga::Expression::Bitcast {
+                    expr: word,
+                    ty: ty_v2h,
+                },
+            )
+        } else {
+            self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Unpack2x16float,
+                    arg: word,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            )
+        }
+    }
+
+    fn pack_half_vec2_to_u32(
+        &mut self,
+        vec2_val: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        if self.use_native_f16() {
+            self.emit_expr(
+                out,
+                naga::Expression::Bitcast {
+                    expr: vec2_val,
+                    ty: self.ty_u32,
+                },
+            )
+        } else {
+            self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Pack2x16float,
+                    arg: vec2_val,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            )
+        }
+    }
+
+    fn pack_half_pair_to_u32(
+        &mut self,
+        lo: naga::Handle<naga::Expression>,
+        hi: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        let ty = if self.use_native_f16() {
+            self.ensure_ty_vec2_f16()
+        } else {
+            self.ty_vec2_f32
+        };
+        let v2 = self.emit_expr(
+            out,
+            naga::Expression::Compose {
+                ty,
+                components: vec![lo, hi],
+            },
+        );
+        self.pack_half_vec2_to_u32(v2, out)
+    }
+
     fn try_emit_coalesced_subword_vec_load(
         &mut self,
         pinfo: PtrInfo,
@@ -1193,31 +1247,13 @@ impl<'a> LowerCtx<'a> {
             AirType::Half => {
                 if len == 2 {
                     let w = self.load_u32_word_aligned(pinfo, out)?;
-                    return Ok(Some(self.emit_expr(
-                        out,
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::Unpack2x16float,
-                            arg: w,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        },
-                    )));
+                    return Ok(Some(self.unpack_u32_to_half_pair(w, out)));
                 }
                 let mut comps = Vec::with_capacity(len as usize);
                 for wi in 0..(len / 2) {
                     let wp = self.word_offset_pinfo(pinfo, wi, out);
                     let w = self.load_u32_word_aligned(wp, out)?;
-                    let u = self.emit_expr(
-                        out,
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::Unpack2x16float,
-                            arg: w,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        },
-                    );
+                    let u = self.unpack_u32_to_half_pair(w, out);
                     for lane in 0..2 {
                         comps.push(self.emit_expr(
                             out,
@@ -1306,16 +1342,7 @@ impl<'a> LowerCtx<'a> {
         match elem_kind {
             AirType::Half => {
                 if len == 2 {
-                    let packed = self.emit_expr(
-                        out,
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::Pack2x16float,
-                            arg: val,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        },
-                    );
+                    let packed = self.pack_half_vec2_to_u32(val, out);
                     self.store_u32_word_aligned(pinfo, packed, out)?;
                     return Ok(true);
                 }
@@ -1334,23 +1361,7 @@ impl<'a> LowerCtx<'a> {
                             index: wi * 2 + 1,
                         },
                     );
-                    let v2 = self.emit_expr(
-                        out,
-                        naga::Expression::Compose {
-                            ty: self.ty_vec2_f32,
-                            components: vec![l0, l1],
-                        },
-                    );
-                    let packed = self.emit_expr(
-                        out,
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::Pack2x16float,
-                            arg: v2,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        },
-                    );
+                    let packed = self.pack_half_pair_to_u32(l0, l1, out);
                     let wp = self.word_offset_pinfo(pinfo, wi, out);
                     self.store_u32_word_aligned(wp, packed, out)?;
                 }

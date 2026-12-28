@@ -17065,3 +17065,657 @@ fn unused_workgroup_param_preserves_storage_barrier_memory_semantics() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_spirv_roundtrip_with_caps(
+    words: &[u32],
+    caps: naga::valid::Capabilities,
+    strict_capabilities: bool,
+) -> naga::Module {
+    let spv_opts = naga::front::spv::Options {
+        adjust_coordinate_space: false,
+        strict_capabilities,
+        block_ctx_dump_prefix: None,
+    };
+    let parsed = naga::front::spv::parse_u8_slice(
+        &words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<u8>>(),
+        &spv_opts,
+    )
+    .expect("naga spv-in must parse emitted SPIR-V");
+    let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps);
+    validator
+        .subgroup_stages(naga::valid::ShaderStages::all())
+        .subgroup_operations(naga::valid::SubgroupOperationSet::all());
+    validator
+        .validate(&parsed)
+        .expect("naga validator must accept parsed SPIR-V module");
+    parsed
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spv_capabilities(words: &[u32]) -> Vec<u32> {
+    let mut caps = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if op == 17 && wc >= 2 {
+            caps.push(words[i + 1]);
+        }
+        i += wc.max(1);
+    }
+    caps
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spv_has_type_int(words: &[u32], width: u32) -> bool {
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if op == 21 && wc >= 3 && words[i + 2] == width {
+            return true;
+        }
+        i += wc.max(1);
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spv_has_type_float(words: &[u32], width: u32) -> bool {
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if op == 22 && wc >= 3 && words[i + 2] == width {
+            return true;
+        }
+        i += wc.max(1);
+    }
+    false
+}
+
+#[test]
+fn native_int64_spirv_emits_int64_capability_and_guards_predicated_div_rem() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_i64 = push_ty(&mut m, AirType::Int(64));
+    let ty_ptr_i64 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i64),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_i64, ty_i32],
+            vararg: false,
+        },
+    );
+    let ty_sum = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_i32,
+            params: vec![ty_i32],
+            vararg: false,
+        },
+    );
+    let ty_ctpop64 = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_i64,
+            params: vec![ty_i64],
+            vararg: false,
+        },
+    );
+
+    // Module values: 0=kernel, 1=air.simd_sum.u.i32, 2=llvm.ctpop.i64, 3=0i32, 4=1i32,
+    // 5=0x1_0000_0003u64, 6=7u64, 7=13u64, 8=0i64.
+    m.module_values.push(AirValue { ty: ty_fn, kind: AirValueKind::Function(0) });
+    m.module_values.push(AirValue { ty: ty_sum, kind: AirValueKind::Function(1) });
+    m.module_values.push(AirValue { ty: ty_ctpop64, kind: AirValueKind::Function(2) });
+    m.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) });
+    m.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) });
+    m.module_values.push(AirValue {
+        ty: ty_i64,
+        kind: AirValueKind::Const(AirConst::Int(0x1_0000_0003)),
+    });
+    m.module_values.push(AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(7)) });
+    m.module_values.push(AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(13)) });
+    m.module_values.push(AirValue { ty: ty_i64, kind: AirValueKind::Const(AirConst::Int(0)) });
+    let base = m.module_values.len();
+    let v_buf = base;
+    let v_tid = base + 1;
+    let v_tid64 = base + 2;
+    let v_p0 = base + 3;
+    let v_a = base + 4;
+    let v_mul = base + 5;
+    let v_add = base + 6;
+    let v_shl = base + 7;
+    let v_shr = base + 8;
+    let v_ashr = base + 9;
+    let v_pop = base + 10;
+    let v_cond = base + 11;
+    let v_udiv = base + 12;
+    let v_sdiv = base + 13;
+    let v_srem = base + 14;
+    let v_sg = base + 15;
+    let v_sg64 = base + 16;
+    let v_comb = base + 17;
+    let v_phi = base + 18;
+    let v_cmp = base + 19;
+    let v_sel = base + 20;
+
+    let mut local_values = vec![
+        AirValue { ty: ty_ptr_i64, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(1) },
+    ];
+    for ty in [
+        ty_i64, ty_ptr_i64, ty_i64, ty_i64, ty_i64, ty_i64, ty_i64, ty_i64, ty_i64, ty_i1, ty_i64,
+        ty_i64, ty_i64, ty_i32, ty_i64, ty_i64, ty_i64, ty_i1, ty_i64,
+    ] {
+        local_values.push(AirValue {
+            ty,
+            kind: AirValueKind::Inst,
+        });
+    }
+
+    let blocks = vec![
+        AirBasicBlock {
+            insts: vec![
+                AirInst::Cast { result: v_tid64, ty: ty_i64, op: CastOp::ZExt, operand: v_tid },
+                AirInst::Gep {
+                    result: v_p0,
+                    ty: ty_ptr_i64,
+                    source_elem_ty: Some(ty_i64),
+                    base: v_buf,
+                    indices: vec![v_tid64],
+                },
+                AirInst::Load { result: v_a, ty: ty_i64, ptr: v_p0, align: 8 },
+                AirInst::BinOp { result: v_mul, ty: ty_i64, op: BinOp::Mul, lhs: v_a, rhs: 5 },
+                AirInst::BinOp { result: v_add, ty: ty_i64, op: BinOp::Add, lhs: v_mul, rhs: v_tid64 },
+                AirInst::BinOp { result: v_shl, ty: ty_i64, op: BinOp::Shl, lhs: v_add, rhs: 6 },
+                AirInst::BinOp { result: v_shr, ty: ty_i64, op: BinOp::LShr, lhs: v_shl, rhs: 6 },
+                AirInst::BinOp { result: v_ashr, ty: ty_i64, op: BinOp::AShr, lhs: v_shr, rhs: 6 },
+                AirInst::Call {
+                    result: Some(v_pop),
+                    ty: ty_i64,
+                    callee: 2,
+                    args: vec![v_ashr],
+                },
+                AirInst::Cmp { result: v_cond, ty: ty_i1, pred: CmpPred::INe, lhs: v_a, rhs: 8 },
+                AirInst::CondBr { cond: v_cond, true_dest: 1, false_dest: 2 },
+            ],
+        },
+        AirBasicBlock {
+            insts: vec![
+                AirInst::BinOp { result: v_udiv, ty: ty_i64, op: BinOp::UDiv, lhs: v_mul, rhs: v_a },
+                AirInst::BinOp { result: v_sdiv, ty: ty_i64, op: BinOp::SDiv, lhs: v_udiv, rhs: v_a },
+                AirInst::BinOp { result: v_srem, ty: ty_i64, op: BinOp::SRem, lhs: v_sdiv, rhs: 7 },
+                AirInst::Call { result: Some(v_sg), ty: ty_i32, callee: 1, args: vec![v_tid] },
+                AirInst::Cast { result: v_sg64, ty: ty_i64, op: CastOp::SExt, operand: v_sg },
+                AirInst::BinOp { result: v_comb, ty: ty_i64, op: BinOp::Xor, lhs: v_srem, rhs: v_sg64 },
+                AirInst::Br { dest: 2 },
+            ],
+        },
+        AirBasicBlock {
+            insts: vec![
+                AirInst::Phi { result: v_phi, ty: ty_i64, incoming: vec![(v_pop, 0), (v_comb, 1)] },
+                AirInst::Cmp { result: v_cmp, ty: ty_i1, pred: CmpPred::ISgt, lhs: v_phi, rhs: 8 },
+                AirInst::Select {
+                    result: v_sel,
+                    ty: ty_i64,
+                    cond: v_cmp,
+                    true_val: v_phi,
+                    false_val: v_pop,
+                },
+                AirInst::Store { ptr: v_p0, val: v_sel, align: 8 },
+                AirInst::Ret { val: None },
+            ],
+        },
+    ];
+
+    m.functions.push(AirFunction {
+        name: "native_i64_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_i64, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks,
+    });
+    m.functions.push(AirFunction {
+        name: "air.simd_sum.u.i32".to_string(),
+        value_id: 1,
+        func_ty: ty_sum,
+        ret_ty: ty_i32,
+        param_tys: vec![ty_i32],
+        is_proto: true,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: Vec::new(),
+        blocks: Vec::new(),
+    });
+    m.functions.push(AirFunction {
+        name: "llvm.ctpop.i64".to_string(),
+        value_id: 2,
+        func_ty: ty_ctpop64,
+        ret_ty: ty_i64,
+        param_tys: vec![ty_i64],
+        is_proto: true,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: Vec::new(),
+        blocks: Vec::new(),
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    // 1. Conservative mode (has_int64 = false): split-u32 emulation, zero Int64 capability.
+    let opts_compat = CompileOptions {
+        matrix_tier: SubgroupMatrixTier::Baseline,
+        workgroup_size: [32, 1, 1],
+        ..Default::default()
+    };
+    let lowered_compat = lower_kernel(&m, "native_i64_kernel", &opts_compat)
+        .expect("compat split-u32 i64 lowering must succeed");
+    let _ = assert_valid_wgsl_and_spirv(
+        &lowered_compat,
+        naga::ShaderStage::Compute,
+        &lowered_compat.entry_point,
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words_compat = crate::to_spirv(&lowered_compat).expect("compat to_spirv");
+        assert!(
+            !spv_capabilities(&words_compat).contains(&11),
+            "compat mode must not emit Capability Int64"
+        );
+        assert!(
+            !spv_has_type_int(&words_compat, 64),
+            "compat mode must not emit OpTypeInt 64"
+        );
+    }
+
+    // 2. Native Int64 mode (has_int64 = true): emits OpCapability Int64 + OpTypeInt 64,
+    // eliminates split-u32 multiply emulation, and preserves predicated div/rem guards.
+    let opts_i64 = CompileOptions {
+        matrix_tier: SubgroupMatrixTier::Baseline,
+        workgroup_size: [32, 1, 1],
+        has_int64: true,
+        ..Default::default()
+    };
+    let lowered_i64 = lower_kernel(&m, "native_i64_kernel", &opts_i64)
+        .expect("native i64 lowering must succeed");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words_i64 = crate::to_spirv(&lowered_i64).expect("native i64 to_spirv");
+        assert!(
+            spv_capabilities(&words_i64).contains(&11),
+            "native i64 SPIR-V must declare OpCapability Int64 (11)"
+        );
+        assert!(
+            spv_has_type_int(&words_i64, 64),
+            "native i64 SPIR-V must declare OpTypeInt 64"
+        );
+        // Native i64 eliminates the 16-bit split multiplication helper, dramatically shrinking SPIR-V.
+        let words_compat = crate::to_spirv(&lowered_compat).unwrap();
+        assert!(
+            words_i64.len() < words_compat.len(),
+            "native i64 SPIR-V ({} words) should be smaller than split-u32 emulation ({} words)",
+            words_i64.len(),
+            words_compat.len()
+        );
+        let ops = collect_spv_opcodes(&words_i64);
+        assert!(ops.contains(&134), "expected OpUDiv (134) in native i64 SPIR-V");
+        assert!(ops.contains(&135), "expected OpSDiv (135) in native i64 SPIR-V");
+        assert!(
+            ops.iter().filter(|&&o| o == 169).count() >= 5,
+            "expected OpSelect guards for predicated native i64 div/rem"
+        );
+        validate_spirv_roundtrip_with_caps(
+            &words_i64,
+            naga::valid::Capabilities::SHADER_INT64,
+            true,
+        );
+    }
+}
+
+#[test]
+fn native_float16_spirv_emits_float16_and_strips_unused_16bit_storage_caps() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i16 = push_ty(&mut m, AirType::Int(16));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f16 = push_ty(&mut m, AirType::Half);
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_v4f16 = push_ty(&mut m, AirType::Vector { elem: ty_f16, len: 4 });
+    let ty_ptr_v4f16 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_v4f16),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_v4f16, ty_ptr_v4f16, ty_i32],
+            vararg: false,
+        },
+    );
+    let ty_fma = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_v4f16,
+            params: vec![ty_v4f16, ty_v4f16, ty_v4f16],
+            vararg: false,
+        },
+    );
+
+    m.module_values.push(AirValue { ty: ty_fn, kind: AirValueKind::Function(0) });
+    m.module_values.push(AirValue { ty: ty_fma, kind: AirValueKind::Function(1) });
+    m.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) });
+    m.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) });
+    m.module_values.push(AirValue {
+        ty: ty_v4f16,
+        kind: AirValueKind::Const(AirConst::Float16(0x3C00)), // 1.0h splat
+    });
+    m.module_values.push(AirValue {
+        ty: ty_f32,
+        kind: AirValueKind::Const(AirConst::Float32(0.5)),
+    });
+    m.module_values.push(AirValue {
+        ty: ty_i32,
+        kind: AirValueKind::Const(AirConst::Int(2)),
+    });
+    let base = m.module_values.len();
+    let v_in = base;
+    let v_out = base + 1;
+    let v_gid = base + 2;
+    let v_pin = base + 3;
+    let v_pout = base + 4;
+    let v_x = base + 5;
+    let v_fma = base + 6;
+    let v_lane0 = base + 7;
+    let v_ext = base + 8;
+    let v_add32 = base + 9;
+    let v_trunc = base + 10;
+    let v_bits = base + 11;
+    let v_unbits = base + 12;
+    let v_nan = base + 13;
+    let v_sel = base + 14;
+    let v_res = base + 15;
+
+    let mut local_values = vec![
+        AirValue { ty: ty_ptr_v4f16, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_v4f16, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+    ];
+    for ty in [
+        ty_ptr_v4f16, ty_ptr_v4f16, ty_v4f16, ty_v4f16, ty_f16, ty_f32, ty_f32, ty_f16, ty_i16,
+        ty_f16, ty_i1, ty_f16, ty_v4f16,
+    ] {
+        local_values.push(AirValue {
+            ty,
+            kind: AirValueKind::Inst,
+        });
+    }
+
+    let blocks = vec![AirBasicBlock {
+        insts: vec![
+            AirInst::Gep {
+                result: v_pin,
+                ty: ty_ptr_v4f16,
+                source_elem_ty: Some(ty_v4f16),
+                base: v_in,
+                indices: vec![v_gid],
+            },
+            AirInst::Gep {
+                result: v_pout,
+                ty: ty_ptr_v4f16,
+                source_elem_ty: Some(ty_v4f16),
+                base: v_out,
+                indices: vec![v_gid],
+            },
+            AirInst::Load { result: v_x, ty: ty_v4f16, ptr: v_pin, align: 8 },
+            AirInst::Call {
+                result: Some(v_fma),
+                ty: ty_v4f16,
+                callee: 1,
+                args: vec![v_x, 4, v_x],
+            },
+            AirInst::ExtractElement { result: v_lane0, ty: ty_f16, vec: v_fma, index: 2 },
+            AirInst::Cast { result: v_ext, ty: ty_f32, op: CastOp::FpExt, operand: v_lane0 },
+            AirInst::BinOp { result: v_add32, ty: ty_f32, op: BinOp::FAdd, lhs: v_ext, rhs: 5 },
+            AirInst::Cast { result: v_trunc, ty: ty_f16, op: CastOp::FpTrunc, operand: v_add32 },
+            AirInst::Cast { result: v_bits, ty: ty_i16, op: CastOp::BitCast, operand: v_trunc },
+            AirInst::Cast { result: v_unbits, ty: ty_f16, op: CastOp::BitCast, operand: v_bits },
+            AirInst::Cmp { result: v_nan, ty: ty_i1, pred: CmpPred::FUno, lhs: v_unbits, rhs: v_lane0 },
+            AirInst::Select {
+                result: v_sel,
+                ty: ty_f16,
+                cond: v_nan,
+                true_val: v_lane0,
+                false_val: v_unbits,
+            },
+            AirInst::InsertElement {
+                result: v_res,
+                ty: ty_v4f16,
+                vec: v_fma,
+                elem: v_sel,
+                index: 2,
+            },
+            AirInst::Store { ptr: v_pout, val: v_res, align: 8 },
+            AirInst::Ret { val: None },
+        ],
+    }];
+
+    m.functions.push(AirFunction {
+        name: "native_f16_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_v4f16, ty_ptr_v4f16, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks,
+    });
+    m.functions.push(AirFunction {
+        name: "air.fma.v4f16".to_string(),
+        value_id: 1,
+        func_ty: ty_fma,
+        ret_ty: ty_v4f16,
+        param_tys: vec![ty_v4f16, ty_v4f16, ty_v4f16],
+        is_proto: true,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: Vec::new(),
+        blocks: Vec::new(),
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 6 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_ro = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_gid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_ro), Some(m_as), Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_gid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    // 1. Default mode (has_float16 = false): f32 widening, zero Float16 capability.
+    let lowered_compat = lower_kernel(&m, "native_f16_kernel", &CompileOptions::default())
+        .expect("compat f16->f32 lowering must succeed");
+    let _ = assert_valid_wgsl_and_spirv(
+        &lowered_compat,
+        naga::ShaderStage::Compute,
+        &lowered_compat.entry_point,
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words_compat = crate::to_spirv(&lowered_compat).unwrap();
+        assert!(!spv_capabilities(&words_compat).contains(&9));
+        assert!(!spv_has_type_float(&words_compat, 16));
+    }
+
+    // 2. Native Float16 mode (has_float16 = true): emits OpCapability Float16 + OpTypeFloat 16,
+    // strips unused StorageBuffer16BitAccess / UniformAndStorageBuffer16BitAccess, and validates.
+    let opts_f16 = CompileOptions {
+        has_float16: true,
+        ..Default::default()
+    };
+    let lowered_f16 =
+        lower_kernel(&m, "native_f16_kernel", &opts_f16).expect("native f16 lowering must succeed");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words_f16 = crate::to_spirv(&lowered_f16).expect("native f16 to_spirv");
+        let caps = spv_capabilities(&words_f16);
+        assert!(
+            caps.contains(&9),
+            "native f16 SPIR-V must declare OpCapability Float16 (9): {caps:?}"
+        );
+        assert!(
+            !caps.contains(&4433) && !caps.contains(&4434),
+            "unused 16-bit storage capabilities must be stripped when no 16-bit SSBO/UBO exists: {caps:?}"
+        );
+        assert!(
+            spv_has_type_float(&words_f16, 16),
+            "native f16 SPIR-V must declare OpTypeFloat 16"
+        );
+        validate_spirv_roundtrip_with_caps(
+            &words_f16,
+            naga::valid::Capabilities::SHADER_FLOAT16,
+            true,
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn real_apple_fixtures_validate_with_native_int64_and_float16_spirv() {
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let native_opts = CompileOptions {
+        has_int64: true,
+        has_float16: true,
+        has_storage_16bit: true,
+        has_storage_8bit: true,
+        allow_stencil_export: true,
+        local_size_spec_id_base: 0,
+        ..Default::default()
+    };
+    let valid_caps = naga::valid::Capabilities::all();
+    let mut total_validated = 0usize;
+
+    for fname in [
+        "real_apple_kernels.metallib",
+        "real_graphics_shaders.metallib",
+        "real_compositor_shaders.metallib",
+        "real_metal40_shaders.metallib",
+        "real_metal41_shaders.metallib",
+        "real_metal32_raytracing.metallib",
+        "real_metal40_raytracing.metallib",
+    ] {
+        let data = std::fs::read(fixture_dir.join(fname))
+            .unwrap_or_else(|e| panic!("read {fname}: {e}"));
+        let archive = air2_core::MetallibArchive::parse(&data)
+            .unwrap_or_else(|e| panic!("parse {fname}: {e}"));
+        for mf in &archive.functions {
+            let stage = air2_core::ShaderStageKind::from_fn_type(mf.fn_type);
+            let compiled = crate::compile_metallib_shader_to_spirv(&data, mf.name, stage, &native_opts)
+                .unwrap_or_else(|e| {
+                    panic!("native f16+i64 SPIR-V compile failed for {fname}::{}: {e}", mf.name)
+                });
+            assert_eq!(compiled.words[0], 0x0723_0203);
+            // Ray-query and SubpassData/stencil shaders use extensions outside naga spv-in;
+            // validate all other shaders via full naga spv-in + Validator roundtrip.
+            if !compiled.uses_ray_query
+                && compiled.graphics.color_input_mask() == 0
+                && !compiled.graphics.writes_stencil
+                && !compiled.graphics.uses_layer
+                && !compiled.graphics.textures.iter().any(|t| t.is_storage)
+            {
+                validate_spirv_roundtrip_with_caps(&compiled.words, valid_caps, false);
+            }
+            if stage == Some(air2_core::ShaderStageKind::Compute) {
+                let mut lsid_opts = native_opts.clone();
+                lsid_opts.local_size_spec_id_base = air2_core::LOCAL_SIZE_ID_BASE;
+                let compiled_lsid =
+                    crate::compile_metallib_shader_to_spirv(&data, mf.name, stage, &lsid_opts)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "native f16+i64 LocalSizeId compile failed for {fname}::{}: {e}",
+                                mf.name
+                            )
+                        });
+                assert_eq!(compiled_lsid.words[0], 0x0723_0203);
+            }
+            total_validated += 1;
+        }
+    }
+    assert!(
+        total_validated >= 20,
+        "expected >= 20 real Apple fixture shaders validated, got {total_validated}"
+    );
+}

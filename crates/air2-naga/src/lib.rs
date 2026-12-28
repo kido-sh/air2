@@ -575,6 +575,7 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
         force_loop_bounding: false,
         ray_query_initialization_tracking: true,
         trace_ray_argument_validation: true,
+        use_storage_input_output_16: false,
         emit_int_div_checks: false,
         ..Default::default()
     };
@@ -597,6 +598,7 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
     };
     let words = spv_patch::patch_graphics_spirv(&words, &patch_info)?;
     let words = spv_patch::patch_storage_image_unknown_format(&words)?;
+    let words = spv_patch::strip_unused_16bit_storage_caps(&words)?;
     spv_patch::patch_logical_not_equal(&words)
 }
 
@@ -646,6 +648,10 @@ pub fn compile_bitcode_kernel_to_wgsl(
 ) -> Result<CompiledWgsl, AirError> {
     let mut wgsl_opts = options.clone();
     wgsl_opts.local_size_spec_id_base = 0;
+    wgsl_opts.has_int64 = false;
+    wgsl_opts.has_float16 = false;
+    wgsl_opts.has_storage_16bit = false;
+    wgsl_opts.has_storage_8bit = false;
     let lowered = compile_air_bitcode(bitcode, kernel_name, &wgsl_opts)?;
     lowered_to_compiled_wgsl(lowered)
 }
@@ -722,6 +728,10 @@ pub fn compile_metallib_kernel_to_wgsl(
 ) -> Result<CompiledWgsl, AirError> {
     let mut wgsl_opts = options.clone();
     wgsl_opts.local_size_spec_id_base = 0;
+    wgsl_opts.has_int64 = false;
+    wgsl_opts.has_float16 = false;
+    wgsl_opts.has_storage_16bit = false;
+    wgsl_opts.has_storage_8bit = false;
     let lowered = compile_metallib_kernel_to_naga(data, kernel_name, &wgsl_opts)?;
     lowered_to_compiled_wgsl(lowered)
 }
@@ -735,6 +745,10 @@ pub fn compile_metallib_shader_to_wgsl(
 ) -> Result<CompiledWgsl, AirError> {
     let mut wgsl_opts = options.clone();
     wgsl_opts.local_size_spec_id_base = 0;
+    wgsl_opts.has_int64 = false;
+    wgsl_opts.has_float16 = false;
+    wgsl_opts.has_storage_16bit = false;
+    wgsl_opts.has_storage_8bit = false;
     let lowered = compile_metallib_shader_to_naga(data, shader_name, stage_hint, &wgsl_opts)?;
     lowered_to_compiled_wgsl(lowered)
 }
@@ -817,19 +831,13 @@ impl Backend for NagaSpirvBackend {
         caps: &TargetCaps,
     ) -> Result<CompiledOutput, AirError> {
         let mut opts = self.default_options.clone();
-        if caps.max_workgroup_memory > 0 {
-            opts.max_workgroup_memory = caps.max_workgroup_memory;
-            opts.dynamic_threadgroup_bytes = opts
-                .dynamic_threadgroup_bytes
-                .min(caps.max_workgroup_memory);
-        }
+        opts.apply_spirv_target_caps(caps);
         if opts.local_size_spec_id_base == 0 {
             opts.local_size_spec_id_base = caps.effective_local_size_spec_id_base();
         }
-        if opts.max_immediate_bytes == 0 && caps.max_immediate_bytes > 0 {
-            opts.max_immediate_bytes = caps.max_immediate_bytes;
+        if self.default_options.max_immediate_bytes > 0 {
+            opts.max_immediate_bytes = self.default_options.max_immediate_bytes;
         }
-        opts.allow_stencil_export = caps.has_stencil_export;
         let compiled = match input_format {
             INPUT_AIR_BITCODE => compile_bitcode_shader_to_spirv(air, kernel_name, None, &opts)?,
             INPUT_METALLIB => compile_metallib_shader_to_spirv(air, kernel_name, None, &opts)?,

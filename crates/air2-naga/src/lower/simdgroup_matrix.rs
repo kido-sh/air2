@@ -504,8 +504,10 @@ impl<'a> LowerCtx<'a> {
         out: &mut naga::Block,
     ) -> Result<(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>), AirError> {
         let v = self.eval_value(vec_val, out)?;
-        let x = self.emit_expr(out, naga::Expression::AccessIndex { base: v, index: 0 });
-        let y = self.emit_expr(out, naga::Expression::AccessIndex { base: v, index: 1 });
+        let raw_x = self.emit_expr(out, naga::Expression::AccessIndex { base: v, index: 0 });
+        let raw_y = self.emit_expr(out, naga::Expression::AccessIndex { base: v, index: 1 });
+        let x = self.narrow_expr_to_u32(raw_x, out);
+        let y = self.narrow_expr_to_u32(raw_y, out);
         Ok((x, y))
     }
 
@@ -545,6 +547,7 @@ impl<'a> LowerCtx<'a> {
             }
             let _ = self.simdgroup_mat_elem_type(ret_ty)?;
             let s = self.eval_value(args[0], out)?;
+            let s = self.ensure_f32_expr(s, out);
             let v = self.emit_expr(
                 out,
                 naga::Expression::Compose {
@@ -579,7 +582,7 @@ impl<'a> LowerCtx<'a> {
                 let (ox, oy) = self.eval_vec2_u32_pair(args[3], out)?;
                 (None, None, Some(cs), Some(rs), Some(ox), Some(oy))
             } else {
-                let stride = self.eval_value(args[1], out)?;
+                let stride = self.eval_u32_index(args[1], out)?;
                 let (ox, oy, trans) = if args.len() == 3 {
                     let a2_ty = self.air.resolve_value(self.func, args[2])?.ty;
                     if matches!(self.air.get_type(a2_ty)?, AirType::Int(1)) {
@@ -615,11 +618,13 @@ impl<'a> LowerCtx<'a> {
                 m4_rs, out,
             );
             let v0 = self.emit_mem_load(p0, elem_ty, out, 0)?;
+            let v0 = self.ensure_f32_expr(v0, out);
             let p1 = self.emit_mat_mem_elem_ptr(
                 base_ptr, elem_bytes, is_metal4, row, col1, ox, oy, m3_stride, m3_trans, m4_cs,
                 m4_rs, out,
             );
             let v1 = self.emit_mem_load(p1, elem_ty, out, 0)?;
+            let v1 = self.ensure_f32_expr(v1, out);
             let vec = self.emit_expr(
                 out,
                 naga::Expression::Compose {
@@ -656,7 +661,7 @@ impl<'a> LowerCtx<'a> {
                 let (ox, oy) = self.eval_vec2_u32_pair(args[4], out)?;
                 (None, None, Some(cs), Some(rs), Some(ox), Some(oy))
             } else {
-                let stride = self.eval_value(args[2], out)?;
+                let stride = self.eval_u32_index(args[2], out)?;
                 let (ox, oy, trans) = if args.len() == 4 {
                     let a3_ty = self.air.resolve_value(self.func, args[3])?.ty;
                     if matches!(self.air.get_type(a3_ty)?, AirType::Int(1)) {
@@ -688,7 +693,9 @@ impl<'a> LowerCtx<'a> {
                 },
             );
             let m0 = self.emit_expr(out, naga::Expression::AccessIndex { base: mat, index: 0 });
+            let m0 = self.adapt_f32_to_air_float(m0, elem_ty, out);
             let m1 = self.emit_expr(out, naga::Expression::AccessIndex { base: mat, index: 1 });
+            let m1 = self.adapt_f32_to_air_float(m1, elem_ty, out);
             let p0 = self.emit_mat_mem_elem_ptr(
                 base_ptr, elem_bytes, is_metal4, row, col0, ox, oy, m3_stride, m3_trans, m4_cs,
                 m4_rs, out,

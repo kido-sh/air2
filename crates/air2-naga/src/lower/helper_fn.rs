@@ -309,7 +309,9 @@ impl<'a> LowerCtx<'a> {
                         }
                     },
                 }
-            } else if matches!(self.air.get_type(param_ty)?, AirType::Int(64)) {
+            } else if !self.use_native_i64()
+                && matches!(self.air.get_type(param_ty)?, AirType::Int(64))
+            {
                 bindings.push(HelperParamBinding::I64Pair);
                 let raw_lo = self.eval_value(args[ai], out)?;
                 let lo = self.coerce_helper_value_expr(raw_lo, param_ty, out)?;
@@ -336,7 +338,8 @@ impl<'a> LowerCtx<'a> {
             h
         };
 
-        let ret_is_i64 = matches!(self.air.get_type(ret_air_ty)?, AirType::Int(64));
+        let ret_is_split_i64 =
+            !self.use_native_i64() && matches!(self.air.get_type(ret_air_ty)?, AirType::Int(64));
         let has_result = self.module.functions[fn_handle].result.is_some();
         if has_result {
             if let Some(res_vid) = result {
@@ -352,7 +355,7 @@ impl<'a> LowerCtx<'a> {
                     },
                     naga::Span::UNDEFINED,
                 );
-                if ret_is_i64 {
+                if ret_is_split_i64 {
                     let lo = self.emit_expr(
                         out,
                         naga::Expression::AccessIndex {
@@ -416,7 +419,9 @@ impl<'a> LowerCtx<'a> {
         let ret_air_ty = callee_fn.ret_ty;
         let helper_ret = if matches!(self.air.get_type(ret_air_ty)?, AirType::Void) {
             None
-        } else if matches!(self.air.get_type(ret_air_ty)?, AirType::Int(64)) {
+        } else if !self.use_native_i64()
+            && matches!(self.air.get_type(ret_air_ty)?, AirType::Int(64))
+        {
             let ty_vec2_u32 = add_type(
                 &mut self.module,
                 naga::TypeInner::Vector {
@@ -955,7 +960,7 @@ impl<'a> LowerCtx<'a> {
         let Some(rv_id) = ret_val else {
             return Ok(self.add_pre_emit(naga::Expression::ZeroValue(ret_naga_ty)));
         };
-        if matches!(self.air.get_type(ret_air_ty)?, AirType::Int(64)) {
+        if !self.use_native_i64() && matches!(self.air.get_type(ret_air_ty)?, AirType::Int(64)) {
             let raw_lo = self.eval_value(rv_id, out)?;
             let lo = self.coerce_helper_value_expr(raw_lo, ret_air_ty, out)?;
             let hi = self.eval_i64_hi_or_zero(rv_id, out)?;

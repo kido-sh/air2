@@ -367,6 +367,8 @@ impl<'a> LowerCtx<'a> {
                         self.bool_stage_in_args.insert(arg_val_id);
                     } else if is_signed {
                         self.signed_stage_in_args.insert(arg_val_id);
+                    } else if self.use_native_f16() && self.is_half_scalar_or_vec(param_ty) {
+                        self.half_stage_in_args.insert(arg_val_id);
                     }
                     self.graphics.vertex_inputs.push(VertexInputInfo {
                         location: vi.location,
@@ -438,6 +440,8 @@ impl<'a> LowerCtx<'a> {
                         self.bool_stage_in_args.insert(arg_val_id);
                     } else if is_signed {
                         self.signed_stage_in_args.insert(arg_val_id);
+                    } else if self.use_native_f16() && self.is_half_scalar_or_vec(param_ty) {
+                        self.half_stage_in_args.insert(arg_val_id);
                     }
                 }
                 ShaderArgKind::Builtin(builtin) => {

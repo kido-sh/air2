@@ -154,6 +154,8 @@ impl<'a> LowerCtx<'a> {
         ) || (storage_fmt.is_none() && sample_kind == TextureSampleKind::Sint);
         if wants_sint {
             value = self.bitcast_kind(value, naga::ScalarKind::Sint, out);
+        } else {
+            value = self.ensure_f32_expr(value, out);
         }
 
         out.push(

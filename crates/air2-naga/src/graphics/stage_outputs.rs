@@ -557,6 +557,8 @@ impl<'a> LowerCtx<'a> {
             }
             if f.is_signed_int {
                 v = ctx.bitcast_kind(v, naga::ScalarKind::Sint, out);
+            } else {
+                v = ctx.ensure_f32_expr(v, out);
             }
             if f.wrap_scalar_array {
                 v = ctx.emit_expr(

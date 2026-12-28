@@ -268,3 +268,127 @@ pub fn patch_logical_not_equal(words: &[u32]) -> Result<Vec<u32>, AirError> {
     Ok(out)
 }
 
+/// Strip `StorageBuffer16BitAccess` / `UniformAndStorageBuffer16BitAccess` capabilities
+/// (and redundant `SPV_KHR_16bit_storage` extension) when Naga emits them unconditionally
+/// for `OpTypeFloat 16` arithmetic without any actual 16-bit `StorageBuffer` or `Uniform`
+/// interface variables.
+pub fn strip_unused_16bit_storage_caps(words: &[u32]) -> Result<Vec<u32>, AirError> {
+    if words.len() < SPV_HDR_WORDS || words[0] != SPV_MAGIC {
+        return Err(AirError::Backend("invalid SPIR-V header".to_string()));
+    }
+
+    let mut has_16bit_cap = false;
+    let mut has_other_16bit_storage_cap = false;
+    let mut types_16bit: HashSet<u32> = HashSet::new();
+    let mut ptr_info: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut vars: Vec<(u32, u32)> = Vec::new();
+    let mut composite_children: Vec<(u32, Vec<u32>)> = Vec::new();
+
+    let mut pos = SPV_HDR_WORDS;
+    while pos < words.len() {
+        let hdr = words[pos];
+        let wc = (hdr >> 16) as usize;
+        let op = (hdr & 0xFFFF) as u16;
+        if wc == 0 || pos + wc > words.len() {
+            return Err(AirError::Backend(
+                "truncated SPIR-V instruction while scanning 16-bit storage caps".to_string(),
+            ));
+        }
+        let inst = &words[pos..pos + wc];
+        pos += wc;
+
+        match op {
+            OP_CAPABILITY if wc >= 2 => match inst[1] {
+                CAP_STORAGE_BUF_16BIT | CAP_UNIFORM_STORAGE_BUF_16BIT => {
+                    has_16bit_cap = true;
+                }
+                CAP_STORAGE_PUSH_CONST_16BIT | CAP_STORAGE_IO_16BIT => {
+                    has_other_16bit_storage_cap = true;
+                }
+                _ => {}
+            },
+            OP_TYPE_FLOAT | OP_TYPE_INT if wc >= 3 => {
+                if inst[2] == 16 {
+                    types_16bit.insert(inst[1]);
+                }
+            }
+            OP_TYPE_VEC | OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if wc >= 3 => {
+                composite_children.push((inst[1], vec![inst[2]]));
+            }
+            OP_TYPE_STRUCT if wc >= 2 => {
+                composite_children.push((inst[1], inst[2..].to_vec()));
+            }
+            OP_TYPE_PTR if wc >= 4 => {
+                ptr_info.insert(inst[1], (inst[2], inst[3]));
+            }
+            OP_VARIABLE if wc >= 4 => {
+                vars.push((inst[1], inst[3]));
+            }
+            _ => {}
+        }
+    }
+
+    if !has_16bit_cap {
+        return Ok(words.to_vec());
+    }
+
+    // Fixed-point propagate 16-bit element containment through composite types.
+    loop {
+        let mut changed = false;
+        for (ty_id, children) in &composite_children {
+            if !types_16bit.contains(ty_id) && children.iter().any(|c| types_16bit.contains(c)) {
+                types_16bit.insert(*ty_id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut need_ssbo_16bit = false;
+    let mut need_ubo_16bit = false;
+    for (ptr_ty, sc) in vars {
+        if let Some(&(ptr_sc, pointee)) = ptr_info.get(&ptr_ty) {
+            let eff_sc = if ptr_sc == sc { sc } else { ptr_sc };
+            if types_16bit.contains(&pointee) {
+                if eff_sc == SC_STORAGE_BUF {
+                    need_ssbo_16bit = true;
+                } else if eff_sc == SC_UNIFORM {
+                    need_ubo_16bit = true;
+                }
+            }
+        }
+    }
+    let keep_ext = need_ssbo_16bit || need_ubo_16bit || has_other_16bit_storage_cap;
+
+    let mut out = Vec::with_capacity(words.len());
+    out.extend_from_slice(&words[..SPV_HDR_WORDS]);
+    pos = SPV_HDR_WORDS;
+    while pos < words.len() {
+        let hdr = words[pos];
+        let wc = (hdr >> 16) as usize;
+        let op = (hdr & 0xFFFF) as u16;
+        let inst = &words[pos..pos + wc];
+        pos += wc;
+
+        if op == OP_CAPABILITY && wc >= 2 {
+            if inst[1] == CAP_STORAGE_BUF_16BIT && !need_ssbo_16bit {
+                continue;
+            }
+            if inst[1] == CAP_UNIFORM_STORAGE_BUF_16BIT && !need_ubo_16bit {
+                continue;
+            }
+        } else if op == OP_EXTENSION
+            && wc >= 2
+            && !keep_ext
+            && decode_spv_string(&inst[1..]) == "SPV_KHR_16bit_storage"
+        {
+            continue;
+        }
+        out.extend_from_slice(inst);
+    }
+
+    Ok(out)
+}
+

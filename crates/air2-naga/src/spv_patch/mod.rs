@@ -20,7 +20,9 @@ mod tests;
 
 pub use compute::{patch_local_size_id, strip_non_explicit_array_strides};
 pub use graphics::{patch_graphics_spirv, GraphicsPatchInfo};
-pub use passes::{patch_logical_not_equal, patch_storage_image_unknown_format};
+pub use passes::{
+    patch_logical_not_equal, patch_storage_image_unknown_format, strip_unused_16bit_storage_caps,
+};
 
 use air2_core::error::AirError;
 
@@ -141,6 +143,10 @@ const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 const CAP_SHADER_LAYER: u32 = 69;
 const CAP_WG_EXPLICIT_LAYOUT: u32 = 4428;
+const CAP_STORAGE_BUF_16BIT: u32 = 4433;
+const CAP_UNIFORM_STORAGE_BUF_16BIT: u32 = 4434;
+const CAP_STORAGE_PUSH_CONST_16BIT: u32 = 4435;
+const CAP_STORAGE_IO_16BIT: u32 = 4436;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 const EXEC_LOCAL_SIZE: u32 = 17;
 const EXEC_LOCAL_SIZE_ID: u32 = 38;

@@ -1394,6 +1394,79 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    /// Split a native `u64` expression into `(lo: u32, hi: u32)`.
+    pub(crate) fn split_u64_to_u32_pair(
+        &mut self,
+        val_u64: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> (naga::Handle<naga::Expression>, naga::Handle<naga::Expression>) {
+        let lo = self.emit_expr(
+            out,
+            naga::Expression::As {
+                expr: val_u64,
+                target: naga::Scalar::U32,
+            },
+        );
+        let c32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)));
+        let hi64 = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::ShiftRight,
+                left: val_u64,
+                right: c32,
+            },
+        );
+        let hi = self.emit_expr(
+            out,
+            naga::Expression::As {
+                expr: hi64,
+                target: naga::Scalar::U32,
+            },
+        );
+        (lo, hi)
+    }
+
+    /// Combine `(lo: u32, hi: u32)` into a native `u64` expression.
+    pub(crate) fn combine_u32_pair_to_u64(
+        &mut self,
+        lo: naga::Handle<naga::Expression>,
+        hi: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+        let lo64 = self.emit_expr(
+            out,
+            naga::Expression::As {
+                expr: lo,
+                target: naga::Scalar::U64,
+            },
+        );
+        let hi64 = self.emit_expr(
+            out,
+            naga::Expression::As {
+                expr: hi,
+                target: naga::Scalar::U64,
+            },
+        );
+        let c32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)));
+        let hi_sh = self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::ShiftLeft,
+                left: hi64,
+                right: c32,
+            },
+        );
+        self.emit_expr(
+            out,
+            naga::Expression::Binary {
+                op: naga::BinaryOperator::InclusiveOr,
+                left: lo64,
+                right: hi_sh,
+            },
+        )
+    }
+
     pub(super) fn try_emit_i64_bitcast(
         &mut self,
         result: ValueId,
@@ -1403,6 +1476,9 @@ impl<'a> LowerCtx<'a> {
         operand: ValueId,
         out: &mut naga::Block,
     ) -> Result<bool, AirError> {
+        if self.use_native_i64() {
+            return Ok(false);
+        }
         let st = self.air.get_type(src_ty)?.clone();
         let dt = self.air.get_type(dst_ty)?.clone();
         if matches!(st, AirType::Int(64)) && st != dt {

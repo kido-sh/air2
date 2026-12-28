@@ -249,13 +249,14 @@ impl<'a> LowerCtx<'a> {
         sample_kind: TextureSampleKind,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
-        let v = if sample_kind == TextureSampleKind::Sint {
+        let mut v = if sample_kind == TextureSampleKind::Sint {
             self.bitcast_kind(val_expr, naga::ScalarKind::Uint, out)
         } else {
             val_expr
         };
         if let AirType::Struct { fields, .. } = self.air.get_type(ret_ty)?.clone() {
             if fields.len() == 2 {
+                v = self.adapt_f32_to_air_float(v, fields[0], out);
                 let nty = self.lower_value_type(ret_ty)?;
                 let zero = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
                 return Ok(self.emit_expr(
@@ -267,6 +268,7 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
         }
+        v = self.adapt_f32_to_air_float(v, ret_ty, out);
         Ok(v)
     }
 
@@ -424,13 +426,14 @@ impl<'a> LowerCtx<'a> {
             .ok_or_else(|| AirError::Lower(format!("'{name}' missing coordinate arg")))?;
         idx += 1;
         let coordinate = self.eval_value(coord_vid, out)?;
+        let coordinate = self.ensure_f32_expr(coordinate, out);
 
         let array_index = if is_array {
             let av = *args
                 .get(idx)
                 .ok_or_else(|| AirError::Lower(format!("'{name}' missing array index arg")))?;
             idx += 1;
-            Some(self.eval_value(av, out)?)
+            Some(self.eval_u32_index(av, out)?)
         } else {
             None
         };
@@ -440,7 +443,8 @@ impl<'a> LowerCtx<'a> {
                 .get(idx)
                 .ok_or_else(|| AirError::Lower(format!("'{name}' missing depth compare ref arg")))?;
             idx += 1;
-            Some(self.eval_value(rv, out)?)
+            let dr = self.eval_value(rv, out)?;
+            Some(self.ensure_f32_expr(dr, out))
         } else {
             None
         };
@@ -576,7 +580,9 @@ impl<'a> LowerCtx<'a> {
                 .get(idx + 1)
                 .ok_or_else(|| AirError::Lower(format!("'{name}' missing ddy gradient arg")))?;
             let x = self.eval_value(ddx_vid, out)?;
+            let x = self.ensure_f32_expr(x, out);
             let y = self.eval_value(ddy_vid, out)?;
+            let y = self.ensure_f32_expr(y, out);
             if depth_ref.is_some() {
                 naga::SampleLevel::Zero
             } else {
@@ -590,6 +596,7 @@ impl<'a> LowerCtx<'a> {
                 naga::SampleLevel::Zero
             } else {
                 let lod = self.eval_value(lod_vid, out)?;
+                let lod = self.ensure_f32_expr(lod, out);
                 naga::SampleLevel::Exact(lod)
             }
         } else {
@@ -605,6 +612,7 @@ impl<'a> LowerCtx<'a> {
                     naga::SampleLevel::Zero
                 } else if let Some(lv) = lod_vid {
                     let le = self.eval_value(lv, out)?;
+                    let le = self.ensure_f32_expr(le, out);
                     naga::SampleLevel::Exact(le)
                 } else {
                     naga::SampleLevel::Zero
@@ -617,6 +625,7 @@ impl<'a> LowerCtx<'a> {
                         naga::SampleLevel::Auto
                     } else {
                         let bias = self.eval_value(lv, out)?;
+                        let bias = self.ensure_f32_expr(bias, out);
                         naga::SampleLevel::Bias(bias)
                     }
                 } else {

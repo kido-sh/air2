@@ -127,6 +127,24 @@ impl<'a> LowerCtx<'a> {
         src_idx: naga::Handle<naga::Expression>,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        if scalar.width == 8
+            && matches!(scalar.kind, naga::ScalarKind::Uint | naga::ScalarKind::Sint)
+        {
+            let u64_val = if scalar.kind == naga::ScalarKind::Sint {
+                self.bitcast_kind(val, naga::ScalarKind::Uint, out)
+            } else {
+                val
+            };
+            let (lo, hi) = self.split_u64_to_u32_pair(u64_val, out);
+            let s_lo = self.emit_sg_emul_shuffle_scalar(lo, naga::Scalar::U32, src_idx, out)?;
+            let s_hi = self.emit_sg_emul_shuffle_scalar(hi, naga::Scalar::U32, src_idx, out)?;
+            let combined = self.combine_u32_pair_to_u64(s_lo, s_hi, out);
+            return Ok(if scalar.kind == naga::ScalarKind::Sint {
+                self.bitcast_kind(combined, naga::ScalarKind::Sint, out)
+            } else {
+                combined
+            });
+        }
         let gv = self.get_or_create_sg_emul_var()?;
         let scratch_base = self.add_pre_emit(naga::Expression::GlobalVariable(gv));
         let local_idx = self.ensure_naga_builtin_arg(AirBuiltin::LocalInvocationIndex)?;
@@ -212,53 +230,83 @@ impl<'a> LowerCtx<'a> {
         scalar: naga::Scalar,
         out: &mut naga::Block,
     ) -> naga::Handle<naga::Expression> {
-        match (op, scalar.kind) {
-            (naga::SubgroupOperation::Add | naga::SubgroupOperation::Or | naga::SubgroupOperation::Xor, naga::ScalarKind::Float) => {
+        match (op, scalar.kind, scalar.width) {
+            (naga::SubgroupOperation::Add | naga::SubgroupOperation::Or | naga::SubgroupOperation::Xor, naga::ScalarKind::Float, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)))
             }
-            (naga::SubgroupOperation::Add | naga::SubgroupOperation::Or | naga::SubgroupOperation::Xor, naga::ScalarKind::Sint) => {
+            (naga::SubgroupOperation::Add | naga::SubgroupOperation::Or | naga::SubgroupOperation::Xor, naga::ScalarKind::Sint, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::I64(0)))
+            }
+            (naga::SubgroupOperation::Add | naga::SubgroupOperation::Or | naga::SubgroupOperation::Xor, naga::ScalarKind::Sint, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::I32(0)))
             }
-            (naga::SubgroupOperation::Add | naga::SubgroupOperation::Or | naga::SubgroupOperation::Xor, _) => {
+            (naga::SubgroupOperation::Add | naga::SubgroupOperation::Or | naga::SubgroupOperation::Xor, _, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U64(0)))
+            }
+            (naga::SubgroupOperation::Add | naga::SubgroupOperation::Or | naga::SubgroupOperation::Xor, _, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)))
             }
-            (naga::SubgroupOperation::Mul, naga::ScalarKind::Float) => {
+            (naga::SubgroupOperation::Mul, naga::ScalarKind::Float, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(1.0)))
             }
-            (naga::SubgroupOperation::Mul, naga::ScalarKind::Sint) => {
+            (naga::SubgroupOperation::Mul, naga::ScalarKind::Sint, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::I64(1)))
+            }
+            (naga::SubgroupOperation::Mul, naga::ScalarKind::Sint, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::I32(1)))
             }
-            (naga::SubgroupOperation::Mul, _) => {
+            (naga::SubgroupOperation::Mul, _, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U64(1)))
+            }
+            (naga::SubgroupOperation::Mul, _, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)))
             }
-            (naga::SubgroupOperation::And, naga::ScalarKind::Sint) => {
+            (naga::SubgroupOperation::And, naga::ScalarKind::Sint, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::I64(-1)))
+            }
+            (naga::SubgroupOperation::And, naga::ScalarKind::Sint, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::I32(-1)))
             }
-            (naga::SubgroupOperation::And, _) => {
+            (naga::SubgroupOperation::And, _, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U64(u64::MAX)))
+            }
+            (naga::SubgroupOperation::And, _, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(u32::MAX)))
             }
-            (naga::SubgroupOperation::Any, _) => {
+            (naga::SubgroupOperation::Any, _, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(false)))
             }
-            (naga::SubgroupOperation::All, _) => {
+            (naga::SubgroupOperation::All, _, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::Bool(true)))
             }
-            (naga::SubgroupOperation::Min, naga::ScalarKind::Float) => {
+            (naga::SubgroupOperation::Min, naga::ScalarKind::Float, _) => {
                 self.emit_f32_lit(f32::INFINITY, out)
             }
-            (naga::SubgroupOperation::Min, naga::ScalarKind::Sint) => {
+            (naga::SubgroupOperation::Min, naga::ScalarKind::Sint, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::I64(i64::MAX)))
+            }
+            (naga::SubgroupOperation::Min, naga::ScalarKind::Sint, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::I32(i32::MAX)))
             }
-            (naga::SubgroupOperation::Min, _) => {
+            (naga::SubgroupOperation::Min, _, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U64(u64::MAX)))
+            }
+            (naga::SubgroupOperation::Min, _, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(u32::MAX)))
             }
-            (naga::SubgroupOperation::Max, naga::ScalarKind::Float) => {
+            (naga::SubgroupOperation::Max, naga::ScalarKind::Float, _) => {
                 self.emit_f32_lit(f32::NEG_INFINITY, out)
             }
-            (naga::SubgroupOperation::Max, naga::ScalarKind::Sint) => {
+            (naga::SubgroupOperation::Max, naga::ScalarKind::Sint, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::I64(i64::MIN)))
+            }
+            (naga::SubgroupOperation::Max, naga::ScalarKind::Sint, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::I32(i32::MIN)))
             }
-            (naga::SubgroupOperation::Max, _) => {
+            (naga::SubgroupOperation::Max, _, 8) => {
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U64(0)))
+            }
+            (naga::SubgroupOperation::Max, _, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)))
             }
         }
@@ -788,6 +836,31 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn subgroup_op_type(
+        &mut self,
+        ret_ty: TypeId,
+    ) -> Result<(naga::Handle<naga::Type>, bool), AirError> {
+        if self.use_native_f16() && self.is_half_scalar_or_vec(ret_ty) {
+            let f32_ty = match self.air.get_type(ret_ty)? {
+                AirType::Vector { len, .. } => {
+                    let vs = super::to_vec_size(*len)?;
+                    super::add_type(
+                        &mut self.module,
+                        naga::TypeInner::Vector {
+                            size: vs,
+                            scalar: naga::Scalar::F32,
+                        },
+                        None,
+                    )
+                }
+                _ => self.ty_f32,
+            };
+            Ok((f32_ty, true))
+        } else {
+            Ok((self.lower_value_type(ret_ty)?, false))
+        }
+    }
+
     pub(super) fn try_emit_quad_intrinsic(
         &mut self,
         name: &str,
@@ -797,7 +870,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Option<naga::Handle<naga::Expression>>, AirError> {
         let stem = name.strip_prefix("air.quad_").unwrap_or("");
         let base = stem.split('.').next().unwrap_or("");
-        let nty = self.lower_value_type(ret_ty)?;
+        let (nty, widen_f16) = self.subgroup_op_type(ret_ty)?;
         let baseline = self.options.effective_matrix_tier() == SubgroupMatrixTier::Baseline;
 
         if matches!(
@@ -816,6 +889,11 @@ impl<'a> LowerCtx<'a> {
                     _ => unreachable!(),
                 };
                 let raw_arg = self.eval_value(args[0], out)?;
+                let raw_arg = if widen_f16 {
+                    self.ensure_f32_expr(raw_arg, out)
+                } else {
+                    raw_arg
+                };
                 let is_signed_minmax = matches!(base, "min" | "max") && stem.contains(".s.");
                 if is_signed_minmax {
                     let s_arg = self.as_signed(raw_arg, ret_ty, out)?;
@@ -839,10 +917,20 @@ impl<'a> LowerCtx<'a> {
                     4,
                     out,
                 )?;
-                return Ok(Some(self.mask_narrow_uint(res, ret_ty, out)?));
+                let res = if widen_f16 {
+                    self.adapt_f32_to_air_float(res, ret_ty, out)
+                } else {
+                    self.mask_narrow_uint(res, ret_ty, out)?
+                };
+                return Ok(Some(res));
             }
             self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
-            let mut cur = self.eval_value(args[0], out)?;
+            let raw_cur = self.eval_value(args[0], out)?;
+            let mut cur = if widen_f16 {
+                self.ensure_f32_expr(raw_cur, out)
+            } else {
+                raw_cur
+            };
             let is_signed_minmax = matches!(base, "min" | "max") && stem.contains(".s.");
             for mask in [1u32, 2u32] {
                 let mask_lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(mask)));
@@ -933,12 +1021,22 @@ impl<'a> LowerCtx<'a> {
                     _ => unreachable!(),
                 };
             }
-            return Ok(Some(cur));
+            let res = if widen_f16 {
+                self.adapt_f32_to_air_float(cur, ret_ty, out)
+            } else {
+                cur
+            };
+            return Ok(Some(res));
         }
 
         if base == "broadcast" && args.len() >= 2 {
             let argument = self.eval_value(args[0], out)?;
-            let idx = self.eval_value(args[1], out)?;
+            let argument = if widen_f16 {
+                self.ensure_f32_expr(argument, out)
+            } else {
+                argument
+            };
+            let idx = self.eval_u32_index(args[1], out)?;
             let mask_base = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(!3u32)));
             let mask_q = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(3u32)));
             if baseline {
@@ -968,9 +1066,12 @@ impl<'a> LowerCtx<'a> {
                     },
                 );
                 let src_idx = self.emit_sg_emul_clamped_idx(raw_src, local_idx, 4, out);
-                return Ok(Some(
-                    self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?,
-                ));
+                let res = self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?;
+                return Ok(Some(if widen_f16 {
+                    self.adapt_f32_to_air_float(res, ret_ty, out)
+                } else {
+                    res
+                }));
             }
             self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
             let lane = self.ensure_naga_builtin_arg(AirBuiltin::SubgroupLocalInvocationId)?;
@@ -1007,12 +1108,21 @@ impl<'a> LowerCtx<'a> {
                 },
                 naga::Span::UNDEFINED,
             );
-            return Ok(Some(res));
+            return Ok(Some(if widen_f16 {
+                self.adapt_f32_to_air_float(res, ret_ty, out)
+            } else {
+                res
+            }));
         }
 
         if base == "shuffle_xor" && args.len() >= 2 {
             let argument = self.eval_value(args[0], out)?;
-            let idx = self.eval_value(args[1], out)?;
+            let argument = if widen_f16 {
+                self.ensure_f32_expr(argument, out)
+            } else {
+                argument
+            };
+            let idx = self.eval_u32_index(args[1], out)?;
             let mask_q = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(3u32)));
             let qxor = self.emit_expr(
                 out,
@@ -1033,9 +1143,12 @@ impl<'a> LowerCtx<'a> {
                     },
                 );
                 let src_idx = self.emit_sg_emul_clamped_idx(raw_src, local_idx, 4, out);
-                return Ok(Some(
-                    self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?,
-                ));
+                let res = self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?;
+                return Ok(Some(if widen_f16 {
+                    self.adapt_f32_to_air_float(res, ret_ty, out)
+                } else {
+                    res
+                }));
             }
             self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
             let res = self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: nty });
@@ -1047,7 +1160,11 @@ impl<'a> LowerCtx<'a> {
                 },
                 naga::Span::UNDEFINED,
             );
-            return Ok(Some(res));
+            return Ok(Some(if widen_f16 {
+                self.adapt_f32_to_air_float(res, ret_ty, out)
+            } else {
+                res
+            }));
         }
 
         Ok(None)
@@ -1063,7 +1180,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Option<naga::Handle<naga::Expression>>, AirError> {
         let stem = name.strip_prefix("air.simd_").unwrap_or("");
         let base = stem.split('.').next().unwrap_or("");
-        let nty = self.lower_value_type(ret_ty)?;
+        let (nty, widen_f16) = self.subgroup_op_type(ret_ty)?;
         let baseline = self.options.effective_matrix_tier() == SubgroupMatrixTier::Baseline;
 
         // Subgroup ballot (`air.simd_ballot.i64` / `air.simd_ballot.*`).
@@ -1106,6 +1223,17 @@ impl<'a> LowerCtx<'a> {
                     32,
                     out,
                 )?;
+                if self.use_native_i64() && matches!(self.air.get_type(ret_ty), Ok(AirType::Int(64)))
+                {
+                    self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                    return Ok(Some(self.emit_expr(
+                        out,
+                        naga::Expression::As {
+                            expr: mask,
+                            target: naga::Scalar::U64,
+                        },
+                    )));
+                }
                 return Ok(Some(mask));
             }
             self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
@@ -1125,10 +1253,6 @@ impl<'a> LowerCtx<'a> {
                 },
             );
             if matches!(self.air.get_type(ret_ty), Ok(AirType::Int(64))) {
-                // `subgroupBallot` returns `vec4<u32>` where `.x` holds lanes 0..31 and `.y`
-                // holds lanes 32..63 (guaranteed 0 on 32-lane GPUs). Preserve `.y` as the
-                // upper 32 bits so `mask >> 32u`, 64-bit stores, bitcasts, and popcount match
-                // exact 64-bit ballot semantics without requiring native Int64.
                 let high32 = self.emit_expr(
                     out,
                     naga::Expression::AccessIndex {
@@ -1136,6 +1260,9 @@ impl<'a> LowerCtx<'a> {
                         index: 1,
                     },
                 );
+                if self.use_native_i64() {
+                    return Ok(Some(self.combine_u32_pair_to_u64(low32, high32, out)));
+                }
                 *out_i64_hi = Some(high32);
             }
             return Ok(Some(low32));
@@ -1204,7 +1331,12 @@ impl<'a> LowerCtx<'a> {
             ) {
                 self.eval_bool(args[0], out)?
             } else {
-                self.eval_value(args[0], out)?
+                let v = self.eval_value(args[0], out)?;
+                if widen_f16 {
+                    self.ensure_f32_expr(v, out)
+                } else {
+                    v
+                }
             };
             let signed_minmax =
                 matches!(base, "min" | "max") && stem.contains(".s.");
@@ -1217,6 +1349,9 @@ impl<'a> LowerCtx<'a> {
                     return Ok(Some(self.mask_narrow_uint(u, ret_ty, out)?));
                 }
                 let res = self.emit_sg_emul_collective(op, collective_op, raw_arg, nty, 32, out)?;
+                if widen_f16 {
+                    return Ok(Some(self.adapt_f32_to_air_float(res, ret_ty, out)));
+                }
                 if matches!(self.air.get_type(ret_ty), Ok(AirType::Int(bits)) if *bits < 32 && *bits > 1) {
                     return Ok(Some(self.mask_narrow_uint(res, ret_ty, out)?));
                 }
@@ -1249,7 +1384,11 @@ impl<'a> LowerCtx<'a> {
                 },
                 naga::Span::UNDEFINED,
             );
-            return Ok(Some(res));
+            return Ok(Some(if widen_f16 {
+                self.adapt_f32_to_air_float(res, ret_ty, out)
+            } else {
+                res
+            }));
         }
 
         // Subgroup shuffles & broadcasts.
@@ -1277,13 +1416,26 @@ impl<'a> LowerCtx<'a> {
             match base {
                 "broadcast_first" => {
                     let argument = self.eval_value(args[0], out)?;
-                    return Ok(Some(
-                        self.emit_sg_emul_shuffle(argument, nty, sg_base, out)?,
-                    ));
+                    let argument = if widen_f16 {
+                        self.ensure_f32_expr(argument, out)
+                    } else {
+                        argument
+                    };
+                    let res = self.emit_sg_emul_shuffle(argument, nty, sg_base, out)?;
+                    return Ok(Some(if widen_f16 {
+                        self.adapt_f32_to_air_float(res, ret_ty, out)
+                    } else {
+                        res
+                    }));
                 }
                 "broadcast" | "shuffle" if args.len() >= 2 => {
                     let argument = self.eval_value(args[0], out)?;
-                    let idx = self.eval_value(args[1], out)?;
+                    let argument = if widen_f16 {
+                        self.ensure_f32_expr(argument, out)
+                    } else {
+                        argument
+                    };
+                    let idx = self.eval_u32_index(args[1], out)?;
                     let masked = self.emit_expr(
                         out,
                         naga::Expression::Binary {
@@ -1301,13 +1453,21 @@ impl<'a> LowerCtx<'a> {
                         },
                     );
                     let src_idx = self.emit_sg_emul_clamped_idx(raw_src, local_idx, 32, out);
-                    return Ok(Some(
-                        self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?,
-                    ));
+                    let res = self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?;
+                    return Ok(Some(if widen_f16 {
+                        self.adapt_f32_to_air_float(res, ret_ty, out)
+                    } else {
+                        res
+                    }));
                 }
                 "shuffle_xor" if args.len() >= 2 => {
                     let argument = self.eval_value(args[0], out)?;
-                    let mask = self.eval_value(args[1], out)?;
+                    let argument = if widen_f16 {
+                        self.ensure_f32_expr(argument, out)
+                    } else {
+                        argument
+                    };
+                    let mask = self.eval_u32_index(args[1], out)?;
                     let masked = self.emit_expr(
                         out,
                         naga::Expression::Binary {
@@ -1333,13 +1493,21 @@ impl<'a> LowerCtx<'a> {
                         },
                     );
                     let src_idx = self.emit_sg_emul_clamped_idx(raw_src, local_idx, 32, out);
-                    return Ok(Some(
-                        self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?,
-                    ));
+                    let res = self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?;
+                    return Ok(Some(if widen_f16 {
+                        self.adapt_f32_to_air_float(res, ret_ty, out)
+                    } else {
+                        res
+                    }));
                 }
                 "shuffle_down" if args.len() >= 2 => {
                     let argument = self.eval_value(args[0], out)?;
-                    let delta = self.eval_value(args[1], out)?;
+                    let argument = if widen_f16 {
+                        self.ensure_f32_expr(argument, out)
+                    } else {
+                        argument
+                    };
+                    let delta = self.eval_u32_index(args[1], out)?;
                     let delta_ok = self.emit_expr(
                         out,
                         naga::Expression::Binary {
@@ -1411,13 +1579,21 @@ impl<'a> LowerCtx<'a> {
                             reject: local_idx,
                         },
                     );
-                    return Ok(Some(
-                        self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?,
-                    ));
+                    let res = self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?;
+                    return Ok(Some(if widen_f16 {
+                        self.adapt_f32_to_air_float(res, ret_ty, out)
+                    } else {
+                        res
+                    }));
                 }
                 "shuffle_up" if args.len() >= 2 => {
                     let argument = self.eval_value(args[0], out)?;
-                    let delta = self.eval_value(args[1], out)?;
+                    let argument = if widen_f16 {
+                        self.ensure_f32_expr(argument, out)
+                    } else {
+                        argument
+                    };
+                    let delta = self.eval_u32_index(args[1], out)?;
                     let in_bounds = self.emit_expr(
                         out,
                         naga::Expression::Binary {
@@ -1442,16 +1618,29 @@ impl<'a> LowerCtx<'a> {
                             reject: local_idx,
                         },
                     );
-                    return Ok(Some(
-                        self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?,
-                    ));
+                    let res = self.emit_sg_emul_shuffle(argument, nty, src_idx, out)?;
+                    return Ok(Some(if widen_f16 {
+                        self.adapt_f32_to_air_float(res, ret_ty, out)
+                    } else {
+                        res
+                    }));
                 }
                 "shuffle_and_fill_up" | "shuffle_and_fill_down" if args.len() >= 4 => {
                     let is_up = base == "shuffle_and_fill_up";
                     let data = self.eval_value(args[0], out)?;
+                    let data = if widen_f16 {
+                        self.ensure_f32_expr(data, out)
+                    } else {
+                        data
+                    };
                     let fill = self.eval_value(args[1], out)?;
-                    let delta = self.eval_value(args[2], out)?;
-                    let modulo_raw = self.eval_value(args[3], out)?;
+                    let fill = if widen_f16 {
+                        self.ensure_f32_expr(fill, out)
+                    } else {
+                        fill
+                    };
+                    let delta = self.eval_u32_index(args[2], out)?;
+                    let modulo_raw = self.eval_u32_index(args[3], out)?;
                     let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
                     let modulo = self.emit_expr(
                         out,
@@ -1600,7 +1789,11 @@ impl<'a> LowerCtx<'a> {
                             reject: from_data,
                         },
                     );
-                    return Ok(Some(res));
+                    return Ok(Some(if widen_f16 {
+                        self.adapt_f32_to_air_float(res, ret_ty, out)
+                    } else {
+                        res
+                    }));
                 }
                 _ => return Ok(None),
             }
@@ -1609,23 +1802,23 @@ impl<'a> LowerCtx<'a> {
         let mode = match base {
             "broadcast_first" => Some(naga::GatherMode::BroadcastFirst),
             "broadcast" if args.len() >= 2 => {
-                let idx = self.eval_value(args[1], out)?;
+                let idx = self.eval_u32_index(args[1], out)?;
                 Some(naga::GatherMode::Broadcast(idx))
             }
             "shuffle" if args.len() >= 2 => {
-                let idx = self.eval_value(args[1], out)?;
+                let idx = self.eval_u32_index(args[1], out)?;
                 Some(naga::GatherMode::Shuffle(idx))
             }
             "shuffle_xor" if args.len() >= 2 => {
-                let idx = self.eval_value(args[1], out)?;
+                let idx = self.eval_u32_index(args[1], out)?;
                 Some(naga::GatherMode::ShuffleXor(idx))
             }
             "shuffle_down" if args.len() >= 2 => {
-                let idx = self.eval_value(args[1], out)?;
+                let idx = self.eval_u32_index(args[1], out)?;
                 Some(naga::GatherMode::ShuffleDown(idx))
             }
             "shuffle_up" if args.len() >= 2 => {
-                let idx = self.eval_value(args[1], out)?;
+                let idx = self.eval_u32_index(args[1], out)?;
                 Some(naga::GatherMode::ShuffleUp(idx))
             }
             _ => None,
@@ -1633,6 +1826,11 @@ impl<'a> LowerCtx<'a> {
             if let Some(m) = mode {
                 self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
                 let argument = self.eval_value(args[0], out)?;
+                let argument = if widen_f16 {
+                    self.ensure_f32_expr(argument, out)
+                } else {
+                    argument
+                };
                 let res = self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: nty });
                 out.push(
                     naga::Statement::SubgroupGather {
@@ -1642,15 +1840,29 @@ impl<'a> LowerCtx<'a> {
                     },
                     naga::Span::UNDEFINED,
                 );
-                return Ok(Some(res));
+                return Ok(Some(if widen_f16 {
+                    self.adapt_f32_to_air_float(res, ret_ty, out)
+                } else {
+                    res
+                }));
             }
             if matches!(base, "shuffle_and_fill_up" | "shuffle_and_fill_down") && args.len() >= 4 {
                 self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
                 let is_up = base == "shuffle_and_fill_up";
                 let data = self.eval_value(args[0], out)?;
+                let data = if widen_f16 {
+                    self.ensure_f32_expr(data, out)
+                } else {
+                    data
+                };
                 let fill = self.eval_value(args[1], out)?;
-                let delta = self.eval_value(args[2], out)?;
-                let modulo_raw = self.eval_value(args[3], out)?;
+                let fill = if widen_f16 {
+                    self.ensure_f32_expr(fill, out)
+                } else {
+                    fill
+                };
+                let delta = self.eval_u32_index(args[2], out)?;
+                let modulo_raw = self.eval_u32_index(args[3], out)?;
                 let lane = self.ensure_naga_builtin_arg(AirBuiltin::SubgroupLocalInvocationId)?;
                 let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
                 let modulo = self.emit_expr(
@@ -1784,7 +1996,11 @@ impl<'a> LowerCtx<'a> {
                         reject: from_data,
                     },
                 );
-                return Ok(Some(res));
+                return Ok(Some(if widen_f16 {
+                    self.adapt_f32_to_air_float(res, ret_ty, out)
+                } else {
+                    res
+                }));
             }
             Ok(None)
     }

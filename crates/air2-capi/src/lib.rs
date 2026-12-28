@@ -14,6 +14,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod msl;
@@ -547,7 +548,7 @@ fn detect_shader_stage(input: &[u8], is_metallib: bool, name: &str) -> Option<Sh
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct ComputeRoutingHints {
     uses_texture_or_sampler: bool,
     uses_ray_query: bool,
@@ -634,6 +635,139 @@ where
     }
 }
 
+/// Deterministic SPIR-V backend routing decision for a single shader compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpirvBackendChoice {
+    /// Shader requires `air2-naga` (graphics, textures/samplers, ray queries, visible functions).
+    NagaRequired,
+    /// Compute shader tries `air2-naga` first for PushConstant immediate promotion, falling
+    /// back to `air2-llvm` if no immediate buffer is promoted or lowering fails.
+    NagaImmediatePreferred,
+    /// Compute shader routes directly to `air2-llvm` (simdgroup matrix, non-32-lane/no-Int64
+    /// subgroup ops, or immediate promotion disabled).
+    LlvmDirect,
+    /// Build has no `llvm` feature enabled; compute shader routes unconditionally to `air2-naga`.
+    NagaOnlyNoLlvm,
+}
+
+/// Reason a speculative `NagaImmediatePreferred` attempt fell back to `air2-llvm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingFallbackReason {
+    None,
+    NagaImmediateNotPromoted,
+    NagaImmediateError,
+}
+
+/// Snapshot of process-wide SPIR-V backend routing and fallback counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoutingTelemetrySnapshot {
+    pub naga_required: u64,
+    pub naga_immediate_used: u64,
+    pub naga_immediate_fallback_not_promoted: u64,
+    pub naga_immediate_fallback_error: u64,
+    pub llvm_direct: u64,
+    pub naga_only: u64,
+}
+
+struct RoutingTelemetryCounters {
+    naga_required: AtomicU64,
+    naga_immediate_used: AtomicU64,
+    naga_immediate_fallback_not_promoted: AtomicU64,
+    naga_immediate_fallback_error: AtomicU64,
+    llvm_direct: AtomicU64,
+    naga_only: AtomicU64,
+}
+
+static ROUTING_TELEMETRY: RoutingTelemetryCounters = RoutingTelemetryCounters {
+    naga_required: AtomicU64::new(0),
+    naga_immediate_used: AtomicU64::new(0),
+    naga_immediate_fallback_not_promoted: AtomicU64::new(0),
+    naga_immediate_fallback_error: AtomicU64::new(0),
+    llvm_direct: AtomicU64::new(0),
+    naga_only: AtomicU64::new(0),
+};
+
+/// Read the current process-wide SPIR-V backend routing telemetry counters.
+pub fn routing_telemetry_snapshot() -> RoutingTelemetrySnapshot {
+    RoutingTelemetrySnapshot {
+        naga_required: ROUTING_TELEMETRY.naga_required.load(Ordering::Relaxed),
+        naga_immediate_used: ROUTING_TELEMETRY
+            .naga_immediate_used
+            .load(Ordering::Relaxed),
+        naga_immediate_fallback_not_promoted: ROUTING_TELEMETRY
+            .naga_immediate_fallback_not_promoted
+            .load(Ordering::Relaxed),
+        naga_immediate_fallback_error: ROUTING_TELEMETRY
+            .naga_immediate_fallback_error
+            .load(Ordering::Relaxed),
+        llvm_direct: ROUTING_TELEMETRY.llvm_direct.load(Ordering::Relaxed),
+        naga_only: ROUTING_TELEMETRY.naga_only.load(Ordering::Relaxed),
+    }
+}
+
+fn trace_routing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("AIR2_TRACE_ROUTING")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
+
+fn choose_spirv_backend(
+    stage: Option<ShaderStageKind>,
+    hints: ComputeRoutingHints,
+    caps: &TargetCaps,
+    has_llvm: bool,
+) -> SpirvBackendChoice {
+    let route_to_naga = matches!(
+        stage,
+        Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
+    ) || hints.uses_texture_or_sampler
+        || hints.uses_ray_query
+        || hints.uses_visible_functions;
+    if route_to_naga {
+        return SpirvBackendChoice::NagaRequired;
+    }
+    if !has_llvm {
+        return SpirvBackendChoice::NagaOnlyNoLlvm;
+    }
+    // Keep simdgroup_matrix and non-32-lane / no-Int64 subgroup compute kernels on the LLVM
+    // SPIR-V backend when available so cooperative-matrix lowering, 16/64/128-lane emulation,
+    // and no-Int64 ballot narrowing are preserved instead of opportunistic push-constant routing.
+    let prefer_llvm_compute = stage == Some(ShaderStageKind::Compute)
+        && (hints.uses_simdgroup_matrix
+            || (hints.uses_subgroup_ops
+                && (caps.subgroup_size != 32 || !caps.has_int64 || caps.subgroup_ops == 0)));
+    if caps.max_immediate_bytes > 0 && !prefer_llvm_compute {
+        SpirvBackendChoice::NagaImmediatePreferred
+    } else {
+        SpirvBackendChoice::LlvmDirect
+    }
+}
+
+fn spirv_compile_options_from_caps(
+    stage: Option<ShaderStageKind>,
+    caps: &TargetCaps,
+) -> CompileOptions {
+    let matrix_tier = if caps.subgroup_size == 32 && caps.subgroup_ops != 0 {
+        air2_core::SubgroupMatrixTier::Subgroups
+    } else {
+        air2_core::SubgroupMatrixTier::Baseline
+    };
+    let mut opts = CompileOptions {
+        local_size_spec_id_base: if stage == Some(ShaderStageKind::Compute) || stage.is_none() {
+            caps.effective_local_size_spec_id_base()
+        } else {
+            0
+        },
+        matrix_tier,
+        ..Default::default()
+    };
+    opts.apply_spirv_target_caps(caps);
+    opts
+}
+
 fn compile_spirv_impl(
     input: &[u8],
     is_metallib: bool,
@@ -651,70 +785,38 @@ fn compile_spirv_impl(
             "shader uses raytracing queries but target caps.has_ray_query is false".to_string(),
         ));
     }
-    let route_to_naga = matches!(
-        stage,
-        Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
-    ) || hints.uses_texture_or_sampler
-        || hints.uses_ray_query
-        || hints.uses_visible_functions;
 
-    // Keep simdgroup_matrix and non-32-lane / no-Int64 subgroup compute kernels on the LLVM
-    // SPIR-V backend when available so cooperative-matrix lowering, 16/64/128-lane emulation,
-    // and no-Int64 ballot narrowing are preserved instead of opportunistic push-constant routing.
-    let prefer_llvm_compute = cfg!(feature = "llvm")
-        && stage == Some(ShaderStageKind::Compute)
-        && !route_to_naga
-        && (hints.uses_simdgroup_matrix
-            || (hints.uses_subgroup_ops
-                && (caps.subgroup_size != 32 || !caps.has_int64 || caps.subgroup_ops == 0)));
+    let choice = choose_spirv_backend(stage, hints, caps, cfg!(feature = "llvm"));
+    let mut fallback_reason = RoutingFallbackReason::None;
 
-    if route_to_naga || (caps.max_immediate_bytes > 0 && !prefer_llvm_compute) {
-        let matrix_tier = if caps.subgroup_size == 32 && caps.subgroup_ops != 0 {
-            air2_core::SubgroupMatrixTier::Subgroups
-        } else {
-            air2_core::SubgroupMatrixTier::Baseline
-        };
-        let mut opts = CompileOptions {
-            local_size_spec_id_base: if stage == Some(ShaderStageKind::Compute) {
-                caps.effective_local_size_spec_id_base()
-            } else {
-                0
-            },
-            matrix_tier,
-            max_immediate_bytes: caps.max_immediate_bytes,
-            allow_stencil_export: caps.has_stencil_export,
-            ..Default::default()
-        };
-        if caps.max_workgroup_memory > 0 {
-            opts.max_workgroup_memory = caps.max_workgroup_memory;
-            opts.dynamic_threadgroup_bytes = opts
-                .dynamic_threadgroup_bytes
-                .min(caps.max_workgroup_memory);
-        }
+    if matches!(
+        choice,
+        SpirvBackendChoice::NagaRequired
+            | SpirvBackendChoice::NagaImmediatePreferred
+            | SpirvBackendChoice::NagaOnlyNoLlvm
+    ) {
+        let opts = spirv_compile_options_from_caps(stage, caps);
         let naga_res = if is_metallib {
             air2_naga::compile_metallib_shader_to_spirv(input, kernel_name, stage, &opts)
         } else {
             air2_naga::compile_bitcode_shader_to_spirv(input, kernel_name, stage, &opts)
         };
-        if route_to_naga {
-            let compiled = naga_res?;
-            let binding_mask = compiled.binding_mask();
-            let readonly_mask = compiled.readonly_mask();
-            let ginfo = graphics_info_from_reflection(&compiled.graphics, compiled.immediate_buffer);
-            return Ok((
-                CompiledOutput {
-                    bytes: compiled.to_bytes(),
-                    target_format: TARGET_SPIRV,
-                    binding_mask,
-                    readonly_mask,
-                    workgroup_size: compiled.workgroup_size,
-                    entry_point: compiled.entry_point,
-                },
-                ginfo,
-            ));
-        }
-        if let Ok(compiled) = naga_res {
-            if compiled.immediate_buffer.is_some() {
+        match choice {
+            SpirvBackendChoice::NagaRequired | SpirvBackendChoice::NagaOnlyNoLlvm => {
+                if choice == SpirvBackendChoice::NagaRequired {
+                    ROUTING_TELEMETRY
+                        .naga_required
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    ROUTING_TELEMETRY.naga_only.fetch_add(1, Ordering::Relaxed);
+                }
+                if trace_routing_enabled() {
+                    eprintln!(
+                        "[air2-routing] shader={kernel_name} choice={choice:?} int64={} f16={} s16={}",
+                        opts.has_int64, opts.has_float16, opts.has_storage_16bit
+                    );
+                }
+                let compiled = naga_res?;
                 let binding_mask = compiled.binding_mask();
                 let readonly_mask = compiled.readonly_mask();
                 let ginfo =
@@ -731,11 +833,71 @@ fn compile_spirv_impl(
                     ginfo,
                 ));
             }
+            SpirvBackendChoice::NagaImmediatePreferred => match naga_res {
+                Ok(compiled) if compiled.immediate_buffer.is_some() => {
+                    ROUTING_TELEMETRY
+                        .naga_immediate_used
+                        .fetch_add(1, Ordering::Relaxed);
+                    if trace_routing_enabled() {
+                        eprintln!(
+                            "[air2-routing] shader={kernel_name} choice=NagaImmediatePreferred promoted=true"
+                        );
+                    }
+                    let binding_mask = compiled.binding_mask();
+                    let readonly_mask = compiled.readonly_mask();
+                    let ginfo = graphics_info_from_reflection(
+                        &compiled.graphics,
+                        compiled.immediate_buffer,
+                    );
+                    return Ok((
+                        CompiledOutput {
+                            bytes: compiled.to_bytes(),
+                            target_format: TARGET_SPIRV,
+                            binding_mask,
+                            readonly_mask,
+                            workgroup_size: compiled.workgroup_size,
+                            entry_point: compiled.entry_point,
+                        },
+                        ginfo,
+                    ));
+                }
+                Ok(_) => {
+                    fallback_reason = RoutingFallbackReason::NagaImmediateNotPromoted;
+                    ROUTING_TELEMETRY
+                        .naga_immediate_fallback_not_promoted
+                        .fetch_add(1, Ordering::Relaxed);
+                    if trace_routing_enabled() {
+                        eprintln!(
+                            "[air2-routing] shader={kernel_name} fallback=Llvm reason={fallback_reason:?}"
+                        );
+                    }
+                }
+                Err(err) => {
+                    fallback_reason = RoutingFallbackReason::NagaImmediateError;
+                    ROUTING_TELEMETRY
+                        .naga_immediate_fallback_error
+                        .fetch_add(1, Ordering::Relaxed);
+                    if trace_routing_enabled() {
+                        eprintln!(
+                            "[air2-routing] shader={kernel_name} fallback=Llvm reason={fallback_reason:?} err={err}"
+                        );
+                    }
+                }
+            },
+            SpirvBackendChoice::LlvmDirect => unreachable!(),
         }
     }
 
     #[cfg(feature = "llvm")]
     {
+        if fallback_reason == RoutingFallbackReason::None {
+            ROUTING_TELEMETRY
+                .llvm_direct
+                .fetch_add(1, Ordering::Relaxed);
+            if trace_routing_enabled() {
+                eprintln!("[air2-routing] shader={kernel_name} choice=LlvmDirect");
+            }
+        }
         let compiled = if is_metallib {
             air2_llvm::compile_metallib_to_spirv(input, kernel_name, caps)?
         } else {
@@ -755,37 +917,8 @@ fn compile_spirv_impl(
     }
     #[cfg(not(feature = "llvm"))]
     {
-        let mut opts = CompileOptions {
-            local_size_spec_id_base: caps.effective_local_size_spec_id_base(),
-            max_immediate_bytes: caps.max_immediate_bytes,
-            allow_stencil_export: caps.has_stencil_export,
-            ..Default::default()
-        };
-        if caps.max_workgroup_memory > 0 {
-            opts.max_workgroup_memory = caps.max_workgroup_memory;
-            opts.dynamic_threadgroup_bytes = opts
-                .dynamic_threadgroup_bytes
-                .min(caps.max_workgroup_memory);
-        }
-        let compiled = if is_metallib {
-            air2_naga::compile_metallib_shader_to_spirv(input, kernel_name, stage, &opts)?
-        } else {
-            air2_naga::compile_bitcode_shader_to_spirv(input, kernel_name, stage, &opts)?
-        };
-        let binding_mask = compiled.binding_mask();
-        let readonly_mask = compiled.readonly_mask();
-        let ginfo = graphics_info_from_reflection(&compiled.graphics, compiled.immediate_buffer);
-        Ok((
-            CompiledOutput {
-                bytes: compiled.to_bytes(),
-                target_format: TARGET_SPIRV,
-                binding_mask,
-                readonly_mask,
-                workgroup_size: compiled.workgroup_size,
-                entry_point: compiled.entry_point,
-            },
-            ginfo,
-        ))
+        let _ = fallback_reason;
+        unreachable!("NagaOnlyNoLlvm returns directly above when llvm feature is disabled")
     }
 }
 
@@ -2384,5 +2517,111 @@ entry:
             .unwrap();
         assert_eq!(plain_entry, "main");
         unsafe { air2_result_free(&mut res_plain) };
+    }
+
+    #[test]
+    fn spirv_backend_routing_decision_caps_plumbing_and_telemetry() {
+        let vk = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+        let v3d = TargetCaps::from_profile(TargetProfile::BroadcomV3d);
+        let plain = ComputeRoutingHints::default();
+
+        // Graphics and texture/ray-query/visible-function shaders always require air2-naga.
+        assert_eq!(
+            choose_spirv_backend(Some(ShaderStageKind::Vertex), plain, &vk, true),
+            SpirvBackendChoice::NagaRequired
+        );
+        assert_eq!(
+            choose_spirv_backend(
+                Some(ShaderStageKind::Compute),
+                ComputeRoutingHints {
+                    uses_texture_or_sampler: true,
+                    ..Default::default()
+                },
+                &vk,
+                true,
+            ),
+            SpirvBackendChoice::NagaRequired
+        );
+        // Without LLVM feature, plain compute routes directly to air2-naga.
+        assert_eq!(
+            choose_spirv_backend(Some(ShaderStageKind::Compute), plain, &vk, false),
+            SpirvBackendChoice::NagaOnlyNoLlvm
+        );
+        // With LLVM feature and max_immediate_bytes == 0, plain compute routes to LLVM.
+        assert_eq!(
+            choose_spirv_backend(Some(ShaderStageKind::Compute), plain, &vk, true),
+            SpirvBackendChoice::LlvmDirect
+        );
+        // With max_immediate_bytes > 0, plain compute tries Naga immediate promotion first,
+        // while simdgroup_matrix and no-Int64 subgroup ops stay on LLVM directly.
+        let mut vk_imm = vk;
+        vk_imm.max_immediate_bytes = 128;
+        assert_eq!(
+            choose_spirv_backend(Some(ShaderStageKind::Compute), plain, &vk_imm, true),
+            SpirvBackendChoice::NagaImmediatePreferred
+        );
+        assert_eq!(
+            choose_spirv_backend(
+                Some(ShaderStageKind::Compute),
+                ComputeRoutingHints {
+                    uses_simdgroup_matrix: true,
+                    ..Default::default()
+                },
+                &vk_imm,
+                true,
+            ),
+            SpirvBackendChoice::LlvmDirect
+        );
+        let mut v3d_imm = v3d;
+        v3d_imm.max_immediate_bytes = 128;
+        assert_eq!(
+            choose_spirv_backend(
+                Some(ShaderStageKind::Compute),
+                ComputeRoutingHints {
+                    uses_subgroup_ops: true,
+                    ..Default::default()
+                },
+                &v3d_imm,
+                true,
+            ),
+            SpirvBackendChoice::LlvmDirect
+        );
+
+        // Capability plumbing forwards hardware Int64/Float16/16-bit/8-bit flags accurately.
+        let vk_opts = spirv_compile_options_from_caps(Some(ShaderStageKind::Compute), &vk);
+        assert!(vk_opts.has_int64);
+        assert!(vk_opts.has_float16);
+        assert!(vk_opts.has_storage_16bit);
+        assert!(vk_opts.has_storage_8bit);
+        let v3d_opts = spirv_compile_options_from_caps(Some(ShaderStageKind::Compute), &v3d);
+        assert!(!v3d_opts.has_int64);
+        assert!(v3d_opts.has_float16);
+        assert!(v3d_opts.has_storage_16bit);
+        assert_eq!(v3d_opts.matrix_tier, air2_core::SubgroupMatrixTier::Baseline);
+
+        // Telemetry counter advances when compiling a real shader through compile_spirv_impl.
+        let before = routing_telemetry_snapshot();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../air2-naga/tests/fixtures/real_apple_kernels.metallib");
+        let data = std::fs::read(&fixture).expect("read real_apple_kernels.metallib");
+        let kernels = air2_naga::list_metallib_compute_kernels(&data).expect("list kernels");
+        let _ = compile_spirv_impl(&data, true, &kernels[0], &vk).expect("compile spirv");
+        let after = routing_telemetry_snapshot();
+        let before_total = before.naga_required
+            + before.naga_immediate_used
+            + before.naga_immediate_fallback_not_promoted
+            + before.naga_immediate_fallback_error
+            + before.llvm_direct
+            + before.naga_only;
+        let after_total = after.naga_required
+            + after.naga_immediate_used
+            + after.naga_immediate_fallback_not_promoted
+            + after.naga_immediate_fallback_error
+            + after.llvm_direct
+            + after.naga_only;
+        assert!(
+            after_total > before_total,
+            "routing telemetry counters must record every SPIR-V compile decision"
+        );
     }
 }

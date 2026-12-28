@@ -733,7 +733,7 @@ impl<'a> LowerCtx<'a> {
                 if let Some(cidx) = self.const_i64(idx_val) {
                     acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
                 } else if stride != 0 {
-                    let idx_u32 = self.eval_value(idx_val, out)?;
+                    let idx_u32 = self.eval_u32_index(idx_val, out)?;
                     let factor = if all_word_aligned {
                         stride >> 2
                     } else {
@@ -767,7 +767,7 @@ impl<'a> LowerCtx<'a> {
                         if let Some(cidx) = self.const_i64(idx_val) {
                             acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
                         } else if stride != 0 {
-                            let idx_u32 = self.eval_value(idx_val, out)?;
+                            let idx_u32 = self.eval_u32_index(idx_val, out)?;
                             let factor = if all_word_aligned {
                                 stride >> 2
                             } else {
@@ -1564,6 +1564,17 @@ impl<'a> LowerCtx<'a> {
                             right: zero,
                         },
                     )
+                } else if self.use_native_i64()
+                    && matches!(self.air.get_type(dst_ty)?, AirType::Int(64))
+                {
+                    self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                    self.emit_expr(
+                        out,
+                        naga::Expression::As {
+                            expr: off,
+                            target: naga::Scalar::U64,
+                        },
+                    )
                 } else {
                     off
                 };
@@ -1571,7 +1582,7 @@ impl<'a> LowerCtx<'a> {
                 Ok(true)
             }
             CastOp::IntToPtr => {
-                let off = self.eval_value(operand, out)?;
+                let off = self.eval_u32_index(operand, out)?;
                 self.bind_ptr(
                     result,
                     PtrInfo::single(PtrBase::Null, ByteOffset::Dynamic(off)),
