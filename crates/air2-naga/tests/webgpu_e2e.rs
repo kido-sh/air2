@@ -5501,3 +5501,185 @@ fn coalesced_vec4_vec2_storage_views_gpu_numerical_e2e() {
         }
     }
 }
+
+#[test]
+fn test_trig_pi_intrinsics_e2e() {
+    use air2_core::air_ir::*;
+    use air2_naga::to_spirv;
+    use std::collections::BTreeMap;
+
+    let mut m = AirModule {
+        types: Vec::new(),
+        globals: Vec::new(),
+        functions: Vec::new(),
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx14.0.0".to_string(),
+        data_layout: String::new(),
+    };
+    let mut push_ty = |t: AirType| -> TypeId {
+        let id = m.types.len();
+        m.types.push(t);
+        id
+    };
+    let ty_void = push_ty(AirType::Void);
+    let ty_f32 = push_ty(AirType::Float);
+    let ty_i32 = push_ty(AirType::Int(32));
+    let ty_ptr_f32 = push_ty(AirType::Pointer { pointee: Some(ty_f32), addr_space: 1 });
+    let ty_unary_f32 = push_ty(AirType::Function { ret: ty_f32, params: vec![ty_f32], vararg: false });
+    let ty_fn = push_ty(AirType::Function {
+        ret: ty_void,
+        params: vec![ty_ptr_f32, ty_ptr_f32, ty_i32],
+        vararg: false,
+    });
+
+    let intrs = [
+        "air.fast_sinpi.f32",
+        "air.cospi.f32",
+        "air.tanpi.f32",
+        "air.asinpi.f32",
+        "air.acospi.f32",
+        "air.atanpi.f32",
+    ];
+    m.module_values.push(AirValue { ty: ty_fn, kind: AirValueKind::Function(0) });
+    for (idx, name) in intrs.iter().enumerate() {
+        let vid = idx + 1;
+        m.module_values.push(AirValue { ty: ty_unary_f32, kind: AirValueKind::Function(vid) });
+        m.functions.push(AirFunction {
+            name: (*name).to_string(),
+            value_id: vid,
+            func_ty: ty_unary_f32,
+            ret_ty: ty_f32,
+            param_tys: vec![ty_f32],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: 0,
+            local_values: vec![],
+            blocks: vec![],
+        });
+    }
+
+    let c_idx: Vec<ValueId> = (0..=6u64)
+        .map(|k| {
+            let id = m.module_values.len();
+            m.module_values.push(AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(k)),
+            });
+            id
+        })
+        .collect();
+    let base = m.module_values.len();
+    let mut local_values = vec![
+        AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+    ];
+    let (a_in, a_out) = (base, base + 1);
+    let mut push_inst = |ty: TypeId| -> ValueId {
+        let id = base + local_values.len();
+        local_values.push(AirValue { ty, kind: AirValueKind::Inst });
+        id
+    };
+    let p_in = push_inst(ty_ptr_f32);
+    let v_x = push_inst(ty_f32);
+    let mut insts = vec![
+        AirInst::Gep { result: p_in, ty: ty_ptr_f32, source_elem_ty: Some(ty_f32), base: a_in, indices: vec![c_idx[0]] },
+        AirInst::Load { result: v_x, ty: ty_f32, ptr: p_in, align: 4 },
+    ];
+    for (i, &idx_val) in c_idx.iter().enumerate().take(intrs.len()) {
+        let res = push_inst(ty_f32);
+        let dst = push_inst(ty_ptr_f32);
+        insts.push(AirInst::Call {
+            result: Some(res),
+            ty: ty_f32,
+            callee: i + 1,
+            args: vec![v_x],
+        });
+        insts.push(AirInst::Gep {
+            result: dst,
+            ty: ty_ptr_f32,
+            source_elem_ty: Some(ty_f32),
+            base: a_out,
+            indices: vec![idx_val],
+        });
+        insts.push(AirInst::Store { ptr: dst, val: res, align: 4 });
+    }
+    insts.push(AirInst::Ret { val: None });
+
+    m.functions.insert(
+        0,
+        AirFunction {
+            name: "trig_pi_e2e".to_string(),
+            value_id: 0,
+            func_ty: ty_fn,
+            ret_ty: ty_void,
+            param_tys: vec![ty_ptr_f32, ty_ptr_f32, ty_i32],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values,
+            blocks: vec![AirBasicBlock { insts }],
+        },
+    );
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: c_idx[0] });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: c_idx[1] });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: c_idx[2] });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_ro = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_gid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_ro), Some(m_as), Some(m_1)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_gid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let opts = CompileOptions { workgroup_size: [1, 1, 1], ..Default::default() };
+    let lowered = air2_naga::lower_kernel(&m, "trig_pi_e2e", &opts).unwrap();
+    let wgsl = to_wgsl(&lowered).unwrap();
+    validate_pure_baseline_wgsl(&wgsl, "trig_pi_e2e");
+    let spv = to_spirv(&lowered).unwrap();
+    assert!(!spv.is_empty());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = WgpuHarness::try_new_with_subgroups(false) {
+        let x = 0.25f32;
+        let out = vec![0.0f32; 6];
+        let res = gpu.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[(0, &f32_slice_to_bytes(&[x]), false), (1, &f32_slice_to_bytes(&out), true)],
+            [1, 1, 1],
+        );
+        let got = bytes_to_f32_vec(&res[&1]);
+        let expected = [
+            (x * std::f32::consts::PI).sin(),
+            (x * std::f32::consts::PI).cos(),
+            (x * std::f32::consts::PI).tan(),
+            x.asin() / std::f32::consts::PI,
+            x.acos() / std::f32::consts::PI,
+            x.atan() / std::f32::consts::PI,
+        ];
+        for (i, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!((g - e).abs() < 1e-4, "trig_pi[{i}] got={g} expected={e}");
+        }
+    }
+}

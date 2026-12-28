@@ -1770,6 +1770,64 @@ impl<'a> LowerCtx<'a> {
             )));
         }
 
+        // `air.{fast_,}{sinpi,cospi,tanpi}(x)` -> `{sin,cos,tan}(x * PI)`
+        if matches!(base, "sinpi" | "cospi" | "tanpi") && !args.is_empty() {
+            let x = self.eval_value(args[0], out)?;
+            let pi = self.splat_float_like(ret_ty, std::f32::consts::PI, out)?;
+            let x_pi = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: x,
+                    right: pi,
+                },
+            );
+            let fun = match base {
+                "sinpi" => naga::MathFunction::Sin,
+                "cospi" => naga::MathFunction::Cos,
+                _ => naga::MathFunction::Tan,
+            };
+            return Ok(Some(self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun,
+                    arg: x_pi,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            )));
+        }
+
+        // `air.{fast_,}{asinpi,acospi,atanpi}(x)` -> `{asin,acos,atan}(x) / PI`
+        if matches!(base, "asinpi" | "acospi" | "atanpi") && !args.is_empty() {
+            let x = self.eval_value(args[0], out)?;
+            let fun = match base {
+                "asinpi" => naga::MathFunction::Asin,
+                "acospi" => naga::MathFunction::Acos,
+                _ => naga::MathFunction::Atan,
+            };
+            let v = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun,
+                    arg: x,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let inv_pi = self.splat_float_like(ret_ty, std::f32::consts::FRAC_1_PI, out)?;
+            return Ok(Some(self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: v,
+                    right: inv_pi,
+                },
+            )));
+        }
+
         // Direct Naga MathFunction table.
         let (fun, arity): (naga::MathFunction, usize) = match base {
             "fabs" | "abs" => (naga::MathFunction::Abs, 1),
