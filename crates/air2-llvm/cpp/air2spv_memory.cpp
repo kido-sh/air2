@@ -140,7 +140,7 @@ void Compiler::compute_narrowed_i64_set(const std::vector<llvm::BasicBlock *> &o
       if (!spv.hw_caps.has_int64 && llvm::isa<llvm::LoadInst>(&inst)) {
         auto *li = llvm::cast<llvm::LoadInst>(&inst);
         auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(li->getPointerOperand()->stripPointerCasts());
-        if (!gv || !fc_map.count(gv)) {
+        if (!li->isAtomic() && (!gv || !fc_map.count(gv))) {
           ok = true;
         }
       }

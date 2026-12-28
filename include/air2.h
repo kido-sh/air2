@@ -60,6 +60,7 @@ extern "C" {
 #define AIR2_G18_LOCAL_SIZE_ID  1000u
 #define AIR2_MAX_FC_SPEC_ID     65535u
 #define AIR2_MAX_IMMEDIATE_BYTES 256u
+#define AIR2_MAX_TG_SLOTS        32u
 
 /* Synthetic ptrtoint hi32 namespace tags shared between SPIR-V shaders and Vulkan runtimes. */
 #define AIR2_PTR_TAG_BYTES 0x80000000u
@@ -172,8 +173,26 @@ typedef struct air2_graphics_info {
   uint32_t immediate_size;    /* Promoted PushConstant byte size (<= 256, 4B-aligned; 0 = none) */
   uint32_t accel_struct_mask; /* bit i => Metal [[buffer(i)]] is acceleration_structure */
   uint32_t color_input_mask;  /* bit i => fragment [[color(i)]] input at binding 64 + i */
-  uint32_t reserved[4];
+  uint32_t num_tg_slots;      /* number of active dynamic [[threadgroup(slot)]] descriptors */
+  uint32_t tg_slot_mask;      /* bit i => Metal [[threadgroup(i)]] dynamic slot used */
+  uint32_t reserved[2];
 } air2_graphics_info_t;
+
+/*
+ * Fixed-size 32-byte dynamic Metal [[threadgroup(slot)]] pointer parameter
+ * descriptor exported by compiler reflection (versioned C99 ABI).
+ */
+typedef struct air2_tg_slot_info {
+  uint32_t struct_size; /* sizeof(air2_tg_slot_info_t) == 32 */
+  uint32_t abi_version; /* AIR2_ABI_VERSION */
+  uint32_t slot;        /* Metal [[threadgroup(slot)]] index (0..AIR2_MAX_TG_SLOTS-1) */
+  uint32_t elem_size;   /* Pointee or lowered element size in bytes (0 if opaque) */
+  uint32_t elem_align;  /* Element alignment in bytes (power of two, >= 1) */
+  uint32_t alloc_bytes; /* Allocated workgroup byte budget for this slot */
+  bool atomic;          /* True when slot requires atomic 32-bit backing */
+  uint8_t _pad[3];
+  uint32_t reserved[1];
+} air2_tg_slot_info_t;
 
 typedef struct air2_native_binary {
   uint8_t *code;
@@ -299,6 +318,40 @@ void air2_result_free(air2_compile_result_t *res);
  */
 air2_status_t air2_result_get_graphics_info(const air2_compile_result_t *res,
                                             air2_graphics_info_t *out);
+
+/*
+ * Query dynamic Metal [[threadgroup(slot)]] reflection entries for a live
+ * air2_compile_result_t (prior to air2_result_free).
+ *
+ * On AIR2_OK or buffer-too-small AIR2_ERR_INVALID_ARG, writes the total dynamic
+ * threadgroup slot count into *out_num_slots. Pass out_slots=NULL and max_slots=0
+ * to query only the count. Returns AIR2_ERR_NOT_FOUND if reflection metadata is
+ * unavailable for this result.
+ */
+air2_status_t air2_result_get_tg_slots(const air2_compile_result_t *res,
+                                       air2_tg_slot_info_t *out_slots,
+                                       size_t max_slots,
+                                       size_t *out_num_slots);
+
+/*
+ * Inspect dynamic Metal [[threadgroup(slot)]] pointer parameters directly from
+ * a .metallib (AIR2_INPUT_METALLIB) or AIR bitcode (AIR2_INPUT_AIR_BITCODE)
+ * payload via air2-lower without invoking a full backend compiler.
+ *
+ * On AIR2_OK or buffer-too-small AIR2_ERR_INVALID_ARG, writes the total slot
+ * count into *out_num_slots. Pass out_slots=NULL and max_slots=0 to query only
+ * the count.
+ */
+air2_status_t air2_inspect_tg_slots(const uint8_t *input,
+                                    size_t input_len,
+                                    uint32_t input_format,
+                                    const char *kernel_name,
+                                    const air2_target_caps_t *caps,
+                                    air2_tg_slot_info_t *out_slots,
+                                    size_t max_slots,
+                                    size_t *out_num_slots,
+                                    char *err_buf,
+                                    size_t err_cap);
 
 /* Tier-0 MTLBinaryArchive / Mach-O 64 __TEXT,__text native binary extractor. */
 air2_status_t air2_archive_extract_native(const uint8_t *archive,

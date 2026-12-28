@@ -257,6 +257,7 @@ struct MemArrayInfo {
   uint32_t total_bytes = 0;
   spv::StorageClass storage = spv::StorageClassWorkgroup;
   int32_t dyn_tg_slot = -1;
+  bool has_atomic = false;
 };
 
 struct FuncConstInfo {

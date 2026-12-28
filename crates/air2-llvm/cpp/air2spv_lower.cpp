@@ -106,6 +106,49 @@ bool Compiler::emit_inst(llvm::Instruction &inst) {
       val_map[li] = res;
       return spv.error.empty();
     }
+    if (li->isAtomic()) {
+      if (ptr.is_dual() || (ptr.kind != PtrKind::Workgroup && ptr.kind != PtrKind::Buffer) ||
+          (!li->getType()->isIntegerTy(32) && !li->getType()->isFloatTy())) {
+        return spv.fail("unsupported atomic load target or width");
+      }
+      if (ptr.kind != PtrKind::Workgroup) spv.uses_device_scope = true;
+      uint32_t scope = spv.get_const_u32(
+          ptr.kind == PtrKind::Workgroup ? static_cast<uint32_t>(spv::ScopeWorkgroup)
+                                         : static_cast<uint32_t>(spv::ScopeDevice));
+      uint32_t mem_mask = ptr.kind == PtrKind::Workgroup
+                              ? static_cast<uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask)
+                              : static_cast<uint32_t>(spv::MemorySemanticsUniformMemoryMask);
+      bool is_seq_cst = li->getOrdering() == llvm::AtomicOrdering::SequentiallyConsistent;
+      uint32_t sem_bits = 0u;
+      switch (li->getOrdering()) {
+        case llvm::AtomicOrdering::Acquire:
+        case llvm::AtomicOrdering::AcquireRelease:
+        case llvm::AtomicOrdering::SequentiallyConsistent:
+          sem_bits = static_cast<uint32_t>(spv::MemorySemanticsAcquireMask) | mem_mask;
+          break;
+        default:
+          sem_bits = 0u;
+          break;
+      }
+      if (is_seq_cst) {
+        uint32_t fence_sem = spv.get_const_u32(
+            static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) | mem_mask);
+        spv.emit_op(cur_body, spv::OpMemoryBarrier, {scope, fence_sem});
+      }
+      uint32_t sem = spv.get_const_u32(sem_bits);
+      uint32_t u32 = spv.get_int(32);
+      uint32_t ep = emit_elem_ptr(ptr, materialize_elem_idx(ptr, 2));
+      if (!ep) return false;
+      uint32_t raw = spv.alloc_id();
+      spv.emit_op(cur_body, spv::OpAtomicLoad, {u32, raw, ep, scope, sem});
+      if (li->getType()->isFloatTy()) {
+        uint32_t fv = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitcast, {spv.get_float(32), fv, raw});
+        raw = fv;
+      }
+      val_map[li] = raw;
+      return spv.error.empty();
+    }
     if (is_wide_bulk_vec_type(li->getType())) {
       auto *vt = llvm::cast<llvm::FixedVectorType>(li->getType());
       uint32_t nchunks = vt->getNumElements() / 4u;
@@ -156,6 +199,50 @@ bool Compiler::emit_inst(llvm::Instruction &inst) {
     }
     if (is_ptr_readonly(ptr)) {
       return spv.fail("store to readonly buffer binding");
+    }
+    if (si->isAtomic()) {
+      if (ptr.is_dual() || (ptr.kind != PtrKind::Workgroup && ptr.kind != PtrKind::Buffer) ||
+          (!si->getValueOperand()->getType()->isIntegerTy(32) &&
+           !si->getValueOperand()->getType()->isFloatTy())) {
+        return spv.fail("unsupported atomic store target or width");
+      }
+      if (ptr.kind != PtrKind::Workgroup) spv.uses_device_scope = true;
+      uint32_t scope = spv.get_const_u32(
+          ptr.kind == PtrKind::Workgroup ? static_cast<uint32_t>(spv::ScopeWorkgroup)
+                                         : static_cast<uint32_t>(spv::ScopeDevice));
+      uint32_t mem_mask = ptr.kind == PtrKind::Workgroup
+                              ? static_cast<uint32_t>(spv::MemorySemanticsWorkgroupMemoryMask)
+                              : static_cast<uint32_t>(spv::MemorySemanticsUniformMemoryMask);
+      bool is_seq_cst = si->getOrdering() == llvm::AtomicOrdering::SequentiallyConsistent;
+      uint32_t sem_bits = 0u;
+      switch (si->getOrdering()) {
+        case llvm::AtomicOrdering::Release:
+        case llvm::AtomicOrdering::AcquireRelease:
+        case llvm::AtomicOrdering::SequentiallyConsistent:
+          sem_bits = static_cast<uint32_t>(spv::MemorySemanticsReleaseMask) | mem_mask;
+          break;
+        default:
+          sem_bits = 0u;
+          break;
+      }
+      uint32_t sem = spv.get_const_u32(sem_bits);
+      uint32_t u32 = spv.get_int(32);
+      uint32_t val = get_val(si->getValueOperand());
+      if (!val) return false;
+      if (si->getValueOperand()->getType()->isFloatTy()) {
+        uint32_t bv = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpBitcast, {u32, bv, val});
+        val = bv;
+      }
+      uint32_t ep = emit_elem_ptr(ptr, materialize_elem_idx(ptr, 2));
+      if (!ep) return false;
+      spv.emit_op(cur_body, spv::OpAtomicStore, {ep, scope, sem, val});
+      if (is_seq_cst) {
+        uint32_t fence_sem = spv.get_const_u32(
+            static_cast<uint32_t>(spv::MemorySemanticsAcquireReleaseMask) | mem_mask);
+        spv.emit_op(cur_body, spv::OpMemoryBarrier, {scope, fence_sem});
+      }
+      return spv.error.empty();
     }
     if (si->getValueOperand()->getType()->isPointerTy()) {
       if (ptr.is_dual() || ptr.kind != PtrKind::Function || !ptr_alloca_roots.count(ptr.base_id)) {
@@ -1992,6 +2079,26 @@ bool Compiler::compile(air2spv_result_t *out,
   out->spirv_bytes = nbytes;
   out->binding_mask = bmask;
   out->readonly_mask = rmask;
+  out->num_tg_slots = 0u;
+  for (size_t i = 0; i < wg_arrays.size(); i++) {
+    if (wg_arrays[i].dyn_tg_slot < 0) continue;
+    if (out->num_tg_slots >= AIR2SPV_MAX_TG_SLOTS) {
+      free(buf);
+      out->spirv = nullptr;
+      out->spirv_bytes = 0;
+      return spv.fail("dynamic threadgroup slot count exceeds reflection limit");
+    }
+    uint32_t esz = elem_size_bytes(wg_arrays[i].elem);
+    air2spv_tg_slot_t &dst = out->tg_slots[out->num_tg_slots++];
+    dst.slot = static_cast<uint32_t>(wg_arrays[i].dyn_tg_slot);
+    dst.elem_size = esz;
+    dst.elem_align = esz;
+    dst.alloc_bytes = wg_arrays[i].total_bytes;
+    dst.atomic = wg_arrays[i].has_atomic;
+    dst._pad[0] = 0u;
+    dst._pad[1] = 0u;
+    dst._pad[2] = 0u;
+  }
   return true;
 }
 

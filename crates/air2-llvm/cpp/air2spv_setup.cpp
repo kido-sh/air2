@@ -48,6 +48,7 @@ bool Compiler::parse_air_metadata(llvm::MDNode *kernel_md) {
             return spv.fail("air.buffer metadata attached to non-pointer argument");
           }
           am.is_buffer = true;
+          bool has_explicit_addr_space = false;
           for (unsigned j = 2; j < entry->getNumOperands(); j++) {
             auto *s = llvm::dyn_cast_or_null<llvm::MDString>(entry->getOperand(j).get());
             if (!s) continue;
@@ -64,13 +65,14 @@ bool Compiler::parse_air_metadata(llvm::MDNode *kernel_md) {
               if (!c || !try_get_u32(c, am.addr_space)) {
                 return spv.fail("invalid air.address_space metadata");
               }
+              has_explicit_addr_space = true;
             } else if (key == "air.read") {
               am.is_readonly = true;
             } else if (key == "air.read_write" || key == "air.write") {
               am.is_writable = true;
             }
           }
-          if (am.addr_space == 0 && fn.getArg(aidx)->getType()->isPointerTy()) {
+          if (!has_explicit_addr_space && fn.getArg(aidx)->getType()->isPointerTy()) {
             am.addr_space = fn.getArg(aidx)->getType()->getPointerAddressSpace();
           }
         } else {
@@ -671,9 +673,15 @@ bool Compiler::setup_memory_objects() {
 
   /* 2. Register kernel buffer arguments (device, constant, dynamic threadgroup). */
   std::vector<std::pair<llvm::Argument *, uint32_t>> dyn_wg_args;
+  uint32_t seen_tg_slot_mask = 0u;
   for (unsigned i = 0; i < fn.arg_size(); i++) {
     const KernelArgMeta &am = arg_meta[i];
     if (!am.is_buffer) continue;
+    llvm::Type *arg_ty = fn.getArg(i)->getType();
+    bool is_tg_ptr = arg_ty->isPointerTy() && arg_ty->getPointerAddressSpace() == 3u;
+    if ((am.addr_space == 3u) != is_tg_ptr) {
+      return spv.fail("buffer parameter address space metadata disagrees with pointer addrspace");
+    }
     if (am.addr_space == 1 || am.addr_space == 2) {
       if (am.slot >= kMaxBufferSlots) return spv.fail("buffer binding slot >= 31");
       if (buffers[am.slot].used) return spv.fail("duplicate buffer binding slot");
@@ -681,6 +689,16 @@ bool Compiler::setup_memory_objects() {
       buffers[am.slot].readonly = (am.is_readonly && !am.is_writable) ||
                                   fn.getArg(i)->onlyReadsMemory();
     } else if (am.addr_space == 3) {
+      if (am.slot >= AIR2SPV_MAX_TG_SLOTS) {
+        return spv.fail("dynamic threadgroup slot exceeds maximum");
+      }
+      if ((seen_tg_slot_mask & (1u << am.slot)) != 0u) {
+        return spv.fail("duplicate dynamic threadgroup slot");
+      }
+      seen_tg_slot_mask |= (1u << am.slot);
+      if (dyn_wg_args.size() >= AIR2SPV_MAX_TG_SLOTS) {
+        return spv.fail("too many dynamic threadgroup slots");
+      }
       dyn_wg_args.push_back({fn.getArg(i), am.slot});
     } else {
       return spv.fail("unsupported buffer address space in AIR");
@@ -1029,9 +1047,10 @@ bool Compiler::setup_memory_objects() {
   for (llvm::BasicBlock &bb : fn) {
     for (llvm::Instruction &inst : bb) {
       if (auto *li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-        record_ptr_access(li->getPointerOperand(), li->getType(), false, false);
+        record_ptr_access(li->getPointerOperand(), li->getType(), false, li->isAtomic());
       } else if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-        record_ptr_access(si->getPointerOperand(), si->getValueOperand()->getType(), true, false);
+        record_ptr_access(
+            si->getPointerOperand(), si->getValueOperand()->getType(), true, si->isAtomic());
       } else if (auto *rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(&inst)) {
         record_ptr_access(rmw->getPointerOperand(), rmw->getValOperand()->getType(), true, true);
       } else if (auto *cx = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&inst)) {
@@ -1136,6 +1155,7 @@ bool Compiler::setup_memory_objects() {
   }
   for (size_t i = 0; i < wg_arrays.size(); i++) {
     wg_arrays[i].elem = pick_elem(wg_stats[i], false);
+    wg_arrays[i].has_atomic = wg_stats[i].has_atomic;
     wg_arrays[i].var_id = spv.make_mem_array_var(
         spv::StorageClassWorkgroup, wg_arrays[i].elem, wg_arrays[i].total_bytes,
         &wg_arrays[i].ptr_elem_ty);

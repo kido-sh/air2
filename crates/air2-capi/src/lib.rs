@@ -29,6 +29,7 @@ use air2_core::{
 };
 #[cfg(any(feature = "llvm", test))]
 use air2_core::METALLIB_FN_COMPUTE;
+use air2_lower::{inspect_input_dynamic_tg_slots, LirTgSlot, MAX_TG_SLOTS};
 use air2_naga::{CompileOptions, GraphicsReflection, ImmediateBufferInfo, WgslBackend};
 
 pub const AIR2_ABI_VERSION: u32 = 1;
@@ -49,6 +50,10 @@ const _: () = {
     assert!(PTR_TAG_TG == 0x4000_0000);
     assert!(PTR_TAG_FN == 0x2000_0000);
     assert!(PTR_TAG_LUT == 0x1000_0000);
+    assert!(MAX_TG_SLOTS == 32);
+    assert!(std::mem::size_of::<Air2TgSlotInfo>() == 32);
+    assert!(std::mem::align_of::<Air2TgSlotInfo>() == 4);
+    assert!(std::mem::size_of::<Air2GraphicsInfo>() == 72);
 };
 
 #[repr(C)]
@@ -151,17 +156,64 @@ pub struct Air2GraphicsInfo {
     pub immediate_size: u32,
     pub accel_struct_mask: u32,
     pub color_input_mask: u32,
-    pub reserved: [u32; 4],
+    pub num_tg_slots: u32,
+    pub tg_slot_mask: u32,
+    pub reserved: [u32; 2],
 }
 
-fn graphics_info_table() -> &'static Mutex<HashMap<usize, Air2GraphicsInfo>> {
-    static TABLE: OnceLock<Mutex<HashMap<usize, Air2GraphicsInfo>>> = OnceLock::new();
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Air2TgSlotInfo {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub slot: u32,
+    pub elem_size: u32,
+    pub elem_align: u32,
+    pub alloc_bytes: u32,
+    pub atomic: bool,
+    pub _pad: [u8; 3],
+    pub reserved: [u32; 1],
+}
+
+#[derive(Debug, Clone)]
+struct ResultReflectionMeta {
+    info: Air2GraphicsInfo,
+    tg_slots: Vec<Air2TgSlotInfo>,
+}
+
+fn result_meta_table() -> &'static Mutex<HashMap<usize, ResultReflectionMeta>> {
+    static TABLE: OnceLock<Mutex<HashMap<usize, ResultReflectionMeta>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tg_slot_info_from_lir(s: &LirTgSlot) -> Air2TgSlotInfo {
+    Air2TgSlotInfo {
+        struct_size: std::mem::size_of::<Air2TgSlotInfo>() as u32,
+        abi_version: AIR2_ABI_VERSION,
+        slot: s.slot,
+        elem_size: s.elem_size,
+        elem_align: s.elem_align,
+        alloc_bytes: s.alloc_bytes,
+        atomic: s.atomic,
+        _pad: [0; 3],
+        reserved: [0; 1],
+    }
+}
+
+fn tg_slot_mask_from_lir(slots: &[LirTgSlot]) -> u32 {
+    let mut mask = 0u32;
+    for s in slots {
+        if (s.slot as usize) < MAX_TG_SLOTS {
+            mask |= 1u32 << s.slot;
+        }
+    }
+    mask
 }
 
 fn graphics_info_from_reflection(
     g: &GraphicsReflection,
     imm: Option<ImmediateBufferInfo>,
+    tg_slots: &[LirTgSlot],
 ) -> Air2GraphicsInfo {
     let (immediate_slot, immediate_size) = match imm {
         Some(info) => (info.slot, info.size_bytes),
@@ -186,12 +238,14 @@ fn graphics_info_from_reflection(
         immediate_size,
         accel_struct_mask: g.accel_struct_mask(),
         color_input_mask: g.color_input_mask(),
-        reserved: [0; 4],
+        num_tg_slots: tg_slots.len() as u32,
+        tg_slot_mask: tg_slot_mask_from_lir(tg_slots),
+        reserved: [0; 2],
     }
 }
 
 #[cfg(feature = "llvm")]
-fn default_compute_graphics_info() -> Air2GraphicsInfo {
+fn default_compute_graphics_info(tg_slots: &[LirTgSlot]) -> Air2GraphicsInfo {
     Air2GraphicsInfo {
         struct_size: std::mem::size_of::<Air2GraphicsInfo>() as u32,
         abi_version: AIR2_ABI_VERSION,
@@ -211,7 +265,9 @@ fn default_compute_graphics_info() -> Air2GraphicsInfo {
         immediate_size: 0,
         accel_struct_mask: 0,
         color_input_mask: 0,
-        reserved: [0; 4],
+        num_tg_slots: tg_slots.len() as u32,
+        tg_slot_mask: tg_slot_mask_from_lir(tg_slots),
+        reserved: [0; 2],
     }
 }
 
@@ -498,13 +554,13 @@ fn vec_to_raw_owned(mut data: Vec<u8>) -> (*mut u8, usize) {
 }
 
 fn write_compile_output(out: *mut Air2CompileResult, compiled: CompiledOutput) -> Result<(), AirError> {
-    write_compile_output_with_info(out, compiled, None)
+    write_compile_output_with_meta(out, compiled, None)
 }
 
-fn write_compile_output_with_info(
+fn write_compile_output_with_meta(
     out: *mut Air2CompileResult,
     compiled: CompiledOutput,
-    info: Option<Air2GraphicsInfo>,
+    meta: Option<ResultReflectionMeta>,
 ) -> Result<(), AirError> {
     if out.is_null() {
         return Err(AirError::InvalidInput("output pointer is null".to_string()));
@@ -512,10 +568,10 @@ fn write_compile_output_with_info(
     let entry_c = CString::new(compiled.entry_point)
         .unwrap_or_else(|_| CString::new("main").expect("literal without NUL"));
     let (ptr, len) = vec_to_raw_owned(compiled.bytes);
-    if let Some(ginfo) = info {
+    if let Some(m) = meta {
         if !ptr.is_null() {
-            if let Ok(mut tbl) = graphics_info_table().lock() {
-                tbl.insert(ptr as usize, ginfo);
+            if let Ok(mut tbl) = result_meta_table().lock() {
+                tbl.insert(ptr as usize, m);
             }
         }
     }
@@ -530,6 +586,44 @@ fn write_compile_output_with_info(
             workgroup_size: compiled.workgroup_size,
             entry_point: entry_c.into_raw(),
         };
+    }
+    Ok(())
+}
+
+fn write_tg_slots_out(
+    slots: &[Air2TgSlotInfo],
+    out_slots: *mut Air2TgSlotInfo,
+    max_slots: usize,
+    out_num_slots: *mut usize,
+) -> Result<(), AirError> {
+    if out_num_slots.is_null() {
+        return Err(AirError::InvalidInput(
+            "out_num_slots pointer is null".to_string(),
+        ));
+    }
+    if out_slots.is_null() && max_slots > 0 {
+        return Err(AirError::InvalidInput(
+            "out_slots pointer is null with non-zero max_slots".to_string(),
+        ));
+    }
+    // SAFETY: validated non-null writable pointer.
+    unsafe {
+        *out_num_slots = slots.len();
+    }
+    if out_slots.is_null() {
+        return Ok(());
+    }
+    if max_slots < slots.len() {
+        return Err(AirError::InvalidInput(format!(
+            "out_slots capacity {max_slots} is smaller than required {} dynamic threadgroup slots",
+            slots.len()
+        )));
+    }
+    if !slots.is_empty() {
+        // SAFETY: caller guarantees `out_slots` has space for at least `max_slots >= slots.len()` items.
+        unsafe {
+            ptr::copy_nonoverlapping(slots.as_ptr(), out_slots, slots.len());
+        }
     }
     Ok(())
 }
@@ -773,7 +867,7 @@ fn compile_spirv_impl(
     is_metallib: bool,
     kernel_name: &str,
     caps: &TargetCaps,
-) -> Result<(CompiledOutput, Air2GraphicsInfo), AirError> {
+) -> Result<(CompiledOutput, ResultReflectionMeta), AirError> {
     let stage = detect_shader_stage(input, is_metallib, kernel_name);
     let hints = if stage == Some(ShaderStageKind::Compute) {
         inspect_compute_routing(input, is_metallib, kernel_name)
@@ -819,8 +913,12 @@ fn compile_spirv_impl(
                 let compiled = naga_res?;
                 let binding_mask = compiled.binding_mask();
                 let readonly_mask = compiled.readonly_mask();
-                let ginfo =
-                    graphics_info_from_reflection(&compiled.graphics, compiled.immediate_buffer);
+                let ginfo = graphics_info_from_reflection(
+                    &compiled.graphics,
+                    compiled.immediate_buffer,
+                    &compiled.tg_slots,
+                );
+                let tg_slots = compiled.tg_slots.iter().map(tg_slot_info_from_lir).collect();
                 return Ok((
                     CompiledOutput {
                         bytes: compiled.to_bytes(),
@@ -830,7 +928,10 @@ fn compile_spirv_impl(
                         workgroup_size: compiled.workgroup_size,
                         entry_point: compiled.entry_point,
                     },
-                    ginfo,
+                    ResultReflectionMeta {
+                        info: ginfo,
+                        tg_slots,
+                    },
                 ));
             }
             SpirvBackendChoice::NagaImmediatePreferred => match naga_res {
@@ -848,7 +949,9 @@ fn compile_spirv_impl(
                     let ginfo = graphics_info_from_reflection(
                         &compiled.graphics,
                         compiled.immediate_buffer,
+                        &compiled.tg_slots,
                     );
+                    let tg_slots = compiled.tg_slots.iter().map(tg_slot_info_from_lir).collect();
                     return Ok((
                         CompiledOutput {
                             bytes: compiled.to_bytes(),
@@ -858,7 +961,10 @@ fn compile_spirv_impl(
                             workgroup_size: compiled.workgroup_size,
                             entry_point: compiled.entry_point,
                         },
-                        ginfo,
+                        ResultReflectionMeta {
+                            info: ginfo,
+                            tg_slots,
+                        },
                     ));
                 }
                 Ok(_) => {
@@ -903,6 +1009,19 @@ fn compile_spirv_impl(
         } else {
             air2_llvm::compile_bitcode_to_spirv(input, kernel_name, caps)?
         };
+        let lir_tg_slots: Vec<LirTgSlot> = compiled
+            .tg_slots
+            .iter()
+            .map(|s| LirTgSlot {
+                slot: s.slot,
+                elem_size: s.elem_size,
+                elem_align: s.elem_align,
+                alloc_bytes: s.alloc_bytes,
+                atomic: s.atomic,
+            })
+            .collect();
+        let ginfo = default_compute_graphics_info(&lir_tg_slots);
+        let tg_slots = lir_tg_slots.iter().map(tg_slot_info_from_lir).collect();
         Ok((
             CompiledOutput {
                 bytes: compiled.to_bytes(),
@@ -912,7 +1031,10 @@ fn compile_spirv_impl(
                 workgroup_size: [0, 0, 0],
                 entry_point: "main".to_string(),
             },
-            default_compute_graphics_info(),
+            ResultReflectionMeta {
+                info: ginfo,
+                tg_slots,
+            },
         ))
     }
     #[cfg(not(feature = "llvm"))]
@@ -960,10 +1082,12 @@ fn compile_wgsl_impl(
     kernel_name: &str,
     caps: &TargetCaps,
     wg: [u32; 3],
-) -> Result<(CompiledOutput, Air2GraphicsInfo), AirError> {
+) -> Result<(CompiledOutput, ResultReflectionMeta), AirError> {
     let mut opts = CompileOptions {
         workgroup_size: wg,
         max_immediate_bytes: caps.max_immediate_bytes,
+        matrix_tier: caps.wgsl_matrix_tier.resolve(caps),
+        allow_stencil_export: false,
         ..Default::default()
     };
     if caps.max_workgroup_memory > 0 {
@@ -979,7 +1103,12 @@ fn compile_wgsl_impl(
     };
     let binding_mask = compiled.binding_mask();
     let readonly_mask = compiled.readonly_mask();
-    let ginfo = graphics_info_from_reflection(&compiled.graphics, compiled.immediate_buffer);
+    let ginfo = graphics_info_from_reflection(
+        &compiled.graphics,
+        compiled.immediate_buffer,
+        &compiled.tg_slots,
+    );
+    let tg_slots = compiled.tg_slots.iter().map(tg_slot_info_from_lir).collect();
     Ok((
         CompiledOutput {
             bytes: compiled.wgsl.into_bytes(),
@@ -989,7 +1118,10 @@ fn compile_wgsl_impl(
             workgroup_size: compiled.workgroup_size,
             entry_point: compiled.entry_point,
         },
-        ginfo,
+        ResultReflectionMeta {
+            info: ginfo,
+            tg_slots,
+        },
     ))
 }
 
@@ -1195,7 +1327,7 @@ pub unsafe extern "C" fn air2_compile_msl(
             }
         }
 
-        let (res, ginfo) = match target_format {
+        let (res, ginfo, lir_tg_slots) = match target_format {
             TARGET_GLSL => msl::compile_msl_to_glsl(data, &rust_macros, name, &tc)?,
             TARGET_SPIRV => msl::compile_msl_to_spirv(data, &rust_macros, name, &tc)?,
             other => {
@@ -1204,7 +1336,15 @@ pub unsafe extern "C" fn air2_compile_msl(
                 )));
             }
         };
-        write_compile_output_with_info(out, res, Some(ginfo))
+        let tg_slots = lir_tg_slots.iter().map(tg_slot_info_from_lir).collect();
+        write_compile_output_with_meta(
+            out,
+            res,
+            Some(ResultReflectionMeta {
+                info: ginfo,
+                tg_slots,
+            }),
+        )
     })
 }
 
@@ -1252,8 +1392,8 @@ pub unsafe extern "C" fn air2_compile_metallib_spirv(
         let data = slice_from_raw(mlib, mlib_len, "metallib")?;
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, _) = parse_caps(caps, TargetProfile::VulkanGeneric)?;
-        let (res, ginfo) = compile_spirv_impl(data, true, name, &tc)?;
-        write_compile_output_with_info(out, res, Some(ginfo))
+        let (res, meta) = compile_spirv_impl(data, true, name, &tc)?;
+        write_compile_output_with_meta(out, res, Some(meta))
     })
 }
 
@@ -1274,8 +1414,8 @@ pub unsafe extern "C" fn air2_compile_bitcode_spirv(
         let data = slice_from_raw(bc, bc_len, "bitcode")?;
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, _) = parse_caps(caps, TargetProfile::VulkanGeneric)?;
-        let (res, ginfo) = compile_spirv_impl(data, false, name, &tc)?;
-        write_compile_output_with_info(out, res, Some(ginfo))
+        let (res, meta) = compile_spirv_impl(data, false, name, &tc)?;
+        write_compile_output_with_meta(out, res, Some(meta))
     })
 }
 
@@ -1296,8 +1436,8 @@ pub unsafe extern "C" fn air2_compile_metallib_wgsl(
         let data = slice_from_raw(mlib, mlib_len, "metallib")?;
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, wg) = parse_caps(caps, TargetProfile::WebGpu)?;
-        let (res, ginfo) = compile_wgsl_impl(data, true, name, &tc, wg)?;
-        write_compile_output_with_info(out, res, Some(ginfo))
+        let (res, meta) = compile_wgsl_impl(data, true, name, &tc, wg)?;
+        write_compile_output_with_meta(out, res, Some(meta))
     })
 }
 
@@ -1318,8 +1458,8 @@ pub unsafe extern "C" fn air2_compile_bitcode_wgsl(
         let data = slice_from_raw(bc, bc_len, "bitcode")?;
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, wg) = parse_caps(caps, TargetProfile::WebGpu)?;
-        let (res, ginfo) = compile_wgsl_impl(data, false, name, &tc, wg)?;
-        write_compile_output_with_info(out, res, Some(ginfo))
+        let (res, meta) = compile_wgsl_impl(data, false, name, &tc, wg)?;
+        write_compile_output_with_meta(out, res, Some(meta))
     })
 }
 
@@ -1348,10 +1488,10 @@ pub unsafe extern "C" fn air2_result_free(res: *mut Air2CompileResult) {
         if res.is_null() {
             return;
         }
-        // SAFETY: buffers were allocated by `write_compile_output_with_info`.
+        // SAFETY: buffers were allocated by `write_compile_output_with_meta`.
         unsafe {
             if !(*res).data.is_null() {
-                if let Ok(mut tbl) = graphics_info_table().lock() {
+                if let Ok(mut tbl) = result_meta_table().lock() {
                     tbl.remove(&((*res).data as usize));
                 }
             }
@@ -1401,10 +1541,10 @@ pub unsafe extern "C" fn air2_result_get_graphics_info(
                 "compile result has no graphics info".to_string(),
             )));
         }
-        let found = graphics_info_table()
+        let found = result_meta_table()
             .lock()
             .ok()
-            .and_then(|tbl| tbl.get(&(r.data as usize)).copied());
+            .and_then(|tbl| tbl.get(&(r.data as usize)).map(|m| m.info));
         match found {
             Some(info) => {
                 *o = info;
@@ -1414,6 +1554,84 @@ pub unsafe extern "C" fn air2_result_get_graphics_info(
                 "graphics reflection metadata not available for this result".to_string(),
             ))),
         }
+    })
+}
+
+/// # Safety
+/// `res` must point to a live `Air2CompileResult` prior to `air2_result_free`, `out_num_slots`
+/// must be writable, and if `out_slots` is non-null it must have capacity for `max_slots` items.
+#[no_mangle]
+pub unsafe extern "C" fn air2_result_get_tg_slots(
+    res: *const Air2CompileResult,
+    out_slots: *mut Air2TgSlotInfo,
+    max_slots: usize,
+    out_num_slots: *mut usize,
+) -> Air2Status {
+    guard_ffi(ptr::null_mut(), 0, || {
+        if res.is_null() {
+            return Err(AirError::InvalidInput("result pointer is null".to_string()));
+        }
+        // SAFETY: validated non-null pointer.
+        let r = unsafe { &*res };
+        if r.data.is_null() {
+            return Err(AirError::Archive(ArchiveError::NotFound(
+                "compile result has no reflection metadata".to_string(),
+            )));
+        }
+        let found = result_meta_table()
+            .lock()
+            .ok()
+            .and_then(|tbl| tbl.get(&(r.data as usize)).map(|m| m.tg_slots.clone()));
+        match found {
+            Some(slots) => write_tg_slots_out(&slots, out_slots, max_slots, out_num_slots),
+            None => Err(AirError::Archive(ArchiveError::NotFound(
+                "threadgroup slot reflection metadata not available for this result".to_string(),
+            ))),
+        }
+    })
+}
+
+/// # Safety
+/// All non-null pointers must be valid for their declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn air2_inspect_tg_slots(
+    input: *const u8,
+    input_len: usize,
+    input_format: u32,
+    kernel_name: *const c_char,
+    caps: *const Air2TargetCaps,
+    out_slots: *mut Air2TgSlotInfo,
+    max_slots: usize,
+    out_num_slots: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> Air2Status {
+    guard_ffi(err_buf, err_cap, || {
+        if out_num_slots.is_null() {
+            return Err(AirError::InvalidInput(
+                "out_num_slots pointer is null".to_string(),
+            ));
+        }
+        if out_slots.is_null() && max_slots > 0 {
+            return Err(AirError::InvalidInput(
+                "out_slots pointer is null with non-zero max_slots".to_string(),
+            ));
+        }
+        let is_metallib = match input_format {
+            INPUT_METALLIB => true,
+            INPUT_AIR_BITCODE => false,
+            other => {
+                return Err(AirError::Unsupported(format!(
+                    "air2_inspect_tg_slots supports AIR2_INPUT_METALLIB and AIR2_INPUT_AIR_BITCODE (got 0x{other:x})"
+                )));
+            }
+        };
+        let data = slice_from_raw(input, input_len, "input")?;
+        let name = parse_c_str(kernel_name, "kernel_name")?;
+        let (tc, _) = parse_caps(caps, TargetProfile::VulkanGeneric)?;
+        let lir_slots = inspect_input_dynamic_tg_slots(data, is_metallib, name, &tc)?;
+        let abi_slots: Vec<Air2TgSlotInfo> = lir_slots.iter().map(tg_slot_info_from_lir).collect();
+        write_tg_slots_out(&abi_slots, out_slots, max_slots, out_num_slots)
     })
 }
 
@@ -1598,30 +1816,64 @@ pub unsafe extern "C" fn air2_context_compile(
             && !ctx_ref.has_frontend(input_format)
         {
             if target_format == TARGET_WGSL {
-                let (res, ginfo) =
+                let (res, meta) =
                     compile_wgsl_impl(data, input_format == INPUT_METALLIB, name, &tc, wg)?;
-                return write_compile_output_with_info(out, res, Some(ginfo));
+                return write_compile_output_with_meta(out, res, Some(meta));
             }
             if target_format == TARGET_SPIRV {
-                let (res, ginfo) =
+                let (res, meta) =
                     compile_spirv_impl(data, input_format == INPUT_METALLIB, name, &tc)?;
-                return write_compile_output_with_info(out, res, Some(ginfo));
+                return write_compile_output_with_meta(out, res, Some(meta));
             }
         }
 
         // Built-in MSL source frontend (when no custom AIR-emitting MSL frontend is registered).
         if input_format == INPUT_MSL_SOURCE && !ctx_ref.has_frontend(INPUT_MSL_SOURCE) {
             if target_format == TARGET_GLSL {
-                let (res, ginfo) = msl::compile_msl_to_glsl(data, &[], name, &tc)?;
-                return write_compile_output_with_info(out, res, Some(ginfo));
+                let (res, ginfo, lir_tg_slots) = msl::compile_msl_to_glsl(data, &[], name, &tc)?;
+                let tg_slots = lir_tg_slots.iter().map(tg_slot_info_from_lir).collect();
+                return write_compile_output_with_meta(
+                    out,
+                    res,
+                    Some(ResultReflectionMeta {
+                        info: ginfo,
+                        tg_slots,
+                    }),
+                );
             }
             if target_format == TARGET_SPIRV {
-                let (res, ginfo) = msl::compile_msl_to_spirv(data, &[], name, &tc)?;
-                return write_compile_output_with_info(out, res, Some(ginfo));
+                let (res, ginfo, lir_tg_slots) = msl::compile_msl_to_spirv(data, &[], name, &tc)?;
+                let tg_slots = lir_tg_slots.iter().map(tg_slot_info_from_lir).collect();
+                return write_compile_output_with_meta(
+                    out,
+                    res,
+                    Some(ResultReflectionMeta {
+                        info: ginfo,
+                        tg_slots,
+                    }),
+                );
             }
             return Err(AirError::Unsupported(format!(
                 "built-in MSL frontend supports AIR2_TARGET_GLSL and AIR2_TARGET_SPIRV (got target 0x{target_format:x})"
             )));
+        }
+
+        // If a registered custom frontend produces AIR for a built-in target (WGSL/SPIR-V),
+        // route through the built-in compiler path so graphics & threadgroup reflection metadata
+        // remain available via air2_result_get_graphics_info / air2_result_get_tg_slots.
+        if (target_format == TARGET_WGSL || target_format == TARGET_SPIRV)
+            && ctx_ref.has_frontend(input_format)
+        {
+            tc.validate()?;
+            if let Some(air) = ctx_ref.lower_with_frontend(data, input_format, name)? {
+                let is_metallib = air.format == INPUT_METALLIB;
+                if target_format == TARGET_WGSL {
+                    let (res, meta) = compile_wgsl_impl(&air.data, is_metallib, name, &tc, wg)?;
+                    return write_compile_output_with_meta(out, res, Some(meta));
+                }
+                let (res, meta) = compile_spirv_impl(&air.data, is_metallib, name, &tc)?;
+                return write_compile_output_with_meta(out, res, Some(meta));
+            }
         }
 
         // SAFETY: `ctx` is validated non-null and internally synchronized via RwLock.
@@ -2627,5 +2879,550 @@ entry:
             after_total > before_total,
             "routing telemetry counters must record every SPIR-V compile decision"
         );
+    }
+
+    #[test]
+    fn capi_tg_slot_reflection_error_handling_and_zero_slot_kernel() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../air2-naga/tests/fixtures/real_apple_kernels.metallib");
+        let data = std::fs::read(&fixture).expect("read real_apple_kernels.metallib");
+        let kname = CString::new("vec_add").unwrap();
+
+        let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe { air2_caps_init_preset(caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32) },
+            Air2Status::Ok
+        );
+        let caps = unsafe { caps.assume_init() };
+
+        // Standalone inspection of a kernel with 0 dynamic threadgroup slots.
+        let mut count = 99usize;
+        let mut err = [0 as c_char; 256];
+        assert_eq!(
+            unsafe {
+                air2_inspect_tg_slots(
+                    data.as_ptr(),
+                    data.len(),
+                    INPUT_METALLIB,
+                    kname.as_ptr(),
+                    &caps,
+                    ptr::null_mut(),
+                    0,
+                    &mut count,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        assert_eq!(count, 0);
+
+        // Null out_slots with non-zero max_slots must fail closed.
+        assert_eq!(
+            unsafe {
+                air2_inspect_tg_slots(
+                    data.as_ptr(),
+                    data.len(),
+                    INPUT_METALLIB,
+                    kname.as_ptr(),
+                    &caps,
+                    ptr::null_mut(),
+                    4,
+                    &mut count,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::ErrInvalidArg
+        );
+
+        // Unsupported input format must fail closed with ErrUnsupported.
+        assert_eq!(
+            unsafe {
+                air2_inspect_tg_slots(
+                    data.as_ptr(),
+                    data.len(),
+                    INPUT_MSL_SOURCE,
+                    kname.as_ptr(),
+                    &caps,
+                    ptr::null_mut(),
+                    0,
+                    &mut count,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::ErrUnsupported
+        );
+
+        // Compile result reflection query works and returns NotFound after air2_result_free.
+        let mut res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_wgsl(
+                    data.as_ptr(),
+                    data.len(),
+                    kname.as_ptr(),
+                    ptr::null(),
+                    res.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut res = unsafe { res.assume_init() };
+        let mut ginfo = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&res, ginfo.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let ginfo = unsafe { ginfo.assume_init() };
+        assert_eq!(ginfo.num_tg_slots, 0);
+        assert_eq!(ginfo.tg_slot_mask, 0);
+
+        let mut res_count = 99usize;
+        assert_eq!(
+            unsafe { air2_result_get_tg_slots(&res, ptr::null_mut(), 0, &mut res_count) },
+            Air2Status::Ok
+        );
+        assert_eq!(res_count, 0);
+
+        unsafe { air2_result_free(&mut res) };
+        assert_eq!(
+            unsafe { air2_result_get_tg_slots(&res, ptr::null_mut(), 0, &mut res_count) },
+            Air2Status::ErrNotFound
+        );
+    }
+
+    #[cfg(feature = "llvm")]
+    fn assemble_test_llvm_ir(ir: &str) -> Vec<u8> {
+        use std::io::Write;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        let llvm_as = std::env::var("AIR2_LLVM_CONFIG")
+            .or_else(|_| std::env::var("LLVM_CONFIG"))
+            .ok()
+            .and_then(|cfg| PathBuf::from(cfg).parent().map(|d| d.join("llvm-as")))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                [
+                    "/opt/homebrew/opt/llvm/bin/llvm-as",
+                    "/usr/local/opt/llvm/bin/llvm-as",
+                ]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+            })
+            .or_else(|| {
+                [
+                    "llvm-as-23",
+                    "llvm-as-22",
+                    "llvm-as-21",
+                    "llvm-as-20",
+                    "llvm-as-19",
+                    "llvm-as-18",
+                    "llvm-as",
+                ]
+                .into_iter()
+                .find(|cand| Command::new(cand).arg("--version").output().is_ok())
+                .map(PathBuf::from)
+            })
+            .expect("llvm-as required when llvm feature is enabled");
+
+        let mut child = Command::new(llvm_as)
+            .args(["-o", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn llvm-as");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(ir.as_bytes())
+            .expect("write IR");
+        let out = child.wait_with_output().expect("wait llvm-as");
+        assert!(out.status.success(), "llvm-as failed");
+        out.stdout
+    }
+
+    #[cfg(feature = "llvm")]
+    const DYN_TG_REFLECT_IR: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+define void @dyn_tg_reflect(ptr addrspace(3) %tg_half,
+                            ptr addrspace(3) %tg_vec4,
+                            ptr addrspace(1) %out_buf,
+                            i32 %tid) {
+entry:
+  %p2 = getelementptr inbounds half, ptr addrspace(3) %tg_half, i32 %tid
+  %hv = load half, ptr addrspace(3) %p2, align 2
+  store half %hv, ptr addrspace(3) %p2, align 2
+  %p0 = getelementptr inbounds <4 x float>, ptr addrspace(3) %tg_vec4, i32 %tid
+  %vv = load <4 x float>, ptr addrspace(3) %p0, align 16
+  %f0 = extractelement <4 x float> %vv, i32 0
+  %po = getelementptr inbounds float, ptr addrspace(1) %out_buf, i32 %tid
+  store float %f0, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @dyn_tg_reflect, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 3}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.thread_index_in_threadgroup"}
+"#;
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn capi_inspect_tg_slots_reports_out_of_order_slots_and_capacity_errors() {
+        let bc = assemble_test_llvm_ir(DYN_TG_REFLECT_IR);
+        let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe { air2_caps_init_preset(caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32) },
+            Air2Status::Ok
+        );
+        let caps = unsafe { caps.assume_init() };
+        let kname = CString::new("dyn_tg_reflect").unwrap();
+        let mut err = [0 as c_char; 512];
+
+        let mut count = 0usize;
+        assert_eq!(
+            unsafe {
+                air2_inspect_tg_slots(
+                    bc.as_ptr(), bc.len(), INPUT_AIR_BITCODE, kname.as_ptr(), &caps,
+                    ptr::null_mut(), 0, &mut count, err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        assert_eq!(count, 2);
+
+        let mut small = [std::mem::MaybeUninit::<Air2TgSlotInfo>::zeroed(); 1];
+        let mut req_count = 0usize;
+        assert_eq!(
+            unsafe {
+                air2_inspect_tg_slots(
+                    bc.as_ptr(), bc.len(), INPUT_AIR_BITCODE, kname.as_ptr(), &caps,
+                    small.as_mut_ptr().cast::<Air2TgSlotInfo>(), 1, &mut req_count,
+                    err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::ErrInvalidArg
+        );
+        assert_eq!(req_count, 2);
+
+        let mut slots = [std::mem::MaybeUninit::<Air2TgSlotInfo>::zeroed(); 4];
+        assert_eq!(
+            unsafe {
+                air2_inspect_tg_slots(
+                    bc.as_ptr(), bc.len(), INPUT_AIR_BITCODE, kname.as_ptr(), &caps,
+                    slots.as_mut_ptr().cast::<Air2TgSlotInfo>(), 4, &mut count,
+                    err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let s0 = unsafe { slots[0].assume_init() };
+        let s1 = unsafe { slots[1].assume_init() };
+        assert_eq!(s0.struct_size as usize, std::mem::size_of::<Air2TgSlotInfo>());
+        assert_eq!(s0.abi_version, AIR2_ABI_VERSION);
+        assert_eq!((s0.slot, s0.elem_size, s0.elem_align, s0.atomic), (2, 2, 2, true));
+        assert_eq!((s1.slot, s1.elem_size, s1.elem_align, s1.atomic), (0, 16, 16, false));
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn capi_compiled_wgsl_spirv_and_v3d_split_match_tg_reflection() {
+        let bc = assemble_test_llvm_ir(DYN_TG_REFLECT_IR);
+        let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe { air2_caps_init_preset(caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32) },
+            Air2Status::Ok
+        );
+        let caps = unsafe { caps.assume_init() };
+        let kname = CString::new("dyn_tg_reflect").unwrap();
+        let mut err = [0 as c_char; 512];
+
+        for compile_spv in [false, true] {
+            let mut res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+            let st = if compile_spv {
+                unsafe {
+                    air2_compile_bitcode_spirv(
+                        bc.as_ptr(), bc.len(), kname.as_ptr(), &caps,
+                        res.as_mut_ptr(), err.as_mut_ptr(), err.len(),
+                    )
+                }
+            } else {
+                unsafe {
+                    air2_compile_bitcode_wgsl(
+                        bc.as_ptr(), bc.len(), kname.as_ptr(), &caps,
+                        res.as_mut_ptr(), err.as_mut_ptr(), err.len(),
+                    )
+                }
+            };
+            assert_eq!(st, Air2Status::Ok, "compile err: {}", c_buf_to_string(&err));
+            let mut res = unsafe { res.assume_init() };
+            let mut ginfo = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+            assert_eq!(unsafe { air2_result_get_graphics_info(&res, ginfo.as_mut_ptr()) }, Air2Status::Ok);
+            let ginfo = unsafe { ginfo.assume_init() };
+            assert_eq!((ginfo.num_tg_slots, ginfo.tg_slot_mask), (2, (1u32 << 2) | 1));
+            let mut rslots = [std::mem::MaybeUninit::<Air2TgSlotInfo>::zeroed(); 4];
+            let mut rcount = 0usize;
+            assert_eq!(
+                unsafe { air2_result_get_tg_slots(&res, rslots.as_mut_ptr().cast(), 4, &mut rcount) },
+                Air2Status::Ok
+            );
+            let (rs0, rs1) = unsafe { (rslots[0].assume_init(), rslots[1].assume_init()) };
+            assert_eq!((rs0.slot, rs0.alloc_bytes, rs1.slot, rs1.alloc_bytes), (2, 16384, 0, 16384));
+            if compile_spv {
+                assert_eq!((rs0.elem_size, rs0.atomic, rs1.elem_size, rs1.atomic), (2, false, 4, false));
+            } else {
+                assert_eq!((rs0.elem_size, rs0.atomic, rs1.elem_size, rs1.atomic), (2, true, 16, false));
+            }
+            unsafe { air2_result_free(&mut res) };
+        }
+
+        let mut v3d = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe { air2_caps_init_preset(v3d.as_mut_ptr(), TargetProfile::BroadcomV3d as u32) },
+            Air2Status::Ok
+        );
+        let v3d = unsafe { v3d.assume_init() };
+        let mut n = 0usize;
+        assert_eq!(
+            unsafe {
+                air2_inspect_tg_slots(
+                    bc.as_ptr(), bc.len(), INPUT_AIR_BITCODE, kname.as_ptr(), &v3d,
+                    ptr::null_mut(), 0, &mut n, err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::ErrCompile
+        );
+        let mut v3d_spv = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_bitcode_spirv(
+                    bc.as_ptr(), bc.len(), kname.as_ptr(), &v3d,
+                    v3d_spv.as_mut_ptr(), err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let mut v3d_spv = unsafe { v3d_spv.assume_init() };
+        let mut slots = [std::mem::MaybeUninit::<Air2TgSlotInfo>::zeroed(); 4];
+        assert_eq!(
+            unsafe { air2_result_get_tg_slots(&v3d_spv, slots.as_mut_ptr().cast(), 4, &mut n) },
+            Air2Status::Ok
+        );
+        let (vs0, vs1) = unsafe { (slots[0].assume_init(), slots[1].assume_init()) };
+        assert_eq!((n, vs0.alloc_bytes, vs1.alloc_bytes), (2, 8192, 8192));
+        unsafe { air2_result_free(&mut v3d_spv) };
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn capi_llvm_tg_validation_and_atomic_load_reflection() {
+        const ATOMIC_LOAD_IR: &str = r#"
+target datalayout = "e-p:64:64:64-i32:32:32"
+define void @tg_atomic_ld(ptr addrspace(3) %tg, ptr addrspace(1) %out, i32 %tid) {
+entry:
+  %p = getelementptr inbounds i32, ptr addrspace(3) %tg, i32 %tid
+  %v = load atomic i32, ptr addrspace(3) %p acquire, align 4
+  %o = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %tid
+  store i32 %v, ptr addrspace(1) %o, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @tg_atomic_ld, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 3}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.thread_index_in_threadgroup"}
+"#;
+        let bc = assemble_test_llvm_ir(ATOMIC_LOAD_IR);
+        let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe { air2_caps_init_preset(caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32) },
+            Air2Status::Ok
+        );
+        let caps = unsafe { caps.assume_init() };
+        let kname = CString::new("tg_atomic_ld").unwrap();
+        let mut err = [0 as c_char; 512];
+        let mut res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_bitcode_spirv(
+                    bc.as_ptr(), bc.len(), kname.as_ptr(), &caps,
+                    res.as_mut_ptr(), err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::Ok,
+            "err: {}",
+            c_buf_to_string(&err)
+        );
+        let mut res = unsafe { res.assume_init() };
+        let mut slots = [std::mem::MaybeUninit::<Air2TgSlotInfo>::zeroed(); 2];
+        let mut n = 0usize;
+        assert_eq!(
+            unsafe { air2_result_get_tg_slots(&res, slots.as_mut_ptr().cast(), 2, &mut n) },
+            Air2Status::Ok
+        );
+        let s0 = unsafe { slots[0].assume_init() };
+        assert_eq!((n, s0.slot, s0.atomic), (1, 1, true));
+        unsafe { air2_result_free(&mut res) };
+
+        // Standalone inspection must also report atomic == true for `load atomic`.
+        let mut insp_slots = [std::mem::MaybeUninit::<Air2TgSlotInfo>::zeroed(); 2];
+        let mut insp_n = 0usize;
+        assert_eq!(
+            unsafe {
+                air2_inspect_tg_slots(
+                    bc.as_ptr(), bc.len(), INPUT_AIR_BITCODE, kname.as_ptr(), &caps,
+                    insp_slots.as_mut_ptr().cast(), 2, &mut insp_n, err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        let is0 = unsafe { insp_slots[0].assume_init() };
+        assert_eq!((insp_n, is0.slot, is0.atomic), (1, 1, true));
+
+        // Out-of-range slot 32 must be rejected by LLVM backend too.
+        let bad_bc = assemble_test_llvm_ir(&ATOMIC_LOAD_IR.replace("i32 1, i32 1, !\"air.read_write\", !\"air.address_space\", i32 3", "i32 32, i32 1, !\"air.read_write\", !\"air.address_space\", i32 3"));
+        let mut bad_res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_ne!(
+            unsafe {
+                air2_compile_bitcode_spirv(
+                    bad_bc.as_ptr(), bad_bc.len(), kname.as_ptr(), &caps,
+                    bad_res.as_mut_ptr(), err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+
+        // 64-bit atomic load truncated to i32 under has_int64=false (V3D) must fail closed.
+        const I64_ATOMIC_TRUNC_IR: &str = r#"
+target datalayout = "e-p:64:64:64-i32:32:32-i64:64:64"
+define void @tg_atomic_i64(ptr addrspace(1) %buf) {
+entry:
+  %v = load atomic i64, ptr addrspace(1) %buf seq_cst, align 8
+  %t = trunc i64 %v to i32
+  store i32 %t, ptr addrspace(1) %buf, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @tg_atomic_i64, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}
+"#;
+        let i64_bc = assemble_test_llvm_ir(I64_ATOMIC_TRUNC_IR);
+        let i64_name = CString::new("tg_atomic_i64").unwrap();
+        let mut v3d = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe { air2_caps_init_preset(v3d.as_mut_ptr(), TargetProfile::BroadcomV3d as u32) },
+            Air2Status::Ok
+        );
+        let v3d = unsafe { v3d.assume_init() };
+        let mut i64_res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_ne!(
+            unsafe {
+                air2_compile_bitcode_spirv(
+                    i64_bc.as_ptr(), i64_bc.len(), i64_name.as_ptr(), &v3d,
+                    i64_res.as_mut_ptr(), err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+    }
+
+    #[test]
+    fn capi_msl_tg_reflection_reports_atomic_struct_layout_and_rejects_dup_slots() {
+        let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe { air2_caps_init_preset(caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32) },
+            Air2Status::Ok
+        );
+        let caps = unsafe { caps.assume_init() };
+        let ctx = air2_context_create();
+        let mut err = [0 as c_char; 512];
+
+        const MSL_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Padded { uint a; float4 b; };
+struct Tile { float values[8]; uint tag; };
+kernel void tg_meta(device uint *out [[buffer(0)]],
+                    threadgroup atomic_uint *cnt [[threadgroup(0)]],
+                    threadgroup Padded *items [[threadgroup(2)]],
+                    threadgroup Tile *tiles [[threadgroup(4)]],
+                    threadgroup uint *addends [[threadgroup(5)]],
+                    threadgroup half4x4 *mats [[threadgroup(6)]],
+                    uint tid [[thread_index_in_threadgroup]]) {
+    uint prev = atomic_fetch_add_explicit(&cnt[0], addends[0], memory_order_relaxed);
+    out[tid] = prev + items[tid].a + tiles[tid].tag + uint(mats[0][0][0]);
+}
+"#;
+        let kname = CString::new("tg_meta").unwrap();
+        let mut res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_context_compile(
+                    ctx, MSL_SRC.as_ptr(), MSL_SRC.len(), INPUT_MSL_SOURCE, TARGET_GLSL,
+                    kname.as_ptr(), &caps, res.as_mut_ptr(), err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::Ok,
+            "msl err: {}",
+            c_buf_to_string(&err)
+        );
+        let mut res = unsafe { res.assume_init() };
+        let mut slots = [std::mem::MaybeUninit::<Air2TgSlotInfo>::zeroed(); 8];
+        let mut n = 0usize;
+        assert_eq!(
+            unsafe { air2_result_get_tg_slots(&res, slots.as_mut_ptr().cast(), 8, &mut n) },
+            Air2Status::Ok
+        );
+        let s0 = unsafe { slots[0].assume_init() };
+        let s1 = unsafe { slots[1].assume_init() };
+        let s2 = unsafe { slots[2].assume_init() };
+        let s3 = unsafe { slots[3].assume_init() };
+        let s4 = unsafe { slots[4].assume_init() };
+        assert_eq!((n, s0.slot, s0.elem_size, s0.elem_align, s0.atomic), (5, 0, 4, 4, true));
+        assert_eq!((s1.slot, s1.elem_size, s1.elem_align, s1.atomic), (2, 32, 16, false));
+        assert_eq!((s2.slot, s2.elem_size, s2.elem_align, s2.atomic), (4, 36, 4, false));
+        assert_eq!((s3.slot, s3.elem_size, s3.elem_align, s3.atomic), (5, 4, 4, false));
+        assert_eq!((s4.slot, s4.elem_size, s4.elem_align, s4.atomic), (6, 32, 8, false));
+        unsafe { air2_result_free(&mut res) };
+
+        const DUP_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void dup_tg(device uint *out [[buffer(0)]],
+                   threadgroup uint *a [[threadgroup(3)]],
+                   threadgroup uint *b [[threadgroup(3)]],
+                   uint tid [[thread_index_in_threadgroup]]) {
+    out[tid] = a[tid] + b[tid];
+}
+"#;
+        let dname = CString::new("dup_tg").unwrap();
+        let mut dup_res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_ne!(
+            unsafe {
+                air2_context_compile(
+                    ctx, DUP_MSL.as_ptr(), DUP_MSL.len(), INPUT_MSL_SOURCE, TARGET_GLSL,
+                    dname.as_ptr(), &caps, dup_res.as_mut_ptr(), err.as_mut_ptr(), err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        unsafe { air2_context_destroy(ctx) };
     }
 }

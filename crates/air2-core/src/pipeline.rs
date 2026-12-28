@@ -152,6 +152,34 @@ impl CompilerContext {
             .unwrap_or(false)
     }
 
+    /// Invoke a registered frontend for `input_format`, if any, returning its emitted AIR payload.
+    pub fn lower_with_frontend(
+        &self,
+        input: &[u8],
+        input_format: u32,
+        kernel_name: &str,
+    ) -> Result<Option<AirPayload>, AirError> {
+        let maybe_frontend = {
+            let map = self
+                .frontends
+                .read()
+                .map_err(|_| AirError::Backend("frontend registry lock poisoned".to_string()))?;
+            map.get(&input_format).cloned()
+        };
+        let Some(frontend) = maybe_frontend else {
+            return Ok(None);
+        };
+        let air = frontend.lower_to_air(input, Some(kernel_name))?;
+        if air.format != INPUT_METALLIB && air.format != INPUT_AIR_BITCODE {
+            return Err(AirError::Backend(format!(
+                "frontend '{}' emitted invalid AIR format 0x{:x}",
+                frontend.name(),
+                air.format
+            )));
+        }
+        Ok(Some(air))
+    }
+
     /// Compile any supported input format to any registered target format in one call.
     ///
     /// Built-in AIR inputs (`INPUT_METALLIB`, `INPUT_AIR_BITCODE`) pass directly to the

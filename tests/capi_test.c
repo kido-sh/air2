@@ -25,9 +25,26 @@ typedef char chk_samp_bind[(AIR2_SAMP_BIND_BASE == 48u &&
 typedef char chk_ls_base[(AIR2_LOCAL_SIZE_ID_BASE == 65536u &&
                           AIR2_G18_LOCAL_SIZE_ID == 1000u &&
                           AIR2_MAX_FC_SPEC_ID == 65535u &&
-                          AIR2_MAX_IMMEDIATE_BYTES == 256u)
+                          AIR2_MAX_IMMEDIATE_BYTES == 256u &&
+                          AIR2_MAX_TG_SLOTS == 32u)
                              ? 1
                              : -1];
+typedef char chk_tg_slot_abi[(sizeof(air2_tg_slot_info_t) == 32u &&
+                              offsetof(air2_tg_slot_info_t, struct_size) == 0u &&
+                              offsetof(air2_tg_slot_info_t, abi_version) == 4u &&
+                              offsetof(air2_tg_slot_info_t, slot) == 8u &&
+                              offsetof(air2_tg_slot_info_t, elem_size) == 12u &&
+                              offsetof(air2_tg_slot_info_t, elem_align) == 16u &&
+                              offsetof(air2_tg_slot_info_t, alloc_bytes) == 20u &&
+                              offsetof(air2_tg_slot_info_t, atomic) == 24u &&
+                              offsetof(air2_tg_slot_info_t, _pad) == 25u &&
+                              offsetof(air2_tg_slot_info_t, reserved) == 28u &&
+                              sizeof(air2_graphics_info_t) == 72u &&
+                              offsetof(air2_graphics_info_t, num_tg_slots) == 56u &&
+                              offsetof(air2_graphics_info_t, tg_slot_mask) == 60u &&
+                              offsetof(air2_graphics_info_t, reserved) == 64u)
+                                 ? 1
+                                 : -1];
 typedef char chk_ptr_tags[(AIR2_PTR_TAG_BYTES == 0x80000000u &&
                            AIR2_PTR_TAG_TG == 0x40000000u &&
                            AIR2_PTR_TAG_FN == 0x20000000u &&
@@ -278,7 +295,31 @@ int main(int argc, char **argv) {
   assert(spv_vk.target_format == AIR2_TARGET_SPIRV);
   assert(spv_vk.binding_mask == 0xFu);
   assert(spirv_has_spec_id(spv_vk.data, spv_vk.data_len, AIR2_LOCAL_SIZE_ID_BASE));
+  {
+    air2_graphics_info_t ginfo;
+    memset(&ginfo, 0, sizeof(ginfo));
+    assert(air2_result_get_graphics_info(&spv_vk, &ginfo) == AIR2_OK);
+    assert(ginfo.struct_size == sizeof(air2_graphics_info_t));
+    assert(ginfo.num_tg_slots == 0u && ginfo.tg_slot_mask == 0u);
+
+    size_t tg_count = 99u;
+    assert(air2_result_get_tg_slots(&spv_vk, NULL, 0u, &tg_count) == AIR2_OK);
+    assert(tg_count == 0u);
+
+    size_t inspect_count = 99u;
+    assert(air2_inspect_tg_slots(mlib, mlib_len, AIR2_INPUT_METALLIB, "vec_add", &vk_caps, NULL,
+                                 0u, &inspect_count, err, sizeof(err)) == AIR2_OK);
+    assert(inspect_count == 0u);
+    assert(air2_inspect_tg_slots(mlib, mlib_len, AIR2_INPUT_METALLIB, "vec_add", &vk_caps, NULL,
+                                 1u, &inspect_count, err, sizeof(err)) == AIR2_ERR_INVALID_ARG);
+    assert(air2_inspect_tg_slots(mlib, mlib_len, AIR2_INPUT_MSL_SOURCE, "vec_add", &vk_caps, NULL,
+                                 0u, &inspect_count, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+  }
   air2_result_free(&spv_vk);
+  {
+    size_t stale_count = 0u;
+    assert(air2_result_get_tg_slots(&spv_vk, NULL, 0u, &stale_count) == AIR2_ERR_NOT_FOUND);
+  }
 
   air2_target_caps_t g18_caps;
   assert(air2_caps_init_preset(&g18_caps, AIR2_PROFILE_HIKARI_G18) == AIR2_OK);
@@ -392,6 +433,17 @@ int main(int argc, char **argv) {
   assert(strstr(v3d_text, "local_size_x_id = 65536") != NULL);
   assert(strstr(v3d_text, "#define SCALE_C 3.0f") != NULL);
   free(v3d_text);
+  {
+    air2_graphics_info_t tg_ginfo;
+    memset(&tg_ginfo, 0, sizeof(tg_ginfo));
+    assert(air2_result_get_graphics_info(&msl_v3d, &tg_ginfo) == AIR2_OK);
+    assert(tg_ginfo.num_tg_slots == 1u && tg_ginfo.tg_slot_mask == 1u);
+    air2_tg_slot_info_t tg_slots[4];
+    size_t n_tg = 0u;
+    assert(air2_result_get_tg_slots(&msl_v3d, tg_slots, 4u, &n_tg) == AIR2_OK);
+    assert(n_tg == 1u && tg_slots[0].slot == 0u && tg_slots[0].elem_size == 16u &&
+           tg_slots[0].alloc_bytes == 16384u);
+  }
   air2_result_free(&msl_v3d);
 
   /* Context compile AIR2_INPUT_MSL_SOURCE -> AIR2_TARGET_GLSL under 32 KiB / SpecId 1000 profile */
@@ -405,6 +457,13 @@ int main(int argc, char **argv) {
   assert(strstr(g18_text, "shared vec4 _kmtl_tg0[2048];") != NULL);
   assert(strstr(g18_text, "local_size_x_id = 1000, local_size_y_id = 1001, local_size_z_id = 1002") != NULL);
   free(g18_text);
+  {
+    air2_tg_slot_info_t tg_slots[4];
+    size_t n_tg = 0u;
+    assert(air2_result_get_tg_slots(&ctx_res, tg_slots, 4u, &n_tg) == AIR2_OK);
+    assert(n_tg == 1u && tg_slots[0].slot == 0u && tg_slots[0].elem_size == 16u &&
+           tg_slots[0].alloc_bytes == 32768u);
+  }
   air2_result_free(&ctx_res);
 
   /* Register mock custom frontend -> compile to BOTH SPIR-V AND WGSL, verify free_air called */
@@ -425,6 +484,14 @@ int main(int argc, char **argv) {
   assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
                               "vec_add", &g18_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
   assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_G18_LOCAL_SIZE_ID));
+  {
+    air2_graphics_info_t cginfo;
+    memset(&cginfo, 0, sizeof(cginfo));
+    assert(air2_result_get_graphics_info(&ctx_res, &cginfo) == AIR2_OK);
+    size_t cn_tg = 99u;
+    assert(air2_result_get_tg_slots(&ctx_res, NULL, 0u, &cn_tg) == AIR2_OK);
+    assert(cn_tg == 0u);
+  }
   air2_result_free(&ctx_res);
   assert(mctx.lower_calls == 1 && mctx.free_calls == 1);
 

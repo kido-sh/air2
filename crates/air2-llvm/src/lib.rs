@@ -16,6 +16,18 @@ use air2_core::{
 
 const SPV_HDR_BYTES: usize = 20;
 const ERR_BUF_CAP: usize = 512;
+const AIR2SPV_MAX_TG_SLOTS: usize = 32;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct Air2SpvTgSlot {
+    slot: u32,
+    elem_size: u32,
+    elem_align: u32,
+    alloc_bytes: u32,
+    atomic: bool,
+    _pad: [u8; 3],
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +78,8 @@ struct Air2SpvResult {
     spirv_bytes: usize,
     binding_mask: u32,
     readonly_mask: u32,
+    num_tg_slots: u32,
+    tg_slots: [Air2SpvTgSlot; AIR2SPV_MAX_TG_SLOTS],
 }
 
 extern "C" {
@@ -92,6 +106,16 @@ extern "C" {
     fn air2spv_free(ptr: *mut c_void);
 }
 
+/// Dynamic threadgroup slot allocation emitted by `air2-llvm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompiledTgSlot {
+    pub slot: u32,
+    pub elem_size: u32,
+    pub elem_align: u32,
+    pub alloc_bytes: u32,
+    pub atomic: bool,
+}
+
 /// Compiled SPIR-V 1.6 compute module and buffer binding metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledSpirv {
@@ -101,6 +125,8 @@ pub struct CompiledSpirv {
     pub binding_mask: u32,
     /// Bitmask of read-only buffer binding slots (`0..31`).
     pub readonly_mask: u32,
+    /// Exact dynamic `[[threadgroup(slot)]]` arrays emitted into the SPIR-V module.
+    pub tg_slots: Vec<CompiledTgSlot>,
 }
 
 impl CompiledSpirv {
@@ -138,10 +164,23 @@ fn take_result(raw: Air2SpvResult) -> Result<CompiledSpirv, AirError> {
     // SAFETY: pointer was allocated by air2spv C++ backend.
     unsafe { air2spv_free(raw.spirv.cast::<c_void>()) };
 
+    let n_tg = (raw.num_tg_slots as usize).min(AIR2SPV_MAX_TG_SLOTS);
+    let tg_slots = raw.tg_slots[..n_tg]
+        .iter()
+        .map(|s| CompiledTgSlot {
+            slot: s.slot,
+            elem_size: s.elem_size,
+            elem_align: s.elem_align,
+            alloc_bytes: s.alloc_bytes,
+            atomic: s.atomic,
+        })
+        .collect();
+
     Ok(CompiledSpirv {
         words,
         binding_mask: raw.binding_mask,
         readonly_mask: raw.readonly_mask,
+        tg_slots,
     })
 }
 
@@ -161,6 +200,8 @@ pub fn compile_bitcode_to_spirv(
         spirv_bytes: 0,
         binding_mask: 0,
         readonly_mask: 0,
+        num_tg_slots: 0,
+        tg_slots: [Air2SpvTgSlot::default(); AIR2SPV_MAX_TG_SLOTS],
     };
     let mut err_buf = [0 as c_char; ERR_BUF_CAP];
 
@@ -204,6 +245,8 @@ pub fn compile_metallib_to_spirv(
         spirv_bytes: 0,
         binding_mask: 0,
         readonly_mask: 0,
+        num_tg_slots: 0,
+        tg_slots: [Air2SpvTgSlot::default(); AIR2SPV_MAX_TG_SLOTS],
     };
     let mut err_buf = [0 as c_char; ERR_BUF_CAP];
 

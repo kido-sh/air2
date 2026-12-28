@@ -19,6 +19,7 @@ extern "C" {
 #define AIR2SPV_SUBGROUP_SHUFFLE (1u << 4)
 #define AIR2SPV_SUBGROUP_SHUFFLE_RELATIVE (1u << 5)
 #define AIR2SPV_SUBGROUP_CLUSTERED (1u << 6)
+#define AIR2SPV_MAX_TG_SLOTS 32u
 
 typedef struct {
   bool has_float16;
@@ -39,10 +40,21 @@ typedef struct {
 } air2spv_caps_t;
 
 typedef struct {
+  uint32_t slot;
+  uint32_t elem_size;
+  uint32_t elem_align;
+  uint32_t alloc_bytes;
+  bool atomic;
+  uint8_t _pad[3];
+} air2spv_tg_slot_t;
+
+typedef struct {
   uint32_t *spirv;
   size_t spirv_bytes;
   uint32_t binding_mask;
   uint32_t readonly_mask;
+  uint32_t num_tg_slots;
+  air2spv_tg_slot_t tg_slots[AIR2SPV_MAX_TG_SLOTS];
 } air2spv_result_t;
 
 /*

@@ -18,6 +18,7 @@
 #define MSL_LOCAL_SIZE_ID_Z 65538u
 #define MSL_TEX_BIND_BASE 32u
 #define MSL_SAMP_BIND_BASE 48u
+#define MSL_MAX_TG_SLOTS 32u
 
 /* Matches Apple MTLFunctionType numeric values (MTLLibrary.h). */
 typedef enum {
@@ -35,6 +36,14 @@ typedef struct {
 } msl_macro_t;
 
 typedef struct {
+  uint32_t slot;
+  uint32_t elem_size;
+  uint32_t elem_align;
+  uint32_t alloc_bytes;
+  uint32_t is_atomic;
+} msl_tg_slot_t;
+
+typedef struct {
   char *glsl;
   size_t glsl_len;
   msl_stage_t stage;
@@ -47,6 +56,8 @@ typedef struct {
   uint32_t color_output_mask;
   uint32_t varying_count;
   bool writes_depth;
+  uint32_t num_tg_slots;
+  msl_tg_slot_t tg_slots[MSL_MAX_TG_SLOTS];
 } msl_translate_result_t;
 
 typedef struct {

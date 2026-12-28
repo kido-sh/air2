@@ -432,6 +432,7 @@ typedef struct {
 typedef struct {
   char name[64];
   char glsl_type[64];
+  size_t array_len;
   bool is_position;
   bool is_point_size;
   bool is_flat;
@@ -712,11 +713,45 @@ static size_t parse_structs(const char *s, size_t len, msl_struct_t *out_structs
             }
           }
           while (decl_end > fstart && isspace((unsigned char)s[decl_end - 1])) decl_end--;
-          /* Ignore array bracket suffix for name extraction if present. */
+          /* Parse trailing [N] array dimensions (if any) before extracting field name. */
+          field.array_len = 1;
           size_t name_end = decl_end;
-          if (name_end > fstart && s[name_end - 1] == ']') {
-            while (name_end > fstart && s[name_end - 1] != '[') name_end--;
-            if (name_end > fstart) name_end--;
+          while (name_end > fstart && s[name_end - 1] == ']') {
+            size_t rbr = name_end - 1;
+            size_t lbr = rbr;
+            while (lbr > fstart && s[lbr] != '[') lbr--;
+            if (s[lbr] != '[') {
+              field.array_len = 0;
+              break;
+            }
+            size_t ds = lbr + 1;
+            size_t de = rbr;
+            while (ds < de && isspace((unsigned char)s[ds])) ds++;
+            while (de > ds && isspace((unsigned char)s[de - 1])) de--;
+            if (ds >= de) {
+              field.array_len = 0;
+            } else {
+              size_t dim = 0;
+              bool dim_ok = true;
+              for (size_t d = ds; d < de; d++) {
+                if (!isdigit((unsigned char)s[d])) {
+                  dim_ok = false;
+                  break;
+                }
+                size_t digit = (size_t)(s[d] - '0');
+                if (dim > (SIZE_MAX - digit) / 10u) {
+                  dim_ok = false;
+                  break;
+                }
+                dim = dim * 10u + digit;
+              }
+              if (!dim_ok || dim == 0 || (field.array_len > 0 && dim > SIZE_MAX / field.array_len)) {
+                field.array_len = 0;
+              } else {
+                field.array_len *= dim;
+              }
+            }
+            name_end = lbr;
             while (name_end > fstart && isspace((unsigned char)s[name_end - 1])) name_end--;
           }
           size_t name_start = name_end;
@@ -1512,64 +1547,130 @@ static bool translate_top_level(const char *s,
   return true;
 }
 
-static size_t glsl_type_byte_size(const char *t,
-                                  const msl_struct_t *structs,
-                                  size_t n_structs,
-                                  int depth) {
-  if (!t || !t[0]) return 16;
-  if (strcmp(t, "int8_t") == 0 || strcmp(t, "uint8_t") == 0) return 1;
-  if (strcmp(t, "float16_t") == 0 || strcmp(t, "int16_t") == 0 || strcmp(t, "uint16_t") == 0) return 2;
-  if (strcmp(t, "float") == 0 || strcmp(t, "int") == 0 || strcmp(t, "uint") == 0 || strcmp(t, "bool") == 0) {
-    return 4;
+static bool glsl_type_layout(const char *t,
+                             const msl_struct_t *structs,
+                             size_t n_structs,
+                             int depth,
+                             size_t *out_size,
+                             size_t *out_align) {
+  if (!t || !t[0]) { *out_size = 16; *out_align = 16; return true; }
+  if (strcmp(t, "int8_t") == 0 || strcmp(t, "uint8_t") == 0) {
+    *out_size = 1; *out_align = 1; return true;
   }
-  if (strcmp(t, "double") == 0 || strcmp(t, "int64_t") == 0 || strcmp(t, "uint64_t") == 0) return 8;
-  if (strcmp(t, "i8vec2") == 0 || strcmp(t, "u8vec2") == 0) return 2;
-  if (strcmp(t, "i8vec3") == 0 || strcmp(t, "u8vec3") == 0 ||
-      strcmp(t, "i8vec4") == 0 || strcmp(t, "u8vec4") == 0) {
-    return 4;
+  if (strcmp(t, "float16_t") == 0 || strcmp(t, "int16_t") == 0 || strcmp(t, "uint16_t") == 0 ||
+      strcmp(t, "i8vec2") == 0 || strcmp(t, "u8vec2") == 0) {
+    *out_size = 2; *out_align = 2; return true;
   }
-  if (strcmp(t, "f16vec2") == 0 || strcmp(t, "i16vec2") == 0 || strcmp(t, "u16vec2") == 0) return 4;
-  if (strcmp(t, "f16vec3") == 0 || strcmp(t, "f16vec4") == 0 ||
+  if (strcmp(t, "float") == 0 || strcmp(t, "int") == 0 || strcmp(t, "uint") == 0 ||
+      strcmp(t, "bool") == 0 ||
+      strcmp(t, "i8vec3") == 0 || strcmp(t, "u8vec3") == 0 ||
+      strcmp(t, "i8vec4") == 0 || strcmp(t, "u8vec4") == 0 ||
+      strcmp(t, "f16vec2") == 0 || strcmp(t, "i16vec2") == 0 || strcmp(t, "u16vec2") == 0) {
+    *out_size = 4; *out_align = 4; return true;
+  }
+  if (strcmp(t, "double") == 0 || strcmp(t, "int64_t") == 0 || strcmp(t, "uint64_t") == 0 ||
+      strcmp(t, "f16vec3") == 0 || strcmp(t, "f16vec4") == 0 ||
       strcmp(t, "i16vec3") == 0 || strcmp(t, "i16vec4") == 0 ||
-      strcmp(t, "u16vec3") == 0 || strcmp(t, "u16vec4") == 0) {
-    return 8;
-  }
-  if (strcmp(t, "vec2") == 0 || strcmp(t, "ivec2") == 0 ||
+      strcmp(t, "u16vec3") == 0 || strcmp(t, "u16vec4") == 0 ||
+      strcmp(t, "vec2") == 0 || strcmp(t, "ivec2") == 0 ||
       strcmp(t, "uvec2") == 0 || strcmp(t, "bvec2") == 0) {
-    return 8;
+    *out_size = 8; *out_align = 8; return true;
   }
   if (strcmp(t, "vec3") == 0 || strcmp(t, "vec4") == 0 ||
       strcmp(t, "ivec3") == 0 || strcmp(t, "ivec4") == 0 ||
       strcmp(t, "uvec3") == 0 || strcmp(t, "uvec4") == 0 ||
-      strcmp(t, "bvec3") == 0 || strcmp(t, "bvec4") == 0) {
-    return 16;
+      strcmp(t, "bvec3") == 0 || strcmp(t, "bvec4") == 0 ||
+      strcmp(t, "dvec2") == 0) {
+    *out_size = 16; *out_align = 16; return true;
   }
-  if (strcmp(t, "dvec2") == 0) return 16;
-  if (strcmp(t, "dvec3") == 0 || strcmp(t, "dvec4") == 0) return 32;
-  if (strcmp(t, "mat2") == 0 || strcmp(t, "mat2x2") == 0) return 16;
-  if (strcmp(t, "mat2x3") == 0 || strcmp(t, "mat3x2") == 0 ||
-      strcmp(t, "mat2x4") == 0 || strcmp(t, "mat4x2") == 0) {
-    return 32;
+  if (strcmp(t, "dvec3") == 0 || strcmp(t, "dvec4") == 0) {
+    *out_size = 32; *out_align = 32; return true;
   }
-  if (strcmp(t, "mat3") == 0 || strcmp(t, "mat3x3") == 0) return 48;
-  if (strcmp(t, "mat3x4") == 0 || strcmp(t, "mat4x3") == 0 ||
-      strcmp(t, "mat4") == 0 || strcmp(t, "mat4x4") == 0) {
-    return 64;
+  if (strcmp(t, "f16mat2") == 0 || strcmp(t, "f16mat2x2") == 0) {
+    *out_size = 8; *out_align = 4; return true;
+  }
+  if (strcmp(t, "f16mat3x2") == 0) {
+    *out_size = 12; *out_align = 4; return true;
+  }
+  if (strcmp(t, "f16mat4x2") == 0) {
+    *out_size = 16; *out_align = 4; return true;
+  }
+  if (strcmp(t, "f16mat2x3") == 0 || strcmp(t, "f16mat2x4") == 0) {
+    *out_size = 16; *out_align = 8; return true;
+  }
+  if (strcmp(t, "f16mat3") == 0 || strcmp(t, "f16mat3x3") == 0 || strcmp(t, "f16mat3x4") == 0) {
+    *out_size = 24; *out_align = 8; return true;
+  }
+  if (strcmp(t, "f16mat4x3") == 0 || strcmp(t, "f16mat4") == 0 || strcmp(t, "f16mat4x4") == 0) {
+    *out_size = 32; *out_align = 8; return true;
+  }
+  if (strcmp(t, "mat2") == 0 || strcmp(t, "mat2x2") == 0) {
+    *out_size = 16; *out_align = 8; return true;
+  }
+  if (strcmp(t, "mat3x2") == 0) {
+    *out_size = 24; *out_align = 8; return true;
+  }
+  if (strcmp(t, "mat4x2") == 0) {
+    *out_size = 32; *out_align = 8; return true;
+  }
+  if (strcmp(t, "mat2x3") == 0 || strcmp(t, "mat2x4") == 0) {
+    *out_size = 32; *out_align = 16; return true;
+  }
+  if (strcmp(t, "mat3") == 0 || strcmp(t, "mat3x3") == 0 || strcmp(t, "mat3x4") == 0) {
+    *out_size = 48; *out_align = 16; return true;
+  }
+  if (strcmp(t, "mat4x3") == 0 || strcmp(t, "mat4") == 0 || strcmp(t, "mat4x4") == 0) {
+    *out_size = 64; *out_align = 16; return true;
   }
   if (depth < 4 && structs && n_structs > 0) {
     for (size_t i = 0; i < n_structs; i++) {
       if (strcmp(structs[i].name, t) == 0 && structs[i].num_fields > 0) {
-        size_t total = 0;
+        size_t offset = 0;
+        size_t max_align = 1;
         for (size_t f = 0; f < structs[i].num_fields; f++) {
-          size_t fsz = glsl_type_byte_size(structs[i].fields[f].glsl_type, structs, n_structs, depth + 1);
-          if (total > SIZE_MAX - fsz) return 16;
-          total += fsz;
+          size_t arr_len = structs[i].fields[f].array_len;
+          if (arr_len == 0) return false;
+          size_t fsz = 0, fal = 1;
+          if (!glsl_type_layout(structs[i].fields[f].glsl_type, structs, n_structs, depth + 1, &fsz, &fal)) {
+            return false;
+          }
+          if (fal == 0) fal = 1;
+          if (fal > max_align) max_align = fal;
+          size_t rem = offset % fal;
+          if (rem != 0) {
+            size_t pad = fal - rem;
+            if (offset > SIZE_MAX - pad) return false;
+            offset += pad;
+          }
+          if (fsz > 0 && arr_len > SIZE_MAX / fsz) return false;
+          size_t field_bytes = fsz * arr_len;
+          if (offset > SIZE_MAX - field_bytes) return false;
+          offset += field_bytes;
         }
-        return total ? ((total + 3u) & ~(size_t)3u) : 16;
+        size_t rem = offset % max_align;
+        if (rem != 0) {
+          size_t pad = max_align - rem;
+          if (offset > SIZE_MAX - pad) return false;
+          offset += pad;
+        }
+        *out_size = offset ? offset : 16;
+        *out_align = max_align;
+        return true;
       }
     }
   }
-  return 16;
+  *out_size = 16;
+  *out_align = 16;
+  return true;
+}
+
+static size_t glsl_type_byte_size(const char *t,
+                                  const msl_struct_t *structs,
+                                  size_t n_structs,
+                                  int depth) {
+  size_t sz = 16, al = 16;
+  if (!glsl_type_layout(t, structs, n_structs, depth, &sz, &al)) return 16;
+  return sz;
 }
 
 /* Estimate byte size of a hoisted GLSL shared declaration like `float partial[256]`. */
@@ -1747,7 +1848,22 @@ static bool parse_texture_type_decl(const char *decl,
 typedef struct {
   unsigned long idx;
   char glsl_type[128];
+  bool is_atomic;
 } tg_param_t;
+
+static bool decl_has_atomic_type(const char *s, size_t len) {
+  for (size_t k = 0; k < len; k++) {
+    if (match_word_at(s, len, k, "atomic_uint") ||
+        match_word_at(s, len, k, "atomic_int") ||
+        match_word_at(s, len, k, "atomic_ulong") ||
+        match_word_at(s, len, k, "atomic_long") ||
+        match_word_at(s, len, k, "atomic_float") ||
+        match_word_at(s, len, k, "atomic")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 static bool parse_fn_params(msl_stage_t stage,
                             const char *params,
@@ -2008,18 +2124,27 @@ static bool parse_fn_params(msl_stage_t stage,
       sb_printf(prologue_out, "  %s %s = gl_PointCoord;\n", tbuf, glsl_pname);
     } else if (stage == MSL_STAGE_COMPUTE && strncmp(attr, "threadgroup(", 12) == 0) {
       unsigned long idx = 0;
-      if (!parse_uint_in_parens(attr + 12, &idx) || idx >= 31) {
+      if (!parse_uint_in_parens(attr + 12, &idx) || idx >= MSL_MAX_TG_SLOTS) {
         snprintf(err_buf, err_cap, "invalid threadgroup attribute [[%s]]", attr);
         return false;
       }
-      if (*num_tg_params < max_tg_params) {
-        tg_params[*num_tg_params].idx = idx;
-        snprintf(tg_params[*num_tg_params].glsl_type,
-                 sizeof(tg_params[*num_tg_params].glsl_type),
-                 "%s",
-                 tbuf);
-        (*num_tg_params)++;
+      for (size_t k = 0; k < *num_tg_params; k++) {
+        if (tg_params[k].idx == idx) {
+          snprintf(err_buf, err_cap, "duplicate threadgroup slot [[%s]]", attr);
+          return false;
+        }
       }
+      if (*num_tg_params >= max_tg_params) {
+        snprintf(err_buf, err_cap, "too many threadgroup parameters (max %zu)", max_tg_params);
+        return false;
+      }
+      tg_params[*num_tg_params].idx = idx;
+      tg_params[*num_tg_params].is_atomic = decl_has_atomic_type(p, (size_t)(name_s - p));
+      snprintf(tg_params[*num_tg_params].glsl_type,
+               sizeof(tg_params[*num_tg_params].glsl_type),
+               "%s",
+               tbuf);
+      (*num_tg_params)++;
       if (*num_remaps < max_remaps) {
         snprintf(remaps[*num_remaps].from, sizeof(remaps[*num_remaps].from), "%s", pname);
         snprintf(remaps[*num_remaps].to, sizeof(remaps[*num_remaps].to), "_kmtl_tg%lu", idx);
@@ -2260,7 +2385,7 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
   }
 
   fn_span_t *fn = &spans[target_idx];
-  tg_param_t tg_params[31];
+  tg_param_t tg_params[MSL_MAX_TG_SLOTS];
   size_t num_tg_params = 0;
   ident_remap_t remaps[64];
   size_t num_remaps = 0;
@@ -2296,7 +2421,7 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
                          &prologue,
                          tg_params,
                          &num_tg_params,
-                         31,
+                         MSL_MAX_TG_SLOTS,
                          remaps,
                          &num_remaps,
                          64,
@@ -2342,6 +2467,8 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
     }
   }
 
+  msl_tg_slot_t out_tg_slots[MSL_MAX_TG_SLOTS];
+  uint32_t out_num_tg_slots = 0u;
   if (ok && num_tg_params > 0) {
     uint32_t tg_budget = max_tg_mem_bytes ? max_tg_mem_bytes : MSL_DEF_TG_MEM_BYTES;
     if (tg_budget > MSL_MAX_TG_MEM_BYTES) tg_budget = MSL_MAX_TG_MEM_BYTES;
@@ -2350,11 +2477,69 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
                              : 0;
     size_t per_param_bytes = avail_bytes / num_tg_params;
     for (size_t k = 0; k < num_tg_params; k++) {
-      size_t elem_bytes = glsl_type_byte_size(tg_params[k].glsl_type, structs, n_structs, 0);
+      size_t elem_bytes = 16, elem_align = 16;
+      if (!glsl_type_layout(tg_params[k].glsl_type, structs, n_structs, 0, &elem_bytes, &elem_align)) {
+        snprintf(err_buf, err_cap, "cannot compute layout for threadgroup element type '%s'",
+                 tg_params[k].glsl_type);
+        ok = false;
+        break;
+      }
+      if (elem_bytes == 0) elem_bytes = 4;
       size_t elem_count = per_param_bytes / elem_bytes;
       if (elem_count == 0) elem_count = 1;
       sb_printf(&shared_decls, "shared %s _kmtl_tg%lu[%zu];\n",
                 tg_params[k].glsl_type, tg_params[k].idx, elem_count);
+      bool slot_atomic = tg_params[k].is_atomic;
+      if (!slot_atomic && body_glsl.data) {
+        char tg_sym[32];
+        snprintf(tg_sym, sizeof(tg_sym), "_kmtl_tg%lu", tg_params[k].idx);
+        size_t tg_sym_len = strlen(tg_sym);
+        const char *scan = body_glsl.data;
+        while ((scan = strstr(scan, "atomic")) != NULL) {
+          if (scan > body_glsl.data && is_ident_char(scan[-1])) {
+            scan += 6;
+            continue;
+          }
+          const char *p = scan + 6;
+          while (*p && is_ident_char(*p)) p++;
+          while (*p && isspace((unsigned char)*p)) p++;
+          if (*p != '(') {
+            scan = p;
+            continue;
+          }
+          const char *arg0_start = p + 1;
+          const char *arg0_end = arg0_start;
+          int depth = 0;
+          while (*arg0_end) {
+            if (*arg0_end == '(' || *arg0_end == '[') depth++;
+            else if (*arg0_end == ')' || *arg0_end == ']') {
+              if (depth == 0) break;
+              depth--;
+            } else if (*arg0_end == ',' && depth == 0) {
+              break;
+            }
+            arg0_end++;
+          }
+          for (const char *h = arg0_start; h + tg_sym_len <= arg0_end; h++) {
+            if (memcmp(h, tg_sym, tg_sym_len) == 0 &&
+                (h == arg0_start || !is_ident_char(h[-1])) &&
+                (h + tg_sym_len == arg0_end || !is_ident_char(h[tg_sym_len]))) {
+              slot_atomic = true;
+              break;
+            }
+          }
+          if (slot_atomic) break;
+          scan = arg0_start;
+        }
+      }
+      if (out_num_tg_slots < MSL_MAX_TG_SLOTS) {
+        out_tg_slots[out_num_tg_slots].slot = (uint32_t)tg_params[k].idx;
+        out_tg_slots[out_num_tg_slots].elem_size = (uint32_t)elem_bytes;
+        out_tg_slots[out_num_tg_slots].elem_align = (uint32_t)(elem_align ? elem_align : 1u);
+        out_tg_slots[out_num_tg_slots].alloc_bytes = (uint32_t)(elem_bytes * elem_count);
+        out_tg_slots[out_num_tg_slots].is_atomic = slot_atomic ? 1u : 0u;
+        out_num_tg_slots++;
+      }
     }
   }
 
@@ -2458,6 +2643,10 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
   out->color_output_mask = color_output_mask;
   out->varying_count = (out_stage == MSL_STAGE_VERTEX) ? varying_out_count : varying_in_count;
   out->writes_depth = writes_depth;
+  out->num_tg_slots = out_num_tg_slots;
+  if (out_num_tg_slots > 0u) {
+    memcpy(out->tg_slots, out_tg_slots, out_num_tg_slots * sizeof(msl_tg_slot_t));
+  }
   return true;
 }
 

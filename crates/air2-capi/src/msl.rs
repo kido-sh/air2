@@ -24,6 +24,8 @@ use air2_core::{
     METALLIB_FN_VERTEX, TARGET_GLSL, TARGET_SPIRV,
 };
 
+use air2_lower::{LirTgSlot, MAX_TG_SLOTS};
+
 use crate::{Air2GraphicsInfo, AIR2_ABI_VERSION};
 
 const MSL_STAGE_VERTEX: c_int = 1;
@@ -45,6 +47,16 @@ struct RawMslMacro {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawMslTgSlot {
+    slot: u32,
+    elem_size: u32,
+    elem_align: u32,
+    alloc_bytes: u32,
+    is_atomic: u32,
+}
+
+#[repr(C)]
 struct RawMslTranslateResult {
     glsl: *mut c_char,
     glsl_len: usize,
@@ -58,6 +70,8 @@ struct RawMslTranslateResult {
     color_output_mask: u32,
     varying_count: u32,
     writes_depth: bool,
+    num_tg_slots: u32,
+    tg_slots: [RawMslTgSlot; MAX_TG_SLOTS],
 }
 
 #[repr(C)]
@@ -174,7 +188,7 @@ pub fn compile_msl_to_glsl(
     macros: &[MslMacro<'_>],
     fn_name: &str,
     caps: &TargetCaps,
-) -> Result<(CompiledOutput, Air2GraphicsInfo), AirError> {
+) -> Result<(CompiledOutput, Air2GraphicsInfo, Vec<LirTgSlot>), AirError> {
     if src.is_empty() {
         return Err(AirError::InvalidInput("MSL source is empty".to_string()));
     }
@@ -217,6 +231,8 @@ pub fn compile_msl_to_glsl(
         color_output_mask: 0,
         varying_count: 0,
         writes_depth: false,
+        num_tg_slots: 0,
+        tg_slots: [RawMslTgSlot::default(); MAX_TG_SLOTS],
     };
     let mut err_buf = [0 as c_char; ERR_BUF_CAP];
 
@@ -277,6 +293,24 @@ pub fn compile_msl_to_glsl(
     // SAFETY: release C-allocated GLSL buffer.
     unsafe { air2_msl_free(raw_res.glsl.cast::<c_void>()) };
 
+    let n_tg = (raw_res.num_tg_slots as usize).min(MAX_TG_SLOTS);
+    let mut tg_slot_mask = 0u32;
+    let tg_slots: Vec<LirTgSlot> = raw_res.tg_slots[..n_tg]
+        .iter()
+        .map(|s| {
+            if (s.slot as usize) < MAX_TG_SLOTS {
+                tg_slot_mask |= 1u32 << s.slot;
+            }
+            LirTgSlot {
+                slot: s.slot,
+                elem_size: s.elem_size,
+                elem_align: s.elem_align.max(1),
+                alloc_bytes: s.alloc_bytes,
+                atomic: s.is_atomic != 0,
+            }
+        })
+        .collect();
+
     let fn_type = map_stage_to_fn_type(raw_res.stage)?;
     let bind_group = u32::from(fn_type == METALLIB_FN_FRAGMENT);
     let ginfo = Air2GraphicsInfo {
@@ -298,7 +332,9 @@ pub fn compile_msl_to_glsl(
         immediate_size: 0,
         accel_struct_mask: 0,
         color_input_mask: 0,
-        reserved: [0; 4],
+        num_tg_slots: tg_slots.len() as u32,
+        tg_slot_mask,
+        reserved: [0; 2],
     };
 
     Ok((
@@ -311,6 +347,7 @@ pub fn compile_msl_to_glsl(
             entry_point: "main".to_string(),
         },
         ginfo,
+        tg_slots,
     ))
 }
 
@@ -454,8 +491,8 @@ pub fn compile_msl_to_spirv(
     macros: &[MslMacro<'_>],
     fn_name: &str,
     caps: &TargetCaps,
-) -> Result<(CompiledOutput, Air2GraphicsInfo), AirError> {
-    let (glsl_out, ginfo) = compile_msl_to_glsl(src, macros, fn_name, caps)?;
+) -> Result<(CompiledOutput, Air2GraphicsInfo, Vec<LirTgSlot>), AirError> {
+    let (glsl_out, ginfo, tg_slots) = compile_msl_to_glsl(src, macros, fn_name, caps)?;
     let glslang = find_glslang_validator()?;
     let spv = compile_glsl_to_spirv_with_bin(&glslang, &glsl_out.bytes, ginfo.fn_type)?;
     Ok((
@@ -468,6 +505,7 @@ pub fn compile_msl_to_spirv(
             entry_point: glsl_out.entry_point,
         },
         ginfo,
+        tg_slots,
     ))
 }
 
@@ -554,12 +592,18 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
         assert_eq!(v3d.effective_local_size_spec_id_base(), LOCAL_SIZE_ID_BASE);
 
         // Broadcom V3D 16 KiB: vec4 (16 B) -> 1024 elements, SpecId 65536..65538.
-        let (out_16k, info_16k) =
+        let (out_16k, info_16k, tg_16k) =
             compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_vec4", &v3d).unwrap();
         let glsl_16k = String::from_utf8(out_16k.bytes).unwrap();
         assert_eq!(out_16k.target_format, TARGET_GLSL);
         assert_eq!(out_16k.binding_mask, 0x1);
         assert_eq!(info_16k.fn_type, METALLIB_FN_COMPUTE);
+        assert_eq!(info_16k.num_tg_slots, 1);
+        assert_eq!(info_16k.tg_slot_mask, 1);
+        assert_eq!(tg_16k.len(), 1);
+        assert_eq!(tg_16k[0].slot, 0);
+        assert_eq!(tg_16k[0].elem_size, 16);
+        assert_eq!(tg_16k[0].alloc_bytes, 16384);
         assert!(glsl_16k.contains("shared vec4 _kmtl_tg0[1024];"));
         assert!(glsl_16k.contains("local_size_x_id = 65536, local_size_y_id = 65537, local_size_z_id = 65538"));
 
@@ -567,25 +611,39 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
         let g18 = TargetCaps::from_profile(TargetProfile::HikariG18);
         assert_eq!(g18.max_workgroup_memory, 32768);
         assert_eq!(g18.effective_local_size_spec_id_base(), G18_LOCAL_SIZE_ID);
-        let (out_32k, _) = compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_vec4", &g18).unwrap();
+        let (out_32k, _, tg_32k) = compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_vec4", &g18).unwrap();
         let glsl_32k = String::from_utf8(out_32k.bytes).unwrap();
+        assert_eq!(tg_32k.len(), 1);
+        assert_eq!(tg_32k[0].alloc_bytes, 32768);
         assert!(glsl_32k.contains("shared vec4 _kmtl_tg0[2048];"));
         assert!(glsl_32k.contains("local_size_x_id = 1000, local_size_y_id = 1001, local_size_z_id = 1002"));
 
         // Two threadgroup params split evenly: 16 KiB -> 512 each; 32 KiB -> 1024 each.
-        let (dual_16k, _) = compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_dual", &v3d).unwrap();
+        let (dual_16k, dual_16k_info, dual_16k_tg) =
+            compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_dual", &v3d).unwrap();
         let dual_16k_s = String::from_utf8(dual_16k.bytes).unwrap();
+        assert_eq!(dual_16k_info.num_tg_slots, 2);
+        assert_eq!(dual_16k_info.tg_slot_mask, 0b11);
+        assert_eq!(dual_16k_tg.len(), 2);
+        assert_eq!(dual_16k_tg[0].alloc_bytes, 8192);
+        assert_eq!(dual_16k_tg[1].alloc_bytes, 8192);
         assert!(dual_16k_s.contains("shared vec4 _kmtl_tg0[512];"));
         assert!(dual_16k_s.contains("shared vec4 _kmtl_tg1[512];"));
 
-        let (dual_32k, _) = compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_dual", &g18).unwrap();
+        let (dual_32k, _, dual_32k_tg) =
+            compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_dual", &g18).unwrap();
         let dual_32k_s = String::from_utf8(dual_32k.bytes).unwrap();
+        assert_eq!(dual_32k_tg[0].alloc_bytes, 16384);
+        assert_eq!(dual_32k_tg[1].alloc_bytes, 16384);
         assert!(dual_32k_s.contains("shared vec4 _kmtl_tg0[1024];"));
         assert!(dual_32k_s.contains("shared vec4 _kmtl_tg1[1024];"));
 
         // Mixed static float[256] (1 KiB) + dynamic vec4 on 16 KiB -> 15 KiB / 16 B = 960.
-        let (mixed_16k, _) = compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_mixed", &v3d).unwrap();
+        let (mixed_16k, _, mixed_tg) =
+            compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_mixed", &v3d).unwrap();
         let mixed_16k_s = String::from_utf8(mixed_16k.bytes).unwrap();
+        assert_eq!(mixed_tg.len(), 1);
+        assert_eq!(mixed_tg[0].alloc_bytes, 960 * 16);
         assert!(mixed_16k_s.contains("shared vec4 _kmtl_tg0[960];"));
     }
 
@@ -603,7 +661,7 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
         assert_eq!(all_fns[2], MslFuncInfo { name: "cs_noop".to_string(), fn_type: METALLIB_FN_COMPUTE });
 
         let vk = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
-        let (vs_out, vs_info) = compile_msl_to_glsl(GRAPHICS_MSL, &[], "vs_main", &vk).unwrap();
+        let (vs_out, vs_info, _) = compile_msl_to_glsl(GRAPHICS_MSL, &[], "vs_main", &vk).unwrap();
         let vs_glsl = String::from_utf8(vs_out.bytes).unwrap();
         assert_eq!(vs_out.binding_mask, 1 << 1);
         assert_eq!(vs_info.fn_type, METALLIB_FN_VERTEX);
@@ -612,7 +670,7 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
         assert_eq!(vs_info.varying_count, 1);
         assert!(vs_glsl.contains("layout(std430, set = 0, binding = 1)"));
 
-        let (fs_out, fs_info) = compile_msl_to_glsl(GRAPHICS_MSL, &[], "fs_main", &vk).unwrap();
+        let (fs_out, fs_info, _) = compile_msl_to_glsl(GRAPHICS_MSL, &[], "fs_main", &vk).unwrap();
         let fs_glsl = String::from_utf8(fs_out.bytes).unwrap();
         assert_eq!(fs_out.binding_mask, 1);
         assert_eq!(fs_info.fn_type, METALLIB_FN_FRAGMENT);
@@ -626,7 +684,7 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
         assert!(fs_glsl.contains("layout(set = 1, binding = 48) uniform sampler _kmtl_samp0;"));
 
         let macros = [MslMacro { key: b"SCALE_K", val: b"2.5f" }];
-        let (cs_out, _) = compile_msl_to_glsl(GRAPHICS_MSL, &macros, "cs_noop", &vk).unwrap();
+        let (cs_out, _, _) = compile_msl_to_glsl(GRAPHICS_MSL, &macros, "cs_noop", &vk).unwrap();
         let cs_glsl = String::from_utf8(cs_out.bytes).unwrap();
         assert!(cs_glsl.contains("#define SCALE_K 2.5f"));
 
@@ -657,7 +715,7 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
             fs::set_permissions(&script_path, perms).unwrap();
 
             let vk = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
-            let (glsl_out, ginfo) =
+            let (glsl_out, ginfo, _) =
                 compile_msl_to_glsl(DYNAMIC_TG_MSL, &[], "tg_vec4", &vk).unwrap();
             let spv =
                 compile_glsl_to_spirv_with_bin(&script_path, &glsl_out.bytes, ginfo.fn_type)
@@ -669,7 +727,7 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
         // If a real glslangValidator is installed (e.g., Linux CI / Docker), verify full end-to-end SPIR-V!
         if find_glslang_validator().is_ok() {
             let g18 = TargetCaps::from_profile(TargetProfile::HikariG18);
-            let (spv_out, info) =
+            let (spv_out, info, _) =
                 compile_msl_to_spirv(DYNAMIC_TG_MSL, &[], "tg_vec4", &g18).unwrap();
             assert_eq!(spv_out.target_format, TARGET_SPIRV);
             assert_eq!(info.fn_type, METALLIB_FN_COMPUTE);
