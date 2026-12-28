@@ -44,7 +44,10 @@ pub use graphics_ir::{
     StageOutputKind, StageOutputMeta, TextureAccess, TextureArgMeta, TextureDim, TextureSampleKind,
     VaryingMeta, VertexInputMeta,
 };
-pub use link::{link_visible_functions, parse_visible_function_refs};
+pub use link::{
+    air_types_compatible, link_visible_functions, parse_visible_function_refs,
+    visible_callee_signature_compatible,
+};
 pub use metallib::{
     extract_metallib_subset, extract_metallib_subset_with_spec, fn_type_name, match_subset_pattern,
     unwrap_bitcode_slice, MetallibArchive, MetallibFunc, MetallibFuncInfo, SubsetReport,

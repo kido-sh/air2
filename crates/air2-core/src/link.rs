@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::air_ir::{
     AirConst, AirFunction, AirGlobal, AirInst, AirMd, AirModule, AirType, AirValue, AirValueKind,
-    MdId, ValueId,
+    MdId, TypeId, ValueId,
 };
 use crate::bitcode::parse_bitcode;
 use crate::error::AirError;
@@ -117,12 +117,9 @@ pub fn link_visible_functions(
 
         // Stitched visible callees may omit unused trailing parameters declared on
         // the `*.MTL_VISIBLE_FN_REF` stub (for example softmax write callbacks that
-        // ignore a trailing reduction count); reject only if the callee expects
-        // more parameters than the caller declaration supplies.
-        if !visible_callee_arity_compatible(
-            module.functions[decl_idx].param_tys.len(),
-            callee_mod.functions[callee_entry_idx].param_tys.len(),
-        ) {
+        // ignore a trailing reduction count), but their return type and every
+        // retained prefix parameter type must structurally match the caller declaration.
+        if !visible_callee_signature_compatible(module, decl_idx, &callee_mod, callee_entry_idx) {
             continue;
         }
 
@@ -133,9 +130,160 @@ pub fn link_visible_functions(
     Ok(linked_count)
 }
 
-#[inline]
-fn visible_callee_arity_compatible(caller_decl_params: usize, callee_params: usize) -> bool {
-    callee_params <= caller_decl_params
+/// Check whether a visible callee signature is ABI-compatible with a caller declaration.
+///
+/// The callee may omit unused trailing parameters (`callee.param_tys.len() <= caller.param_tys.len()`),
+/// but return types and every retained prefix parameter type (`0..callee.param_tys.len()`) must
+/// match structurally across modules.
+pub fn visible_callee_signature_compatible(
+    caller_mod: &AirModule,
+    decl_idx: usize,
+    callee_mod: &AirModule,
+    callee_idx: usize,
+) -> bool {
+    let Some(caller_fn) = caller_mod.functions.get(decl_idx) else {
+        return false;
+    };
+    let Some(callee_fn) = callee_mod.functions.get(callee_idx) else {
+        return false;
+    };
+    if callee_fn.param_tys.len() > caller_fn.param_tys.len() {
+        return false;
+    }
+    if !air_types_compatible(caller_mod, caller_fn.ret_ty, callee_mod, callee_fn.ret_ty) {
+        return false;
+    }
+    caller_fn
+        .param_tys
+        .iter()
+        .zip(callee_fn.param_tys.iter())
+        .all(|(&caller_ty, &callee_ty)| {
+            air_types_compatible(caller_mod, caller_ty, callee_mod, callee_ty)
+        })
+}
+
+/// Structurally compare two [`AirType`]s across (possibly distinct) [`AirModule`]s.
+pub fn air_types_compatible(
+    m1: &AirModule,
+    t1: TypeId,
+    m2: &AirModule,
+    t2: TypeId,
+) -> bool {
+    let mut visited = HashSet::new();
+    air_types_compatible_inner(m1, t1, m2, t2, 0, &mut visited)
+}
+
+fn strip_llvm_struct_numeric_suffix(name: &str) -> &str {
+    if let Some((prefix, suffix)) = name.rsplit_once('.') {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    name
+}
+
+fn air_types_compatible_inner(
+    m1: &AirModule,
+    t1: TypeId,
+    m2: &AirModule,
+    t2: TypeId,
+    depth: usize,
+    visited: &mut HashSet<(TypeId, TypeId)>,
+) -> bool {
+    const MAX_TYPE_CMP_DEPTH: usize = 64;
+    if depth > MAX_TYPE_CMP_DEPTH {
+        return false;
+    }
+    if !visited.insert((t1, t2)) {
+        return true;
+    }
+    let (Some(a), Some(b)) = (m1.types.get(t1), m2.types.get(t2)) else {
+        return false;
+    };
+    match (a, b) {
+        (AirType::Void, AirType::Void)
+        | (AirType::Half, AirType::Half)
+        | (AirType::Float, AirType::Float)
+        | (AirType::Double, AirType::Double)
+        | (AirType::BFloat, AirType::BFloat)
+        | (AirType::Label, AirType::Label)
+        | (AirType::Metadata, AirType::Metadata)
+        | (AirType::Opaque, AirType::Opaque) => true,
+        (AirType::Int(w1), AirType::Int(w2)) => w1 == w2,
+        (
+            AirType::Vector { elem: e1, len: l1 },
+            AirType::Vector { elem: e2, len: l2 },
+        ) => l1 == l2 && air_types_compatible_inner(m1, *e1, m2, *e2, depth + 1, visited),
+        (
+            AirType::Array { elem: e1, len: l1 },
+            AirType::Array { elem: e2, len: l2 },
+        ) => l1 == l2 && air_types_compatible_inner(m1, *e1, m2, *e2, depth + 1, visited),
+        (
+            AirType::Pointer {
+                pointee: p1,
+                addr_space: a1,
+            },
+            AirType::Pointer {
+                pointee: p2,
+                addr_space: a2,
+            },
+        ) => {
+            if a1 != a2 {
+                return false;
+            }
+            match (p1, p2) {
+                (Some(pt1), Some(pt2)) => {
+                    air_types_compatible_inner(m1, *pt1, m2, *pt2, depth + 1, visited)
+                }
+                _ => true,
+            }
+        }
+        (
+            AirType::Struct {
+                name: n1,
+                packed: p1,
+                fields: f1,
+            },
+            AirType::Struct {
+                name: n2,
+                packed: p2,
+                fields: f2,
+            },
+        ) => {
+            if p1 != p2 || f1.len() != f2.len() {
+                return false;
+            }
+            if f1.is_empty() {
+                if let (Some(s1), Some(s2)) = (n1.as_deref(), n2.as_deref()) {
+                    return strip_llvm_struct_numeric_suffix(s1)
+                        == strip_llvm_struct_numeric_suffix(s2);
+                }
+            }
+            f1.iter().zip(f2.iter()).all(|(&ft1, &ft2)| {
+                air_types_compatible_inner(m1, ft1, m2, ft2, depth + 1, visited)
+            })
+        }
+        (
+            AirType::Function {
+                ret: r1,
+                params: ps1,
+                vararg: v1,
+            },
+            AirType::Function {
+                ret: r2,
+                params: ps2,
+                vararg: v2,
+            },
+        ) => {
+            v1 == v2
+                && ps1.len() == ps2.len()
+                && air_types_compatible_inner(m1, *r1, m2, *r2, depth + 1, visited)
+                && ps1.iter().zip(ps2.iter()).all(|(&pt1, &pt2)| {
+                    air_types_compatible_inner(m1, pt1, m2, pt2, depth + 1, visited)
+                })
+        }
+        _ => false,
+    }
 }
 
 fn merge_visible_module(
@@ -884,10 +1032,138 @@ mod tests {
     }
 
     #[test]
-    fn visible_callee_allows_omitted_trailing_parameters_and_rejects_extra() {
-        assert!(visible_callee_arity_compatible(3, 3));
-        assert!(visible_callee_arity_compatible(3, 2));
-        assert!(visible_callee_arity_compatible(2, 0));
-        assert!(!visible_callee_arity_compatible(2, 3));
+    fn visible_callee_signature_checks_return_and_prefix_types() {
+        fn make_sig_mod(types: Vec<AirType>, ret_ty: TypeId, param_tys: Vec<TypeId>) -> AirModule {
+            let func_ty = types.len();
+            let mut all_types = types;
+            all_types.push(AirType::Function {
+                ret: ret_ty,
+                params: param_tys.clone(),
+                vararg: false,
+            });
+            AirModule {
+                types: all_types,
+                globals: Vec::new(),
+                functions: vec![AirFunction {
+                    name: "fn_sig".to_string(),
+                    value_id: 0,
+                    func_ty,
+                    ret_ty,
+                    param_tys,
+                    is_proto: false,
+                    section: String::new(),
+                    blocks: Vec::new(),
+                    local_values: Vec::new(),
+                    arg_value_base: 1,
+                    strtab_range: None,
+                }],
+                module_values: vec![AirValue {
+                    ty: func_ty,
+                    kind: AirValueKind::Function(0),
+                }],
+                metadata: Vec::new(),
+                named_metadata: BTreeMap::new(),
+                sections: Vec::new(),
+                target_triple: String::new(),
+                data_layout: String::new(),
+            }
+        }
+
+        // Caller decl: (float, ptr addrspace(1) float, i32) -> float
+        let caller = make_sig_mod(
+            vec![
+                AirType::Float,                                      // 0
+                AirType::Pointer { pointee: Some(0), addr_space: 1 }, // 1
+                AirType::Int(32),                                    // 2
+            ],
+            0,
+            vec![0, 1, 2],
+        );
+
+        // Valid: exact match (different TypeId ordering in callee module).
+        let exact = make_sig_mod(
+            vec![
+                AirType::Int(32),                                    // 0
+                AirType::Float,                                      // 1
+                AirType::Pointer { pointee: Some(1), addr_space: 1 }, // 2
+            ],
+            1,
+            vec![1, 2, 0],
+        );
+        assert!(visible_callee_signature_compatible(&caller, 0, &exact, 0));
+
+        // Valid: omitted trailing parameter (e.g., stitched reduce callback omitting trailing i32).
+        let omitted_trailing = make_sig_mod(
+            vec![
+                AirType::Float,                                   // 0
+                AirType::Pointer { pointee: None, addr_space: 1 }, // 1 (opaque ptr, same addrspace)
+            ],
+            0,
+            vec![0, 1],
+        );
+        assert!(visible_callee_signature_compatible(&caller, 0, &omitted_trailing, 0));
+
+        // Rejected: callee expects more parameters than caller supplies.
+        let extra_param = make_sig_mod(
+            vec![
+                AirType::Float,
+                AirType::Pointer { pointee: None, addr_space: 1 },
+                AirType::Int(32),
+            ],
+            0,
+            vec![0, 1, 2, 2],
+        );
+        assert!(!visible_callee_signature_compatible(&caller, 0, &extra_param, 0));
+
+        // Rejected: mismatched return type (half vs float).
+        let bad_ret = make_sig_mod(
+            vec![
+                AirType::Half,
+                AirType::Float,
+                AirType::Pointer { pointee: None, addr_space: 1 },
+            ],
+            0,
+            vec![1, 2],
+        );
+        assert!(!visible_callee_signature_compatible(&caller, 0, &bad_ret, 0));
+
+        // Rejected: omitted middle parameter shifts i32 into slot 1 (expected ptr addrspace(1)).
+        let omitted_middle = make_sig_mod(vec![AirType::Float, AirType::Int(32)], 0, vec![0, 1]);
+        assert!(!visible_callee_signature_compatible(&caller, 0, &omitted_middle, 0));
+
+        // Rejected: mismatched integer width (i64 vs i32).
+        let bad_int_width = make_sig_mod(
+            vec![
+                AirType::Float,
+                AirType::Pointer { pointee: None, addr_space: 1 },
+                AirType::Int(64),
+            ],
+            0,
+            vec![0, 1, 2],
+        );
+        assert!(!visible_callee_signature_compatible(&caller, 0, &bad_int_width, 0));
+
+        // Rejected: mismatched pointer address space (addrspace 2 vs addrspace 1).
+        let bad_addrspace = make_sig_mod(
+            vec![
+                AirType::Float,
+                AirType::Pointer { pointee: None, addr_space: 2 },
+            ],
+            0,
+            vec![0, 1],
+        );
+        assert!(!visible_callee_signature_compatible(&caller, 0, &bad_addrspace, 0));
+
+        // Rejected: mismatched typed pointer pointee (i32* vs float*).
+        let bad_pointee = make_sig_mod(
+            vec![
+                AirType::Float,
+                AirType::Int(32),
+                AirType::Pointer { pointee: Some(1), addr_space: 1 },
+            ],
+            0,
+            vec![0, 2],
+        );
+        assert!(!visible_callee_signature_compatible(&caller, 0, &bad_pointee, 0));
     }
 }

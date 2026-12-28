@@ -10,6 +10,7 @@ use air2_core::air_ir::{
     BlockId, CastOp, TypeId, ValueId,
 };
 use air2_core::error::AirError;
+use air2_core::link::air_types_compatible;
 
 use crate::raytracing::is_raytracing_intrinsic;
 
@@ -822,6 +823,31 @@ pub(super) fn inline_helpers_excluding(
         };
 
         let callee = &air.functions[callee_idx];
+        if call_args.len() < callee.param_tys.len() {
+            return Err(AirError::Lower(format!(
+                "call to '{}' supplied {} arguments, but callee expects {}",
+                callee.name,
+                call_args.len(),
+                callee.param_tys.len()
+            )));
+        }
+        if let AirInst::Call { ty: call_ret_ty, .. } = func.blocks[call_bi].insts[call_ii] {
+            if call_res.is_some() && !air_types_compatible(air, call_ret_ty, air, callee.ret_ty) {
+                return Err(AirError::Lower(format!(
+                    "call to '{}' has mismatched return type",
+                    callee.name
+                )));
+            }
+        }
+        for (ai, &callee_param_ty) in callee.param_tys.iter().enumerate() {
+            let arg_ty = air.resolve_value(&func, call_args[ai])?.ty;
+            if !air_types_compatible(air, arg_ty, air, callee_param_ty) {
+                return Err(AirError::Lower(format!(
+                    "call to '{}' has mismatched type for parameter {ai}",
+                    callee.name
+                )));
+            }
+        }
         let callee_insts: usize = callee.blocks.iter().map(|b| b.insts.len()).sum();
         total_insts = total_insts.saturating_add(callee_insts);
         if total_insts > MAX_INLINED_INSTS {
