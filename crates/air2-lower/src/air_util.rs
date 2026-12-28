@@ -197,77 +197,7 @@ pub fn sanitize_ident(name: &str) -> String {
 
 /// Visit every SSA `ValueId` operand referenced by an AIR instruction.
 pub fn for_each_inst_operand(inst: &AirInst, f: &mut impl FnMut(ValueId)) {
-    match inst {
-        AirInst::BinOp { lhs, rhs, .. } | AirInst::Cmp { lhs, rhs, .. } => {
-            f(*lhs);
-            f(*rhs);
-        }
-        AirInst::UnOp { operand, .. } | AirInst::Cast { operand, .. } => f(*operand),
-        AirInst::Select {
-            cond,
-            true_val,
-            false_val,
-            ..
-        } => {
-            f(*cond);
-            f(*true_val);
-            f(*false_val);
-        }
-        AirInst::Load { ptr, .. } | AirInst::AtomicLoad { ptr, .. } => f(*ptr),
-        AirInst::Store { ptr, val, .. }
-        | AirInst::AtomicStore { ptr, val, .. }
-        | AirInst::AtomicRmw { ptr, val, .. } => {
-            f(*ptr);
-            f(*val);
-        }
-        AirInst::Gep { base, indices, .. } => {
-            f(*base);
-            for &i in indices {
-                f(i);
-            }
-        }
-        AirInst::Alloca { count, .. } => f(*count),
-        AirInst::Phi { incoming, .. } => {
-            for &(v, _) in incoming {
-                f(v);
-            }
-        }
-        AirInst::Call { callee, args, .. } => {
-            f(*callee);
-            for &a in args {
-                f(a);
-            }
-        }
-        AirInst::ExtractElement { vec, index, .. } => {
-            f(*vec);
-            f(*index);
-        }
-        AirInst::InsertElement {
-            vec, elem, index, ..
-        } => {
-            f(*vec);
-            f(*elem);
-            f(*index);
-        }
-        AirInst::ShuffleVector { v1, v2, mask, .. } => {
-            f(*v1);
-            f(*v2);
-            f(*mask);
-        }
-        AirInst::ExtractValue { agg, .. } => f(*agg),
-        AirInst::InsertValue { agg, elem, .. } => {
-            f(*agg);
-            f(*elem);
-        }
-        AirInst::Freeze { val, .. } => f(*val),
-        AirInst::Ret { val } => {
-            if let Some(v) = val {
-                f(*v);
-            }
-        }
-        AirInst::CondBr { cond, .. } | AirInst::Switch { cond, .. } => f(*cond),
-        AirInst::Fence | AirInst::Br { .. } | AirInst::Unreachable => {}
-    }
+    inst.for_each_operand(f);
 }
 
 /// Collect all module-level `ValueId`s transitively referenced by `func` and `helpers`.
@@ -294,38 +224,12 @@ pub fn collect_referenced_module_values(
             let Ok(air_val) = air.resolve_value(f, v) else {
                 continue;
             };
-            match &air_val.kind {
-                AirValueKind::Const(AirConst::Aggregate(items)) => {
-                    for &x in items {
-                        if refs.insert(x) {
-                            work.push(x);
-                        }
+            if let AirValueKind::Const(c) = &air_val.kind {
+                c.for_each_operand(|x| {
+                    if refs.insert(x) {
+                        work.push(x);
                     }
-                }
-                AirValueKind::Const(AirConst::ConstGep { base, indices, .. }) => {
-                    if refs.insert(*base) {
-                        work.push(*base);
-                    }
-                    for &idx in indices {
-                        if refs.insert(idx) {
-                            work.push(idx);
-                        }
-                    }
-                }
-                AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
-                    if refs.insert(*val) {
-                        work.push(*val);
-                    }
-                }
-                AirValueKind::Const(AirConst::ConstBinOp { lhs, rhs, .. }) => {
-                    if refs.insert(*lhs) {
-                        work.push(*lhs);
-                    }
-                    if refs.insert(*rhs) {
-                        work.push(*rhs);
-                    }
-                }
-                _ => {}
+                });
             }
         }
         for v in refs {

@@ -75,6 +75,83 @@ pub enum AirConst {
     },
 }
 
+impl AirConst {
+    /// Visit every SSA `ValueId` operand referenced by this constant expression.
+    pub fn for_each_operand(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::Aggregate(elems) => {
+                for &v in elems {
+                    f(v);
+                }
+            }
+            Self::ConstGep { base, indices, .. } => {
+                f(*base);
+                for &idx in indices {
+                    f(idx);
+                }
+            }
+            Self::ConstCast { val, .. } => f(*val),
+            Self::ConstBinOp { lhs, rhs, .. } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::Null
+            | Self::Undef
+            | Self::Poison
+            | Self::Int(_)
+            | Self::Float16(_)
+            | Self::BFloat16(_)
+            | Self::Float32(_)
+            | Self::Float64(_)
+            | Self::Data(_) => {}
+        }
+    }
+
+    /// Remap all `TypeId` and `ValueId` references inside this constant in place.
+    pub fn remap_ids_in_place(
+        &mut self,
+        mut map_ty: impl FnMut(TypeId) -> TypeId,
+        mut map_val: impl FnMut(ValueId) -> ValueId,
+    ) {
+        match self {
+            Self::Aggregate(elems) => {
+                for v in elems {
+                    *v = map_val(*v);
+                }
+            }
+            Self::ConstGep {
+                source_elem_ty,
+                base,
+                indices,
+            } => {
+                if let Some(sty) = source_elem_ty {
+                    *sty = map_ty(*sty);
+                }
+                *base = map_val(*base);
+                for idx in indices {
+                    *idx = map_val(*idx);
+                }
+            }
+            Self::ConstCast { val, .. } => {
+                *val = map_val(*val);
+            }
+            Self::ConstBinOp { lhs, rhs, .. } => {
+                *lhs = map_val(*lhs);
+                *rhs = map_val(*rhs);
+            }
+            Self::Null
+            | Self::Undef
+            | Self::Poison
+            | Self::Int(_)
+            | Self::Float16(_)
+            | Self::BFloat16(_)
+            | Self::Float32(_)
+            | Self::Float64(_)
+            | Self::Data(_) => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -346,6 +423,316 @@ impl AirInst {
             | Self::AtomicRmw { result, .. } => Some(*result),
             Self::Call { result, .. } => *result,
             _ => None,
+        }
+    }
+
+    /// Visit every SSA `ValueId` operand read by this instruction.
+    pub fn for_each_operand(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::BinOp { lhs, rhs, .. } | Self::Cmp { lhs, rhs, .. } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::UnOp { operand, .. } | Self::Cast { operand, .. } => f(*operand),
+            Self::Select {
+                cond,
+                true_val,
+                false_val,
+                ..
+            } => {
+                f(*cond);
+                f(*true_val);
+                f(*false_val);
+            }
+            Self::Load { ptr, .. } | Self::AtomicLoad { ptr, .. } => f(*ptr),
+            Self::Store { ptr, val, .. }
+            | Self::AtomicStore { ptr, val, .. }
+            | Self::AtomicRmw { ptr, val, .. } => {
+                f(*ptr);
+                f(*val);
+            }
+            Self::Gep { base, indices, .. } => {
+                f(*base);
+                for &idx in indices {
+                    f(idx);
+                }
+            }
+            Self::Alloca { count, .. } => f(*count),
+            Self::Phi { incoming, .. } => {
+                for &(v, _) in incoming {
+                    f(v);
+                }
+            }
+            Self::Call { callee, args, .. } => {
+                f(*callee);
+                for &a in args {
+                    f(a);
+                }
+            }
+            Self::ExtractElement { vec, index, .. } => {
+                f(*vec);
+                f(*index);
+            }
+            Self::InsertElement {
+                vec, elem, index, ..
+            } => {
+                f(*vec);
+                f(*elem);
+                f(*index);
+            }
+            Self::ShuffleVector { v1, v2, mask, .. } => {
+                f(*v1);
+                f(*v2);
+                f(*mask);
+            }
+            Self::ExtractValue { agg, .. } => f(*agg),
+            Self::InsertValue { agg, elem, .. } => {
+                f(*agg);
+                f(*elem);
+            }
+            Self::Freeze { val, .. } => f(*val),
+            Self::Ret { val } => {
+                if let Some(v) = val {
+                    f(*v);
+                }
+            }
+            Self::CondBr { cond, .. } | Self::Switch { cond, .. } => f(*cond),
+            Self::Fence | Self::Br { .. } | Self::Unreachable => {}
+        }
+    }
+
+    /// Remap all `TypeId`, `ValueId` (result and operands), and `BlockId` references in place.
+    pub fn remap_ids_in_place(
+        &mut self,
+        mut map_ty: impl FnMut(TypeId) -> TypeId,
+        mut map_val: impl FnMut(ValueId) -> ValueId,
+        mut map_blk: impl FnMut(BlockId) -> BlockId,
+    ) {
+        match self {
+            Self::BinOp {
+                result,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *lhs = map_val(*lhs);
+                *rhs = map_val(*rhs);
+            }
+            Self::UnOp {
+                result,
+                ty,
+                operand,
+                ..
+            }
+            | Self::Cast {
+                result,
+                ty,
+                operand,
+                ..
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *operand = map_val(*operand);
+            }
+            Self::Cmp {
+                result,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *lhs = map_val(*lhs);
+                *rhs = map_val(*rhs);
+            }
+            Self::Select {
+                result,
+                ty,
+                cond,
+                true_val,
+                false_val,
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *cond = map_val(*cond);
+                *true_val = map_val(*true_val);
+                *false_val = map_val(*false_val);
+            }
+            Self::Load {
+                result, ty, ptr, ..
+            }
+            | Self::AtomicLoad {
+                result, ty, ptr, ..
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *ptr = map_val(*ptr);
+            }
+            Self::Store { ptr, val, .. } | Self::AtomicStore { ptr, val, .. } => {
+                *ptr = map_val(*ptr);
+                *val = map_val(*val);
+            }
+            Self::Gep {
+                result,
+                ty,
+                source_elem_ty,
+                base,
+                indices,
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                if let Some(sty) = source_elem_ty {
+                    *sty = map_ty(*sty);
+                }
+                *base = map_val(*base);
+                for idx in indices {
+                    *idx = map_val(*idx);
+                }
+            }
+            Self::Alloca {
+                result,
+                ty,
+                alloc_ty,
+                count,
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *alloc_ty = map_ty(*alloc_ty);
+                *count = map_val(*count);
+            }
+            Self::Phi {
+                result,
+                ty,
+                incoming,
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                for (v, b) in incoming {
+                    *v = map_val(*v);
+                    *b = map_blk(*b);
+                }
+            }
+            Self::Call {
+                result,
+                ty,
+                callee,
+                args,
+            } => {
+                if let Some(r) = result {
+                    *r = map_val(*r);
+                }
+                *ty = map_ty(*ty);
+                *callee = map_val(*callee);
+                for a in args {
+                    *a = map_val(*a);
+                }
+            }
+            Self::ExtractElement {
+                result,
+                ty,
+                vec,
+                index,
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *vec = map_val(*vec);
+                *index = map_val(*index);
+            }
+            Self::InsertElement {
+                result,
+                ty,
+                vec,
+                elem,
+                index,
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *vec = map_val(*vec);
+                *elem = map_val(*elem);
+                *index = map_val(*index);
+            }
+            Self::ShuffleVector {
+                result,
+                ty,
+                v1,
+                v2,
+                mask,
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *v1 = map_val(*v1);
+                *v2 = map_val(*v2);
+                *mask = map_val(*mask);
+            }
+            Self::ExtractValue {
+                result, ty, agg, ..
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *agg = map_val(*agg);
+            }
+            Self::InsertValue {
+                result,
+                ty,
+                agg,
+                elem,
+                ..
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *agg = map_val(*agg);
+                *elem = map_val(*elem);
+            }
+            Self::Freeze { result, ty, val } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *val = map_val(*val);
+            }
+            Self::AtomicRmw {
+                result,
+                ty,
+                ptr,
+                val,
+                ..
+            } => {
+                *result = map_val(*result);
+                *ty = map_ty(*ty);
+                *ptr = map_val(*ptr);
+                *val = map_val(*val);
+            }
+            Self::Ret { val } => {
+                if let Some(v) = val {
+                    *v = map_val(*v);
+                }
+            }
+            Self::Br { dest } => {
+                *dest = map_blk(*dest);
+            }
+            Self::CondBr {
+                cond,
+                true_dest,
+                false_dest,
+            } => {
+                *cond = map_val(*cond);
+                *true_dest = map_blk(*true_dest);
+                *false_dest = map_blk(*false_dest);
+            }
+            Self::Switch {
+                cond,
+                default_dest,
+                cases,
+            } => {
+                *cond = map_val(*cond);
+                *default_dest = map_blk(*default_dest);
+                for (_, b) in cases {
+                    *b = map_blk(*b);
+                }
+            }
+            Self::Fence | Self::Unreachable => {}
         }
     }
 }
@@ -1096,5 +1483,73 @@ pub(crate) fn parse_builtin_tag(s: &str) -> Option<AirBuiltin> {
         "air.point_coord" => Some(AirBuiltin::PointCoord),
         "air.render_target_array_index" => Some(AirBuiltin::RenderTargetArrayIndex),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn air_inst_and_const_visitors_and_remappers_preserve_all_ids() {
+        let mut c = AirConst::ConstGep {
+            source_elem_ty: Some(3),
+            base: 10,
+            indices: vec![11, 12],
+        };
+        let mut c_ops = Vec::new();
+        c.for_each_operand(|v| c_ops.push(v));
+        assert_eq!(c_ops, vec![10, 11, 12]);
+        c.remap_ids_in_place(|t| t + 100, |v| v + 1000);
+        assert_eq!(
+            c,
+            AirConst::ConstGep {
+                source_elem_ty: Some(103),
+                base: 1010,
+                indices: vec![1011, 1012],
+            }
+        );
+
+        let mut phi = AirInst::Phi {
+            result: 5,
+            ty: 2,
+            incoming: vec![(1, 10), (2, 20)],
+        };
+        let mut phi_ops = Vec::new();
+        phi.for_each_operand(|v| phi_ops.push(v));
+        assert_eq!(phi_ops, vec![1, 2]);
+        phi.remap_ids_in_place(|t| t + 10, |v| v + 100, |b| b + 1000);
+        match phi {
+            AirInst::Phi {
+                result,
+                ty,
+                incoming,
+            } => {
+                assert_eq!((result, ty), (105, 12));
+                assert_eq!(incoming, vec![(101, 1010), (102, 1020)]);
+            }
+            _ => panic!("expected Phi"),
+        }
+
+        let mut sw = AirInst::Switch {
+            cond: 7,
+            default_dest: 3,
+            cases: vec![(42, 4), (99, 5)],
+        };
+        let mut sw_ops = Vec::new();
+        sw.for_each_operand(|v| sw_ops.push(v));
+        assert_eq!(sw_ops, vec![7]);
+        sw.remap_ids_in_place(|t| t, |v| v + 50, |b| b + 500);
+        match sw {
+            AirInst::Switch {
+                cond,
+                default_dest,
+                cases,
+            } => {
+                assert_eq!((cond, default_dest), (57, 503));
+                assert_eq!(cases, vec![(42, 504), (99, 505)]);
+            }
+            _ => panic!("expected Switch"),
+        }
     }
 }

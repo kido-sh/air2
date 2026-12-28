@@ -12,8 +12,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::air_ir::{
-    AirConst, AirFunction, AirGlobal, AirInst, AirMd, AirModule, AirType, AirValue, AirValueKind,
-    MdId, TypeId, ValueId,
+    AirFunction, AirGlobal, AirMd, AirModule, AirType, AirValue, AirValueKind, MdId, TypeId,
+    ValueId,
 };
 use crate::bitcode::parse_bitcode;
 use crate::error::AirError;
@@ -116,35 +116,7 @@ impl ReachabilityState {
                 }
                 AirValueKind::Const(c) => {
                     let child_allow_local = allow_local && val_id >= air.module_values.len();
-                    match c {
-                        AirConst::Aggregate(elems) => {
-                            for &e in elems {
-                                self.val_stack.push((e, child_allow_local));
-                            }
-                        }
-                        AirConst::ConstGep { base, indices, .. } => {
-                            self.val_stack.push((*base, child_allow_local));
-                            for &idx in indices {
-                                self.val_stack.push((idx, child_allow_local));
-                            }
-                        }
-                        AirConst::ConstCast { val, .. } => {
-                            self.val_stack.push((*val, child_allow_local));
-                        }
-                        AirConst::ConstBinOp { lhs, rhs, .. } => {
-                            self.val_stack.push((*lhs, child_allow_local));
-                            self.val_stack.push((*rhs, child_allow_local));
-                        }
-                        AirConst::Null
-                        | AirConst::Undef
-                        | AirConst::Poison
-                        | AirConst::Int(_)
-                        | AirConst::Float16(_)
-                        | AirConst::BFloat16(_)
-                        | AirConst::Float32(_)
-                        | AirConst::Float64(_)
-                        | AirConst::Data(_) => {}
-                    }
+                    c.for_each_operand(|op| self.val_stack.push((op, child_allow_local)));
                 }
                 AirValueKind::Arg(_) | AirValueKind::Inst | AirValueKind::ForwardRef => {}
             }
@@ -172,90 +144,7 @@ fn collect_reachable_functions(air: &AirModule, entry_idx: usize) -> HashSet<usi
         state.visited_local_vals.clear();
         for bb in &func.blocks {
             for inst in &bb.insts {
-                let mut visit = |vid: ValueId| state.visit_value_refs(air, func, vid);
-                match inst {
-                    AirInst::BinOp { lhs, rhs, .. } | AirInst::Cmp { lhs, rhs, .. } => {
-                        visit(*lhs);
-                        visit(*rhs);
-                    }
-                    AirInst::UnOp { operand, .. } | AirInst::Cast { operand, .. } => {
-                        visit(*operand);
-                    }
-                    AirInst::Select {
-                        cond,
-                        true_val,
-                        false_val,
-                        ..
-                    } => {
-                        visit(*cond);
-                        visit(*true_val);
-                        visit(*false_val);
-                    }
-                    AirInst::Load { ptr, .. } | AirInst::AtomicLoad { ptr, .. } => {
-                        visit(*ptr);
-                    }
-                    AirInst::Store { ptr, val, .. }
-                    | AirInst::AtomicStore { ptr, val, .. }
-                    | AirInst::AtomicRmw { ptr, val, .. } => {
-                        visit(*ptr);
-                        visit(*val);
-                    }
-                    AirInst::Gep { base, indices, .. } => {
-                        visit(*base);
-                        for &idx in indices {
-                            visit(idx);
-                        }
-                    }
-                    AirInst::Alloca { count, .. } => {
-                        visit(*count);
-                    }
-                    AirInst::Phi { incoming, .. } => {
-                        for &(v, _) in incoming {
-                            visit(v);
-                        }
-                    }
-                    AirInst::Call { callee, args, .. } => {
-                        visit(*callee);
-                        for &a in args {
-                            visit(a);
-                        }
-                    }
-                    AirInst::ExtractElement { vec, index, .. } => {
-                        visit(*vec);
-                        visit(*index);
-                    }
-                    AirInst::InsertElement {
-                        vec, elem, index, ..
-                    } => {
-                        visit(*vec);
-                        visit(*elem);
-                        visit(*index);
-                    }
-                    AirInst::ShuffleVector { v1, v2, mask, .. } => {
-                        visit(*v1);
-                        visit(*v2);
-                        visit(*mask);
-                    }
-                    AirInst::ExtractValue { agg, .. } => {
-                        visit(*agg);
-                    }
-                    AirInst::InsertValue { agg, elem, .. } => {
-                        visit(*agg);
-                        visit(*elem);
-                    }
-                    AirInst::Freeze { val, .. } => {
-                        visit(*val);
-                    }
-                    AirInst::Ret { val } => {
-                        if let Some(v) = val {
-                            visit(*v);
-                        }
-                    }
-                    AirInst::CondBr { cond, .. } | AirInst::Switch { cond, .. } => {
-                        visit(*cond);
-                    }
-                    AirInst::Fence | AirInst::Br { .. } | AirInst::Unreachable => {}
-                }
+                inst.for_each_operand(|vid| state.visit_value_refs(air, func, vid));
             }
         }
     }
@@ -573,7 +462,11 @@ fn merge_visible_module(
         let new_kind = match &mv.kind {
             AirValueKind::Global(gi) => AirValueKind::Global(gi + global_base),
             AirValueKind::Function(fi) => AirValueKind::Function(fn_idx_map[*fi]),
-            AirValueKind::Const(c) => AirValueKind::Const(remap_const(c, ty_base, old_mod_vals)),
+            AirValueKind::Const(c) => {
+                let mut cloned = c.clone();
+                cloned.remap_ids_in_place(|t| t + ty_base, |v| v + old_mod_vals);
+                AirValueKind::Const(cloned)
+            }
             AirValueKind::Arg(ai) => AirValueKind::Arg(*ai),
             AirValueKind::Inst => AirValueKind::Inst,
             AirValueKind::ForwardRef => AirValueKind::ForwardRef,
@@ -725,33 +618,6 @@ fn remap_type(ty: &AirType, ty_base: usize) -> AirType {
     }
 }
 
-fn remap_const(c: &AirConst, ty_base: usize, val_base: usize) -> AirConst {
-    match c {
-        AirConst::Aggregate(elems) => {
-            AirConst::Aggregate(elems.iter().map(|&v| v + val_base).collect())
-        }
-        AirConst::ConstGep {
-            source_elem_ty,
-            base,
-            indices,
-        } => AirConst::ConstGep {
-            source_elem_ty: source_elem_ty.map(|t| t + ty_base),
-            base: *base + val_base,
-            indices: indices.iter().map(|&v| v + val_base).collect(),
-        },
-        AirConst::ConstCast { op, val } => AirConst::ConstCast {
-            op: *op,
-            val: *val + val_base,
-        },
-        AirConst::ConstBinOp { op, lhs, rhs } => AirConst::ConstBinOp {
-            op: *op,
-            lhs: *lhs + val_base,
-            rhs: *rhs + val_base,
-        },
-        other => other.clone(),
-    }
-}
-
 fn shift_function_local_values(func: &mut AirFunction, old_mod_vals: usize, delta: usize) {
     if delta == 0 {
         return;
@@ -768,37 +634,13 @@ fn shift_function_local_values(func: &mut AirFunction, old_mod_vals: usize, delt
     }
     for lv in &mut func.local_values {
         if let AirValueKind::Const(c) = &mut lv.kind {
-            shift_const_in_place(c, &shift);
+            c.remap_ids_in_place(|t| t, shift);
         }
     }
     for bb in &mut func.blocks {
         for inst in &mut bb.insts {
-            remap_inst_in_place(inst, 0, &shift);
+            inst.remap_ids_in_place(|t| t, shift, |b| b);
         }
-    }
-}
-
-fn shift_const_in_place(c: &mut AirConst, map_val: &impl Fn(ValueId) -> ValueId) {
-    match c {
-        AirConst::Aggregate(elems) => {
-            for v in elems {
-                *v = map_val(*v);
-            }
-        }
-        AirConst::ConstGep { base, indices, .. } => {
-            *base = map_val(*base);
-            for v in indices {
-                *v = map_val(*v);
-            }
-        }
-        AirConst::ConstCast { val, .. } => {
-            *val = map_val(*val);
-        }
-        AirConst::ConstBinOp { lhs, rhs, .. } => {
-            *lhs = map_val(*lhs);
-            *rhs = map_val(*rhs);
-        }
-        _ => {}
     }
 }
 
@@ -812,7 +654,7 @@ fn remap_function(
     for lv in &sf.local_values {
         let mut kind = lv.kind.clone();
         if let AirValueKind::Const(ref mut c) = kind {
-            *c = remap_const_with(c, ty_base, map_val);
+            c.remap_ids_in_place(|t| t + ty_base, map_val);
         }
         local_values.push(AirValue {
             ty: lv.ty + ty_base,
@@ -822,7 +664,7 @@ fn remap_function(
     let mut blocks = sf.blocks.clone();
     for bb in &mut blocks {
         for inst in &mut bb.insts {
-            remap_inst_in_place(inst, ty_base, map_val);
+            inst.remap_ids_in_place(|t| t + ty_base, map_val, |b| b);
         }
     }
     AirFunction {
@@ -840,254 +682,10 @@ fn remap_function(
     }
 }
 
-fn remap_const_with(
-    c: &AirConst,
-    ty_base: usize,
-    map_val: &impl Fn(ValueId) -> ValueId,
-) -> AirConst {
-    match c {
-        AirConst::Aggregate(elems) => AirConst::Aggregate(elems.iter().map(|&v| map_val(v)).collect()),
-        AirConst::ConstGep {
-            source_elem_ty,
-            base,
-            indices,
-        } => AirConst::ConstGep {
-            source_elem_ty: source_elem_ty.map(|t| t + ty_base),
-            base: map_val(*base),
-            indices: indices.iter().map(|&v| map_val(v)).collect(),
-        },
-        AirConst::ConstCast { op, val } => AirConst::ConstCast {
-            op: *op,
-            val: map_val(*val),
-        },
-        AirConst::ConstBinOp { op, lhs, rhs } => AirConst::ConstBinOp {
-            op: *op,
-            lhs: map_val(*lhs),
-            rhs: map_val(*rhs),
-        },
-        other => other.clone(),
-    }
-}
-
-fn remap_inst_in_place(inst: &mut AirInst, ty_base: usize, map_val: &impl Fn(ValueId) -> ValueId) {
-    match inst {
-        AirInst::BinOp {
-            result,
-            ty,
-            lhs,
-            rhs,
-            ..
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *lhs = map_val(*lhs);
-            *rhs = map_val(*rhs);
-        }
-        AirInst::UnOp {
-            result,
-            ty,
-            operand,
-            ..
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *operand = map_val(*operand);
-        }
-        AirInst::Cast {
-            result,
-            ty,
-            operand,
-            ..
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *operand = map_val(*operand);
-        }
-        AirInst::Cmp {
-            result,
-            ty,
-            lhs,
-            rhs,
-            ..
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *lhs = map_val(*lhs);
-            *rhs = map_val(*rhs);
-        }
-        AirInst::Select {
-            result,
-            ty,
-            cond,
-            true_val,
-            false_val,
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *cond = map_val(*cond);
-            *true_val = map_val(*true_val);
-            *false_val = map_val(*false_val);
-        }
-        AirInst::Load {
-            result, ty, ptr, ..
-        }
-        | AirInst::AtomicLoad {
-            result, ty, ptr, ..
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *ptr = map_val(*ptr);
-        }
-        AirInst::Store { ptr, val, .. } | AirInst::AtomicStore { ptr, val, .. } => {
-            *ptr = map_val(*ptr);
-            *val = map_val(*val);
-        }
-        AirInst::Gep {
-            result,
-            ty,
-            source_elem_ty,
-            base,
-            indices,
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            if let Some(set) = source_elem_ty {
-                *set += ty_base;
-            }
-            *base = map_val(*base);
-            for idx in indices {
-                *idx = map_val(*idx);
-            }
-        }
-        AirInst::Alloca {
-            result,
-            ty,
-            alloc_ty,
-            count,
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *alloc_ty += ty_base;
-            *count = map_val(*count);
-        }
-        AirInst::Phi {
-            result,
-            ty,
-            incoming,
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            for (v, _) in incoming {
-                *v = map_val(*v);
-            }
-        }
-        AirInst::Call {
-            result,
-            ty,
-            callee,
-            args,
-        } => {
-            if let Some(r) = result {
-                *r = map_val(*r);
-            }
-            *ty += ty_base;
-            *callee = map_val(*callee);
-            for a in args {
-                *a = map_val(*a);
-            }
-        }
-        AirInst::ExtractElement {
-            result,
-            ty,
-            vec,
-            index,
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *vec = map_val(*vec);
-            *index = map_val(*index);
-        }
-        AirInst::InsertElement {
-            result,
-            ty,
-            vec,
-            elem,
-            index,
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *vec = map_val(*vec);
-            *elem = map_val(*elem);
-            *index = map_val(*index);
-        }
-        AirInst::ShuffleVector {
-            result,
-            ty,
-            v1,
-            v2,
-            mask,
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *v1 = map_val(*v1);
-            *v2 = map_val(*v2);
-            *mask = map_val(*mask);
-        }
-        AirInst::ExtractValue {
-            result, ty, agg, ..
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *agg = map_val(*agg);
-        }
-        AirInst::InsertValue {
-            result,
-            ty,
-            agg,
-            elem,
-            ..
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *agg = map_val(*agg);
-            *elem = map_val(*elem);
-        }
-        AirInst::Freeze { result, ty, val } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *val = map_val(*val);
-        }
-        AirInst::AtomicRmw {
-            result,
-            ty,
-            ptr,
-            val,
-            ..
-        } => {
-            *result = map_val(*result);
-            *ty += ty_base;
-            *ptr = map_val(*ptr);
-            *val = map_val(*val);
-        }
-        AirInst::Ret { val } => {
-            if let Some(v) = val {
-                *v = map_val(*v);
-            }
-        }
-        AirInst::CondBr { cond, .. } => {
-            *cond = map_val(*cond);
-        }
-        AirInst::Switch { cond, .. } => {
-            *cond = map_val(*cond);
-        }
-        AirInst::Fence | AirInst::Br { .. } | AirInst::Unreachable => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::air_ir::{AirBasicBlock, BinOp};
+    use crate::air_ir::{AirBasicBlock, AirConst, AirInst, BinOp};
     use std::collections::BTreeMap;
 
     #[test]
