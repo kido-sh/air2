@@ -36,6 +36,12 @@ use air2_spirv::SpirvBdaBackend;
 
 pub const AIR2_ABI_VERSION: u32 = 1;
 
+pub const TARGET_BIT_SPIRV: u32 = 1 << (TARGET_SPIRV - 1);
+pub const TARGET_BIT_WGSL: u32 = 1 << (TARGET_WGSL - 1);
+pub const TARGET_BIT_GLSL: u32 = 1 << (TARGET_GLSL - 1);
+pub const TARGET_BIT_AIRN: u32 = 1 << (TARGET_AIRN - 1);
+pub const TARGET_BIT_SPIRV_BDA: u32 = 1 << (TARGET_SPIRV_BDA - 1);
+
 const DEF_WG_SIZE: [u32; 3] = [64, 1, 1];
 const ERR_BUF_CAP: usize = 512;
 
@@ -55,6 +61,11 @@ const _: () = {
     assert!(MAX_TG_SLOTS == 32);
     assert!(TARGET_AIRN == 4);
     assert!(TARGET_SPIRV_BDA == 5);
+    assert!(TARGET_BIT_SPIRV == 1 << 0);
+    assert!(TARGET_BIT_WGSL == 1 << 1);
+    assert!(TARGET_BIT_GLSL == 1 << 2);
+    assert!(TARGET_BIT_AIRN == 1 << 3);
+    assert!(TARGET_BIT_SPIRV_BDA == 1 << 4);
     assert!(AIRN_MAGIC == 0x4E52_4941);
     assert!(AIRN_SPV_COMPAT_VERSION == 0x0001_0500);
     assert!(ROOT_PUSH_CONST_BYTES == 16);
@@ -1191,9 +1202,74 @@ fn compile_spirv_bda_impl(
     ))
 }
 
+fn builtin_supported_targets(input_format: u32) -> u32 {
+    match input_format {
+        INPUT_METALLIB | INPUT_AIR_BITCODE => {
+            TARGET_BIT_SPIRV | TARGET_BIT_WGSL | TARGET_BIT_AIRN | TARGET_BIT_SPIRV_BDA
+        }
+        INPUT_MSL_SOURCE => {
+            let mut mask = TARGET_BIT_GLSL;
+            if msl::has_glslang_validator() {
+                mask |= TARGET_BIT_SPIRV;
+            }
+            mask
+        }
+        _ => 0,
+    }
+}
+
+fn target_format_to_bit(target_format: u32) -> u32 {
+    match target_format {
+        TARGET_SPIRV => TARGET_BIT_SPIRV,
+        TARGET_WGSL => TARGET_BIT_WGSL,
+        TARGET_GLSL => TARGET_BIT_GLSL,
+        TARGET_AIRN => TARGET_BIT_AIRN,
+        TARGET_SPIRV_BDA => TARGET_BIT_SPIRV_BDA,
+        _ => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn air2_abi_version() -> u32 {
     AIR2_ABI_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn air2_supported_targets(input_format: u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| builtin_supported_targets(input_format))).unwrap_or(0)
+}
+
+/// # Safety
+/// `ctx` must be null or a valid pointer returned by `air2_context_create`.
+#[no_mangle]
+pub unsafe extern "C" fn air2_context_supports_target(
+    ctx: *const Air2Context,
+    input_format: u32,
+    target_format: u32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if input_format == 0 || target_format == 0 {
+            return false;
+        }
+        if !ctx.is_null() {
+            // SAFETY: caller guarantees `ctx` is a valid live `Air2Context` pointer.
+            let ctx_ref = unsafe { &(*ctx).inner };
+            if ctx_ref.has_frontend(input_format) {
+                return ctx_ref.has_backend(target_format);
+            }
+            if input_format == INPUT_METALLIB || input_format == INPUT_AIR_BITCODE {
+                return ctx_ref.has_backend(target_format);
+            }
+            if input_format == INPUT_MSL_SOURCE {
+                return (builtin_supported_targets(INPUT_MSL_SOURCE)
+                    & target_format_to_bit(target_format))
+                    != 0;
+            }
+            return false;
+        }
+        (builtin_supported_targets(input_format) & target_format_to_bit(target_format)) != 0
+    }))
+    .unwrap_or(false)
 }
 
 /// # Safety
@@ -3511,6 +3587,199 @@ kernel void dup_tg(device uint *out [[buffer(0)]],
             },
             Air2Status::Ok
         );
+        unsafe { air2_context_destroy(ctx) };
+    }
+
+    #[test]
+    fn capi_target_probe_and_all_real_kernels_airn_and_spirv_bda() {
+        const KERNEL_MLIB: &[u8] =
+            include_bytes!("../../air2-naga/tests/fixtures/real_apple_kernels.metallib");
+        const GFX_MLIB: &[u8] =
+            include_bytes!("../../air2-naga/tests/fixtures/real_graphics_shaders.metallib");
+
+        // Built-in target capability bitmask queries.
+        let air_mask = TARGET_BIT_SPIRV | TARGET_BIT_WGSL | TARGET_BIT_AIRN | TARGET_BIT_SPIRV_BDA;
+        assert_eq!(air2_supported_targets(INPUT_METALLIB), air_mask);
+        assert_eq!(air2_supported_targets(INPUT_AIR_BITCODE), air_mask);
+        let msl_mask = air2_supported_targets(INPUT_MSL_SOURCE);
+        assert_ne!(msl_mask & TARGET_BIT_GLSL, 0);
+        assert_eq!(msl_mask & (TARGET_BIT_AIRN | TARGET_BIT_SPIRV_BDA | TARGET_BIT_WGSL), 0);
+        assert_eq!(air2_supported_targets(air2_core::INPUT_CUDA_PTX), 0);
+        assert_eq!(air2_supported_targets(0), 0);
+
+        let ctx = air2_context_create();
+        assert!(!ctx.is_null());
+        unsafe {
+            assert!(air2_context_supports_target(ptr::null(), INPUT_METALLIB, TARGET_AIRN));
+            assert!(air2_context_supports_target(ptr::null(), INPUT_METALLIB, TARGET_SPIRV_BDA));
+            assert!(!air2_context_supports_target(ptr::null(), INPUT_METALLIB, TARGET_GLSL));
+            assert!(air2_context_supports_target(ctx, INPUT_AIR_BITCODE, TARGET_AIRN));
+            assert!(air2_context_supports_target(ctx, INPUT_AIR_BITCODE, TARGET_SPIRV_BDA));
+            assert!(!air2_context_supports_target(ctx, INPUT_MSL_SOURCE, TARGET_AIRN));
+            assert!(!air2_context_supports_target(ctx, INPUT_MSL_SOURCE, TARGET_SPIRV_BDA));
+            assert!(air2_context_supports_target(ctx, INPUT_MSL_SOURCE, TARGET_GLSL));
+            assert!(!air2_context_supports_target(ctx, 0, TARGET_AIRN));
+            assert!(!air2_context_supports_target(ctx, INPUT_METALLIB, 0));
+        }
+
+        let mut vk_caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_caps_init_preset(vk_caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32)
+            },
+            Air2Status::Ok
+        );
+        let vk_caps = unsafe { vk_caps.assume_init() };
+        let mut v3d_caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_caps_init_preset(v3d_caps.as_mut_ptr(), TargetProfile::BroadcomV3d as u32)
+            },
+            Air2Status::Ok
+        );
+        let v3d_caps = unsafe { v3d_caps.assume_init() };
+        let mut err = [0 as c_char; 512];
+
+        // Compile all 6 real Apple compute kernels to both AIRN and SPIRV_BDA via C ABI.
+        let kernels = [
+            "vec_add",
+            "saxpy_fc",
+            "matmul_tiled",
+            "mandelbrot",
+            "math_intrinsics",
+            "half_scale_add",
+        ];
+        for k in kernels {
+            let cname = CString::new(k).unwrap();
+            for target in [TARGET_AIRN, TARGET_SPIRV_BDA] {
+                let mut res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+                let st = unsafe {
+                    air2_context_compile(
+                        ctx,
+                        KERNEL_MLIB.as_ptr(),
+                        KERNEL_MLIB.len(),
+                        INPUT_METALLIB,
+                        target,
+                        cname.as_ptr(),
+                        &vk_caps,
+                        res.as_mut_ptr(),
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(
+                    st,
+                    Air2Status::Ok,
+                    "kernel {k} target {target} failed: {}",
+                    c_buf_to_string(&err)
+                );
+                let mut res = unsafe { res.assume_init() };
+                assert_eq!(res.target_format, target);
+                assert!(res.data_len >= 20 && res.data_len % 4 == 0);
+                let bytes = unsafe { std::slice::from_raw_parts(res.data, res.data_len) };
+                let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                if target == TARGET_AIRN {
+                    assert_eq!(magic, AIRN_MAGIC);
+                    let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                    assert_eq!(ver, AIRN_SPV_COMPAT_VERSION);
+                } else {
+                    assert_eq!(magic, 0x0723_0203);
+                }
+                let mut ginfo = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+                assert_eq!(
+                    unsafe { air2_result_get_graphics_info(&res, ginfo.as_mut_ptr()) },
+                    Air2Status::Ok
+                );
+                let ginfo = unsafe { ginfo.assume_init() };
+                assert_eq!(ginfo.fn_type, METALLIB_FN_COMPUTE);
+                unsafe { air2_result_free(&mut res) };
+            }
+        }
+
+        // Raw MSL routed to AIRN or SPIRV_BDA must fail closed with ErrUnsupported.
+        const SIMPLE_MSL: &[u8] =
+            b"kernel void k(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] = 1.0f; }\n";
+        let kname = CString::new("k").unwrap();
+        for target in [TARGET_AIRN, TARGET_SPIRV_BDA] {
+            let mut res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+            let st = unsafe {
+                air2_context_compile(
+                    ctx,
+                    SIMPLE_MSL.as_ptr(),
+                    SIMPLE_MSL.len(),
+                    INPUT_MSL_SOURCE,
+                    target,
+                    kname.as_ptr(),
+                    &vk_caps,
+                    res.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(st, Air2Status::ErrUnsupported);
+            let res = unsafe { res.assume_init() };
+            assert!(res.data.is_null() && res.data_len == 0);
+
+            let mut msl_res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+            let mst = unsafe {
+                air2_compile_msl(
+                    SIMPLE_MSL.as_ptr().cast::<c_char>(),
+                    SIMPLE_MSL.len(),
+                    ptr::null(),
+                    0,
+                    kname.as_ptr(),
+                    target,
+                    &vk_caps,
+                    msl_res.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(mst, Air2Status::ErrUnsupported);
+        }
+
+        // SPIRV_BDA without shaderInt64 (Broadcom V3D caps) must fail closed with ErrUnsupported.
+        let vname = CString::new("vec_add").unwrap();
+        let mut no_i64_res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_context_compile(
+                    ctx,
+                    KERNEL_MLIB.as_ptr(),
+                    KERNEL_MLIB.len(),
+                    INPUT_METALLIB,
+                    TARGET_SPIRV_BDA,
+                    vname.as_ptr(),
+                    &v3d_caps,
+                    no_i64_res.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::ErrUnsupported
+        );
+
+        // Non-compute graphics shader routed to AIRN/SPIRV_BDA must fail cleanly without panic.
+        let vs_name = CString::new("cube_vertex").unwrap();
+        for target in [TARGET_AIRN, TARGET_SPIRV_BDA] {
+            let mut gfx_res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+            let st = unsafe {
+                air2_context_compile(
+                    ctx,
+                    GFX_MLIB.as_ptr(),
+                    GFX_MLIB.len(),
+                    INPUT_METALLIB,
+                    target,
+                    vs_name.as_ptr(),
+                    &vk_caps,
+                    gfx_res.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_ne!(st, Air2Status::Ok);
+        }
+
         unsafe { air2_context_destroy(ctx) };
     }
 }

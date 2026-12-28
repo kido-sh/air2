@@ -405,6 +405,11 @@ fn find_glslang_validator() -> Result<PathBuf, AirError> {
     ))
 }
 
+/// Returns true when a usable `glslangValidator` binary is available for MSL -> SPIR-V.
+pub(crate) fn has_glslang_validator() -> bool {
+    find_glslang_validator().is_ok()
+}
+
 struct TempFileGuard(PathBuf);
 
 impl Drop for TempFileGuard {

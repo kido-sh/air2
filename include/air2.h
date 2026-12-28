@@ -45,6 +45,13 @@ extern "C" {
 #define AIR2_TARGET_SPIRV_BDA   5u
 #define AIR2_TARGET_CUSTOM_BASE 0x10000u
 
+/* Target capability bitmask flags returned by air2_supported_targets(). */
+#define AIR2_TARGET_BIT_SPIRV     (1u << (AIR2_TARGET_SPIRV - 1u))
+#define AIR2_TARGET_BIT_WGSL      (1u << (AIR2_TARGET_WGSL - 1u))
+#define AIR2_TARGET_BIT_GLSL      (1u << (AIR2_TARGET_GLSL - 1u))
+#define AIR2_TARGET_BIT_AIRN      (1u << (AIR2_TARGET_AIRN - 1u))
+#define AIR2_TARGET_BIT_SPIRV_BDA (1u << (AIR2_TARGET_SPIRV_BDA - 1u))
+
 /* Versioned AIRN binary blob identification and locked Root Block BDA layout constants. */
 #define AIR2_AIRN_MAGIC                0x4E524941u
 #define AIR2_AIRN_SPV_COMPAT_VERSION   0x00010500u
@@ -257,6 +264,22 @@ typedef struct air2_frontend {
 
 /* Query the compiled library ABI version (AIR2_ABI_VERSION). */
 uint32_t air2_abi_version(void);
+
+/*
+ * Query the bitmask of built-in target formats (AIR2_TARGET_BIT_*) supported
+ * for a built-in input_format (AIR2_INPUT_*). Returns 0 for unknown or
+ * unsupported input formats.
+ */
+uint32_t air2_supported_targets(uint32_t input_format);
+
+/*
+ * Query whether compiling input_format -> target_format is supported by ctx
+ * (accounting for any custom frontends registered on ctx). If ctx is NULL,
+ * queries built-in frontend and backend support only.
+ */
+bool air2_context_supports_target(const air2_context_t *ctx,
+                                  uint32_t input_format,
+                                  uint32_t target_format);
 
 /* Initialize a versioned air2_target_caps_t struct from a preset profile. */
 air2_status_t air2_caps_init_preset(air2_target_caps_t *caps, air2_profile_t profile);

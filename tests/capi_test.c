@@ -52,6 +52,11 @@ typedef char chk_ptr_tags[(AIR2_PTR_TAG_BYTES == 0x80000000u &&
                            AIR2_TARGET_GLSL == 3u &&
                            AIR2_TARGET_AIRN == 4u &&
                            AIR2_TARGET_SPIRV_BDA == 5u &&
+                           AIR2_TARGET_BIT_SPIRV == (1u << 0) &&
+                           AIR2_TARGET_BIT_WGSL == (1u << 1) &&
+                           AIR2_TARGET_BIT_GLSL == (1u << 2) &&
+                           AIR2_TARGET_BIT_AIRN == (1u << 3) &&
+                           AIR2_TARGET_BIT_SPIRV_BDA == (1u << 4) &&
                            AIR2_AIRN_MAGIC == 0x4E524941u &&
                            AIR2_AIRN_SPV_COMPAT_VERSION == 0x00010500u &&
                            AIR2_ROOT_PUSH_CONST_BYTES == 16u &&
@@ -397,9 +402,35 @@ int main(int argc, char **argv) {
   /* 6. Tier-0 MTLBinaryArchive Mach-O extraction tests */
   test_tier0_archive_extraction();
 
-  /* 7. Hub-and-spoke air2_context_t + built-in MSL frontend + pluggable air2_frontend_t tests */
+  /* 7. Hub-and-spoke air2_context_t + target probe + built-in MSL + pluggable air2_frontend_t */
+  {
+    const uint32_t expected_air_targets = AIR2_TARGET_BIT_SPIRV | AIR2_TARGET_BIT_WGSL |
+                                          AIR2_TARGET_BIT_AIRN | AIR2_TARGET_BIT_SPIRV_BDA;
+    assert(air2_supported_targets(AIR2_INPUT_METALLIB) == expected_air_targets);
+    assert(air2_supported_targets(AIR2_INPUT_AIR_BITCODE) == expected_air_targets);
+    assert((air2_supported_targets(AIR2_INPUT_MSL_SOURCE) & AIR2_TARGET_BIT_GLSL) != 0u);
+    assert((air2_supported_targets(AIR2_INPUT_MSL_SOURCE) &
+            (AIR2_TARGET_BIT_AIRN | AIR2_TARGET_BIT_SPIRV_BDA | AIR2_TARGET_BIT_WGSL)) == 0u);
+    assert(air2_supported_targets(AIR2_INPUT_CUDA_PTX) == 0u);
+    assert(air2_supported_targets(0u) == 0u);
+
+    assert(air2_context_supports_target(NULL, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN));
+    assert(air2_context_supports_target(NULL, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA));
+    assert(!air2_context_supports_target(NULL, AIR2_INPUT_METALLIB, AIR2_TARGET_GLSL));
+    assert(!air2_context_supports_target(NULL, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN));
+    assert(!air2_context_supports_target(NULL, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA));
+    assert(air2_context_supports_target(NULL, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_GLSL));
+  }
+
   air2_context_t *ctx = air2_context_create();
   assert(ctx != NULL);
+  assert(air2_context_supports_target(ctx, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN));
+  assert(air2_context_supports_target(ctx, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA));
+  assert(air2_context_supports_target(ctx, AIR2_INPUT_AIR_BITCODE, AIR2_TARGET_AIRN));
+  assert(air2_context_supports_target(ctx, AIR2_INPUT_AIR_BITCODE, AIR2_TARGET_SPIRV_BDA));
+  assert(!air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN));
+  assert(!air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA));
+  assert(!air2_context_supports_target(ctx, AIR2_INPUT_CUDA_PTX, AIR2_TARGET_AIRN));
 
   /* Unregistered foreign format -> AIR2_ERR_NO_FRONTEND */
   const uint8_t fake_src[] = ".version 8.0\n.entry vec_add() {}";
@@ -474,9 +505,90 @@ int main(int argc, char **argv) {
   }
   air2_result_free(&ctx_res);
 
-  /* Register mock custom frontend -> compile to BOTH SPIR-V AND WGSL, verify free_air called */
+  /* Raw MSL routed to AIRN / SPIRV_BDA must fail closed with AIR2_ERR_UNSUPPORTED */
+  assert(air2_compile_msl(msl_src, sizeof(msl_src) - 1, NULL, 0, "tg_copy", AIR2_TARGET_AIRN,
+                          &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
+  assert(air2_compile_msl(msl_src, sizeof(msl_src) - 1, NULL, 0, "tg_copy", AIR2_TARGET_SPIRV_BDA,
+                          &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
+  assert(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
+                              AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN, "tg_copy", &vk_caps,
+                              &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
+  assert(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
+                              AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA, "tg_copy", &vk_caps,
+                              &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
+
+  /* SPIRV_BDA without shaderInt64 (Broadcom V3D preset) must fail closed with AIR2_ERR_UNSUPPORTED */
+  assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                              "vec_add", &v3d_caps, &ctx_res, err, sizeof(err)) ==
+         AIR2_ERR_UNSUPPORTED);
+  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
+
+  /* Compile ALL 6 real Apple .metallib kernels to BOTH AIR2_TARGET_AIRN and AIR2_TARGET_SPIRV_BDA */
+  {
+    air2_metallib_index_t all_idx;
+    assert(air2_metallib_inspect(mlib, mlib_len, &all_idx, err, sizeof(err)) == AIR2_OK);
+    assert(all_idx.count == 6u);
+    for (size_t k = 0; k < all_idx.count; k++) {
+      const char *kname = all_idx.funcs[k].name;
+      assert(kname != NULL && all_idx.funcs[k].fn_type == AIR2_FN_COMPUTE);
+
+      /* Target 4: AIR2_TARGET_AIRN */
+      assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN, kname,
+                                  &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+      assert(ctx_res.target_format == AIR2_TARGET_AIRN);
+      assert(ctx_res.data != NULL && ctx_res.data_len >= 64u && (ctx_res.data_len & 3u) == 0u);
+      assert(ctx_res.entry_point != NULL && strcmp(ctx_res.entry_point, kname) == 0);
+      {
+        uint32_t w0 = 0, w1 = 0;
+        memcpy(&w0, ctx_res.data, 4);
+        memcpy(&w1, ctx_res.data + 4, 4);
+        assert(w0 == AIR2_AIRN_MAGIC && w1 == AIR2_AIRN_SPV_COMPAT_VERSION);
+        air2_graphics_info_t ginfo;
+        memset(&ginfo, 0, sizeof(ginfo));
+        assert(air2_result_get_graphics_info(&ctx_res, &ginfo) == AIR2_OK);
+        assert(ginfo.fn_type == AIR2_FN_COMPUTE);
+        size_t n_tg = 99u;
+        assert(air2_result_get_tg_slots(&ctx_res, NULL, 0u, &n_tg) == AIR2_OK);
+        assert(n_tg == ginfo.num_tg_slots);
+      }
+      air2_result_free(&ctx_res);
+
+      /* Target 5: AIR2_TARGET_SPIRV_BDA under both VulkanGeneric (65536) and HikariG18 (1000) */
+      assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                                  kname, &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+      assert(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA);
+      assert(ctx_res.entry_point != NULL && strcmp(ctx_res.entry_point, kname) == 0);
+      assert(spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
+      assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_LOCAL_SIZE_ID_BASE));
+      {
+        air2_graphics_info_t ginfo;
+        memset(&ginfo, 0, sizeof(ginfo));
+        assert(air2_result_get_graphics_info(&ctx_res, &ginfo) == AIR2_OK);
+        assert(ginfo.fn_type == AIR2_FN_COMPUTE);
+        size_t n_tg = 99u;
+        assert(air2_result_get_tg_slots(&ctx_res, NULL, 0u, &n_tg) == AIR2_OK);
+        assert(n_tg == ginfo.num_tg_slots);
+      }
+      air2_result_free(&ctx_res);
+
+      assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                                  kname, &g18_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+      assert(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA);
+      assert(spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
+      assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_G18_LOCAL_SIZE_ID));
+      air2_result_free(&ctx_res);
+    }
+    air2_index_free(&all_idx);
+  }
+
+  /* Register mock custom frontend -> compile to SPIR-V, WGSL, AIRN, SPIRV_BDA; verify free_air */
   mock_frontend_ctx_t mctx = {mlib, mlib_len, 0, 0};
   const uint32_t custom_fmt = AIR2_INPUT_CUSTOM_BASE + 7u;
+  assert(!air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_AIRN));
   air2_frontend_t fe;
   memset(&fe, 0, sizeof(fe));
   fe.struct_size = sizeof(air2_frontend_t);
@@ -487,6 +599,9 @@ int main(int argc, char **argv) {
   fe.free_air = mock_free_air;
   fe.user_ctx = &mctx;
   assert(air2_context_register_frontend(ctx, &fe) == AIR2_OK);
+  assert(air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_AIRN));
+  assert(air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_SPIRV_BDA));
+  assert(!air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_GLSL));
 
   /* One-shot custom -> SPIR-V */
   assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
@@ -510,45 +625,39 @@ int main(int argc, char **argv) {
   air2_result_free(&ctx_res);
   assert(mctx.lower_calls == 2 && mctx.free_calls == 2);
 
+  /* One-shot custom -> AIRN & SPIRV_BDA */
+  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_AIRN,
+                              "vec_add", &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+  assert(ctx_res.target_format == AIR2_TARGET_AIRN && ctx_res.data_len >= 64u);
+  air2_result_free(&ctx_res);
+  assert(mctx.lower_calls == 3 && mctx.free_calls == 3);
+
+  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt,
+                              AIR2_TARGET_SPIRV_BDA, "vec_add", &vk_caps, &ctx_res, err,
+                              sizeof(err)) == AIR2_OK);
+  assert(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA &&
+         spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
+  air2_result_free(&ctx_res);
+  assert(mctx.lower_calls == 4 && mctx.free_calls == 4);
+
   /* Backend error still invokes free_air cleanly (missing kernel name) */
   assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
                               "does_not_exist", &vk_caps, &ctx_res, err, sizeof(err)) != AIR2_OK);
-  assert(mctx.lower_calls == 3 && mctx.free_calls == 3);
+  assert(mctx.lower_calls == 5 && mctx.free_calls == 5);
 
   /* Custom frontend override on AIR2_INPUT_MSL_SOURCE takes priority over built-in MSL frontend */
   fe.input_format = AIR2_INPUT_MSL_SOURCE;
   fe.name = "custom-msl-air-override";
   assert(air2_context_register_frontend(ctx, &fe) == AIR2_OK);
+  assert(air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN));
+  assert(air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA));
+  assert(!air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_GLSL));
   assert(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
                               AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_WGSL, "vec_add", &webgpu_caps,
                               &ctx_res, err, sizeof(err)) == AIR2_OK);
   assert(ctx_res.target_format == AIR2_TARGET_WGSL && ctx_res.data_len > 32);
   air2_result_free(&ctx_res);
-  assert(mctx.lower_calls == 4 && mctx.free_calls == 4);
-
-  /* Direct AIRN and SPIR-V BDA targets via air2_context_compile */
-  assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN,
-                              "vec_add", &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
-  assert(ctx_res.target_format == AIR2_TARGET_AIRN);
-  assert(ctx_res.data != NULL && ctx_res.data_len >= 64u && (ctx_res.data_len & 3u) == 0u);
-  {
-    uint32_t w0 = 0, w1 = 0;
-    memcpy(&w0, ctx_res.data, 4);
-    memcpy(&w1, ctx_res.data + 4, 4);
-    assert(w0 == AIR2_AIRN_MAGIC && w1 == AIR2_AIRN_SPV_COMPAT_VERSION);
-    air2_graphics_info_t ginfo;
-    memset(&ginfo, 0, sizeof(ginfo));
-    assert(air2_result_get_graphics_info(&ctx_res, &ginfo) == AIR2_OK);
-    assert(ginfo.fn_type == AIR2_FN_COMPUTE);
-  }
-  air2_result_free(&ctx_res);
-
-  assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
-                              "matmul_tiled", &g18_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
-  assert(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA);
-  assert(spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
-  assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_G18_LOCAL_SIZE_ID));
-  air2_result_free(&ctx_res);
+  assert(mctx.lower_calls == 6 && mctx.free_calls == 6);
 
   air2_context_destroy(ctx);
   free(mlib);
