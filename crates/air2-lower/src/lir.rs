@@ -792,7 +792,6 @@ pub struct LirModule {
 /// Canonical alias for [`LirModule`] consumed by direct backend emitters.
 pub type LirProgram = LirModule;
 
-/// Compute canonical `(byte_size, align)` of a [`LirType`] matching `AirModule::type_layout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LayoutCacheKey {
     Vec(usize, u8),
@@ -883,6 +882,7 @@ fn lir_type_layout_cached(
     }
 }
 
+/// Compute canonical `(byte_size, align)` of a [`LirType`] matching `AirModule::type_layout`.
 pub fn lir_type_layout(ty: &LirType) -> (u32, u32) {
     match ty {
         LirType::Void | LirType::Opaque => (0, 1),

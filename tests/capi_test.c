@@ -21,6 +21,17 @@
     }                                                                          \
   } while (0)
 
+/* Length-bounded byte substring search (safe for non-NUL-terminated shader outputs). */
+static int bytes_contain(const uint8_t *hay, size_t hay_len, const char *needle) {
+  size_t nlen = strlen(needle);
+  if (nlen == 0u) return 1;
+  if (hay == NULL || hay_len < nlen) return 0;
+  for (size_t i = 0; i <= hay_len - nlen; ++i) {
+    if (memcmp(hay + i, needle, nlen) == 0) return 1;
+  }
+  return 0;
+}
+
 /* C99 compile-time checks for canonical shader ABI constants exported by air2.h. */
 typedef char chk_tex_bind[(AIR2_TEX_BIND_BASE == 32u &&
                            AIR2_TEXTURE_BINDING_BASE == AIR2_TEX_BIND_BASE)
@@ -361,8 +372,7 @@ int main(int argc, char **argv) {
                                    sizeof(err)) == AIR2_OK);
   CHECK(wgsl_res.target_format == AIR2_TARGET_WGSL);
   CHECK(wgsl_res.data != NULL && wgsl_res.data_len > 32);
-  CHECK(strstr((const char *)wgsl_res.data, "@compute") != NULL ||
-        memcmp(wgsl_res.data, "struct", 6) == 0 || wgsl_res.data_len > 100);
+  CHECK(bytes_contain(wgsl_res.data, wgsl_res.data_len, "@compute"));
   air2_result_free(&wgsl_res);
 
   /* 4. Reject bad struct_size and truncated/invalid inputs cleanly */
