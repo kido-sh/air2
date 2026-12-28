@@ -11,7 +11,7 @@ use air2_core::air_ir::{
 };
 
 use crate::air_util::{callee_name, const_i64, const_u32};
-use crate::prescan::{type_contains_pointer_cached, TypeContainsPtrCache};
+use crate::prescan::TypeContainsPtrCache;
 
 /// Alignment hint for pointer parameters passed to outlined helper functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,7 +508,7 @@ pub fn compute_ptr_align_mod(
     };
 
     let mut alloca_stored_align: HashMap<ValueId, Option<PtrAlignMod>> = HashMap::new();
-    let mut ptr_cache = TypeContainsPtrCache::default();
+    let mut ptr_cache = TypeContainsPtrCache::new(air);
     let phi_count: usize = func
         .blocks
         .iter()
@@ -610,7 +610,7 @@ pub fn compute_ptr_align_mod(
                                 state.insert(*result, merged);
                                 changed = true;
                             }
-                        } else if type_contains_pointer_cached(air, *ty, 0, &mut ptr_cache) {
+                        } else if ptr_cache.type_contains_pointer(*ty, 0) {
                             let next = agg_align.get(val).copied().flatten();
                             let cur = agg_align.get(result).copied().flatten();
                             let merged = join(cur, next);
@@ -638,7 +638,7 @@ pub fn compute_ptr_align_mod(
                                 state.insert(*result, merged);
                                 changed = true;
                             }
-                        } else if type_contains_pointer_cached(air, *ty, 0, &mut ptr_cache) {
+                        } else if ptr_cache.type_contains_pointer(*ty, 0) {
                             let next = join(
                                 agg_align.get(true_val).copied().flatten(),
                                 agg_align.get(false_val).copied().flatten(),
@@ -667,7 +667,7 @@ pub fn compute_ptr_align_mod(
                                 state.insert(*result, merged);
                                 changed = true;
                             }
-                        } else if type_contains_pointer_cached(air, *ty, 0, &mut ptr_cache) {
+                        } else if ptr_cache.type_contains_pointer(*ty, 0) {
                             let mut acc = None;
                             for &(v, _) in incoming {
                                 acc = join(acc, agg_align.get(&v).copied().flatten());
@@ -687,7 +687,7 @@ pub fn compute_ptr_align_mod(
                         if let Ok(ev) = air.resolve_value(func, *elem) {
                             if matches!(air.get_type(ev.ty), Ok(AirType::Pointer { .. })) {
                                 next = join(next, state.get(elem).copied().flatten());
-                            } else if type_contains_pointer_cached(air, ev.ty, 0, &mut ptr_cache) {
+                            } else if ptr_cache.type_contains_pointer(ev.ty, 0) {
                                 next = join(next, agg_align.get(elem).copied().flatten());
                             }
                         }
@@ -713,7 +713,7 @@ pub fn compute_ptr_align_mod(
                                 state.insert(*result, merged);
                                 changed = true;
                             }
-                        } else if type_contains_pointer_cached(air, *ty, 0, &mut ptr_cache) {
+                        } else if ptr_cache.type_contains_pointer(*ty, 0) {
                             let next = agg_align
                                 .get(agg)
                                 .copied()
@@ -732,8 +732,7 @@ pub fn compute_ptr_align_mod(
                             let stored_st =
                                 if matches!(air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
                                     Some(state.get(val).copied().flatten())
-                                } else if type_contains_pointer_cached(air, v.ty, 0, &mut ptr_cache)
-                                {
+                                } else if ptr_cache.type_contains_pointer(v.ty, 0) {
                                     Some(
                                         agg_align
                                             .get(val)
@@ -761,7 +760,7 @@ pub fn compute_ptr_align_mod(
                         result, ty, ptr, ..
                     } => {
                         let is_ptr = matches!(air.get_type(*ty), Ok(AirType::Pointer { .. }));
-                        if is_ptr || type_contains_pointer_cached(air, *ty, 0, &mut ptr_cache) {
+                        if is_ptr || ptr_cache.type_contains_pointer(*ty, 0) {
                             let (roots, has_non_alloca) = find_alloca_roots(*ptr);
                             let mut next = if has_non_alloca || roots.is_empty() {
                                 Some(PtrAlignMod::Unknown)

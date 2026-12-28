@@ -20,11 +20,10 @@ use crate::{
     compute_i64_needs_hi, compute_ptr_align4, compute_ptr_align_mod, inspect_air_dynamic_tg_slots,
     is_i64_provably_zero_hi, lir_type_layout, lower_air_to_lir, prepare_program,
     prescan_graphics_resources, prescan_memory_usage, propagate_ptr_provenance, ranges_overlap,
-    resolved_dyn_tg_alloc_bytes, type_contains_pointer, type_contains_pointer_cached,
-    type_has_subword_stores, AirLowerOptions, ConstOffset, LirBarrierFlags, LirBarrierScope,
-    LirEmitter, LirInst, LirModule, LirParamKind, LirSubgroupKind, LirSubgroupScope, LocalId,
-    PointerModel, PtrBase, PtrMergeOps, PtrProvenanceState, PtrSpace, RootId, StorageElemKind,
-    TypeContainsPtrCache,
+    resolved_dyn_tg_alloc_bytes, type_contains_pointer, type_has_subword_stores, AirLowerOptions,
+    ConstOffset, LirBarrierFlags, LirBarrierScope, LirEmitter, LirInst, LirModule, LirParamKind,
+    LirSubgroupKind, LirSubgroupScope, LocalId, PointerModel, PtrBase, PtrMergeOps,
+    PtrProvenanceState, PtrSpace, RootId, StorageElemKind, TypeContainsPtrCache,
 };
 
 fn empty_air_module() -> AirModule {
@@ -907,7 +906,7 @@ fn memoized_type_walks_handle_deep_binary_and_wide_dags_in_linear_time() {
         elapsed_wide.as_millis()
     );
 
-    // 4. Hybrid non-pointer DAG + pointer field, plus boundary depth 25 & 32 DAGs, finish in O(N).
+    // 4. Hybrid non-pointer DAG + pointer field, boundary depth 25/32, and wide ptr array fail closed.
     let t3 = Instant::now();
     let mut ptr_paths = Vec::new();
     assert!(collect_agg_ptr_paths(
@@ -919,7 +918,14 @@ fn memoized_type_walks_handle_deep_binary_and_wide_dags_in_linear_time() {
     ));
     assert_eq!(ptr_paths, vec![vec![1]]);
     let mut ptr_field_offs = Vec::new();
-    collect_agg_ptr_field_offsets(&air, ty_hybrid, &mut Vec::new(), 0, 0, &mut ptr_field_offs);
+    assert!(collect_agg_ptr_field_offsets(
+        &air,
+        ty_hybrid,
+        &mut Vec::new(),
+        0,
+        0,
+        &mut ptr_field_offs
+    ));
     assert_eq!(ptr_field_offs.len(), 1);
     assert_eq!(ptr_field_offs[0].0, vec![1]);
     let mut s25_paths = Vec::new();
@@ -931,11 +937,23 @@ fn memoized_type_walks_handle_deep_binary_and_wide_dags_in_linear_time() {
         &mut s25_paths
     ));
     let mut s25_offs = Vec::new();
-    collect_agg_ptr_field_offsets(&air, bin_levels[25], &mut Vec::new(), 0, 0, &mut s25_offs);
-    assert!(s25_offs.is_empty());
+    assert!(!collect_agg_ptr_field_offsets(
+        &air,
+        bin_levels[25],
+        &mut Vec::new(),
+        0,
+        0,
+        &mut s25_offs
+    ));
     let mut s32_offs = Vec::new();
-    collect_agg_ptr_field_offsets(&air, bin_levels[32], &mut Vec::new(), 0, 0, &mut s32_offs);
-    assert!(s32_offs.is_empty());
+    assert!(!collect_agg_ptr_field_offsets(
+        &air,
+        bin_levels[32],
+        &mut Vec::new(),
+        0,
+        0,
+        &mut s32_offs
+    ));
     let elapsed_hybrid = t3.elapsed();
     assert!(
         elapsed_hybrid.as_millis() < 10,
@@ -943,7 +961,18 @@ fn memoized_type_walks_handle_deep_binary_and_wide_dags_in_linear_time() {
         elapsed_hybrid.as_millis()
     );
 
-    // 5. Cyclic struct fails closed cleanly without hanging.
+    // 5. Cyclic struct and oversized pointer arrays fail closed cleanly without dropping provenance.
+    let ty_big_ptr_arr = air.types.len();
+    air.types.push(AirType::Array {
+        elem: ty_ptr,
+        len: 32,
+    });
+    let ty_struct_with_big_ptr_arr = air.types.len();
+    air.types.push(AirType::Struct {
+        name: Some("big_ptr_arr_wrap".to_string()),
+        packed: false,
+        fields: vec![ty_big_ptr_arr, ty_ptr],
+    });
     let t4 = Instant::now();
     assert!(type_contains_pointer(&air, ty_cyclic, 0));
     assert!(type_has_subword_stores(&air, ty_cyclic, true, 0));
@@ -951,9 +980,17 @@ fn memoized_type_walks_handle_deep_binary_and_wide_dags_in_linear_time() {
         lower_air_type(&air, ty_cyclic, 0),
         Err(AirError::Unsupported(_))
     ));
+    assert!(!collect_agg_ptr_field_offsets(
+        &air,
+        ty_struct_with_big_ptr_arr,
+        &mut Vec::new(),
+        0,
+        0,
+        &mut Vec::new()
+    ));
     assert!(t4.elapsed().as_millis() < 10);
 
-    // 6. Moderately shared valid DAG lowers accurately and height-aware caches honor depth.
+    // 6. Moderately shared valid DAG lowers accurately and borrow-bound caches honor depth.
     let mut lir_cache = LirTypeCache::default();
     let s6 = lower_air_type_cached(&air, bin_levels[6], 0, &mut lir_cache)
         .expect("6-level binary DAG (127 nodes) must lower cleanly");
@@ -966,10 +1003,49 @@ fn memoized_type_walks_handle_deep_binary_and_wide_dags_in_linear_time() {
         "cached shape height 6 at depth 19 exceeds MAX_RECURSION_DEPTH=24"
     );
 
-    let mut ptr_cache = TypeContainsPtrCache::default();
-    assert!(!type_contains_pointer_cached(&air, bin_levels[10], 0, &mut ptr_cache));
+    let mut ptr_cache = TypeContainsPtrCache::new(&air);
+    assert!(!ptr_cache.type_contains_pointer(bin_levels[10], 0));
     assert!(
-        type_contains_pointer_cached(&air, bin_levels[10], 15, &mut ptr_cache),
+        ptr_cache.type_contains_pointer(bin_levels[10], 15),
         "cached height 10 at depth 15 exceeds MAX_RECURSION_DEPTH=24"
+    );
+}
+
+#[test]
+fn lir_module_wide_type_node_budget_blocks_repeated_large_struct_amplification() {
+    let mut air = empty_air_module();
+    let ty_i32 = air.types.len();
+    air.types.push(AirType::Int(32));
+    // Inner 255-field struct (256 nodes) x 31 fields = 7,937 nodes (<= per-type 8,192 cap).
+    let ty_inner = air.types.len();
+    air.types.push(AirType::Struct {
+        name: Some("inner_255".to_string()),
+        packed: false,
+        fields: vec![ty_i32; 255],
+    });
+    let ty_outer = air.types.len();
+    air.types.push(AirType::Struct {
+        name: Some("outer_31x255".to_string()),
+        packed: false,
+        fields: vec![ty_inner; 31],
+    });
+
+    // Repeatedly lowering the same 7,937-node struct must trip MAX_MODULE_LIR_TYPE_NODES
+    // well before memory amplification occurs.
+    let mut cache = LirTypeCache::default();
+    let mut hit_budget = false;
+    for _ in 0..64 {
+        match lower_air_type_cached(&air, ty_outer, 0, &mut cache) {
+            Ok(_) => {}
+            Err(AirError::Unsupported(_)) => {
+                hit_budget = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    assert!(
+        hit_budget,
+        "repeated lowering of 7,937-node struct must trip module-wide LIR type node budget"
     );
 }

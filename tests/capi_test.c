@@ -6,11 +6,20 @@
  */
 #include "air2.h"
 
-#include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Always-active assertion macro (never compiled out under -DNDEBUG). */
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      fprintf(stderr, "capi_test: check failed at %s:%d: %s\n", __FILE__,      \
+              __LINE__, #cond);                                                \
+      abort();                                                                 \
+    }                                                                          \
+  } while (0)
 
 /* C99 compile-time checks for canonical shader ABI constants exported by air2.h. */
 typedef char chk_tex_bind[(AIR2_TEX_BIND_BASE == 32u &&
@@ -85,29 +94,29 @@ static uint8_t *read_file_all(const char *path, size_t *out_len) {
   fseek(f, 0, SEEK_END);
   long sz = ftell(f);
   fseek(f, 0, SEEK_SET);
-  assert(sz > 0);
+  CHECK(sz > 0);
   uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-  assert(buf != NULL);
+  CHECK(buf != NULL);
   size_t rd = fread(buf, 1, (size_t)sz, f);
   fclose(f);
-  assert(rd == (size_t)sz);
+  CHECK(rd == (size_t)sz);
   *out_len = (size_t)sz;
   return buf;
 }
 
 static bool spirv_has_spec_id(const uint8_t *bytes, size_t len, uint32_t target_id) {
-  assert(len >= 20 && (len & 3u) == 0);
+  CHECK(len >= 20 && (len & 3u) == 0);
   size_t words = len / 4u;
   uint32_t magic = 0;
   memcpy(&magic, bytes, 4);
-  assert(magic == SPV_MAGIC);
+  CHECK(magic == SPV_MAGIC);
   size_t i = 5;
   while (i < words) {
     uint32_t hdr = 0;
     memcpy(&hdr, bytes + i * 4u, 4);
     uint32_t wc = hdr >> 16;
     uint32_t op = hdr & 0xFFFFu;
-    assert(wc >= 1 && i + wc <= words);
+    CHECK(wc >= 1 && i + wc <= words);
     if (op == SPV_OP_DECORATE && wc >= 4u) {
       uint32_t dec = 0, val = 0;
       memcpy(&dec, bytes + (i + 2u) * 4u, 4);
@@ -129,7 +138,7 @@ static bool spirv_has_capability(const uint8_t *bytes, size_t len, uint32_t cap)
     memcpy(&hdr, bytes + i * 4u, 4);
     uint32_t wc = hdr >> 16;
     uint32_t op = hdr & 0xFFFFu;
-    assert(wc >= 1 && i + wc <= words);
+    CHECK(wc >= 1 && i + wc <= words);
     if (op == SPV_OP_CAPABILITY && wc >= 2u) {
       uint32_t c = 0;
       memcpy(&c, bytes + (i + 1u) * 4u, 4);
@@ -246,21 +255,21 @@ static void test_tier0_archive_extraction(void) {
   air2_native_binary_t out;
   air2_status_t st =
       air2_archive_extract_native(bin, sizeof(bin), AIR2_ARCH_APPLE_G18, &out, err, sizeof(err));
-  assert(st == AIR2_OK);
-  assert(out.preamble_stripped == true);
-  assert(out.arch == AIR2_ARCH_APPLE_G18);
-  assert(out.code_len == sizeof(body));
-  assert(memcmp(out.code, body, sizeof(body)) == 0);
+  CHECK(st == AIR2_OK);
+  CHECK(out.preamble_stripped == true);
+  CHECK(out.arch == AIR2_ARCH_APPLE_G18);
+  CHECK(out.code_len == sizeof(body));
+  CHECK(memcmp(out.code, body, sizeof(body)) == 0);
   air2_binary_free(&out);
-  assert(out.code == NULL && out.code_len == 0);
+  CHECK(out.code == NULL && out.code_len == 0);
 
   /* Architecture mismatch must return AIR2_ERR_ARCH_MISMATCH for Tier-1 fallthrough. */
   st = air2_archive_extract_native(bin, sizeof(bin), AIR2_ARCH_APPLE_G14, &out, err, sizeof(err));
-  assert(st == AIR2_ERR_ARCH_MISMATCH);
+  CHECK(st == AIR2_ERR_ARCH_MISMATCH);
 
   /* Truncated input must return AIR2_ERR_PARSE cleanly. */
   st = air2_archive_extract_native(bin, 16, AIR2_ARCH_ANY, &out, err, sizeof(err));
-  assert(st == AIR2_ERR_PARSE);
+  CHECK(st == AIR2_ERR_PARSE);
 }
 
 /* Verify libair2.a exports zero unprefixed msl_* symbols by defining colliding externs here. */
@@ -277,124 +286,124 @@ size_t msl_extract_kernel_names(const char *src, size_t src_len, char *out_buf, 
 
 int main(int argc, char **argv) {
   msl_free(NULL);
-  assert(msl_extract_kernel_names("", 0, NULL, 0) == 0);
+  CHECK(msl_extract_kernel_names("", 0, NULL, 0) == 0);
   const char *mlib_path =
       (argc > 1) ? argv[1] : "crates/air2-naga/tests/fixtures/real_apple_kernels.metallib";
   const char *coop_bc_path = (argc > 2) ? argv[2] : NULL;
 
-  assert(air2_abi_version() == AIR2_ABI_VERSION);
+  CHECK(air2_abi_version() == AIR2_ABI_VERSION);
 
   /* 1. Inspect real Apple .metallib */
   size_t mlib_len = 0;
   uint8_t *mlib = read_file_all(mlib_path, &mlib_len);
-  assert(mlib != NULL);
+  CHECK(mlib != NULL);
 
   char err[512] = {0};
-  air2_metallib_index_t idx;
-  assert(air2_metallib_inspect(mlib, mlib_len, &idx, err, sizeof(err)) == AIR2_OK);
-  assert(idx.count == 6);
+  air2_metallib_index_t idx = {NULL, 0u};
+  CHECK(air2_metallib_inspect(mlib, mlib_len, &idx, err, sizeof(err)) == AIR2_OK);
+  CHECK(idx.count == 6);
   air2_index_free(&idx);
-  assert(idx.funcs == NULL && idx.count == 0);
+  CHECK(idx.funcs == NULL && idx.count == 0);
 
   /* 2. Compile SPIR-V under VulkanGeneric (SpecId 65536) and HikariG18 (SpecId 1000) */
   air2_target_caps_t vk_caps;
-  assert(air2_caps_init_preset(&vk_caps, AIR2_PROFILE_VULKAN_GENERIC) == AIR2_OK);
-  assert(vk_caps.struct_size == sizeof(air2_target_caps_t));
-  assert(vk_caps.local_size_spec_id_base == AIR2_LOCAL_SIZE_ID_BASE);
+  CHECK(air2_caps_init_preset(&vk_caps, AIR2_PROFILE_VULKAN_GENERIC) == AIR2_OK);
+  CHECK(vk_caps.struct_size == sizeof(air2_target_caps_t));
+  CHECK(vk_caps.local_size_spec_id_base == AIR2_LOCAL_SIZE_ID_BASE);
 
   air2_compile_result_t spv_vk;
-  assert(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &vk_caps, &spv_vk, err,
-                                     sizeof(err)) == AIR2_OK);
-  assert(spv_vk.target_format == AIR2_TARGET_SPIRV);
-  assert(spv_vk.binding_mask == 0xFu);
-  assert(spirv_has_spec_id(spv_vk.data, spv_vk.data_len, AIR2_LOCAL_SIZE_ID_BASE));
+  CHECK(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &vk_caps, &spv_vk, err,
+                                    sizeof(err)) == AIR2_OK);
+  CHECK(spv_vk.target_format == AIR2_TARGET_SPIRV);
+  CHECK(spv_vk.binding_mask == 0xFu);
+  CHECK(spirv_has_spec_id(spv_vk.data, spv_vk.data_len, AIR2_LOCAL_SIZE_ID_BASE));
   {
     air2_graphics_info_t ginfo;
     memset(&ginfo, 0, sizeof(ginfo));
-    assert(air2_result_get_graphics_info(&spv_vk, &ginfo) == AIR2_OK);
-    assert(ginfo.struct_size == sizeof(air2_graphics_info_t));
-    assert(ginfo.num_tg_slots == 0u && ginfo.tg_slot_mask == 0u);
+    CHECK(air2_result_get_graphics_info(&spv_vk, &ginfo) == AIR2_OK);
+    CHECK(ginfo.struct_size == sizeof(air2_graphics_info_t));
+    CHECK(ginfo.num_tg_slots == 0u && ginfo.tg_slot_mask == 0u);
 
     size_t tg_count = 99u;
-    assert(air2_result_get_tg_slots(&spv_vk, NULL, 0u, &tg_count) == AIR2_OK);
-    assert(tg_count == 0u);
+    CHECK(air2_result_get_tg_slots(&spv_vk, NULL, 0u, &tg_count) == AIR2_OK);
+    CHECK(tg_count == 0u);
 
     size_t inspect_count = 99u;
-    assert(air2_inspect_tg_slots(mlib, mlib_len, AIR2_INPUT_METALLIB, "vec_add", &vk_caps, NULL,
-                                 0u, &inspect_count, err, sizeof(err)) == AIR2_OK);
-    assert(inspect_count == 0u);
-    assert(air2_inspect_tg_slots(mlib, mlib_len, AIR2_INPUT_METALLIB, "vec_add", &vk_caps, NULL,
-                                 1u, &inspect_count, err, sizeof(err)) == AIR2_ERR_INVALID_ARG);
-    assert(air2_inspect_tg_slots(mlib, mlib_len, AIR2_INPUT_MSL_SOURCE, "vec_add", &vk_caps, NULL,
-                                 0u, &inspect_count, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+    CHECK(air2_inspect_tg_slots(mlib, mlib_len, AIR2_INPUT_METALLIB, "vec_add", &vk_caps, NULL, 0u,
+                                &inspect_count, err, sizeof(err)) == AIR2_OK);
+    CHECK(inspect_count == 0u);
+    CHECK(air2_inspect_tg_slots(mlib, mlib_len, AIR2_INPUT_METALLIB, "vec_add", &vk_caps, NULL, 1u,
+                                &inspect_count, err, sizeof(err)) == AIR2_ERR_INVALID_ARG);
+    CHECK(air2_inspect_tg_slots(mlib, mlib_len, AIR2_INPUT_MSL_SOURCE, "vec_add", &vk_caps, NULL,
+                                0u, &inspect_count, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
   }
   air2_result_free(&spv_vk);
   {
     size_t stale_count = 0u;
-    assert(air2_result_get_tg_slots(&spv_vk, NULL, 0u, &stale_count) == AIR2_ERR_NOT_FOUND);
+    CHECK(air2_result_get_tg_slots(&spv_vk, NULL, 0u, &stale_count) == AIR2_ERR_NOT_FOUND);
   }
 
   air2_target_caps_t g18_caps;
-  assert(air2_caps_init_preset(&g18_caps, AIR2_PROFILE_HIKARI_G18) == AIR2_OK);
-  assert(g18_caps.local_size_spec_id_base == AIR2_G18_LOCAL_SIZE_ID);
+  CHECK(air2_caps_init_preset(&g18_caps, AIR2_PROFILE_HIKARI_G18) == AIR2_OK);
+  CHECK(g18_caps.local_size_spec_id_base == AIR2_G18_LOCAL_SIZE_ID);
 
   air2_compile_result_t spv_g18;
-  assert(air2_compile_metallib_spirv(mlib, mlib_len, "matmul_tiled", &g18_caps, &spv_g18, err,
-                                     sizeof(err)) == AIR2_OK);
-  assert(spirv_has_spec_id(spv_g18.data, spv_g18.data_len, AIR2_G18_LOCAL_SIZE_ID));
+  CHECK(air2_compile_metallib_spirv(mlib, mlib_len, "matmul_tiled", &g18_caps, &spv_g18, err,
+                                    sizeof(err)) == AIR2_OK);
+  CHECK(spirv_has_spec_id(spv_g18.data, spv_g18.data_len, AIR2_G18_LOCAL_SIZE_ID));
   air2_result_free(&spv_g18);
 
   /* 3. Compile WGSL from .metallib */
   air2_target_caps_t webgpu_caps;
-  assert(air2_caps_init_preset(&webgpu_caps, AIR2_PROFILE_WEBGPU) == AIR2_OK);
+  CHECK(air2_caps_init_preset(&webgpu_caps, AIR2_PROFILE_WEBGPU) == AIR2_OK);
   air2_compile_result_t wgsl_res;
-  assert(air2_compile_metallib_wgsl(mlib, mlib_len, "vec_add", &webgpu_caps, &wgsl_res, err,
-                                    sizeof(err)) == AIR2_OK);
-  assert(wgsl_res.target_format == AIR2_TARGET_WGSL);
-  assert(wgsl_res.data != NULL && wgsl_res.data_len > 32);
-  assert(strstr((const char *)wgsl_res.data, "@compute") != NULL ||
-         memcmp(wgsl_res.data, "struct", 6) == 0 || wgsl_res.data_len > 100);
+  CHECK(air2_compile_metallib_wgsl(mlib, mlib_len, "vec_add", &webgpu_caps, &wgsl_res, err,
+                                   sizeof(err)) == AIR2_OK);
+  CHECK(wgsl_res.target_format == AIR2_TARGET_WGSL);
+  CHECK(wgsl_res.data != NULL && wgsl_res.data_len > 32);
+  CHECK(strstr((const char *)wgsl_res.data, "@compute") != NULL ||
+        memcmp(wgsl_res.data, "struct", 6) == 0 || wgsl_res.data_len > 100);
   air2_result_free(&wgsl_res);
 
   /* 4. Reject bad struct_size and truncated/invalid inputs cleanly */
   air2_target_caps_t bad_caps = vk_caps;
   bad_caps.struct_size = 8u;
   air2_compile_result_t bad_res;
-  assert(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &bad_caps, &bad_res, err,
-                                     sizeof(err)) == AIR2_ERR_INVALID_ARG);
+  CHECK(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &bad_caps, &bad_res, err,
+                                    sizeof(err)) == AIR2_ERR_INVALID_ARG);
   air2_target_caps_t bad_imm = vk_caps;
   bad_imm.max_immediate_bytes = AIR2_MAX_IMMEDIATE_BYTES + 4u;
-  assert(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &bad_imm, &bad_res, err,
-                                     sizeof(err)) == AIR2_ERR_INVALID_ARG);
-  assert(air2_compile_metallib_spirv(mlib, 16, "vec_add", &vk_caps, &bad_res, err, sizeof(err)) ==
-         AIR2_ERR_COMPILE ||
-         air2_compile_metallib_spirv(mlib, 16, "vec_add", &vk_caps, &bad_res, err, sizeof(err)) ==
-         AIR2_ERR_PARSE);
-  assert(air2_compile_bitcode_wgsl((const uint8_t *)"NOPE", 4, "k", &webgpu_caps, &bad_res, err,
-                                   sizeof(err)) == AIR2_ERR_PARSE);
+  CHECK(air2_compile_metallib_spirv(mlib, mlib_len, "vec_add", &bad_imm, &bad_res, err,
+                                    sizeof(err)) == AIR2_ERR_INVALID_ARG);
+  CHECK(air2_compile_metallib_spirv(mlib, 16, "vec_add", &vk_caps, &bad_res, err, sizeof(err)) ==
+            AIR2_ERR_COMPILE ||
+        air2_compile_metallib_spirv(mlib, 16, "vec_add", &vk_caps, &bad_res, err, sizeof(err)) ==
+            AIR2_ERR_PARSE);
+  CHECK(air2_compile_bitcode_wgsl((const uint8_t *)"NOPE", 4, "k", &webgpu_caps, &bad_res, err,
+                                  sizeof(err)) == AIR2_ERR_PARSE);
 
   /* 5. Optional coop-matrix bitcode test (ON vs OFF) when path passed as argv[2] */
   if (coop_bc_path) {
     size_t bc_len = 0;
     uint8_t *bc = read_file_all(coop_bc_path, &bc_len);
-    assert(bc != NULL);
+    CHECK(bc != NULL);
 
     air2_target_caps_t cm_on = g18_caps;
     cm_on.has_coop_matrix_fp16_8x8 = true;
     air2_compile_result_t r_on;
-    assert(air2_compile_bitcode_spirv(bc, bc_len, "gemm_fp16_8x8", &cm_on, &r_on, err,
-                                      sizeof(err)) == AIR2_OK);
-    assert(spirv_has_capability(r_on.data, r_on.data_len, SPV_CAP_COOP_MAT));
-    assert(spirv_has_spec_id(r_on.data, r_on.data_len, AIR2_G18_LOCAL_SIZE_ID));
+    CHECK(air2_compile_bitcode_spirv(bc, bc_len, "gemm_fp16_8x8", &cm_on, &r_on, err,
+                                     sizeof(err)) == AIR2_OK);
+    CHECK(spirv_has_capability(r_on.data, r_on.data_len, SPV_CAP_COOP_MAT));
+    CHECK(spirv_has_spec_id(r_on.data, r_on.data_len, AIR2_G18_LOCAL_SIZE_ID));
     air2_result_free(&r_on);
 
     air2_target_caps_t cm_off = vk_caps;
     cm_off.has_coop_matrix_fp16_8x8 = false;
     air2_compile_result_t r_off;
-    assert(air2_compile_bitcode_spirv(bc, bc_len, "gemm_fp16_8x8", &cm_off, &r_off, err,
-                                      sizeof(err)) == AIR2_OK);
-    assert(!spirv_has_capability(r_off.data, r_off.data_len, SPV_CAP_COOP_MAT));
-    assert(spirv_has_spec_id(r_off.data, r_off.data_len, AIR2_LOCAL_SIZE_ID_BASE));
+    CHECK(air2_compile_bitcode_spirv(bc, bc_len, "gemm_fp16_8x8", &cm_off, &r_off, err,
+                                     sizeof(err)) == AIR2_OK);
+    CHECK(!spirv_has_capability(r_off.data, r_off.data_len, SPV_CAP_COOP_MAT));
+    CHECK(spirv_has_spec_id(r_off.data, r_off.data_len, AIR2_LOCAL_SIZE_ID_BASE));
     air2_result_free(&r_off);
     free(bc);
   }
@@ -406,38 +415,38 @@ int main(int argc, char **argv) {
   {
     const uint32_t expected_air_targets = AIR2_TARGET_BIT_SPIRV | AIR2_TARGET_BIT_WGSL |
                                           AIR2_TARGET_BIT_AIRN | AIR2_TARGET_BIT_SPIRV_BDA;
-    assert(air2_supported_targets(AIR2_INPUT_METALLIB) == expected_air_targets);
-    assert(air2_supported_targets(AIR2_INPUT_AIR_BITCODE) == expected_air_targets);
-    assert((air2_supported_targets(AIR2_INPUT_MSL_SOURCE) & AIR2_TARGET_BIT_GLSL) != 0u);
-    assert((air2_supported_targets(AIR2_INPUT_MSL_SOURCE) &
-            (AIR2_TARGET_BIT_AIRN | AIR2_TARGET_BIT_SPIRV_BDA | AIR2_TARGET_BIT_WGSL)) == 0u);
-    assert(air2_supported_targets(AIR2_INPUT_CUDA_PTX) == 0u);
-    assert(air2_supported_targets(0u) == 0u);
+    CHECK(air2_supported_targets(AIR2_INPUT_METALLIB) == expected_air_targets);
+    CHECK(air2_supported_targets(AIR2_INPUT_AIR_BITCODE) == expected_air_targets);
+    CHECK((air2_supported_targets(AIR2_INPUT_MSL_SOURCE) & AIR2_TARGET_BIT_GLSL) != 0u);
+    CHECK((air2_supported_targets(AIR2_INPUT_MSL_SOURCE) &
+           (AIR2_TARGET_BIT_AIRN | AIR2_TARGET_BIT_SPIRV_BDA | AIR2_TARGET_BIT_WGSL)) == 0u);
+    CHECK(air2_supported_targets(AIR2_INPUT_CUDA_PTX) == 0u);
+    CHECK(air2_supported_targets(0u) == 0u);
 
-    assert(air2_context_supports_target(NULL, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN));
-    assert(air2_context_supports_target(NULL, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA));
-    assert(!air2_context_supports_target(NULL, AIR2_INPUT_METALLIB, AIR2_TARGET_GLSL));
-    assert(!air2_context_supports_target(NULL, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN));
-    assert(!air2_context_supports_target(NULL, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA));
-    assert(air2_context_supports_target(NULL, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_GLSL));
+    CHECK(air2_context_supports_target(NULL, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN));
+    CHECK(air2_context_supports_target(NULL, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA));
+    CHECK(!air2_context_supports_target(NULL, AIR2_INPUT_METALLIB, AIR2_TARGET_GLSL));
+    CHECK(!air2_context_supports_target(NULL, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN));
+    CHECK(!air2_context_supports_target(NULL, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA));
+    CHECK(air2_context_supports_target(NULL, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_GLSL));
   }
 
   air2_context_t *ctx = air2_context_create();
-  assert(ctx != NULL);
-  assert(air2_context_supports_target(ctx, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN));
-  assert(air2_context_supports_target(ctx, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA));
-  assert(air2_context_supports_target(ctx, AIR2_INPUT_AIR_BITCODE, AIR2_TARGET_AIRN));
-  assert(air2_context_supports_target(ctx, AIR2_INPUT_AIR_BITCODE, AIR2_TARGET_SPIRV_BDA));
-  assert(!air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN));
-  assert(!air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA));
-  assert(!air2_context_supports_target(ctx, AIR2_INPUT_CUDA_PTX, AIR2_TARGET_AIRN));
+  CHECK(ctx != NULL);
+  CHECK(air2_context_supports_target(ctx, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN));
+  CHECK(air2_context_supports_target(ctx, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA));
+  CHECK(air2_context_supports_target(ctx, AIR2_INPUT_AIR_BITCODE, AIR2_TARGET_AIRN));
+  CHECK(air2_context_supports_target(ctx, AIR2_INPUT_AIR_BITCODE, AIR2_TARGET_SPIRV_BDA));
+  CHECK(!air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN));
+  CHECK(!air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA));
+  CHECK(!air2_context_supports_target(ctx, AIR2_INPUT_CUDA_PTX, AIR2_TARGET_AIRN));
 
   /* Unregistered foreign format -> AIR2_ERR_NO_FRONTEND */
   const uint8_t fake_src[] = ".version 8.0\n.entry vec_add() {}";
   air2_compile_result_t ctx_res;
-  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, AIR2_INPUT_CUDA_PTX,
-                              AIR2_TARGET_SPIRV, "vec_add", &vk_caps, &ctx_res, err,
-                              sizeof(err)) == AIR2_ERR_NO_FRONTEND);
+  CHECK(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, AIR2_INPUT_CUDA_PTX,
+                             AIR2_TARGET_SPIRV, "vec_add", &vk_caps, &ctx_res, err,
+                             sizeof(err)) == AIR2_ERR_NO_FRONTEND);
 
   /* Built-in MSL frontend: inspect + dynamic 16 KiB (V3D) vs 32 KiB (G18, SpecId 1000) GLSL */
   const char msl_src[] =
@@ -450,136 +459,141 @@ int main(int argc, char **argv) {
       "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
       "  out[tid] = smem[tid];\n"
       "}\n";
-  air2_metallib_index_t msl_idx;
-  assert(air2_msl_inspect(msl_src, sizeof(msl_src) - 1, false, &msl_idx, err, sizeof(err)) ==
-         AIR2_OK);
-  assert(msl_idx.count == 1 && strcmp(msl_idx.funcs[0].name, "tg_copy") == 0 &&
-         msl_idx.funcs[0].fn_type == AIR2_FN_COMPUTE);
+  air2_metallib_index_t msl_idx = {NULL, 0u};
+  CHECK(air2_msl_inspect(msl_src, sizeof(msl_src) - 1, false, &msl_idx, err, sizeof(err)) ==
+        AIR2_OK);
+  CHECK(msl_idx.count == 1 && strcmp(msl_idx.funcs[0].name, "tg_copy") == 0 &&
+        msl_idx.funcs[0].fn_type == AIR2_FN_COMPUTE);
   air2_index_free(&msl_idx);
 
   air2_target_caps_t v3d_caps;
-  assert(air2_caps_init_preset(&v3d_caps, AIR2_PROFILE_BROADCOM_V3D) == AIR2_OK);
+  CHECK(air2_caps_init_preset(&v3d_caps, AIR2_PROFILE_BROADCOM_V3D) == AIR2_OK);
   air2_msl_macro_t msl_macro = {"SCALE_C", 7, "3.0f", 4};
   air2_compile_result_t msl_v3d;
-  assert(air2_compile_msl(msl_src, sizeof(msl_src) - 1, &msl_macro, 1, "tg_copy", AIR2_TARGET_GLSL,
-                          &v3d_caps, &msl_v3d, err, sizeof(err)) == AIR2_OK);
-  assert(msl_v3d.target_format == AIR2_TARGET_GLSL && msl_v3d.binding_mask == 1u);
+  CHECK(air2_compile_msl(msl_src, sizeof(msl_src) - 1, &msl_macro, 1, "tg_copy", AIR2_TARGET_GLSL,
+                         &v3d_caps, &msl_v3d, err, sizeof(err)) == AIR2_OK);
+  CHECK(msl_v3d.target_format == AIR2_TARGET_GLSL && msl_v3d.binding_mask == 1u);
   char *v3d_text = (char *)malloc(msl_v3d.data_len + 1u);
-  assert(v3d_text != NULL);
+  CHECK(v3d_text != NULL);
   memcpy(v3d_text, msl_v3d.data, msl_v3d.data_len);
   v3d_text[msl_v3d.data_len] = '\0';
-  assert(strstr(v3d_text, "shared vec4 _kmtl_tg0[1024];") != NULL);
-  assert(strstr(v3d_text, "local_size_x_id = 65536") != NULL);
-  assert(strstr(v3d_text, "#define SCALE_C 3.0f") != NULL);
+  CHECK(strstr(v3d_text, "shared vec4 _kmtl_tg0[1024];") != NULL);
+  CHECK(strstr(v3d_text, "local_size_x_id = 65536") != NULL);
+  CHECK(strstr(v3d_text, "#define SCALE_C 3.0f") != NULL);
   free(v3d_text);
   {
     air2_graphics_info_t tg_ginfo;
     memset(&tg_ginfo, 0, sizeof(tg_ginfo));
-    assert(air2_result_get_graphics_info(&msl_v3d, &tg_ginfo) == AIR2_OK);
-    assert(tg_ginfo.num_tg_slots == 1u && tg_ginfo.tg_slot_mask == 1u);
+    CHECK(air2_result_get_graphics_info(&msl_v3d, &tg_ginfo) == AIR2_OK);
+    CHECK(tg_ginfo.num_tg_slots == 1u && tg_ginfo.tg_slot_mask == 1u);
     air2_tg_slot_info_t tg_slots[4];
     size_t n_tg = 0u;
-    assert(air2_result_get_tg_slots(&msl_v3d, tg_slots, 4u, &n_tg) == AIR2_OK);
-    assert(n_tg == 1u && tg_slots[0].slot == 0u && tg_slots[0].elem_size == 16u &&
-           tg_slots[0].alloc_bytes == 16384u);
+    CHECK(air2_result_get_tg_slots(&msl_v3d, tg_slots, 4u, &n_tg) == AIR2_OK);
+    CHECK(n_tg == 1u && tg_slots[0].slot == 0u && tg_slots[0].elem_size == 16u &&
+          tg_slots[0].alloc_bytes == 16384u);
   }
   air2_result_free(&msl_v3d);
 
   /* Context compile AIR2_INPUT_MSL_SOURCE -> AIR2_TARGET_GLSL under 32 KiB / SpecId 1000 profile */
-  assert(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
-                              AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_GLSL, "tg_copy", &g18_caps,
-                              &ctx_res, err, sizeof(err)) == AIR2_OK);
+  CHECK(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
+                             AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_GLSL, "tg_copy", &g18_caps,
+                             &ctx_res, err, sizeof(err)) == AIR2_OK);
   char *g18_text = (char *)malloc(ctx_res.data_len + 1u);
-  assert(g18_text != NULL);
+  CHECK(g18_text != NULL);
   memcpy(g18_text, ctx_res.data, ctx_res.data_len);
   g18_text[ctx_res.data_len] = '\0';
-  assert(strstr(g18_text, "shared vec4 _kmtl_tg0[2048];") != NULL);
-  assert(strstr(g18_text, "local_size_x_id = 1000, local_size_y_id = 1001, local_size_z_id = 1002") != NULL);
+  CHECK(strstr(g18_text, "shared vec4 _kmtl_tg0[2048];") != NULL);
+  CHECK(strstr(g18_text, "local_size_x_id = 1000, local_size_y_id = 1001, local_size_z_id = 1002") != NULL);
   free(g18_text);
   {
     air2_tg_slot_info_t tg_slots[4];
     size_t n_tg = 0u;
-    assert(air2_result_get_tg_slots(&ctx_res, tg_slots, 4u, &n_tg) == AIR2_OK);
-    assert(n_tg == 1u && tg_slots[0].slot == 0u && tg_slots[0].elem_size == 16u &&
-           tg_slots[0].alloc_bytes == 32768u);
+    CHECK(air2_result_get_tg_slots(&ctx_res, tg_slots, 4u, &n_tg) == AIR2_OK);
+    CHECK(n_tg == 1u && tg_slots[0].slot == 0u && tg_slots[0].elem_size == 16u &&
+          tg_slots[0].alloc_bytes == 32768u);
   }
   air2_result_free(&ctx_res);
 
   /* Raw MSL routed to AIRN / SPIRV_BDA must fail closed with AIR2_ERR_UNSUPPORTED */
-  assert(air2_compile_msl(msl_src, sizeof(msl_src) - 1, NULL, 0, "tg_copy", AIR2_TARGET_AIRN,
-                          &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
-  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
-  assert(air2_compile_msl(msl_src, sizeof(msl_src) - 1, NULL, 0, "tg_copy", AIR2_TARGET_SPIRV_BDA,
-                          &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
-  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
-  assert(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
-                              AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN, "tg_copy", &vk_caps,
-                              &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
-  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
-  assert(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
-                              AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA, "tg_copy", &vk_caps,
-                              &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
-  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
+  memset(&ctx_res, 0, sizeof(ctx_res));
+  CHECK(air2_compile_msl(msl_src, sizeof(msl_src) - 1, NULL, 0, "tg_copy", AIR2_TARGET_AIRN,
+                         &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+  CHECK(ctx_res.data == NULL && ctx_res.data_len == 0);
+  CHECK(air2_compile_msl(msl_src, sizeof(msl_src) - 1, NULL, 0, "tg_copy", AIR2_TARGET_SPIRV_BDA,
+                         &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+  CHECK(ctx_res.data == NULL && ctx_res.data_len == 0);
+  CHECK(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
+                             AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN, "tg_copy", &vk_caps, &ctx_res,
+                             err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+  CHECK(ctx_res.data == NULL && ctx_res.data_len == 0);
+  CHECK(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
+                             AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA, "tg_copy", &vk_caps,
+                             &ctx_res, err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+  CHECK(ctx_res.data == NULL && ctx_res.data_len == 0);
 
   /* SPIRV_BDA without shaderInt64 (Broadcom V3D preset) must fail closed with AIR2_ERR_UNSUPPORTED */
-  assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
-                              "vec_add", &v3d_caps, &ctx_res, err, sizeof(err)) ==
-         AIR2_ERR_UNSUPPORTED);
-  assert(ctx_res.data == NULL && ctx_res.data_len == 0);
+  CHECK(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                             "vec_add", &v3d_caps, &ctx_res, err, sizeof(err)) ==
+        AIR2_ERR_UNSUPPORTED);
+  CHECK(ctx_res.data == NULL && ctx_res.data_len == 0);
 
   /* Compile ALL 6 real Apple .metallib kernels to BOTH AIR2_TARGET_AIRN and AIR2_TARGET_SPIRV_BDA */
   {
-    air2_metallib_index_t all_idx;
-    assert(air2_metallib_inspect(mlib, mlib_len, &all_idx, err, sizeof(err)) == AIR2_OK);
-    assert(all_idx.count == 6u);
+    air2_metallib_index_t all_idx = {NULL, 0u};
+    air2_status_t st = air2_metallib_inspect(mlib, mlib_len, &all_idx, err, sizeof(err));
+    CHECK(st == AIR2_OK);
+    CHECK(all_idx.count == 6u);
     for (size_t k = 0; k < all_idx.count; k++) {
       const char *kname = all_idx.funcs[k].name;
-      assert(kname != NULL && all_idx.funcs[k].fn_type == AIR2_FN_COMPUTE);
+      CHECK(kname != NULL && all_idx.funcs[k].fn_type == AIR2_FN_COMPUTE);
 
       /* Target 4: AIR2_TARGET_AIRN */
-      assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN, kname,
-                                  &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
-      assert(ctx_res.target_format == AIR2_TARGET_AIRN);
-      assert(ctx_res.data != NULL && ctx_res.data_len >= 64u && (ctx_res.data_len & 3u) == 0u);
-      assert(ctx_res.entry_point != NULL && strcmp(ctx_res.entry_point, kname) == 0);
+      st = air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_AIRN, kname,
+                                &vk_caps, &ctx_res, err, sizeof(err));
+      CHECK(st == AIR2_OK);
+      CHECK(ctx_res.target_format == AIR2_TARGET_AIRN);
+      CHECK(ctx_res.data != NULL && ctx_res.data_len >= 64u && (ctx_res.data_len & 3u) == 0u);
+      CHECK(ctx_res.entry_point != NULL && strcmp(ctx_res.entry_point, kname) == 0);
       {
         uint32_t w0 = 0, w1 = 0;
         memcpy(&w0, ctx_res.data, 4);
         memcpy(&w1, ctx_res.data + 4, 4);
-        assert(w0 == AIR2_AIRN_MAGIC && w1 == AIR2_AIRN_SPV_COMPAT_VERSION);
+        CHECK(w0 == AIR2_AIRN_MAGIC && w1 == AIR2_AIRN_SPV_COMPAT_VERSION);
         air2_graphics_info_t ginfo;
         memset(&ginfo, 0, sizeof(ginfo));
-        assert(air2_result_get_graphics_info(&ctx_res, &ginfo) == AIR2_OK);
-        assert(ginfo.fn_type == AIR2_FN_COMPUTE);
+        CHECK(air2_result_get_graphics_info(&ctx_res, &ginfo) == AIR2_OK);
+        CHECK(ginfo.fn_type == AIR2_FN_COMPUTE);
         size_t n_tg = 99u;
-        assert(air2_result_get_tg_slots(&ctx_res, NULL, 0u, &n_tg) == AIR2_OK);
-        assert(n_tg == ginfo.num_tg_slots);
+        CHECK(air2_result_get_tg_slots(&ctx_res, NULL, 0u, &n_tg) == AIR2_OK);
+        CHECK(n_tg == ginfo.num_tg_slots);
       }
       air2_result_free(&ctx_res);
 
       /* Target 5: AIR2_TARGET_SPIRV_BDA under both VulkanGeneric (65536) and HikariG18 (1000) */
-      assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
-                                  kname, &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
-      assert(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA);
-      assert(ctx_res.entry_point != NULL && strcmp(ctx_res.entry_point, kname) == 0);
-      assert(spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
-      assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_LOCAL_SIZE_ID_BASE));
+      st = air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                                kname, &vk_caps, &ctx_res, err, sizeof(err));
+      CHECK(st == AIR2_OK);
+      CHECK(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA);
+      CHECK(ctx_res.entry_point != NULL && strcmp(ctx_res.entry_point, kname) == 0);
+      CHECK(spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
+      CHECK(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_LOCAL_SIZE_ID_BASE));
       {
         air2_graphics_info_t ginfo;
         memset(&ginfo, 0, sizeof(ginfo));
-        assert(air2_result_get_graphics_info(&ctx_res, &ginfo) == AIR2_OK);
-        assert(ginfo.fn_type == AIR2_FN_COMPUTE);
+        CHECK(air2_result_get_graphics_info(&ctx_res, &ginfo) == AIR2_OK);
+        CHECK(ginfo.fn_type == AIR2_FN_COMPUTE);
         size_t n_tg = 99u;
-        assert(air2_result_get_tg_slots(&ctx_res, NULL, 0u, &n_tg) == AIR2_OK);
-        assert(n_tg == ginfo.num_tg_slots);
+        CHECK(air2_result_get_tg_slots(&ctx_res, NULL, 0u, &n_tg) == AIR2_OK);
+        CHECK(n_tg == ginfo.num_tg_slots);
       }
       air2_result_free(&ctx_res);
 
-      assert(air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
-                                  kname, &g18_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
-      assert(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA);
-      assert(spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
-      assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_G18_LOCAL_SIZE_ID));
+      st = air2_context_compile(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                                kname, &g18_caps, &ctx_res, err, sizeof(err));
+      CHECK(st == AIR2_OK);
+      CHECK(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA);
+      CHECK(spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
+      CHECK(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_G18_LOCAL_SIZE_ID));
       air2_result_free(&ctx_res);
     }
     air2_index_free(&all_idx);
@@ -588,7 +602,7 @@ int main(int argc, char **argv) {
   /* Register mock custom frontend -> compile to SPIR-V, WGSL, AIRN, SPIRV_BDA; verify free_air */
   mock_frontend_ctx_t mctx = {mlib, mlib_len, 0, 0};
   const uint32_t custom_fmt = AIR2_INPUT_CUSTOM_BASE + 7u;
-  assert(!air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_AIRN));
+  CHECK(!air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_AIRN));
   air2_frontend_t fe;
   memset(&fe, 0, sizeof(fe));
   fe.struct_size = sizeof(air2_frontend_t);
@@ -598,66 +612,66 @@ int main(int argc, char **argv) {
   fe.lower_to_air = mock_lower_to_air;
   fe.free_air = mock_free_air;
   fe.user_ctx = &mctx;
-  assert(air2_context_register_frontend(ctx, &fe) == AIR2_OK);
-  assert(air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_AIRN));
-  assert(air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_SPIRV_BDA));
-  assert(!air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_GLSL));
+  CHECK(air2_context_register_frontend(ctx, &fe) == AIR2_OK);
+  CHECK(air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_AIRN));
+  CHECK(air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_SPIRV_BDA));
+  CHECK(!air2_context_supports_target(ctx, custom_fmt, AIR2_TARGET_GLSL));
 
   /* One-shot custom -> SPIR-V */
-  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
-                              "vec_add", &g18_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
-  assert(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_G18_LOCAL_SIZE_ID));
+  CHECK(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
+                             "vec_add", &g18_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+  CHECK(spirv_has_spec_id(ctx_res.data, ctx_res.data_len, AIR2_G18_LOCAL_SIZE_ID));
   {
     air2_graphics_info_t cginfo;
     memset(&cginfo, 0, sizeof(cginfo));
-    assert(air2_result_get_graphics_info(&ctx_res, &cginfo) == AIR2_OK);
+    CHECK(air2_result_get_graphics_info(&ctx_res, &cginfo) == AIR2_OK);
     size_t cn_tg = 99u;
-    assert(air2_result_get_tg_slots(&ctx_res, NULL, 0u, &cn_tg) == AIR2_OK);
-    assert(cn_tg == 0u);
+    CHECK(air2_result_get_tg_slots(&ctx_res, NULL, 0u, &cn_tg) == AIR2_OK);
+    CHECK(cn_tg == 0u);
   }
   air2_result_free(&ctx_res);
-  assert(mctx.lower_calls == 1 && mctx.free_calls == 1);
+  CHECK(mctx.lower_calls == 1 && mctx.free_calls == 1);
 
   /* One-shot custom -> WGSL */
-  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_WGSL,
-                              "vec_add", &webgpu_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
-  assert(ctx_res.data_len > 32);
+  CHECK(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_WGSL,
+                             "vec_add", &webgpu_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+  CHECK(ctx_res.data_len > 32);
   air2_result_free(&ctx_res);
-  assert(mctx.lower_calls == 2 && mctx.free_calls == 2);
+  CHECK(mctx.lower_calls == 2 && mctx.free_calls == 2);
 
   /* One-shot custom -> AIRN & SPIRV_BDA */
-  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_AIRN,
-                              "vec_add", &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
-  assert(ctx_res.target_format == AIR2_TARGET_AIRN && ctx_res.data_len >= 64u);
+  CHECK(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_AIRN,
+                             "vec_add", &vk_caps, &ctx_res, err, sizeof(err)) == AIR2_OK);
+  CHECK(ctx_res.target_format == AIR2_TARGET_AIRN && ctx_res.data_len >= 64u);
   air2_result_free(&ctx_res);
-  assert(mctx.lower_calls == 3 && mctx.free_calls == 3);
+  CHECK(mctx.lower_calls == 3 && mctx.free_calls == 3);
 
-  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt,
-                              AIR2_TARGET_SPIRV_BDA, "vec_add", &vk_caps, &ctx_res, err,
-                              sizeof(err)) == AIR2_OK);
-  assert(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA &&
-         spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
+  CHECK(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt,
+                             AIR2_TARGET_SPIRV_BDA, "vec_add", &vk_caps, &ctx_res, err,
+                             sizeof(err)) == AIR2_OK);
+  CHECK(ctx_res.target_format == AIR2_TARGET_SPIRV_BDA &&
+        spirv_has_capability(ctx_res.data, ctx_res.data_len, SPV_CAP_PHYS_BUF));
   air2_result_free(&ctx_res);
-  assert(mctx.lower_calls == 4 && mctx.free_calls == 4);
+  CHECK(mctx.lower_calls == 4 && mctx.free_calls == 4);
 
   /* Backend error still invokes free_air cleanly (missing kernel name) */
-  assert(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
-                              "does_not_exist", &vk_caps, &ctx_res, err, sizeof(err)) != AIR2_OK);
-  assert(mctx.lower_calls == 5 && mctx.free_calls == 5);
+  CHECK(air2_context_compile(ctx, fake_src, sizeof(fake_src) - 1, custom_fmt, AIR2_TARGET_SPIRV,
+                             "does_not_exist", &vk_caps, &ctx_res, err, sizeof(err)) != AIR2_OK);
+  CHECK(mctx.lower_calls == 5 && mctx.free_calls == 5);
 
   /* Custom frontend override on AIR2_INPUT_MSL_SOURCE takes priority over built-in MSL frontend */
   fe.input_format = AIR2_INPUT_MSL_SOURCE;
   fe.name = "custom-msl-air-override";
-  assert(air2_context_register_frontend(ctx, &fe) == AIR2_OK);
-  assert(air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN));
-  assert(air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA));
-  assert(!air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_GLSL));
-  assert(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
-                              AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_WGSL, "vec_add", &webgpu_caps,
-                              &ctx_res, err, sizeof(err)) == AIR2_OK);
-  assert(ctx_res.target_format == AIR2_TARGET_WGSL && ctx_res.data_len > 32);
+  CHECK(air2_context_register_frontend(ctx, &fe) == AIR2_OK);
+  CHECK(air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_AIRN));
+  CHECK(air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_SPIRV_BDA));
+  CHECK(!air2_context_supports_target(ctx, AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_GLSL));
+  CHECK(air2_context_compile(ctx, (const uint8_t *)msl_src, sizeof(msl_src) - 1,
+                             AIR2_INPUT_MSL_SOURCE, AIR2_TARGET_WGSL, "vec_add", &webgpu_caps,
+                             &ctx_res, err, sizeof(err)) == AIR2_OK);
+  CHECK(ctx_res.target_format == AIR2_TARGET_WGSL && ctx_res.data_len > 32);
   air2_result_free(&ctx_res);
-  assert(mctx.lower_calls == 6 && mctx.free_calls == 6);
+  CHECK(mctx.lower_calls == 6 && mctx.free_calls == 6);
 
   air2_context_destroy(ctx);
   free(mlib);

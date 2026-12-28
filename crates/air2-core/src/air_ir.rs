@@ -904,114 +904,15 @@ impl AirModule {
     /// Compute size and natural alignment of an AIR type (64-bit pointer data layout).
     /// Memoized per call to prevent exponential DAG blowup on deeply shared struct types.
     pub fn type_layout(&self, id: TypeId, depth: u32) -> Result<(u32, u32), AirError> {
-        let mut cache = std::collections::HashMap::new();
-        let mut visiting = std::collections::BTreeSet::new();
-        self.type_layout_cached(id, depth, &mut cache, &mut visiting)
-    }
-
-    fn type_layout_cached(
-        &self,
-        id: TypeId,
-        depth: u32,
-        cache: &mut std::collections::HashMap<TypeId, (u32, u32)>,
-        visiting: &mut std::collections::BTreeSet<TypeId>,
-    ) -> Result<(u32, u32), AirError> {
-        if let Some(&res) = cache.get(&id) {
-            return Ok(res);
-        }
-        if depth > 24 {
-            return Err(AirError::Lower("type nesting too deep".to_string()));
-        }
-        if !visiting.insert(id) {
-            return Err(AirError::Lower("cyclic AIR type definition".to_string()));
-        }
-        let res = match self.get_type(id)? {
-            AirType::Void | AirType::Label | AirType::Metadata | AirType::Opaque => Ok((0, 1)),
-            AirType::Int(bits) => {
-                let bytes = (*bits).div_ceil(8).max(1);
-                let align = bytes.checked_next_power_of_two().unwrap_or(8).min(8);
-                let alloc_sz = if bytes <= 8 {
-                    bytes.checked_next_power_of_two().unwrap_or(8)
-                } else {
-                    bytes
-                };
-                Ok((alloc_sz, align))
-            }
-            AirType::Half | AirType::BFloat => Ok((2, 2)),
-            AirType::Float => Ok((4, 4)),
-            AirType::Double => Ok((8, 8)),
-            AirType::Pointer { .. } => Ok((8, 8)),
-            AirType::Vector { elem, len } => {
-                let (es, _) = self.type_layout_cached(*elem, depth + 1, cache, visiting)?;
-                let n = *len;
-                // Metal / LLVM AIR vec3 has 4-element alloc size & alignment
-                let alloc_n = if n == 3 { 4 } else { n };
-                let sz = es
-                    .checked_mul(alloc_n)
-                    .ok_or_else(|| AirError::Lower("vector size overflow".to_string()))?;
-                let align = sz
-                    .checked_next_power_of_two()
-                    .ok_or_else(|| AirError::Lower("vector alignment overflow".to_string()))?
-                    .clamp(1, 16);
-                Ok((sz, align))
-            }
-            AirType::Array { elem, len } => {
-                let (es, ea) = self.type_layout_cached(*elem, depth + 1, cache, visiting)?;
-                let len32 = u32::try_from(*len)
-                    .map_err(|_| AirError::Lower("array length exceeds u32".to_string()))?;
-                let sz = es
-                    .checked_mul(len32)
-                    .ok_or_else(|| AirError::Lower("array size overflow".to_string()))?;
-                Ok((sz, ea))
-            }
-            AirType::Struct { packed, fields, .. } => {
-                if fields.len() > 256 {
-                    return Err(AirError::Lower("struct member count exceeds 256".to_string()));
-                }
-                let mut offset = 0u32;
-                let mut max_align = 1u32;
-                for &f in fields {
-                    let (fs, fa) = self.type_layout_cached(f, depth + 1, cache, visiting)?;
-                    let eff_align = if *packed { 1 } else { fa };
-                    max_align = max_align.max(eff_align);
-                    offset = align_up_u32(offset, eff_align)?;
-                    offset = offset
-                        .checked_add(fs)
-                        .ok_or_else(|| AirError::Lower("struct size overflow".to_string()))?;
-                }
-                let total = align_up_u32(offset, max_align)?;
-                Ok((total, max_align))
-            }
-            AirType::Function { .. } => Ok((0, 1)),
-        };
-        visiting.remove(&id);
-        if let Ok(pair) = res {
-            cache.insert(id, pair);
-        }
-        res
+        let mut cache = AirTypeLayoutCache::new(self);
+        let mut steps = 0usize;
+        cache.type_layout_budgeted(id, depth, &mut steps, usize::MAX)
     }
 
     pub fn struct_field_offsets(&self, struct_ty: TypeId) -> Result<Vec<(u32, TypeId)>, AirError> {
-        let AirType::Struct { packed, fields, .. } = self.get_type(struct_ty)? else {
-            return Err(AirError::Lower("struct_field_offsets on non-struct".to_string()));
-        };
-        if fields.len() > 256 {
-            return Err(AirError::Lower("struct member count exceeds 256".to_string()));
-        }
-        let mut cache = std::collections::HashMap::new();
-        let mut visiting = std::collections::BTreeSet::new();
-        let mut out = Vec::with_capacity(fields.len());
-        let mut offset = 0u32;
-        for &f in fields {
-            let (fs, fa) = self.type_layout_cached(f, 0, &mut cache, &mut visiting)?;
-            let eff_align = if *packed { 1 } else { fa };
-            offset = align_up_u32(offset, eff_align)?;
-            out.push((offset, f));
-            offset = offset
-                .checked_add(fs)
-                .ok_or_else(|| AirError::Lower("struct offset overflow".to_string()))?;
-        }
-        Ok(out)
+        let mut cache = AirTypeLayoutCache::new(self);
+        let mut steps = 0usize;
+        cache.struct_field_offsets_budgeted(struct_ty, &mut steps, usize::MAX)
     }
 
     pub fn struct_field_offset(&self, struct_ty: TypeId, field_idx: u32) -> Result<(u32, TypeId), AirError> {
@@ -1025,11 +926,11 @@ impl AirModule {
         if target >= fields.len() {
             return Err(AirError::Lower("struct GEP field index out of bounds".to_string()));
         }
-        let mut cache = std::collections::HashMap::new();
-        let mut visiting = std::collections::BTreeSet::new();
+        let mut cache = AirTypeLayoutCache::new(self);
+        let mut steps = 0usize;
         let mut offset = 0u32;
         for (i, &f) in fields.iter().enumerate() {
-            let (fs, fa) = self.type_layout_cached(f, 0, &mut cache, &mut visiting)?;
+            let (fs, fa) = cache.type_layout_budgeted(f, 0, &mut steps, usize::MAX)?;
             let eff_align = if *packed { 1 } else { fa };
             offset = align_up_u32(offset, eff_align)?;
             if i == target {
@@ -1440,6 +1341,164 @@ impl AirModule {
         }
 
         Ok(fc_map)
+    }
+}
+
+/// Height-aware type layout cache bound to an immutable [`AirModule`] borrow.
+///
+/// Reuses computed `(byte_size, align, max_height)` facts across repeated layout
+/// queries while debiting every visited edge against a caller-supplied step budget.
+#[derive(Debug)]
+pub struct AirTypeLayoutCache<'a> {
+    air: &'a AirModule,
+    entries: std::collections::HashMap<TypeId, (u32, u32, u32)>,
+}
+
+impl<'a> AirTypeLayoutCache<'a> {
+    pub fn new(air: &'a AirModule) -> Self {
+        Self {
+            air,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn type_layout_budgeted(
+        &mut self,
+        id: TypeId,
+        depth: u32,
+        visited_steps: &mut usize,
+        max_steps: usize,
+    ) -> Result<(u32, u32), AirError> {
+        let mut visiting = Vec::new();
+        let (sz, align, _) =
+            self.type_layout_inner(id, depth, &mut visiting, visited_steps, max_steps)?;
+        Ok((sz, align))
+    }
+
+    pub fn struct_field_offsets_budgeted(
+        &mut self,
+        struct_ty: TypeId,
+        visited_steps: &mut usize,
+        max_steps: usize,
+    ) -> Result<Vec<(u32, TypeId)>, AirError> {
+        let AirType::Struct { packed, fields, .. } = self.air.get_type(struct_ty)? else {
+            return Err(AirError::Lower("struct_field_offsets on non-struct".to_string()));
+        };
+        if fields.len() > 256 {
+            return Err(AirError::Lower("struct member count exceeds 256".to_string()));
+        }
+        let mut out = Vec::with_capacity(fields.len());
+        let mut offset = 0u32;
+        for &f in fields {
+            let (fs, fa) = self.type_layout_budgeted(f, 0, visited_steps, max_steps)?;
+            let eff_align = if *packed { 1 } else { fa };
+            offset = align_up_u32(offset, eff_align)?;
+            out.push((offset, f));
+            offset = offset
+                .checked_add(fs)
+                .ok_or_else(|| AirError::Lower("struct offset overflow".to_string()))?;
+        }
+        Ok(out)
+    }
+
+    fn type_layout_inner(
+        &mut self,
+        id: TypeId,
+        depth: u32,
+        visiting: &mut Vec<TypeId>,
+        visited_steps: &mut usize,
+        max_steps: usize,
+    ) -> Result<(u32, u32, u32), AirError> {
+        if depth > 24 {
+            return Err(AirError::Lower("type nesting too deep".to_string()));
+        }
+        if *visited_steps >= max_steps {
+            return Err(AirError::Lower("type layout traversal step budget exceeded".to_string()));
+        }
+        *visited_steps += 1;
+        if let Some(&(sz, align, h)) = self.entries.get(&id) {
+            if depth.saturating_add(h) > 24 {
+                return Err(AirError::Lower("type nesting too deep".to_string()));
+            }
+            return Ok((sz, align, h));
+        }
+        if visiting.contains(&id) {
+            return Err(AirError::Lower("cyclic AIR type definition".to_string()));
+        }
+        visiting.push(id);
+        let res = (|| -> Result<(u32, u32, u32), AirError> {
+            match self.air.get_type(id)? {
+                AirType::Void
+                | AirType::Label
+                | AirType::Metadata
+                | AirType::Opaque
+                | AirType::Function { .. } => Ok((0, 1, 0)),
+                AirType::Int(bits) => {
+                    let bytes = (*bits).div_ceil(8).max(1);
+                    let align = bytes.checked_next_power_of_two().unwrap_or(8).min(8);
+                    let alloc_sz = if bytes <= 8 {
+                        bytes.checked_next_power_of_two().unwrap_or(8)
+                    } else {
+                        bytes
+                    };
+                    Ok((alloc_sz, align, 0))
+                }
+                AirType::Half | AirType::BFloat => Ok((2, 2, 0)),
+                AirType::Float => Ok((4, 4, 0)),
+                AirType::Double | AirType::Pointer { .. } => Ok((8, 8, 0)),
+                AirType::Vector { elem, len } => {
+                    let (es, _, eh) =
+                        self.type_layout_inner(*elem, depth + 1, visiting, visited_steps, max_steps)?;
+                    let n = *len;
+                    // Metal / LLVM AIR vec3 has 4-element alloc size & alignment
+                    let alloc_n = if n == 3 { 4 } else { n };
+                    let sz = es
+                        .checked_mul(alloc_n)
+                        .ok_or_else(|| AirError::Lower("vector size overflow".to_string()))?;
+                    let align = sz
+                        .checked_next_power_of_two()
+                        .ok_or_else(|| AirError::Lower("vector alignment overflow".to_string()))?
+                        .clamp(1, 16);
+                    Ok((sz, align, eh.saturating_add(1)))
+                }
+                AirType::Array { elem, len } => {
+                    let (es, ea, eh) =
+                        self.type_layout_inner(*elem, depth + 1, visiting, visited_steps, max_steps)?;
+                    let len32 = u32::try_from(*len)
+                        .map_err(|_| AirError::Lower("array length exceeds u32".to_string()))?;
+                    let sz = es
+                        .checked_mul(len32)
+                        .ok_or_else(|| AirError::Lower("array size overflow".to_string()))?;
+                    Ok((sz, ea, eh.saturating_add(1)))
+                }
+                AirType::Struct { packed, fields, .. } => {
+                    if fields.len() > 256 {
+                        return Err(AirError::Lower("struct member count exceeds 256".to_string()));
+                    }
+                    let mut offset = 0u32;
+                    let mut max_align = 1u32;
+                    let mut max_h = 0u32;
+                    for &f in fields {
+                        let (fs, fa, fh) =
+                            self.type_layout_inner(f, depth + 1, visiting, visited_steps, max_steps)?;
+                        let eff_align = if *packed { 1 } else { fa };
+                        max_align = max_align.max(eff_align);
+                        max_h = max_h.max(fh.saturating_add(1));
+                        offset = align_up_u32(offset, eff_align)?;
+                        offset = offset
+                            .checked_add(fs)
+                            .ok_or_else(|| AirError::Lower("struct size overflow".to_string()))?;
+                    }
+                    let total = align_up_u32(offset, max_align)?;
+                    Ok((total, max_align, max_h))
+                }
+            }
+        })();
+        visiting.pop();
+        if let Ok(triple) = res {
+            self.entries.insert(id, triple);
+        }
+        res
     }
 }
 

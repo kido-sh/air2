@@ -268,14 +268,16 @@ uint32_t air2_abi_version(void);
 /*
  * Query the bitmask of built-in target formats (AIR2_TARGET_BIT_*) supported
  * for a built-in input_format (AIR2_INPUT_*). Returns 0 for unknown or
- * unsupported input formats.
+ * unsupported input formats. Probing AIR2_INPUT_MSL_SOURCE reads AIR2_GLSLANG_PATH
+ * and PATH to verify glslangValidator availability for SPIR-V output.
  */
 uint32_t air2_supported_targets(uint32_t input_format);
 
 /*
  * Query whether compiling input_format -> target_format is supported by ctx
  * (accounting for any custom frontends registered on ctx). If ctx is NULL,
- * queries built-in frontend and backend support only.
+ * queries built-in frontend and backend support only. Probing built-in
+ * AIR2_INPUT_MSL_SOURCE reads AIR2_GLSLANG_PATH and PATH.
  */
 bool air2_context_supports_target(const air2_context_t *ctx,
                                   uint32_t input_format,

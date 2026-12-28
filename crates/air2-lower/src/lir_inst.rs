@@ -14,8 +14,8 @@ use air2_core::error::AirError;
 use air2_core::graphics_ir::ShaderStageKind;
 
 use crate::air_util::{
-    callee_name, const_u32, sanitize_ident, MAX_LIR_TYPE_NODES, MAX_RECURSION_DEPTH,
-    MAX_TYPE_WALK_NODES,
+    callee_name, const_u32, sanitize_ident, MAX_LIR_TYPE_NODES, MAX_MODULE_LIR_TYPE_NODES,
+    MAX_RECURSION_DEPTH, MAX_TYPE_WALK_NODES,
 };
 use crate::align::try_const_gep_byte_offset;
 use crate::lir::{
@@ -32,12 +32,26 @@ struct TypeShapeMeta {
 }
 
 /// Memoization cache for [`lower_air_type_cached`], enforcing strictly linear `O(V + E)`
-/// DAG shape validation (recursion depth, cycle, traversal step, and expanded-node budgets)
-/// before materializing [`LirType`] trees.
+/// DAG shape validation (recursion depth, cycle, traversal step, per-type expanded-node,
+/// and module-wide materialized-node budgets) before materializing [`LirType`] trees.
 #[derive(Debug, Default)]
 pub(crate) struct LirTypeCache {
     shapes: HashMap<TypeId, TypeShapeMeta>,
     lowered: HashMap<TypeId, LirType>,
+    total_materialized_nodes: usize,
+}
+
+impl LirTypeCache {
+    fn charge_nodes(&mut self, nodes: usize) -> Result<(), AirError> {
+        let next = self.total_materialized_nodes.saturating_add(nodes);
+        if next > MAX_MODULE_LIR_TYPE_NODES {
+            return Err(AirError::Unsupported(format!(
+                "module LIR type node budget ({MAX_MODULE_LIR_TYPE_NODES}) exceeded during LIR lowering"
+            )));
+        }
+        self.total_materialized_nodes = next;
+        Ok(())
+    }
 }
 
 fn check_air_type_shape(
@@ -182,6 +196,11 @@ fn materialize_air_type(
     if let Some(lty) = cache.lowered.get(&ty_id) {
         return Ok(lty.clone());
     }
+    let nodes = cache
+        .shapes
+        .get(&ty_id)
+        .map_or(1usize, |m| m.expanded_nodes);
+    cache.charge_nodes(nodes)?;
     let lty = match air.get_type(ty_id)? {
         AirType::Void => LirType::Void,
         AirType::Int(1) => LirType::Bool,
@@ -260,7 +279,9 @@ pub(crate) fn lower_air_type_cached(
 ) -> Result<LirType, AirError> {
     let mut visiting = Vec::new();
     let mut visited_steps = 0usize;
-    let _ = check_air_type_shape(air, ty_id, depth, cache, &mut visiting, &mut visited_steps)?;
+    let meta = check_air_type_shape(air, ty_id, depth, cache, &mut visiting, &mut visited_steps)?;
+    // Charge the returned LirType tree retained by the caller before cloning/materializing.
+    cache.charge_nodes(meta.expanded_nodes)?;
     materialize_air_type(air, ty_id, cache)
 }
 

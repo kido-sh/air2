@@ -508,13 +508,18 @@ impl<'a> LowerCtx<'a> {
                         self.air.get_type(*ty)?,
                         AirType::Struct { .. } | AirType::Array { .. }
                     ) {
-                        self.collect_agg_ptr_field_offsets(
+                        if !self.collect_agg_ptr_field_offsets(
                             *ty,
                             &mut Vec::new(),
                             0,
                             0,
                             &mut ptr_fields,
-                        );
+                        ) {
+                            return Err(AirError::Unsupported(
+                                "pointer-bearing aggregate exceeds pointer field tracking bounds"
+                                    .to_string(),
+                            ));
+                        }
                         if !ptr_fields.is_empty() && matches!(pinfo.base, PtrBase::Multi(_)) {
                             return Err(AirError::Lower(
                                 "loading a pointer-bearing aggregate through a multi-origin pointer is unsupported"
@@ -567,14 +572,17 @@ impl<'a> LowerCtx<'a> {
                     if matches!(
                         self.air.get_type(val_ty)?,
                         AirType::Struct { .. } | AirType::Array { .. }
+                    ) && !self.collect_agg_ptr_field_offsets(
+                        val_ty,
+                        &mut Vec::new(),
+                        0,
+                        0,
+                        &mut ptr_fields,
                     ) {
-                        self.collect_agg_ptr_field_offsets(
-                            val_ty,
-                            &mut Vec::new(),
-                            0,
-                            0,
-                            &mut ptr_fields,
-                        );
+                        return Err(AirError::Unsupported(
+                            "pointer-bearing aggregate exceeds pointer field tracking bounds"
+                                .to_string(),
+                        ));
                     }
                     if !ptr_fields.is_empty() {
                         self.check_agg_ptr_store(pinfo, *val, &ptr_fields)?;

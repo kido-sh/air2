@@ -31,8 +31,9 @@ pub use air_util::{
     serialize_const_bytes, simdgroup_mat_elem_type, DEFAULT_MAX_WORKGROUP_BYTES, DEF_DYN_TG_BYTES,
     DEF_WG_SIZE, HARD_MAX_WORKGROUP_BYTES, MAX_ALLOCA_BYTES, MAX_ARRAY_LEN, MAX_IMMEDIATE_BYTES,
     MAX_INLINED_INSTS, MAX_INLINE_CALLS, MAX_LIR_TYPE_NODES, MAX_MEMOP_UNROLL_BYTES,
-    MAX_MULTI_PTR_BASES, MAX_RECURSION_DEPTH, MAX_TG_SLOTS, MAX_TOTAL_ALLOCA_BYTES,
-    MAX_TOTAL_CONST_GLOBAL_WORDS, MAX_TYPE_WALK_NODES, MAX_UNROLLED_AGG_ELEMS, WEBGPU_MIN_WG_MEM,
+    MAX_MODULE_LIR_TYPE_NODES, MAX_MULTI_PTR_BASES, MAX_RECURSION_DEPTH, MAX_TG_SLOTS,
+    MAX_TOTAL_ALLOCA_BYTES, MAX_TOTAL_CONST_GLOBAL_WORDS, MAX_TYPE_WALK_NODES,
+    MAX_UNROLLED_AGG_ELEMS, WEBGPU_MIN_WG_MEM,
 };
 pub use align::{
     compute_ptr_align4, compute_ptr_align_mod, gep_step_align_rem, is_ptr_word_aligned,
@@ -59,8 +60,7 @@ pub use lir_lower::lower_air_to_lir;
 pub use prescan::{
     analyze_immediate_candidates, analyze_storage_elem_kinds, collect_agg_ptr_paths,
     is_coalesced_subword_vector, prescan_memory_usage, propagate_agg_and_alloca_ptr_parents,
-    type_contains_pointer, type_contains_pointer_cached, type_has_subword_stores,
-    MemoryUsagePrescan, TypeContainsPtrCache,
+    type_contains_pointer, type_has_subword_stores, MemoryUsagePrescan, TypeContainsPtrCache,
 };
 pub use ptr_prov::{propagate_ptr_provenance, PtrProvenanceState};
 pub use tg_slots::{

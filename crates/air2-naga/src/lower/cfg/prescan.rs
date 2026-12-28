@@ -65,8 +65,8 @@ impl<'a> LowerCtx<'a> {
         base_off: u32,
         depth: u32,
         out: &mut Vec<(Vec<u32>, u32)>,
-    ) {
-        air2_lower::collect_agg_ptr_field_offsets(self.air, ty_id, prefix, base_off, depth, out);
+    ) -> bool {
+        air2_lower::collect_agg_ptr_field_offsets(self.air, ty_id, prefix, base_off, depth, out)
     }
 
     /// Pre-scan PHIs, cross-block SSA values, and `alloca` instructions so every

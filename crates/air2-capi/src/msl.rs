@@ -360,8 +360,39 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        use std::os::unix::ffi::OsStrExt;
+        const X_OK: c_int = 1;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            extern "C" {
+                fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flag: c_int) -> c_int;
+            }
+            const AT_FDCWD: c_int = -2;
+            const AT_EACCESS: c_int = 0x0010;
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            unsafe { faccessat(AT_FDCWD, c_path.as_ptr(), X_OK, AT_EACCESS) == 0 }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flag: c_int) -> c_int;
+            }
+            const AT_FDCWD: c_int = -100;
+            const AT_EACCESS: c_int = 0x0200;
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            unsafe { faccessat(AT_FDCWD, c_path.as_ptr(), X_OK, AT_EACCESS) == 0 }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            extern "C" {
+                fn access(path: *const c_char, mode: c_int) -> c_int;
+            }
+            // SAFETY: `c_path` is a valid NUL-terminated path string.
+            unsafe { access(c_path.as_ptr(), X_OK) == 0 }
+        }
     }
     #[cfg(not(unix))]
     {
@@ -727,6 +758,17 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
                     .unwrap();
             assert_eq!(spv.len(), 20);
             assert_eq!(u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]), SPV_MAGIC);
+            assert!(is_executable_file(&script_path));
+            assert!(!is_executable_file(&env::temp_dir()));
+
+            // Regular file without execute permission for the current user must fail the probe.
+            let nonexec_path = env::temp_dir().join(format!("air2_nonexec_probe_{pid}.sh"));
+            let _nonexec_guard = TempFileGuard(nonexec_path.clone());
+            fs::write(&nonexec_path, "#!/bin/sh\n").unwrap();
+            let mut nonexec_perms = fs::metadata(&nonexec_path).unwrap().permissions();
+            nonexec_perms.set_mode(0o644);
+            fs::set_permissions(&nonexec_path, nonexec_perms).unwrap();
+            assert!(!is_executable_file(&nonexec_path));
         }
 
         // If a real glslangValidator is installed (e.g., Linux CI / Docker), verify full end-to-end SPIR-V!

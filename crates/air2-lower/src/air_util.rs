@@ -28,6 +28,8 @@ pub const MAX_RECURSION_DEPTH: u32 = 24;
 pub const MAX_TYPE_WALK_NODES: usize = 65_536;
 /// Maximum expanded node budget permitted for a lowered canonical [`LirType`] tree.
 pub const MAX_LIR_TYPE_NODES: usize = 8192;
+/// Maximum total materialized [`LirType`] nodes permitted across an entire [`LirModule`].
+pub const MAX_MODULE_LIR_TYPE_NODES: usize = 262_144;
 pub const MAX_ARRAY_LEN: u32 = 65_536;
 pub const MAX_MULTI_PTR_BASES: usize = 16;
 /// Maximum Metal `[[threadgroup(slot)]]` dynamic slot index count exported by reflection.

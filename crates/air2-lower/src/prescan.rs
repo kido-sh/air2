@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use air2_core::air_ir::{
-    AirConst, AirFunction, AirInst, AirModule, AirType, AirValue, AirValueKind, BlockId, CastOp,
-    FuncConstMeta, FunctionConstantValue, TypeId, ValueId,
+    AirConst, AirFunction, AirInst, AirModule, AirType, AirTypeLayoutCache, AirValue, AirValueKind,
+    BlockId, CastOp, FuncConstMeta, FunctionConstantValue, TypeId, ValueId,
 };
 use air2_core::graphics_ir::{ShaderArgKind, ShaderEntryMeta};
 
@@ -52,17 +52,48 @@ enum PtrWalkOutcome {
     Truncated,
 }
 
-/// Reusable height-aware memoization cache for [`type_contains_pointer_cached`].
-#[derive(Debug, Default, Clone)]
-pub struct TypeContainsPtrCache {
+/// Reusable height-aware memoization cache bound to an immutable [`AirModule`] borrow.
+///
+/// Holding `&'a AirModule` guarantees the module's type table cannot be mutated while
+/// cached pointer-reachability facts are live.
+#[derive(Debug, Clone)]
+pub struct TypeContainsPtrCache<'a> {
+    air: &'a AirModule,
     facts: HashMap<TypeId, TypePtrFact>,
+}
+
+impl<'a> TypeContainsPtrCache<'a> {
+    pub fn new(air: &'a AirModule) -> Self {
+        Self {
+            air,
+            facts: HashMap::new(),
+        }
+    }
+
+    /// Memoized check returning true if `ty_id` is a pointer or recursively contains any
+    /// pointer field/element.
+    pub fn type_contains_pointer(&mut self, ty_id: TypeId, depth: u32) -> bool {
+        let mut visiting = Vec::new();
+        let mut visited_steps = 0usize;
+        !matches!(
+            type_contains_pointer_walk(
+                self.air,
+                ty_id,
+                depth,
+                &mut self.facts,
+                &mut visiting,
+                &mut visited_steps,
+            ),
+            PtrWalkOutcome::NoPtr(_)
+        )
+    }
 }
 
 fn type_contains_pointer_walk(
     air: &AirModule,
     ty_id: TypeId,
     depth: u32,
-    cache: &mut TypeContainsPtrCache,
+    facts: &mut HashMap<TypeId, TypePtrFact>,
     visiting: &mut Vec<TypeId>,
     visited_steps: &mut usize,
 ) -> PtrWalkOutcome {
@@ -70,7 +101,7 @@ fn type_contains_pointer_walk(
         return PtrWalkOutcome::Truncated;
     }
     *visited_steps += 1;
-    if let Some(&fact) = cache.facts.get(&ty_id) {
+    if let Some(&fact) = facts.get(&ty_id) {
         return match fact {
             TypePtrFact::HasPtr => PtrWalkOutcome::HasPtr,
             TypePtrFact::NoPtr(h) => {
@@ -96,7 +127,7 @@ fn type_contains_pointer_walk(
                     air,
                     fty,
                     depth + 1,
-                    cache,
+                    facts,
                     visiting,
                     visited_steps,
                 ) {
@@ -126,7 +157,7 @@ fn type_contains_pointer_walk(
                     air,
                     *elem,
                     depth + 1,
-                    cache,
+                    facts,
                     visiting,
                     visited_steps,
                 ) {
@@ -143,7 +174,7 @@ fn type_contains_pointer_walk(
                     air,
                     *elem,
                     depth + 1,
-                    cache,
+                    facts,
                     visiting,
                     visited_steps,
                 ) {
@@ -157,36 +188,20 @@ fn type_contains_pointer_walk(
     visiting.pop();
     match outcome {
         PtrWalkOutcome::NoPtr(h) => {
-            cache.facts.insert(ty_id, TypePtrFact::NoPtr(h));
+            facts.insert(ty_id, TypePtrFact::NoPtr(h));
         }
         PtrWalkOutcome::HasPtr => {
-            cache.facts.insert(ty_id, TypePtrFact::HasPtr);
+            facts.insert(ty_id, TypePtrFact::HasPtr);
         }
         PtrWalkOutcome::Truncated => {}
     }
     outcome
 }
 
-/// Memoized check returning true if `ty_id` is a pointer or recursively contains any pointer
-/// field/element, using `cache` across repeated queries on the same [`AirModule`].
-pub fn type_contains_pointer_cached(
-    air: &AirModule,
-    ty_id: TypeId,
-    depth: u32,
-    cache: &mut TypeContainsPtrCache,
-) -> bool {
-    let mut visiting = Vec::new();
-    let mut visited_steps = 0usize;
-    !matches!(
-        type_contains_pointer_walk(air, ty_id, depth, cache, &mut visiting, &mut visited_steps),
-        PtrWalkOutcome::NoPtr(_)
-    )
-}
-
 /// Returns true if `ty_id` is a pointer or recursively contains any pointer field/element.
 pub fn type_contains_pointer(air: &AirModule, ty_id: TypeId, depth: u32) -> bool {
-    let mut cache = TypeContainsPtrCache::default();
-    type_contains_pointer_cached(air, ty_id, depth, &mut cache)
+    let mut cache = TypeContainsPtrCache::new(air);
+    cache.type_contains_pointer(ty_id, depth)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -196,13 +211,13 @@ fn collect_agg_ptr_paths_cached(
     prefix: &mut Vec<u32>,
     depth: u32,
     out: &mut Vec<Vec<u32>>,
-    ptr_cache: &mut TypeContainsPtrCache,
+    ptr_cache: &mut TypeContainsPtrCache<'_>,
     visiting: &mut Vec<TypeId>,
 ) -> bool {
     if depth > MAX_RECURSION_DEPTH || visiting.contains(&ty_id) {
         return false;
     }
-    if !type_contains_pointer_cached(air, ty_id, depth, ptr_cache) {
+    if !ptr_cache.type_contains_pointer(ty_id, depth) {
         return true;
     }
     match air.get_type(ty_id) {
@@ -217,7 +232,7 @@ fn collect_agg_ptr_paths_cached(
             visiting.push(ty_id);
             let mut all_ok = true;
             for (i, &fty) in fields.iter().enumerate() {
-                if !type_contains_pointer_cached(air, fty, depth + 1, ptr_cache) {
+                if !ptr_cache.type_contains_pointer(fty, depth + 1) {
                     continue;
                 }
                 prefix.push(i as u32);
@@ -240,7 +255,7 @@ fn collect_agg_ptr_paths_cached(
             all_ok
         }
         Ok(AirType::Array { elem, len }) => {
-            if *len == 0 || !type_contains_pointer_cached(air, *elem, depth + 1, ptr_cache) {
+            if *len == 0 || !ptr_cache.type_contains_pointer(*elem, depth + 1) {
                 return true;
             }
             if *len > MAX_AGG_PTR_ARRAY_LEN {
@@ -269,7 +284,7 @@ fn collect_agg_ptr_paths_cached(
             all_ok
         }
         Ok(AirType::Vector { elem, len }) => {
-            *len == 0 || !type_contains_pointer_cached(air, *elem, depth + 1, ptr_cache)
+            *len == 0 || !ptr_cache.type_contains_pointer(*elem, depth + 1)
         }
         _ => true,
     }
@@ -284,7 +299,7 @@ pub fn collect_agg_ptr_paths(
     depth: u32,
     out: &mut Vec<Vec<u32>>,
 ) -> bool {
-    let mut ptr_cache = TypeContainsPtrCache::default();
+    let mut ptr_cache = TypeContainsPtrCache::new(air);
     let mut visiting = Vec::new();
     collect_agg_ptr_paths_cached(air, ty_id, prefix, depth, out, &mut ptr_cache, &mut visiting)
 }
@@ -299,7 +314,7 @@ pub fn propagate_agg_and_alloca_ptr_parents(
 ) -> bool {
     let mut agg_fields: HashMap<(ValueId, Vec<u32>), Vec<ValueId>> = HashMap::new();
     let mut alloca_parents: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    let mut ptr_cache = TypeContainsPtrCache::default();
+    let mut ptr_cache = TypeContainsPtrCache::new(air);
     let mut complete = true;
 
     let walk_to_roots = |start: ValueId, parent: &HashMap<ValueId, Vec<ValueId>>| -> Vec<ValueId> {
@@ -483,7 +498,7 @@ pub fn propagate_agg_and_alloca_ptr_parents(
                                     changed |= merge_vec(e, vals);
                                 }
                             }
-                        } else if type_contains_pointer_cached(air, *ty, 0, &mut ptr_cache) {
+                        } else if ptr_cache.type_contains_pointer(*ty, 0) {
                             let mut paths = Vec::new();
                             let mut visiting = Vec::new();
                             if !collect_agg_ptr_paths_cached(
@@ -574,170 +589,160 @@ enum SubwordWalkOutcome {
     Truncated,
 }
 
-#[derive(Debug, Default)]
-struct TypeSubwordCache {
+#[derive(Debug)]
+struct TypeSubwordCache<'a> {
+    air: &'a AirModule,
     facts: HashMap<(TypeId, bool), TypeSubwordFact>,
+    layouts: AirTypeLayoutCache<'a>,
 }
 
-fn type_has_subword_stores_walk(
-    air: &AirModule,
-    ty_id: TypeId,
-    ptr_aligned4: bool,
-    depth: u32,
-    cache: &mut TypeSubwordCache,
-    visiting: &mut Vec<TypeId>,
-    visited_steps: &mut usize,
-) -> SubwordWalkOutcome {
-    if depth > MAX_RECURSION_DEPTH || *visited_steps >= MAX_TYPE_WALK_NODES {
-        return SubwordWalkOutcome::Truncated;
-    }
-    *visited_steps += 1;
-    if let Some(&fact) = cache.facts.get(&(ty_id, ptr_aligned4)) {
-        return match fact {
-            TypeSubwordFact::HasSubword => SubwordWalkOutcome::HasSubword,
-            TypeSubwordFact::NoSubword(h) => {
-                if depth.saturating_add(h) > MAX_RECURSION_DEPTH {
-                    SubwordWalkOutcome::Truncated
-                } else {
-                    SubwordWalkOutcome::NoSubword(h)
-                }
-            }
-        };
-    }
-    if visiting.contains(&ty_id) {
-        return SubwordWalkOutcome::Truncated;
-    }
-    visiting.push(ty_id);
-    let outcome = match air.get_type(ty_id) {
-        Ok(AirType::Int(bits)) => {
-            if *bits <= 16 {
-                SubwordWalkOutcome::HasSubword
-            } else {
-                SubwordWalkOutcome::NoSubword(0)
-            }
-        }
-        Ok(AirType::Half | AirType::BFloat) => SubwordWalkOutcome::HasSubword,
-        Ok(AirType::Vector { elem, len }) => {
-            if ptr_aligned4 && is_coalesced_subword_vector(air, *elem, *len) {
-                SubwordWalkOutcome::NoSubword(0)
-            } else {
-                match type_has_subword_stores_walk(
-                    air,
-                    *elem,
-                    false,
-                    depth + 1,
-                    cache,
-                    visiting,
-                    visited_steps,
-                ) {
-                    SubwordWalkOutcome::NoSubword(eh) => {
-                        SubwordWalkOutcome::NoSubword(eh.saturating_add(1))
-                    }
-                    other => other,
-                }
-            }
-        }
-        Ok(AirType::Array { elem, len }) => {
-            if *len == 0 {
-                SubwordWalkOutcome::NoSubword(0)
-            } else {
-                let elem_aligned4 = ptr_aligned4
-                    && air
-                        .type_layout(*elem, 0)
-                        .is_ok_and(|(es, _)| (es & 3) == 0);
-                match type_has_subword_stores_walk(
-                    air,
-                    *elem,
-                    elem_aligned4,
-                    depth + 1,
-                    cache,
-                    visiting,
-                    visited_steps,
-                ) {
-                    SubwordWalkOutcome::NoSubword(eh) => {
-                        SubwordWalkOutcome::NoSubword(eh.saturating_add(1))
-                    }
-                    other => other,
-                }
-            }
-        }
-        Ok(AirType::Struct { packed, .. }) => {
-            if *packed {
-                SubwordWalkOutcome::HasSubword
-            } else if let Ok(offsets) = air.struct_field_offsets(ty_id) {
-                let mut max_h = 0u32;
-                let mut res = SubwordWalkOutcome::NoSubword(0);
-                for (foff, fty) in offsets {
-                    match type_has_subword_stores_walk(
-                        air,
-                        fty,
-                        ptr_aligned4 && (foff & 3) == 0,
-                        depth + 1,
-                        cache,
-                        visiting,
-                        visited_steps,
-                    ) {
-                        SubwordWalkOutcome::NoSubword(fh) => {
-                            max_h = max_h.max(fh.saturating_add(1));
-                        }
-                        SubwordWalkOutcome::HasSubword => {
-                            res = SubwordWalkOutcome::HasSubword;
-                            break;
-                        }
-                        SubwordWalkOutcome::Truncated => {
-                            res = SubwordWalkOutcome::Truncated;
-                            break;
-                        }
-                    }
-                }
-                match res {
-                    SubwordWalkOutcome::NoSubword(_) => SubwordWalkOutcome::NoSubword(max_h),
-                    other => other,
-                }
-            } else {
-                SubwordWalkOutcome::Truncated
-            }
-        }
-        _ => SubwordWalkOutcome::NoSubword(0),
-    };
-    visiting.pop();
-    match outcome {
-        SubwordWalkOutcome::NoSubword(h) => {
-            cache
-                .facts
-                .insert((ty_id, ptr_aligned4), TypeSubwordFact::NoSubword(h));
-        }
-        SubwordWalkOutcome::HasSubword => {
-            cache
-                .facts
-                .insert((ty_id, ptr_aligned4), TypeSubwordFact::HasSubword);
-        }
-        SubwordWalkOutcome::Truncated => {}
-    }
-    outcome
-}
-
-fn type_has_subword_stores_cached(
-    air: &AirModule,
-    ty_id: TypeId,
-    ptr_aligned4: bool,
-    depth: u32,
-    cache: &mut TypeSubwordCache,
-) -> bool {
-    let mut visiting = Vec::new();
-    let mut visited_steps = 0usize;
-    !matches!(
-        type_has_subword_stores_walk(
+impl<'a> TypeSubwordCache<'a> {
+    fn new(air: &'a AirModule) -> Self {
+        Self {
             air,
-            ty_id,
-            ptr_aligned4,
-            depth,
-            cache,
-            &mut visiting,
-            &mut visited_steps,
-        ),
-        SubwordWalkOutcome::NoSubword(_)
-    )
+            facts: HashMap::new(),
+            layouts: AirTypeLayoutCache::new(air),
+        }
+    }
+
+    fn type_has_subword_stores(&mut self, ty_id: TypeId, ptr_aligned4: bool, depth: u32) -> bool {
+        let mut visiting = Vec::new();
+        let mut visited_steps = 0usize;
+        !matches!(
+            self.walk(ty_id, ptr_aligned4, depth, &mut visiting, &mut visited_steps),
+            SubwordWalkOutcome::NoSubword(_)
+        )
+    }
+
+    fn walk(
+        &mut self,
+        ty_id: TypeId,
+        ptr_aligned4: bool,
+        depth: u32,
+        visiting: &mut Vec<TypeId>,
+        visited_steps: &mut usize,
+    ) -> SubwordWalkOutcome {
+        if depth > MAX_RECURSION_DEPTH || *visited_steps >= MAX_TYPE_WALK_NODES {
+            return SubwordWalkOutcome::Truncated;
+        }
+        *visited_steps += 1;
+        if let Some(&fact) = self.facts.get(&(ty_id, ptr_aligned4)) {
+            return match fact {
+                TypeSubwordFact::HasSubword => SubwordWalkOutcome::HasSubword,
+                TypeSubwordFact::NoSubword(h) => {
+                    if depth.saturating_add(h) > MAX_RECURSION_DEPTH {
+                        SubwordWalkOutcome::Truncated
+                    } else {
+                        SubwordWalkOutcome::NoSubword(h)
+                    }
+                }
+            };
+        }
+        if visiting.contains(&ty_id) {
+            return SubwordWalkOutcome::Truncated;
+        }
+        visiting.push(ty_id);
+        let outcome = match self.air.get_type(ty_id) {
+            Ok(AirType::Int(bits)) => {
+                if *bits <= 16 {
+                    SubwordWalkOutcome::HasSubword
+                } else {
+                    SubwordWalkOutcome::NoSubword(0)
+                }
+            }
+            Ok(AirType::Half | AirType::BFloat) => SubwordWalkOutcome::HasSubword,
+            Ok(AirType::Vector { elem, len }) => {
+                if ptr_aligned4 && is_coalesced_subword_vector(self.air, *elem, *len) {
+                    SubwordWalkOutcome::NoSubword(0)
+                } else {
+                    match self.walk(*elem, false, depth + 1, visiting, visited_steps) {
+                        SubwordWalkOutcome::NoSubword(eh) => {
+                            SubwordWalkOutcome::NoSubword(eh.saturating_add(1))
+                        }
+                        other => other,
+                    }
+                }
+            }
+            Ok(AirType::Array { elem, len }) => {
+                if *len == 0 {
+                    SubwordWalkOutcome::NoSubword(0)
+                } else {
+                    let elem = *elem;
+                    let elem_layout = self.layouts.type_layout_budgeted(
+                        elem,
+                        0,
+                        visited_steps,
+                        MAX_TYPE_WALK_NODES,
+                    );
+                    if *visited_steps >= MAX_TYPE_WALK_NODES {
+                        SubwordWalkOutcome::Truncated
+                    } else {
+                        let elem_aligned4 =
+                            ptr_aligned4 && elem_layout.is_ok_and(|(es, _)| (es & 3) == 0);
+                        match self.walk(elem, elem_aligned4, depth + 1, visiting, visited_steps) {
+                            SubwordWalkOutcome::NoSubword(eh) => {
+                                SubwordWalkOutcome::NoSubword(eh.saturating_add(1))
+                            }
+                            other => other,
+                        }
+                    }
+                }
+            }
+            Ok(AirType::Struct { packed, .. }) => {
+                if *packed {
+                    SubwordWalkOutcome::HasSubword
+                } else if let Ok(offsets) = self.layouts.struct_field_offsets_budgeted(
+                    ty_id,
+                    visited_steps,
+                    MAX_TYPE_WALK_NODES,
+                ) {
+                    let mut max_h = 0u32;
+                    let mut res = SubwordWalkOutcome::NoSubword(0);
+                    for (foff, fty) in offsets {
+                        match self.walk(
+                            fty,
+                            ptr_aligned4 && (foff & 3) == 0,
+                            depth + 1,
+                            visiting,
+                            visited_steps,
+                        ) {
+                            SubwordWalkOutcome::NoSubword(fh) => {
+                                max_h = max_h.max(fh.saturating_add(1));
+                            }
+                            SubwordWalkOutcome::HasSubword => {
+                                res = SubwordWalkOutcome::HasSubword;
+                                break;
+                            }
+                            SubwordWalkOutcome::Truncated => {
+                                res = SubwordWalkOutcome::Truncated;
+                                break;
+                            }
+                        }
+                    }
+                    match res {
+                        SubwordWalkOutcome::NoSubword(_) => SubwordWalkOutcome::NoSubword(max_h),
+                        other => other,
+                    }
+                } else {
+                    SubwordWalkOutcome::Truncated
+                }
+            }
+            _ => SubwordWalkOutcome::NoSubword(0),
+        };
+        visiting.pop();
+        match outcome {
+            SubwordWalkOutcome::NoSubword(h) => {
+                self.facts
+                    .insert((ty_id, ptr_aligned4), TypeSubwordFact::NoSubword(h));
+            }
+            SubwordWalkOutcome::HasSubword => {
+                self.facts
+                    .insert((ty_id, ptr_aligned4), TypeSubwordFact::HasSubword);
+            }
+            SubwordWalkOutcome::Truncated => {}
+        }
+        outcome
+    }
 }
 
 /// Returns true when storing a value of type `ty_id` may require sub-word (< 32-bit)
@@ -748,8 +753,8 @@ pub fn type_has_subword_stores(
     ptr_aligned4: bool,
     depth: u32,
 ) -> bool {
-    let mut cache = TypeSubwordCache::default();
-    type_has_subword_stores_cached(air, ty_id, ptr_aligned4, depth, &mut cache)
+    let mut cache = TypeSubwordCache::new(air);
+    cache.type_has_subword_stores(ty_id, ptr_aligned4, depth)
 }
 
 /// Pre-scan which root pointer `ValueId`s (args / globals) receive accesses, stores, or atomics,
@@ -870,7 +875,7 @@ pub fn prescan_memory_usage(
             )
     };
 
-    let mut subword_cache = TypeSubwordCache::default();
+    let mut subword_cache = TypeSubwordCache::new(air);
     let mut usage = MemoryUsagePrescan {
         accessed: BTreeSet::new(),
         written: BTreeSet::new(),
@@ -920,15 +925,7 @@ pub fn prescan_memory_usage(
                         || air
                             .resolve_value(func, *val)
                             .ok()
-                            .map(|v| {
-                                type_has_subword_stores_cached(
-                                    air,
-                                    v.ty,
-                                    aligned4,
-                                    0,
-                                    &mut subword_cache,
-                                )
-                            })
+                            .map(|v| subword_cache.type_has_subword_stores(v.ty, aligned4, 0))
                             .unwrap_or(false);
                     record_write(&mut usage, *ptr, subword);
                 }
@@ -984,13 +981,7 @@ pub fn prescan_memory_usage(
                                         .ok()
                                         .and_then(|v| simdgroup_mat_elem_type(air, v.ty).ok())
                                         .map(|(elem_ty, _)| {
-                                            type_has_subword_stores_cached(
-                                                air,
-                                                elem_ty,
-                                                false,
-                                                0,
-                                                &mut subword_cache,
-                                            )
+                                            subword_cache.type_has_subword_stores(elem_ty, false, 0)
                                         })
                                         .unwrap_or(false);
                                     record_write(&mut usage, args[1], subword);

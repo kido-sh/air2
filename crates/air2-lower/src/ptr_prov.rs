@@ -920,14 +920,19 @@ where
                     {
                         if let Some(local) = state.ptr_bases.get(ptr).and_then(|b| b.as_local()) {
                             let mut ptr_fields = Vec::new();
-                            collect_agg_ptr_field_offsets(
+                            if !collect_agg_ptr_field_offsets(
                                 air,
                                 *ty,
                                 &mut Vec::new(),
                                 0,
                                 0,
                                 &mut ptr_fields,
-                            );
+                            ) {
+                                return Err(AirError::Unsupported(
+                                    "pointer-bearing aggregate field offset collection exceeded bounds"
+                                        .to_string(),
+                                ));
+                            }
                             if !ptr_fields.is_empty() {
                                 match static_const_off(air, func, &const_gep_off, *ptr) {
                                     Some(ConstOffset::Const(base_off))
