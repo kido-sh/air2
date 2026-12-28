@@ -452,9 +452,20 @@ impl<'a> LowerCtx<'a> {
                 self.bind_ptr(*result, pinfo, out)?;
             }
             AirInst::Load {
-                result, ty, ptr, ..
+                result,
+                ty,
+                ptr,
+                align,
             } => {
-                let pinfo = self.eval_ptr(*ptr, out)?;
+                let mut pinfo = self.eval_ptr(*ptr, out)?;
+                if matches!(pinfo.offset, ByteOffset::Dynamic(_))
+                    && (self.ptr_align4.contains(ptr)
+                        || (self.is_ptr_word_aligned(*ptr, *align)
+                            && self.air.type_layout(*ty, 0).is_ok_and(|(sz, _)| sz >= 4)))
+                {
+                    let w = self.offset_to_word_u32_expr(pinfo.offset, out);
+                    pinfo = pinfo.with_offset(ByteOffset::WordDynamic(w));
+                }
                 if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
                     self.emit_ptr_load(*result, pinfo, out)?;
                 } else if matches!(self.air.get_type(*ty)?, AirType::Int(64))
@@ -492,9 +503,17 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
             }
-            AirInst::Store { ptr, val, .. } => {
-                let pinfo = self.eval_ptr(*ptr, out)?;
+            AirInst::Store { ptr, val, align } => {
+                let mut pinfo = self.eval_ptr(*ptr, out)?;
                 let val_ty = self.air.resolve_value(self.func, *val)?.ty;
+                if matches!(pinfo.offset, ByteOffset::Dynamic(_))
+                    && (self.ptr_align4.contains(ptr)
+                        || (self.is_ptr_word_aligned(*ptr, *align)
+                            && self.air.type_layout(val_ty, 0).is_ok_and(|(sz, _)| sz >= 4)))
+                {
+                    let w = self.offset_to_word_u32_expr(pinfo.offset, out);
+                    pinfo = pinfo.with_offset(ByteOffset::WordDynamic(w));
+                }
                 if matches!(self.air.get_type(val_ty)?, AirType::Pointer { .. }) {
                     self.emit_ptr_store(pinfo, *val, out)?;
                 } else if matches!(self.air.get_type(val_ty)?, AirType::Int(64)) {

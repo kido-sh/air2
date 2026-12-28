@@ -15237,3 +15237,1017 @@ fn duplicate_fragment_color_input_slot_is_rejected() {
         "unexpected error message: {msg}"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_spv_control_barrier_semantics(words: &[u32]) -> Vec<u32> {
+    // Map OpConstant (43) scalar u32 result_id -> constant value.
+    let mut const_u32: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut semantics = Vec::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        assert!(wc >= 1 && i + wc <= words.len(), "malformed SPIR-V stream");
+        if op == 43 && wc == 4 {
+            const_u32.insert(words[i + 2], words[i + 3]);
+        } else if op == 224 && wc == 4 {
+            // OpControlBarrier Execution Scope, Memory Scope, Memory Semantics
+            if let Some(&sem) = const_u32.get(&words[i + 3]) {
+                semantics.push(sem);
+            }
+        }
+        i += wc;
+    }
+    semantics
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spv_binding_has_non_writable(words: &[u32], target_binding: u32) -> bool {
+    let mut var_binding: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut non_writable_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut var_ptr_ty: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut ptr_pointee: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        assert!(wc >= 1 && i + wc <= words.len(), "malformed SPIR-V stream");
+        match op {
+            // OpDecorate target decoration [literals...]
+            71 if wc >= 3 => {
+                let target = words[i + 1];
+                let dec = words[i + 2];
+                if dec == 33 && wc >= 4 {
+                    // Binding
+                    var_binding.insert(target, words[i + 3]);
+                } else if dec == 24 {
+                    // NonWritable
+                    non_writable_ids.insert(target);
+                }
+            }
+            // OpMemberDecorate struct_ty member decoration [literals...]
+            72 if wc >= 4 => {
+                let struct_ty = words[i + 1];
+                let dec = words[i + 3];
+                if dec == 24 {
+                    non_writable_ids.insert(struct_ty);
+                }
+            }
+            // OpTypePointer result_id storage_class pointee_ty
+            32 if wc == 4 => {
+                ptr_pointee.insert(words[i + 1], words[i + 3]);
+            }
+            // OpVariable result_ty result_id storage_class [init]
+            59 if wc >= 4 => {
+                var_ptr_ty.insert(words[i + 2], words[i + 1]);
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    var_binding.iter().any(|(&var_id, &b)| {
+        if b != target_binding {
+            return false;
+        }
+        if non_writable_ids.contains(&var_id) {
+            return true;
+        }
+        var_ptr_ty
+            .get(&var_id)
+            .and_then(|pty| ptr_pointee.get(pty))
+            .is_some_and(|st| non_writable_ids.contains(st))
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_any_spv_atomic_op(words: &[u32]) -> bool {
+    collect_spv_opcodes(words)
+        .into_iter()
+        .any(|op| (227..=243).contains(&op))
+}
+
+#[test]
+fn spirv_omits_integer_division_zero_checks() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_ptr = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr, ty_ptr, ty_i32],
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+    ];
+    let base = m.module_values.len();
+    let (a_in, a_out, a_tid) = (base, base + 1, base + 2);
+    let (v_pa, v_pb, v_a, v_b, v_ud, v_ur, v_sd, v_sr, v_s0, v_s1, v_sum, v_po) = (
+        base + 3,
+        base + 4,
+        base + 5,
+        base + 6,
+        base + 7,
+        base + 8,
+        base + 9,
+        base + 10,
+        base + 11,
+        base + 12,
+        base + 13,
+        base + 14,
+    );
+    let mut local_values = vec![
+        AirValue { ty: ty_ptr, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+    ];
+    for ty in [
+        ty_ptr, ty_ptr, ty_i32, ty_i32, ty_i32, ty_i32, ty_i32, ty_i32, ty_i32, ty_i32, ty_i32,
+        ty_ptr,
+    ] {
+        local_values.push(AirValue { ty, kind: AirValueKind::Inst });
+    }
+    m.functions.push(AirFunction {
+        name: "int_div_rem_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr, ty_ptr, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Gep {
+                    result: v_pa,
+                    ty: ty_ptr,
+                    source_elem_ty: Some(ty_i32),
+                    base: a_in,
+                    indices: vec![a_tid],
+                },
+                AirInst::Gep {
+                    result: v_pb,
+                    ty: ty_ptr,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_pa,
+                    indices: vec![2],
+                },
+                AirInst::Load { result: v_a, ty: ty_i32, ptr: v_pa, align: 4 },
+                AirInst::Load { result: v_b, ty: ty_i32, ptr: v_pb, align: 4 },
+                AirInst::BinOp { result: v_ud, ty: ty_i32, op: BinOp::UDiv, lhs: v_a, rhs: v_b },
+                AirInst::BinOp { result: v_ur, ty: ty_i32, op: BinOp::URem, lhs: v_a, rhs: v_b },
+                AirInst::BinOp { result: v_sd, ty: ty_i32, op: BinOp::SDiv, lhs: v_a, rhs: v_b },
+                AirInst::BinOp { result: v_s0, ty: ty_i32, op: BinOp::Add, lhs: v_ud, rhs: v_ur },
+                AirInst::BinOp { result: v_sum, ty: ty_i32, op: BinOp::Add, lhs: v_s0, rhs: v_sd },
+                AirInst::Gep {
+                    result: v_po,
+                    ty: ty_ptr,
+                    source_elem_ty: Some(ty_i32),
+                    base: a_out,
+                    indices: vec![a_tid],
+                },
+                AirInst::Store { ptr: v_po, val: v_sum, align: 4 },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+    let _ = (v_sr, v_s1);
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_kernel(&m, "int_div_rem_kernel", &CompileOptions::default())
+        .expect("int div/rem kernel must lower cleanly");
+    let _ = assert_valid_wgsl_and_spirv(&lowered, naga::ShaderStage::Compute, &lowered.entry_point);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words = crate::to_spirv(&lowered).expect("to_spirv");
+        let ops = collect_spv_opcodes(&words);
+        assert!(ops.contains(&134), "expected OpUDiv (134) in SPIR-V");
+        assert!(ops.contains(&135), "expected OpSDiv (135) in SPIR-V");
+        assert!(ops.contains(&137), "expected OpUMod (137) in SPIR-V");
+        assert!(
+            !ops.contains(&57) && !ops.contains(&169) && !ops.contains(&170),
+            "Vulkan SPIR-V must omit OpFunctionCall (57) / OpSelect (169) / OpIEqual (170) int-div zero checks: {ops:?}"
+        );
+
+        // Control: enabling emit_int_div_checks injects wrapped OpFunctionCall + OpSelect + OpIEqual guards.
+        let ctrl_opts = naga::back::spv::Options {
+            lang_version: (1, 5),
+            emit_int_div_checks: true,
+            ..Default::default()
+        };
+        let pipe = naga::back::spv::PipelineOptions {
+            shader_stage: naga::ShaderStage::Compute,
+            entry_point: lowered.entry_point.clone(),
+        };
+        let ctrl_words = naga::back::spv::write_vec(
+            &lowered.module,
+            &lowered.module_info,
+            &ctrl_opts,
+            Some(&pipe),
+        )
+        .expect("control spirv emit");
+        let ctrl_ops = collect_spv_opcodes(&ctrl_words);
+        assert!(
+            ctrl_ops.iter().filter(|&&o| o == 57).count() >= 3
+                && ctrl_ops.contains(&169)
+                && ctrl_ops.contains(&170),
+            "control emit_int_div_checks=true must inject wrapped div/mod guard helpers"
+        );
+    }
+}
+
+fn build_workgroup_mem_barrier_module(kernel_name: &str, barrier_flags: u64) -> AirModule {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_ptr_dev = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_ptr_tg = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 3,
+        },
+    );
+    let ty_fn_k = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_dev, ty_ptr_tg, ty_i32],
+            vararg: false,
+        },
+    );
+    let ty_fn_bar = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_i32, ty_i32, ty_i32],
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue { ty: ty_fn_k, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_fn_bar, kind: AirValueKind::Function(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(3)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(barrier_flags)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(5)) },
+    ];
+    let mv_len = m.module_values.len();
+    let (v_buf, v_tg, v_tid) = (mv_len, mv_len + 1, mv_len + 2);
+    let (v_tg_p, v_other, v_tg_p2, v_ld, v_out_p) = (
+        mv_len + 3,
+        mv_len + 4,
+        mv_len + 5,
+        mv_len + 6,
+        mv_len + 7,
+    );
+    m.functions.push(AirFunction {
+        name: kernel_name.to_string(),
+        value_id: 0,
+        func_ty: ty_fn_k,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_dev, ty_ptr_tg, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: mv_len,
+        local_values: vec![
+            AirValue { ty: ty_ptr_dev, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr_tg, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_ptr_tg, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_tg, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_dev, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Gep {
+                    result: v_tg_p,
+                    ty: ty_ptr_tg,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_tg,
+                    indices: vec![v_tid],
+                },
+                AirInst::Store { ptr: v_tg_p, val: v_tid, align: 4 },
+                AirInst::Call {
+                    result: None,
+                    ty: ty_void,
+                    callee: 1,
+                    args: vec![6, 7, 3],
+                },
+                AirInst::BinOp { result: v_other, ty: ty_i32, op: BinOp::Xor, lhs: v_tid, rhs: 3 },
+                AirInst::Gep {
+                    result: v_tg_p2,
+                    ty: ty_ptr_tg,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_tg,
+                    indices: vec![v_other],
+                },
+                AirInst::Load { result: v_ld, ty: ty_i32, ptr: v_tg_p2, align: 4 },
+                AirInst::Gep {
+                    result: v_out_p,
+                    ty: ty_ptr_dev,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_buf,
+                    indices: vec![v_tid],
+                },
+                AirInst::Store { ptr: v_out_p, val: v_ld, align: 4 },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+    m.functions.push(AirFunction {
+        name: "air.wg.barrier".to_string(),
+        value_id: 1,
+        func_ty: ty_fn_bar,
+        ret_ty: ty_void,
+        param_tys: vec![ty_i32, ty_i32, ty_i32],
+        is_proto: true,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: mv_len,
+        local_values: Vec::new(),
+        blocks: Vec::new(),
+    });
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn_k, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_3 = add_md(AirMd::Value { ty: ty_i32, val: 5 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_3),
+    ]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+    m
+}
+
+#[test]
+fn workgroup_barrier_memory_semantics_match_flags_and_workgroup_mem() {
+    const SPV_MEM_UNIFORM: u32 = 0x0040;
+    const SPV_MEM_WORKGROUP: u32 = 0x0100;
+    const SPV_MEM_IMAGE: u32 = 0x0800;
+
+    // 1. flags=2 (mem_threadgroup) WITH workgroup memory: WorkgroupMemory ONLY, no UniformMemory.
+    let m_f2_wg = build_workgroup_mem_barrier_module("wg_bar_f2", 2);
+    let l_f2_wg = lower_kernel(&m_f2_wg, "wg_bar_f2", &CompileOptions::default()).unwrap();
+    let wgsl_f2_wg = assert_valid_wgsl_and_spirv(&l_f2_wg, naga::ShaderStage::Compute, "wg_bar_f2");
+    assert!(wgsl_f2_wg.contains("workgroupBarrier();"));
+    assert!(
+        !wgsl_f2_wg.contains("storageBarrier();") && !wgsl_f2_wg.contains("textureBarrier();"),
+        "flags=2 with workgroup mem must omit storageBarrier/textureBarrier:\n{wgsl_f2_wg}"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let sems = collect_spv_control_barrier_semantics(&crate::to_spirv(&l_f2_wg).unwrap());
+        assert_eq!(sems.len(), 1);
+        assert_ne!(sems[0] & SPV_MEM_WORKGROUP, 0);
+        assert_eq!(sems[0] & SPV_MEM_UNIFORM, 0, "flags=2 with wg mem must omit UniformMemory");
+        assert_eq!(sems[0] & SPV_MEM_IMAGE, 0);
+    }
+
+    // 2. flags=2 WITHOUT workgroup memory: keeps UniformMemory for device-memory reductions.
+    let m_f2_nowg = build_device_only_barrier_module("nowg_bar_f2", 2);
+    let l_f2_nowg = lower_kernel(&m_f2_nowg, "nowg_bar_f2", &CompileOptions::default()).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let sems = collect_spv_control_barrier_semantics(&crate::to_spirv(&l_f2_nowg).unwrap());
+        assert_eq!(sems.len(), 1);
+        assert_ne!(sems[0] & SPV_MEM_WORKGROUP, 0);
+        assert_ne!(
+            sems[0] & SPV_MEM_UNIFORM,
+            0,
+            "flags=2 without wg mem must preserve UniformMemory"
+        );
+    }
+
+    // 3. flags=1 (mem_device) and flags=3 (mem_device | mem_threadgroup) WITH workgroup mem:
+    //    must include BOTH WorkgroupMemory and UniformMemory.
+    for (name, flags) in [("wg_bar_f1", 1u64), ("wg_bar_f3", 3u64)] {
+        let m = build_workgroup_mem_barrier_module(name, flags);
+        let l = lower_kernel(&m, name, &CompileOptions::default()).unwrap();
+        let wgsl = assert_valid_wgsl_and_spirv(&l, naga::ShaderStage::Compute, name);
+        assert!(wgsl.contains("workgroupBarrier();") && wgsl.contains("storageBarrier();"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let sems = collect_spv_control_barrier_semantics(&crate::to_spirv(&l).unwrap());
+            assert_eq!(sems.len(), 1);
+            assert_ne!(sems[0] & SPV_MEM_WORKGROUP, 0);
+            assert_ne!(sems[0] & SPV_MEM_UNIFORM, 0);
+            assert_eq!(sems[0] & SPV_MEM_IMAGE, 0);
+        }
+    }
+
+    // 4. flags=4 (mem_texture) WITH workgroup mem: WorkgroupMemory + ImageMemory, no UniformMemory.
+    let m_f4 = build_workgroup_mem_barrier_module("wg_bar_f4", 4);
+    let l_f4 = lower_kernel(&m_f4, "wg_bar_f4", &CompileOptions::default()).unwrap();
+    let wgsl_f4 = assert_valid_wgsl_and_spirv(&l_f4, naga::ShaderStage::Compute, "wg_bar_f4");
+    assert!(wgsl_f4.contains("workgroupBarrier();") && wgsl_f4.contains("textureBarrier();"));
+    assert!(
+        !wgsl_f4.contains("storageBarrier();"),
+        "flags=4 with wg mem must omit storageBarrier:\n{wgsl_f4}"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let sems = collect_spv_control_barrier_semantics(&crate::to_spirv(&l_f4).unwrap());
+        assert_eq!(sems.len(), 1);
+        assert_ne!(sems[0] & SPV_MEM_WORKGROUP, 0);
+        assert_eq!(sems[0] & SPV_MEM_UNIFORM, 0);
+        assert_ne!(sems[0] & SPV_MEM_IMAGE, 0);
+    }
+}
+
+#[test]
+fn storage_buffer_readonly_inference_handles_unwritten_written_and_multi_origin() {
+    // 3 device i32* args (all declared air.read_write in AIR metadata):
+    //   buf0: read-only (never written) -> inferred read_only + SPIR-V NonWritable
+    //   buf1 & buf2: selected via Select (PtrBase::Multi) and written -> BOTH stay writable
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_ptr = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr, ty_ptr, ty_ptr, ty_i32],
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(3)) },
+    ];
+    let base = m.module_values.len();
+    let (a_b0, a_b1, a_b2, a_tid) = (base, base + 1, base + 2, base + 3);
+    let (v_p0, v_val, v_cmp, v_sel, v_dst) = (base + 4, base + 5, base + 6, base + 7, base + 8);
+    m.functions.push(AirFunction {
+        name: "ro_inference_multi_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr, ty_ptr, ty_ptr, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue { ty: ty_ptr, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_ptr, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(3) },
+            AirValue { ty: ty_ptr, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_i1, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Gep {
+                    result: v_p0,
+                    ty: ty_ptr,
+                    source_elem_ty: Some(ty_i32),
+                    base: a_b0,
+                    indices: vec![a_tid],
+                },
+                AirInst::Load { result: v_val, ty: ty_i32, ptr: v_p0, align: 4 },
+                AirInst::Cmp { result: v_cmp, ty: ty_i1, pred: CmpPred::IEq, lhs: a_tid, rhs: 1 },
+                AirInst::Select {
+                    result: v_sel,
+                    ty: ty_ptr,
+                    cond: v_cmp,
+                    true_val: a_b1,
+                    false_val: a_b2,
+                },
+                AirInst::Gep {
+                    result: v_dst,
+                    ty: ty_ptr,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_sel,
+                    indices: vec![a_tid],
+                },
+                AirInst::Store { ptr: v_dst, val: v_val, align: 4 },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_3 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a2 = add_md(AirMd::Node(vec![
+        Some(m_2), Some(m_buf), Some(m_loc), Some(m_2), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a3 = add_md(AirMd::Node(vec![Some(m_3), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2), Some(a3)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_kernel(&m, "ro_inference_multi_kernel", &CompileOptions::default())
+        .expect("ro inference kernel must lower cleanly");
+    let b0 = lowered.bindings.iter().find(|b| b.binding == 0).unwrap();
+    let b1 = lowered.bindings.iter().find(|b| b.binding == 1).unwrap();
+    let b2 = lowered.bindings.iter().find(|b| b.binding == 2).unwrap();
+    assert!(b0.read_only, "unwritten device T* buf0 must be inferred read_only");
+    assert!(!b1.read_only, "multi-written device T* buf1 must stay writable");
+    assert!(!b2.read_only, "multi-written device T* buf2 must stay writable");
+
+    let wgsl = assert_valid_wgsl_and_spirv(&lowered, naga::ShaderStage::Compute, &lowered.entry_point);
+    assert!(
+        wgsl.contains("var<storage> buf_0") || wgsl.contains("var<storage, read> buf_0"),
+        "buf_0 must be read-only storage in WGSL:\n{wgsl}"
+    );
+    assert!(wgsl.contains("var<storage, read_write> buf_1"));
+    assert!(wgsl.contains("var<storage, read_write> buf_2"));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words = crate::to_spirv(&lowered).expect("to_spirv");
+        assert!(
+            spv_binding_has_non_writable(&words, 0),
+            "SPIR-V must decorate unwritten device T* buf0 with NonWritable"
+        );
+        assert!(
+            !spv_binding_has_non_writable(&words, 1),
+            "SPIR-V must NOT decorate multi-written buf1 with NonWritable"
+        );
+        assert!(
+            !spv_binding_has_non_writable(&words, 2),
+            "SPIR-V must NOT decorate multi-written buf2 with NonWritable"
+        );
+    }
+
+    // Verify unknown write provenance (e.g. IntToPtr store) forces conservative writability
+    // on an unwritten `device T*` buffer so read_only is never inferred unsoundly.
+    let mut m_unk = empty_air_module();
+    let ty_void = push_ty(&mut m_unk, AirType::Void);
+    let ty_i32 = push_ty(&mut m_unk, AirType::Int(32));
+    let ty_ptr = push_ty(
+        &mut m_unk,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m_unk,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr, ty_i32],
+            vararg: false,
+        },
+    );
+    m_unk.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+    ];
+    let ub = m_unk.module_values.len();
+    let (ua_b0, ua_tid, uv_ld, uv_p) = (ub, ub + 1, ub + 2, ub + 3);
+    m_unk.functions.push(AirFunction {
+        name: "unknown_prov_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: ub,
+        local_values: vec![
+            AirValue { ty: ty_ptr, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Load { result: uv_ld, ty: ty_i32, ptr: ua_b0, align: 4 },
+                AirInst::Cast {
+                    result: uv_p,
+                    ty: ty_ptr,
+                    op: CastOp::IntToPtr,
+                    operand: ua_tid,
+                },
+                AirInst::Store { ptr: uv_p, val: uv_ld, align: 4 },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+    let mut umd = Vec::new();
+    let mut uadd_md = |x: AirMd| -> MdId {
+        let id = umd.len();
+        umd.push(x);
+        id
+    };
+    let um_fn = uadd_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let um_0 = uadd_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let um_1 = uadd_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let um_buf = uadd_md(AirMd::String("air.buffer".to_string()));
+    let um_loc = uadd_md(AirMd::String("air.location_index".to_string()));
+    let um_rw = uadd_md(AirMd::String("air.read_write".to_string()));
+    let um_as = uadd_md(AirMd::String("air.address_space".to_string()));
+    let um_tid = uadd_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let uempty = uadd_md(AirMd::Node(vec![]));
+    let ua0 = uadd_md(AirMd::Node(vec![
+        Some(um_0), Some(um_buf), Some(um_loc), Some(um_0), Some(um_rw), Some(um_as), Some(um_1),
+    ]));
+    let ua1 = uadd_md(AirMd::Node(vec![Some(um_1), Some(um_tid)]));
+    let uargs = uadd_md(AirMd::Node(vec![Some(ua0), Some(ua1)]));
+    let uroot = uadd_md(AirMd::Node(vec![Some(um_fn), Some(uempty), Some(uargs)]));
+    m_unk.metadata = umd;
+    m_unk.named_metadata.insert("air.kernel".to_string(), vec![uroot]);
+
+    let meta_unk = parse_air_entry(&m_unk, "unknown_prov_kernel", None).unwrap();
+    let fc_unk = BTreeMap::new();
+    let helpers_unk = BTreeMap::new();
+    let opts_unk = CompileOptions::default();
+    let ctx_unk = LowerCtx::new(
+        &m_unk,
+        &m_unk.functions[0],
+        &helpers_unk,
+        &meta_unk,
+        &fc_unk,
+        &opts_unk,
+    )
+    .unwrap();
+    let usage_unk = ctx_unk.prescan_memory_usage();
+    assert!(
+        usage_unk.has_unknown_write_provenance,
+        "IntToPtr store must set has_unknown_write_provenance so unwritten device T* stays writable"
+    );
+}
+
+fn build_subword_vec_copy_module(
+    kernel_name: &str,
+    elem_ty_kind: AirType,
+    vec_len: u32,
+    use_shifted_byte_gep: bool,
+    store_align: u32,
+    const_byte_offset: Option<u64>,
+) -> AirModule {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i8 = push_ty(&mut m, AirType::Int(8));
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_elem = push_ty(&mut m, elem_ty_kind);
+    let ty_val = if vec_len == 1 {
+        ty_elem
+    } else {
+        push_ty(&mut m, AirType::Vector { elem: ty_elem, len: vec_len })
+    };
+    let ty_ptr_val = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_val),
+            addr_space: 1,
+        },
+    );
+    let ty_ptr_i8 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i8),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_val, ty_ptr_val, ty_i32],
+            vararg: false,
+        },
+    );
+    let shift_amt = if use_shifted_byte_gep {
+        let (sz, _) = m.type_layout(ty_val, 0).unwrap();
+        u64::from(sz.trailing_zeros())
+    } else {
+        0
+    };
+    let extra_off = const_byte_offset.unwrap_or(0);
+    m.module_values = vec![
+        AirValue { ty: ty_fn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(shift_amt)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(extra_off)) },
+    ];
+    let base = m.module_values.len();
+    let (a_in, a_out, a_tid) = (base, base + 1, base + 2);
+    let (v_off, v_in_p, v_ld, v_out_raw, v_out_p) =
+        (base + 3, base + 4, base + 5, base + 6, base + 7);
+    let mut insts = Vec::new();
+    let mut local_values = vec![
+        AirValue { ty: ty_ptr_val, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_val, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+        AirValue { ty: ty_ptr_val, kind: AirValueKind::Inst },
+        AirValue { ty: ty_val, kind: AirValueKind::Inst },
+        AirValue { ty: ty_ptr_i8, kind: AirValueKind::Inst },
+        AirValue { ty: ty_ptr_val, kind: AirValueKind::Inst },
+    ];
+    if const_byte_offset.is_some() {
+        insts.push(AirInst::Gep {
+            result: v_in_p,
+            ty: ty_ptr_val,
+            source_elem_ty: Some(ty_val),
+            base: a_in,
+            indices: vec![a_tid],
+        });
+        insts.push(AirInst::Load { result: v_ld, ty: ty_val, ptr: v_in_p, align: 4 });
+        insts.push(AirInst::Cast {
+            result: v_out_raw,
+            ty: ty_ptr_i8,
+            op: CastOp::BitCast,
+            operand: a_out,
+        });
+        insts.push(AirInst::Gep {
+            result: v_out_p,
+            ty: ty_ptr_i8,
+            source_elem_ty: Some(ty_i8),
+            base: v_out_raw,
+            indices: vec![5],
+        });
+        local_values[7].ty = ty_ptr_i8;
+        insts.push(AirInst::Store { ptr: v_out_p, val: v_ld, align: store_align });
+    } else if use_shifted_byte_gep {
+        insts.push(AirInst::BinOp {
+            result: v_off,
+            ty: ty_i32,
+            op: BinOp::Shl,
+            lhs: a_tid,
+            rhs: 4,
+        });
+        insts.push(AirInst::Gep {
+            result: v_in_p,
+            ty: ty_ptr_i8,
+            source_elem_ty: Some(ty_i8),
+            base: a_in,
+            indices: vec![v_off],
+        });
+        local_values[4].ty = ty_ptr_i8;
+        insts.push(AirInst::Load { result: v_ld, ty: ty_val, ptr: v_in_p, align: store_align });
+        insts.push(AirInst::Gep {
+            result: v_out_p,
+            ty: ty_ptr_i8,
+            source_elem_ty: Some(ty_i8),
+            base: a_out,
+            indices: vec![v_off],
+        });
+        local_values[7].ty = ty_ptr_i8;
+        insts.push(AirInst::Store { ptr: v_out_p, val: v_ld, align: store_align });
+    } else if store_align == 1 && vec_len > 1 {
+        // Dynamic unaligned byte GEP (`gep i8, out, tid`) with align 1.
+        insts.push(AirInst::Gep {
+            result: v_in_p,
+            ty: ty_ptr_val,
+            source_elem_ty: Some(ty_val),
+            base: a_in,
+            indices: vec![a_tid],
+        });
+        insts.push(AirInst::Load { result: v_ld, ty: ty_val, ptr: v_in_p, align: 4 });
+        insts.push(AirInst::Gep {
+            result: v_out_p,
+            ty: ty_ptr_i8,
+            source_elem_ty: Some(ty_i8),
+            base: a_out,
+            indices: vec![a_tid],
+        });
+        local_values[7].ty = ty_ptr_i8;
+        insts.push(AirInst::Store { ptr: v_out_p, val: v_ld, align: 1 });
+    } else {
+        insts.push(AirInst::Gep {
+            result: v_in_p,
+            ty: ty_ptr_val,
+            source_elem_ty: Some(ty_val),
+            base: a_in,
+            indices: vec![a_tid],
+        });
+        insts.push(AirInst::Load { result: v_ld, ty: ty_val, ptr: v_in_p, align: store_align });
+        insts.push(AirInst::Gep {
+            result: v_out_p,
+            ty: ty_ptr_val,
+            source_elem_ty: Some(ty_val),
+            base: a_out,
+            indices: vec![a_tid],
+        });
+        insts.push(AirInst::Store { ptr: v_out_p, val: v_ld, align: store_align });
+    }
+    insts.push(AirInst::Ret { val: None });
+    m.functions.push(AirFunction {
+        name: kernel_name.to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_val, ty_ptr_val, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks: vec![AirBasicBlock { insts }],
+    });
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+    m
+}
+
+#[test]
+fn aligned_subword_vector_loads_and_stores_coalesce_without_atomics() {
+    let cases = [
+        ("copy_v4i8_typed", AirType::Int(8), 4, false, 4),
+        ("copy_v4i8_shl", AirType::Int(8), 4, true, 0),
+        ("copy_v8i8_typed", AirType::Int(8), 8, false, 8),
+        ("copy_v2i16_typed", AirType::Int(16), 2, false, 4),
+        ("copy_v4i16_typed", AirType::Int(16), 4, false, 8),
+        ("copy_v2f16_typed", AirType::Half, 2, false, 4),
+        ("copy_v4f16_typed", AirType::Half, 4, false, 8),
+        ("copy_v4f16_shl", AirType::Half, 4, true, 0),
+    ];
+    for (name, elem_ty, len, shifted, align) in cases {
+        let m = build_subword_vec_copy_module(name, elem_ty, len, shifted, align, None);
+        let lowered = lower_kernel(&m, name, &CompileOptions::default())
+            .unwrap_or_else(|e| panic!("{name} must lower cleanly: {e}"));
+        let b0 = lowered.bindings.iter().find(|b| b.binding == 0).unwrap();
+        let b1 = lowered.bindings.iter().find(|b| b.binding == 1).unwrap();
+        assert!(b0.read_only && !b0.atomic, "{name}: buf0 must be read_only non-atomic: {b0:?}");
+        assert!(!b1.read_only && !b1.atomic, "{name}: buf1 must be read_write non-atomic: {b1:?}");
+        let wgsl = assert_valid_wgsl_and_spirv(&lowered, naga::ShaderStage::Compute, name);
+        assert!(
+            !wgsl.contains("atomic"),
+            "{name}: 4B-aligned full-word vector copy must emit zero atomics:\n{wgsl}"
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let words = crate::to_spirv(&lowered).expect("to_spirv");
+            assert!(
+                !has_any_spv_atomic_op(&words),
+                "{name}: SPIR-V must emit zero OpAtomic* instructions"
+            );
+        }
+    }
+}
+
+#[test]
+fn unaligned_and_scalar_subword_stores_keep_atomic_fallback() {
+    let cases = [
+        ("store_scalar_i8", AirType::Int(8), 1, 1, None),
+        ("store_scalar_i16", AirType::Int(16), 1, 2, None),
+        ("store_scalar_f16", AirType::Half, 1, 2, None),
+        ("store_v3i8_partial", AirType::Int(8), 3, 4, None),
+        ("store_v4i8_unaligned_dyn", AirType::Int(8), 4, 1, None),
+        // Constant odd offset (+2) must stay atomic even if align=4 is passed.
+        ("store_v4i8_const_misaligned", AirType::Int(8), 4, 4, Some(2)),
+    ];
+    for (name, elem_ty, len, align, const_off) in cases {
+        let m = build_subword_vec_copy_module(name, elem_ty, len, false, align, const_off);
+        let lowered = lower_kernel(&m, name, &CompileOptions::default())
+            .unwrap_or_else(|e| panic!("{name} must lower cleanly: {e}"));
+        let b1 = lowered.bindings.iter().find(|b| b.binding == 1).unwrap();
+        assert!(
+            !b1.read_only && b1.atomic,
+            "{name}: partial/unaligned subword store must force atomic_roots: {b1:?}"
+        );
+        let wgsl = assert_valid_wgsl_and_spirv(&lowered, naga::ShaderStage::Compute, name);
+        assert!(
+            wgsl.contains("atomicAnd(") && wgsl.contains("atomicOr("),
+            "{name}: must emit atomicAnd+atomicOr masked RMW:\n{wgsl}"
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let words = crate::to_spirv(&lowered).expect("to_spirv");
+            let ops = collect_spv_opcodes(&words);
+            assert!(
+                ops.contains(&240) && ops.contains(&241),
+                "{name}: SPIR-V must emit OpAtomicAnd (240) and OpAtomicOr (241), got: {ops:?}"
+            );
+        }
+    }
+}

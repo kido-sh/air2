@@ -13,6 +13,7 @@ use air2_core::graphics_ir::{
 };
 
 use crate::air2naga::{add_type, sanitize_ident, ByteOffset, LowerCtx, PtrBase, PtrInfo};
+use crate::lower::MemoryUsagePrescan;
 use crate::raytracing::AccelStructBindingInfo;
 
 use super::{
@@ -25,9 +26,7 @@ use super::{
 impl<'a> LowerCtx<'a> {
     pub(crate) fn setup_shader_args(
         &mut self,
-        accessed_roots: &BTreeSet<ValueId>,
-        written_roots: &BTreeSet<ValueId>,
-        atomic_roots: &BTreeSet<ValueId>,
+        mem_usage: &MemoryUsagePrescan,
         gscan: &GraphicsPrescan,
     ) -> Result<(), AirError> {
         let bind_group = self.effective_bind_group();
@@ -66,9 +65,7 @@ impl<'a> LowerCtx<'a> {
                         arg_val_id,
                         meta,
                         bind_group,
-                        accessed_roots,
-                        written_roots,
-                        atomic_roots,
+                        mem_usage,
                         &mut used_buf_slots,
                         &mut dyn_wg_counter,
                     )?;

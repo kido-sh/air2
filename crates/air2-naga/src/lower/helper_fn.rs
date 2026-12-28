@@ -80,6 +80,7 @@ struct SavedFnState<'a> {
     ptr_info: HashMap<ValueId, PtrInfo>,
     ptr_phi_vars: HashMap<ValueId, PtrPhiVar>,
     ptr_align4: BTreeSet<ValueId>,
+    ptr_misaligned4: BTreeSet<ValueId>,
     ray_intersect_results: HashMap<ValueId, RayIntersectResult>,
     alloca_stored_ptr_base: HashMap<(naga::Handle<naga::LocalVariable>, Option<u32>), PtrBase>,
     alloca_stored_ptr_off: HashMap<(naga::Handle<naga::LocalVariable>, u32), super::ConstOffset>,
@@ -773,6 +774,7 @@ impl<'a> LowerCtx<'a> {
             ptr_info: std::mem::replace(&mut self.ptr_info, mod_ptr_info),
             ptr_phi_vars: std::mem::take(&mut self.ptr_phi_vars),
             ptr_align4: std::mem::take(&mut self.ptr_align4),
+            ptr_misaligned4: std::mem::take(&mut self.ptr_misaligned4),
             ray_intersect_results: std::mem::take(&mut self.ray_intersect_results),
             alloca_stored_ptr_base: std::mem::take(&mut self.alloca_stored_ptr_base),
             alloca_stored_ptr_off: std::mem::take(&mut self.alloca_stored_ptr_off),
@@ -822,6 +824,7 @@ impl<'a> LowerCtx<'a> {
         self.ptr_info = saved.ptr_info;
         self.ptr_phi_vars = saved.ptr_phi_vars;
         self.ptr_align4 = saved.ptr_align4;
+        self.ptr_misaligned4 = saved.ptr_misaligned4;
         self.ray_intersect_results = saved.ray_intersect_results;
         self.alloca_stored_ptr_base = saved.alloca_stored_ptr_base;
         self.alloca_stored_ptr_off = saved.alloca_stored_ptr_off;
@@ -868,7 +871,7 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         helper_ret: Option<(TypeId, naga::Handle<naga::Type>)>,
     ) -> Result<(), AirError> {
-        self.ptr_align4 = self.compute_ptr_align4();
+        (self.ptr_align4, self.ptr_misaligned4) = self.compute_ptr_align4();
         let cfg = CfgInfo::analyze(self.func)?;
         let tree = cfg.structurize(self.func);
         Self::collect_loop_headers(&tree, &mut self.loop_header_blocks);

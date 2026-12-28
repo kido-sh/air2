@@ -39,6 +39,7 @@ use air2_core::graphics_ir::{
 
 use crate::graphics::{to_naga_stage, GraphicsReflection, PendingColorInput, StageReturnPlan};
 
+pub(crate) use self::setup::MemoryUsagePrescan;
 pub(crate) use self::types::{add_type, for_each_inst_operand, sanitize_ident, to_vec_size};
 use self::helper_fn::HelperKey;
 use self::inline::prepare_program;
@@ -537,6 +538,8 @@ pub(crate) struct LowerCtx<'a> {
     ptr_phi_vars: HashMap<ValueId, PtrPhiVar>,
     /// Pointer ValueIds statically proven to be 4-byte aligned at every execution.
     ptr_align4: BTreeSet<ValueId>,
+    /// Pointer ValueIds with at least one statically known non-4B-aligned constant offset.
+    ptr_misaligned4: BTreeSet<ValueId>,
     /// Tracked committed intersection results from `@air.intersect.*` calls.
     pub(crate) ray_intersect_results: HashMap<ValueId, crate::raytracing::RayIntersectResult>,
     /// Keyed by `(local_var, const_byte_offset)` (None = dynamic offset slot).
@@ -630,6 +633,8 @@ pub(crate) struct LowerCtx<'a> {
     total_alloca_bytes: u32,
     total_workgroup_bytes: u32,
     total_const_global_words: usize,
+    /// True when the shader declares at least one user `addrspace(3)` workgroup buffer or global.
+    has_user_workgroup_mem: bool,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -784,6 +789,7 @@ impl<'a> LowerCtx<'a> {
             multi_ptr_intern: HashMap::new(),
             ptr_phi_vars: HashMap::new(),
             ptr_align4: BTreeSet::new(),
+            ptr_misaligned4: BTreeSet::new(),
             ray_intersect_results: HashMap::new(),
             alloca_stored_ptr_base: HashMap::new(),
             alloca_stored_ptr_off: HashMap::new(),
@@ -825,6 +831,7 @@ impl<'a> LowerCtx<'a> {
             total_alloca_bytes: 0,
             total_workgroup_bytes: 0,
             total_const_global_words: 0,
+            has_user_workgroup_mem: false,
         })
     }
 
@@ -844,14 +851,13 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn build_module(&mut self) -> Result<(), AirError> {
         // 0. Static 4-byte pointer alignment analysis (enables word-offset pointer PHIs,
-        // aligned 32-bit `llvm.memcpy`/`memset`/`memmove` copies, and avoids unnecessary
-        // `array<atomic<u32>>` workgroup/storage tiles).
-        self.ptr_align4 = self.compute_ptr_align4();
+        // aligned 32-bit `llvm.memcpy`/`memset`/`memmove` copies, coalesced sub-word vector
+        // loads/stores, and avoids unnecessary `array<atomic<u32>>` workgroup/storage tiles).
+        (self.ptr_align4, self.ptr_misaligned4) = self.compute_ptr_align4();
 
         // 1. Pre-scan pointer origins to detect which buffers / workgroup vars / textures / samplers are used.
-        let (accessed_roots, written_roots, atomic_roots) = self.prescan_memory_usage();
-        self.immediate_candidates =
-            self.analyze_immediate_candidates(&accessed_roots, &written_roots, &atomic_roots);
+        let mem_usage = self.prescan_memory_usage();
+        self.immediate_candidates = self.analyze_immediate_candidates(&mem_usage);
         let gscan = self.prescan_graphics_resources();
 
         // 1b. Decide once whether static-workgroup MMA will use `_air2_mma_scratch`
@@ -860,13 +866,13 @@ impl<'a> LowerCtx<'a> {
         self.use_fast_mma_scratchpad = self.compute_use_fast_mma_scratchpad();
 
         // 2. Declare storage buffers, dynamic threadgroup buffers, textures, samplers, stage inputs, and builtins.
-        self.setup_shader_args(&accessed_roots, &written_roots, &atomic_roots, &gscan)?;
+        self.setup_shader_args(&mem_usage, &gscan)?;
 
         // 2b. Declare stage outputs (VertexOutput / FragmentOutput / direct return).
         self.setup_stage_outputs()?;
 
         // 3. Declare module globals (workgroup shared memory, function constants, constant LUTs).
-        self.setup_module_globals(&atomic_roots)?;
+        self.setup_module_globals(&mem_usage.atomic)?;
 
         // 4. Analyze CFG and build structured control flow tree first so we only
         // allocate spill LocalVariables for values that escape their lexical scope.

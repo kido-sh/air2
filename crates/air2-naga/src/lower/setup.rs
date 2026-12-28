@@ -7,8 +7,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
 use air2_core::air_ir::{
-    AirBuiltin, AirConst, AirFunction, AirInst, AirModule, AirType, AirValueKind, CastOp,
-    FunctionConstantValue, KernelArgMeta, TypeId, ValueId,
+    AirBuiltin, AirConst, AirFunction, AirInst, AirModule, AirType, AirValue, AirValueKind, BinOp,
+    CastOp, FunctionConstantValue, KernelArgMeta, TypeId, ValueId,
 };
 use air2_core::caps::SubgroupMatrixTier;
 use air2_core::error::AirError;
@@ -17,73 +17,195 @@ use air2_core::graphics_ir::{ShaderArgKind, ShaderStageKind};
 use super::{
     add_type, for_each_inst_operand, BufferBindingInfo, ByteOffset, ImmediateBufferInfo, LowerCtx,
     PtrBase, PtrInfo, MAX_ALLOCA_BYTES, MAX_IMMEDIATE_BYTES, MAX_RECURSION_DEPTH,
-    MAX_TOTAL_CONST_GLOBAL_WORDS,
+    MAX_TOTAL_CONST_GLOBAL_WORDS, MAX_UNROLLED_AGG_ELEMS,
 };
 
+/// Result of pre-scanning root pointer accesses, writes, atomics, and write provenance.
+pub(crate) struct MemoryUsagePrescan {
+    pub(crate) accessed: BTreeSet<ValueId>,
+    pub(crate) written: BTreeSet<ValueId>,
+    pub(crate) atomic: BTreeSet<ValueId>,
+    /// True when any write had unresolved pointer provenance or pointer propagation did not
+    /// converge, so unwritten `device` buffers must remain conservatively writable.
+    pub(crate) has_unknown_write_provenance: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtrAlign4 {
+    /// Byte offset modulo 4 is statically known (`Exact(0)` == provably 4-byte aligned).
+    Exact(u8),
+    /// Dynamic offset with unknown modulo 4 (not statically known misaligned).
+    Unknown,
+    /// At least one static path has a provably non-zero modulo 4 constant offset.
+    Misaligned,
+}
+
 impl<'a> LowerCtx<'a> {
-    /// Returns true when every GEP step (combined constant offset and every dynamic stride)
-    /// is a multiple of 4 bytes, preserving 4-byte alignment of `base_id`.
-    pub(super) fn gep_steps_word_aligned(
+    /// Returns true when integer value `val_id` is statically proven to be a multiple of
+    /// `req` (`2` or `4`). Bounded acyclic recursion over constant/bit/arithmetic expressions.
+    fn val_known_multiple_of(&self, val_id: ValueId, req: u32, depth: u32) -> bool {
+        if req <= 1 {
+            return true;
+        }
+        if let Some(c) = self.const_i64(val_id) {
+            return ((c as u64) & u64::from(req - 1)) == 0;
+        }
+        if depth >= 8 {
+            return false;
+        }
+        let Some(&(bi, ii)) = self.val_def_inst.get(&val_id) else {
+            return false;
+        };
+        match &self.func.blocks[bi].insts[ii] {
+            AirInst::Cast {
+                op: CastOp::ZExt | CastOp::SExt,
+                operand,
+                ..
+            } => self.val_known_multiple_of(*operand, req, depth + 1),
+            AirInst::Cast {
+                op: CastOp::Trunc,
+                ty,
+                operand,
+                ..
+            } => {
+                matches!(self.air.get_type(*ty), Ok(AirType::Int(bits)) if *bits >= req.trailing_zeros())
+                    && self.val_known_multiple_of(*operand, req, depth + 1)
+            }
+            AirInst::Freeze { val, .. } => self.val_known_multiple_of(*val, req, depth + 1),
+            AirInst::BinOp {
+                op: BinOp::Shl,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if let Some(s) = self.const_u32(*rhs) {
+                    if s >= req.trailing_zeros() {
+                        true
+                    } else if s == 1 && req == 4 {
+                        self.val_known_multiple_of(*lhs, 2, depth + 1)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            AirInst::BinOp {
+                op: BinOp::Mul,
+                lhs,
+                rhs,
+                ..
+            } => {
+                self.val_known_multiple_of(*lhs, req, depth + 1)
+                    || self.val_known_multiple_of(*rhs, req, depth + 1)
+                    || (req == 4
+                        && self.val_known_multiple_of(*lhs, 2, depth + 1)
+                        && self.val_known_multiple_of(*rhs, 2, depth + 1))
+            }
+            AirInst::BinOp {
+                op: BinOp::Add | BinOp::Sub | BinOp::Or,
+                lhs,
+                rhs,
+                ..
+            } => {
+                self.val_known_multiple_of(*lhs, req, depth + 1)
+                    && self.val_known_multiple_of(*rhs, req, depth + 1)
+            }
+            AirInst::BinOp {
+                op: BinOp::And,
+                lhs,
+                rhs,
+                ..
+            } => {
+                self.const_i64(*lhs)
+                    .is_some_and(|m| ((m as u64) & u64::from(req - 1)) == 0)
+                    || self
+                        .const_i64(*rhs)
+                        .is_some_and(|m| ((m as u64) & u64::from(req - 1)) == 0)
+                    || self.val_known_multiple_of(*lhs, req, depth + 1)
+                    || self.val_known_multiple_of(*rhs, req, depth + 1)
+            }
+            AirInst::Select {
+                true_val,
+                false_val,
+                ..
+            } => {
+                self.val_known_multiple_of(*true_val, req, depth + 1)
+                    && self.val_known_multiple_of(*false_val, req, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `Some(delta_mod_4)` when every dynamic GEP step is statically proven to be a
+    /// multiple of 4 bytes, so the GEP shifts alignment modulo 4 by `delta_mod_4` (`0..4`).
+    /// Returns `None` if any dynamic step has unknown modulo-4 alignment.
+    fn gep_step_align4_rem(
         &self,
         base_id: ValueId,
         source_elem_ty: Option<TypeId>,
         indices: &[ValueId],
-    ) -> bool {
+    ) -> Option<u8> {
         let mut probe_ty = match source_elem_ty {
             Some(t) => t,
             None => {
-                let Ok(bv) = self.air.resolve_value(self.func, base_id) else {
-                    return false;
-                };
+                let bv = self.air.resolve_value(self.func, base_id).ok()?;
                 match self.air.get_type(bv.ty) {
                     Ok(AirType::Pointer {
                         pointee: Some(pt), ..
                     }) => *pt,
-                    _ => return false,
+                    _ => return None,
                 }
+            }
+        };
+        let dyn_step_mod4_zero = |stride: u32, idx_val: ValueId| -> bool {
+            if (stride & 3) == 0 {
+                true
+            } else if (stride & 1) == 0 {
+                self.val_known_multiple_of(idx_val, 2, 0)
+            } else {
+                self.val_known_multiple_of(idx_val, 4, 0)
             }
         };
         let mut acc_const: i64 = 0;
         for (step, &idx_val) in indices.iter().enumerate() {
             if step == 0 {
-                let Ok((stride, _)) = self.air.type_layout(probe_ty, 0) else {
-                    return false;
-                };
+                let (stride, _) = self.air.type_layout(probe_ty, 0).ok()?;
                 if let Some(cidx) = self.const_i64(idx_val) {
                     acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
-                } else if (stride & 3) != 0 {
-                    return false;
+                } else if !dyn_step_mod4_zero(stride, idx_val) {
+                    return None;
                 }
             } else {
                 match self.air.get_type(probe_ty) {
                     Ok(AirType::Struct { .. }) => {
-                        let Some(field_idx) = self.const_u32(idx_val) else {
-                            return false;
-                        };
-                        let Ok((foff, fty)) = self.air.struct_field_offset(probe_ty, field_idx)
-                        else {
-                            return false;
-                        };
+                        let field_idx = self.const_u32(idx_val)?;
+                        let (foff, fty) = self.air.struct_field_offset(probe_ty, field_idx).ok()?;
                         acc_const = acc_const.wrapping_add(foff as i64);
                         probe_ty = fty;
                     }
                     Ok(AirType::Array { elem, .. } | AirType::Vector { elem, .. }) => {
                         let elem = *elem;
-                        let Ok((stride, _)) = self.air.type_layout(elem, 0) else {
-                            return false;
-                        };
+                        let (stride, _) = self.air.type_layout(elem, 0).ok()?;
                         if let Some(cidx) = self.const_i64(idx_val) {
                             acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
-                        } else if (stride & 3) != 0 {
-                            return false;
+                        } else if !dyn_step_mod4_zero(stride, idx_val) {
+                            return None;
                         }
                         probe_ty = elem;
                     }
-                    _ => return false,
+                    _ => return None,
                 }
             }
         }
-        (acc_const & 3) == 0
+        Some((acc_const & 3) as u8)
+    }
+
+    /// Returns true when a memory access through `ptr` with LLVM alignment `align` is guaranteed
+    /// to be 4-byte aligned (either statically proven by `ptr_align4`, or explicitly annotated
+    /// `align >= 4` without any statically known non-multiple-of-4 constant offset).
+    pub(super) fn is_ptr_word_aligned(&self, ptr: ValueId, align: u32) -> bool {
+        self.ptr_align4.contains(&ptr) || (align >= 4 && !self.ptr_misaligned4.contains(&ptr))
     }
 
     /// Evaluate the exact constant byte offset delta of a GEP when every index is a
@@ -141,10 +263,11 @@ impl<'a> LowerCtx<'a> {
     /// statically known in-bounds constant byte offsets, and no pointer escape).
     pub(super) fn analyze_immediate_candidates(
         &self,
-        accessed_roots: &BTreeSet<ValueId>,
-        written_roots: &BTreeSet<ValueId>,
-        atomic_roots: &BTreeSet<ValueId>,
+        mem_usage: &MemoryUsagePrescan,
     ) -> HashMap<ValueId, u32> {
+        let accessed_roots = &mem_usage.accessed;
+        let written_roots = &mem_usage.written;
+        let atomic_roots = &mem_usage.atomic;
         if self.options.max_immediate_bytes == 0 {
             return HashMap::new();
         }
@@ -354,50 +477,68 @@ impl<'a> LowerCtx<'a> {
         candidates
     }
 
-    /// Monotone fixed-point dataflow analysis proving which pointer ValueIds are
-    /// guaranteed to be 4-byte aligned on every execution path.
-    /// Lattice: `None` (top / null / undef) < `Some(true)` (4B aligned) < `Some(false)` (maybe unaligned).
-    pub(super) fn compute_ptr_align4(&self) -> BTreeSet<ValueId> {
-        let join = |a: Option<bool>, b: Option<bool>| -> Option<bool> {
+    /// Monotone fixed-point dataflow analysis proving pointer alignment modulo 4.
+    /// Returns `(ptr_align4, ptr_misaligned4)`:
+    /// - `ptr_align4`: pointer ValueIds guaranteed 4-byte aligned on every execution path.
+    /// - `ptr_misaligned4`: pointer ValueIds with a statically known non-multiple-of-4 constant
+    ///   offset on at least one path (prevents trusting an inaccurate `align >= 4` annotation).
+    pub(super) fn compute_ptr_align4(&self) -> (BTreeSet<ValueId>, BTreeSet<ValueId>) {
+        let join = |a: Option<PtrAlign4>, b: Option<PtrAlign4>| -> Option<PtrAlign4> {
             match (a, b) {
                 (None, x) | (x, None) => x,
-                (Some(true), Some(true)) => Some(true),
-                _ => Some(false),
+                (Some(PtrAlign4::Exact(x)), Some(PtrAlign4::Exact(y))) if x == y => {
+                    Some(PtrAlign4::Exact(x))
+                }
+                (Some(PtrAlign4::Misaligned), _) | (_, Some(PtrAlign4::Misaligned)) => {
+                    Some(PtrAlign4::Misaligned)
+                }
+                (Some(PtrAlign4::Exact(r)), _) | (_, Some(PtrAlign4::Exact(r))) if r != 0 => {
+                    Some(PtrAlign4::Misaligned)
+                }
+                _ => Some(PtrAlign4::Unknown),
+            }
+        };
+        let apply_gep = |base_st: Option<PtrAlign4>, step_rem: Option<u8>| -> Option<PtrAlign4> {
+            match (base_st, step_rem) {
+                (Some(PtrAlign4::Exact(b)), Some(d)) => Some(PtrAlign4::Exact((b + d) & 3)),
+                (Some(PtrAlign4::Misaligned), _) => Some(PtrAlign4::Misaligned),
+                (Some(PtrAlign4::Unknown), _) => Some(PtrAlign4::Unknown),
+                (Some(PtrAlign4::Exact(_)), None) => Some(PtrAlign4::Unknown),
+                (None, Some(_)) => None,
+                (None, None) => Some(PtrAlign4::Unknown),
             }
         };
 
-        let mut state: HashMap<ValueId, Option<bool>> = HashMap::new();
+        let mut state: HashMap<ValueId, Option<PtrAlign4>> = HashMap::new();
         let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
         let mut ptr_parent: HashMap<ValueId, ValueId> = HashMap::new();
 
         // Roots guaranteed 4-byte aligned (entry buffer args start at byte offset 0;
-        // helper pointer params inherit alignment from their specialized PtrInfo offset).
+        // helper pointer params inherit exact/word/dynamic alignment from their PtrInfo offset).
         for (i, &pty) in self.func.param_tys.iter().enumerate() {
             if matches!(self.air.get_type(pty), Ok(AirType::Pointer { .. })) {
                 let vid = self.func.arg_value_base + i;
-                let aligned = if self.is_helper_fn {
-                    matches!(
-                        self.ptr_info.get(&vid).map(|p| p.offset),
-                        Some(ByteOffset::Const(c)) if (c & 3) == 0
-                    ) || matches!(
-                        self.ptr_info.get(&vid).map(|p| p.offset),
-                        Some(ByteOffset::WordDynamic(_))
-                    )
+                let init_st = if self.is_helper_fn {
+                    match self.ptr_info.get(&vid).map(|p| p.offset) {
+                        Some(ByteOffset::Const(c)) => PtrAlign4::Exact((c & 3) as u8),
+                        Some(ByteOffset::WordDynamic(_)) => PtrAlign4::Exact(0),
+                        Some(ByteOffset::Dynamic(_)) | None => PtrAlign4::Unknown,
+                    }
                 } else {
-                    true
+                    PtrAlign4::Exact(0)
                 };
-                state.insert(vid, Some(aligned));
+                state.insert(vid, Some(init_st));
             }
         }
         for gv in &self.air.globals {
-            state.insert(gv.value_id, Some(true));
+            state.insert(gv.value_id, Some(PtrAlign4::Exact(0)));
         }
         for bb in &self.func.blocks {
             for inst in &bb.insts {
                 match inst {
                     AirInst::Alloca { result, .. } => {
                         alloca_ids.insert(*result);
-                        state.insert(*result, Some(true));
+                        state.insert(*result, Some(PtrAlign4::Exact(0)));
                     }
                     AirInst::Gep { result, base, .. } => {
                         ptr_parent.insert(*result, *base);
@@ -420,7 +561,7 @@ impl<'a> LowerCtx<'a> {
                         op: CastOp::IntToPtr,
                         ..
                     } => {
-                        state.insert(*result, Some(false));
+                        state.insert(*result, Some(PtrAlign4::Unknown));
                     }
                     AirInst::Call {
                         result: Some(res),
@@ -431,7 +572,7 @@ impl<'a> LowerCtx<'a> {
                         result: res, ty, ..
                     } => {
                         if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) {
-                            state.insert(*res, Some(false));
+                            state.insert(*res, Some(PtrAlign4::Unknown));
                         }
                     }
                     _ => {}
@@ -454,7 +595,7 @@ impl<'a> LowerCtx<'a> {
             None
         };
 
-        let mut alloca_stored_align: HashMap<ValueId, Option<bool>> = HashMap::new();
+        let mut alloca_stored_align: HashMap<ValueId, Option<PtrAlign4>> = HashMap::new();
         let mod_len = self.air.module_values.len();
         let phi_count: usize = self
             .func
@@ -487,13 +628,10 @@ impl<'a> LowerCtx<'a> {
                         source_elem_ty,
                         base,
                         indices,
-                    }) => {
-                        if self.gep_steps_word_aligned(*base, *source_elem_ty, indices) {
-                            state.get(base).copied().flatten()
-                        } else {
-                            Some(false)
-                        }
-                    }
+                    }) => apply_gep(
+                        state.get(base).copied().flatten(),
+                        self.gep_step_align4_rem(*base, *source_elem_ty, indices),
+                    ),
                     AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
                         state.get(val).copied().flatten()
                     }
@@ -517,12 +655,10 @@ impl<'a> LowerCtx<'a> {
                             indices,
                             ..
                         } => {
-                            let next =
-                                if self.gep_steps_word_aligned(*base, *source_elem_ty, indices) {
-                                    state.get(base).copied().flatten()
-                                } else {
-                                    Some(false)
-                                };
+                            let next = apply_gep(
+                                state.get(base).copied().flatten(),
+                                self.gep_step_align4_rem(*base, *source_elem_ty, indices),
+                            );
                             let cur = state.get(result).copied().flatten();
                             let merged = join(cur, next);
                             if merged != cur {
@@ -610,7 +746,7 @@ impl<'a> LowerCtx<'a> {
                             let next = if let Some(root) = find_alloca_root(*ptr) {
                                 alloca_stored_align.get(&root).copied().flatten()
                             } else {
-                                Some(false)
+                                Some(PtrAlign4::Unknown)
                             };
                             let cur = state.get(result).copied().flatten();
                             let merged = join(cur, next);
@@ -628,19 +764,40 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        state
-            .into_iter()
-            .filter_map(|(vid, st)| if st == Some(true) { Some(vid) } else { None })
-            .collect()
+        let mut align4 = BTreeSet::new();
+        let mut misaligned4 = BTreeSet::new();
+        for (vid, st) in state {
+            match st {
+                Some(PtrAlign4::Exact(0)) => {
+                    align4.insert(vid);
+                }
+                Some(PtrAlign4::Exact(_) | PtrAlign4::Misaligned) => {
+                    misaligned4.insert(vid);
+                }
+                Some(PtrAlign4::Unknown) | None => {}
+            }
+        }
+        (align4, misaligned4)
     }
 
-    /// Pre-scan which root pointer ValueIds (args / globals) receive stores or atomics.
-    pub(super) fn prescan_memory_usage(&self) -> (BTreeSet<ValueId>, BTreeSet<ValueId>, BTreeSet<ValueId>) {
+    /// Pre-scan which root pointer ValueIds (args / globals) receive accesses, stores, or atomics,
+    /// and whether every write's destination pointer provenance resolves to known roots.
+    pub(super) fn prescan_memory_usage(&self) -> MemoryUsagePrescan {
         // Build simple pointer provenance parent map (GEP / BitCast / AddrSpaceCast / PHI).
         let mut parent: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        let mut known_roots: BTreeSet<ValueId> = BTreeSet::new();
+        for i in 0..self.func.param_tys.len() {
+            known_roots.insert(self.func.arg_value_base + i);
+        }
+        for gv in &self.air.globals {
+            known_roots.insert(gv.value_id);
+        }
         for bb in &self.func.blocks {
             for inst in &bb.insts {
                 match inst {
+                    AirInst::Alloca { result, .. } => {
+                        known_roots.insert(*result);
+                    }
                     AirInst::Gep { result, base, .. } => {
                         parent.entry(*result).or_default().push(*base);
                     }
@@ -705,7 +862,8 @@ impl<'a> LowerCtx<'a> {
 
         // Track pointer provenance through pointer-bearing aggregates (`InsertValue`/`ExtractValue`,
         // `Phi`, `Select`) and pointer stores/loads through allocas.
-        Self::propagate_agg_and_alloca_ptr_parents(self.air, self.func, &mut parent);
+        let has_unknown_write_provenance =
+            !Self::propagate_agg_and_alloca_ptr_parents(self.air, self.func, &mut parent);
 
         let find_roots = |start: ValueId| -> Vec<ValueId> {
             let mut roots = Vec::new();
@@ -726,55 +884,72 @@ impl<'a> LowerCtx<'a> {
             roots
         };
 
-        let mut accessed = BTreeSet::new();
-        let mut written = BTreeSet::new();
-        let mut atomic = BTreeSet::new();
+        let is_known_or_null_root = |r: ValueId| -> bool {
+            known_roots.contains(&r)
+                || matches!(
+                    self.air.resolve_value(self.func, r),
+                    Ok(AirValue {
+                        kind: AirValueKind::Const(
+                            AirConst::Null | AirConst::Undef | AirConst::Poison
+                        ),
+                        ..
+                    })
+                )
+        };
+
+        let mut usage = MemoryUsagePrescan {
+            accessed: BTreeSet::new(),
+            written: BTreeSet::new(),
+            atomic: BTreeSet::new(),
+            has_unknown_write_provenance,
+        };
+        let record_write =
+            |usage: &mut MemoryUsagePrescan, dst_ptr: ValueId, is_atomic_write: bool| {
+                let roots = find_roots(dst_ptr);
+                if roots.is_empty() || roots.iter().any(|&r| !is_known_or_null_root(r)) {
+                    usage.has_unknown_write_provenance = true;
+                }
+                for r in roots {
+                    usage.accessed.insert(r);
+                    usage.written.insert(r);
+                    if is_atomic_write {
+                        usage.atomic.insert(r);
+                    }
+                }
+            };
+
         for bb in &self.func.blocks {
             for inst in &bb.insts {
                 match inst {
                     AirInst::Load { ptr, .. } => {
                         for r in find_roots(*ptr) {
-                            accessed.insert(r);
+                            usage.accessed.insert(r);
                         }
                     }
-                    AirInst::Store { ptr, val, .. } => {
+                    AirInst::Store { ptr, val, align } => {
+                        let aligned4 = self.is_ptr_word_aligned(*ptr, *align);
                         let subword = self
                             .air
                             .resolve_value(self.func, *val)
                             .ok()
-                            .map(|v| self.type_has_subword_stores(v.ty, 0))
+                            .map(|v| self.type_has_subword_stores(v.ty, aligned4, 0))
                             .unwrap_or(false);
-                        for r in find_roots(*ptr) {
-                            accessed.insert(r);
-                            written.insert(r);
-                            if subword {
-                                atomic.insert(r);
-                            }
-                        }
+                        record_write(&mut usage, *ptr, subword);
                     }
                     AirInst::AtomicRmw { ptr, .. } => {
-                        for r in find_roots(*ptr) {
-                            accessed.insert(r);
-                            written.insert(r);
-                            atomic.insert(r);
-                        }
+                        record_write(&mut usage, *ptr, true);
                     }
                     AirInst::Call { callee, args, .. } => {
                         for &a in args {
                             for r in find_roots(a) {
-                                accessed.insert(r);
+                                usage.accessed.insert(r);
                             }
                         }
                         if let Some(cname) = self.callee_name(*callee) {
                             if cname.starts_with("air.atomic.") && !args.is_empty() {
-                                for r in find_roots(args[0]) {
-                                    written.insert(r);
-                                    atomic.insert(r);
-                                }
+                                record_write(&mut usage, args[0], true);
                                 if cname.contains(".cmpxchg.") && args.len() >= 2 {
-                                    for r in find_roots(args[1]) {
-                                        written.insert(r);
-                                    }
+                                    record_write(&mut usage, args[1], false);
                                 }
                             } else if (cname.starts_with("llvm.memset")
                                 || cname.starts_with("llvm.memcpy")
@@ -790,12 +965,31 @@ impl<'a> LowerCtx<'a> {
                                         .get(2)
                                         .and_then(|&l| self.const_u32(l))
                                         .is_some_and(|len| (len & 3) == 0);
-                                for r in find_roots(args[0]) {
-                                    written.insert(r);
-                                    if !aligned_word_memop {
-                                        atomic.insert(r);
-                                    }
-                                }
+                                record_write(&mut usage, args[0], !aligned_word_memop);
+                            } else if cname.starts_with("air.simdgroup_matrix_8x8_store")
+                                && args.len() >= 2
+                            {
+                                let subword = self
+                                    .air
+                                    .resolve_value(self.func, args[0])
+                                    .ok()
+                                    .and_then(|v| self.simdgroup_mat_elem_type(v.ty).ok())
+                                    .map(|(elem_ty, _)| {
+                                        self.type_has_subword_stores(elem_ty, false, 0)
+                                    })
+                                    .unwrap_or(false);
+                                record_write(&mut usage, args[1], subword);
+                            }
+                        } else {
+                            let is_outlined_helper = matches!(
+                                self.air.resolve_value(self.func, *callee),
+                                Ok(AirValue {
+                                    kind: AirValueKind::Function(ci),
+                                    ..
+                                }) if self.helpers.contains_key(ci)
+                            );
+                            if !is_outlined_helper {
+                                usage.has_unknown_write_provenance = true;
                             }
                         }
                     }
@@ -805,38 +999,46 @@ impl<'a> LowerCtx<'a> {
                         ..
                     } => {
                         for r in find_roots(*operand) {
-                            accessed.insert(r);
+                            usage.accessed.insert(r);
                         }
                     }
                     _ => {}
                 }
             }
         }
-        (accessed, written, atomic)
+        usage
     }
 
     /// Propagate pointer provenance through pointer-bearing aggregates (`InsertValue`/`ExtractValue`,
     /// aggregate `Phi`/`Select`) and pointer/aggregate stores & loads through allocas.
+    /// Returns `true` if fixed-point propagation converged within the iteration bound.
     pub(crate) fn propagate_agg_and_alloca_ptr_parents(
         air: &AirModule,
         func: &AirFunction,
         parent: &mut HashMap<ValueId, Vec<ValueId>>,
-    ) {
+    ) -> bool {
         let mut agg_fields: HashMap<(ValueId, Vec<u32>), Vec<ValueId>> = HashMap::new();
         let mut alloca_parents: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
 
-        let walk_to_root = |mut cur: ValueId, parent: &HashMap<ValueId, Vec<ValueId>>| -> ValueId {
+        let walk_to_roots = |start: ValueId, parent: &HashMap<ValueId, Vec<ValueId>>| -> Vec<ValueId> {
+            let mut roots = Vec::new();
             let mut seen = BTreeSet::new();
-            while seen.insert(cur) {
+            let mut stack = vec![start];
+            while let Some(cur) = stack.pop() {
+                if !seen.insert(cur) {
+                    continue;
+                }
                 if let Some(ps) = parent.get(&cur) {
-                    if let Some(&first) = ps.first() {
-                        cur = first;
+                    if !ps.is_empty() {
+                        for &p in ps {
+                            stack.push(p);
+                        }
                         continue;
                     }
                 }
-                break;
+                roots.push(cur);
             }
-            cur
+            roots
         };
 
         let merge_vec = |dst: &mut Vec<ValueId>, src: &[ValueId]| -> bool {
@@ -850,7 +1052,7 @@ impl<'a> LowerCtx<'a> {
             c
         };
 
-        for _ in 0..8 {
+        for _ in 0..64 {
             let mut changed = false;
             for bb in &func.blocks {
                 for inst in &bb.insts {
@@ -971,9 +1173,10 @@ impl<'a> LowerCtx<'a> {
                         AirInst::Store { ptr, val, .. } => {
                             if let Ok(v) = air.resolve_value(func, *val) {
                                 if matches!(air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
-                                    let root = walk_to_root(*ptr, parent);
-                                    let e = alloca_parents.entry(root).or_default();
-                                    changed |= merge_vec(e, &[*val]);
+                                    for root in walk_to_roots(*ptr, parent) {
+                                        let e = alloca_parents.entry(root).or_default();
+                                        changed |= merge_vec(e, &[*val]);
+                                    }
                                 } else {
                                     let stored_ptrs: Vec<ValueId> = agg_fields
                                         .iter()
@@ -981,9 +1184,10 @@ impl<'a> LowerCtx<'a> {
                                         .flat_map(|(_, vals)| vals.iter().copied())
                                         .collect();
                                     if !stored_ptrs.is_empty() {
-                                        let root = walk_to_root(*ptr, parent);
-                                        let e = alloca_parents.entry(root).or_default();
-                                        changed |= merge_vec(e, &stored_ptrs);
+                                        for root in walk_to_roots(*ptr, parent) {
+                                            let e = alloca_parents.entry(root).or_default();
+                                            changed |= merge_vec(e, &stored_ptrs);
+                                        }
                                     }
                                 }
                             }
@@ -991,10 +1195,11 @@ impl<'a> LowerCtx<'a> {
                         AirInst::Load {
                             result, ty, ptr, ..
                         } if matches!(air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
-                            let root = walk_to_root(*ptr, parent);
-                            if let Some(vals) = alloca_parents.get(&root) {
-                                let e = parent.entry(*result).or_default();
-                                changed |= merge_vec(e, vals);
+                            for root in walk_to_roots(*ptr, parent) {
+                                if let Some(vals) = alloca_parents.get(&root) {
+                                    let e = parent.entry(*result).or_default();
+                                    changed |= merge_vec(e, vals);
+                                }
                             }
                         }
                         _ => {}
@@ -1002,33 +1207,74 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             if !changed {
-                break;
+                return true;
             }
+        }
+        false
+    }
+
+    /// Returns true when `<len x elem>` is a sub-word vector whose total byte size is a non-zero
+    /// multiple of 4 bytes and is lowered via coalesced 32-bit word packing/unpacking when
+    /// 4-byte aligned (`<4k x i8>`, `<2k x i16>`, `<2k x half>`, `<2k x bfloat>`).
+    pub(super) fn is_coalesced_subword_vector(&self, elem: TypeId, len: u32) -> bool {
+        if len == 0 || (len as usize) > MAX_UNROLLED_AGG_ELEMS {
+            return false;
+        }
+        match self.air.get_type(elem) {
+            Ok(AirType::Int(8)) => (len & 3) == 0,
+            Ok(AirType::Int(16) | AirType::Half | AirType::BFloat) => (len & 1) == 0,
+            _ => false,
         }
     }
 
-    pub(super) fn type_has_subword_stores(&self, ty_id: TypeId, depth: u32) -> bool {
+    pub(super) fn type_has_subword_stores(
+        &self,
+        ty_id: TypeId,
+        ptr_aligned4: bool,
+        depth: u32,
+    ) -> bool {
         if depth > MAX_RECURSION_DEPTH {
-            return false;
+            return true;
         }
         match self.air.get_type(ty_id) {
             Ok(AirType::Int(bits)) => *bits <= 16,
             Ok(AirType::Half | AirType::BFloat) => true,
             Ok(AirType::Vector { elem, len }) => {
-                // `<2 x half>` at 4-byte alignment uses a single 32-bit word store,
-                // while odd lengths or unaligned vectors may fall back to sub-word stores.
-                if *len == 2 && matches!(self.air.get_type(*elem), Ok(AirType::Half)) {
+                // Full-word sub-word vectors (`<4 x i8>`, `<8 x i8>`, `<2 x i16>`, `<4 x i16>`,
+                // `<2 x half>`, `<4 x half>`, `<2 x bfloat>`, `<4 x bfloat>`) at 4-byte alignment
+                // lower to complete 32-bit word stores without sub-word read-modify-write masking.
+                if ptr_aligned4 && self.is_coalesced_subword_vector(*elem, *len) {
                     false
                 } else {
-                    self.type_has_subword_stores(*elem, depth + 1)
+                    self.type_has_subword_stores(*elem, false, depth + 1)
                 }
             }
-            Ok(AirType::Array { elem, .. }) => self.type_has_subword_stores(*elem, depth + 1),
-            Ok(AirType::Struct { fields, packed, .. }) => {
-                *packed
-                    || fields
-                        .iter()
-                        .any(|&f| self.type_has_subword_stores(f, depth + 1))
+            Ok(AirType::Array { elem, len }) => {
+                if *len == 0 {
+                    false
+                } else {
+                    let elem_aligned4 = ptr_aligned4
+                        && self
+                            .air
+                            .type_layout(*elem, 0)
+                            .is_ok_and(|(es, _)| (es & 3) == 0);
+                    self.type_has_subword_stores(*elem, elem_aligned4, depth + 1)
+                }
+            }
+            Ok(AirType::Struct { packed, .. }) => {
+                if *packed {
+                    true
+                } else if let Ok(offsets) = self.air.struct_field_offsets(ty_id) {
+                    offsets.into_iter().any(|(foff, fty)| {
+                        self.type_has_subword_stores(
+                            fty,
+                            ptr_aligned4 && (foff & 3) == 0,
+                            depth + 1,
+                        )
+                    })
+                } else {
+                    true
+                }
             }
             _ => false,
         }
@@ -1052,18 +1298,18 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn setup_single_buffer_arg(
         &mut self,
         arg_val_id: ValueId,
         meta: &KernelArgMeta,
         bind_group: u32,
-        accessed_roots: &BTreeSet<ValueId>,
-        written_roots: &BTreeSet<ValueId>,
-        atomic_roots: &BTreeSet<ValueId>,
+        mem_usage: &MemoryUsagePrescan,
         used_slots: &mut BTreeSet<u32>,
         dyn_wg_counter: &mut u32,
     ) -> Result<(), AirError> {
+        let accessed_roots = &mem_usage.accessed;
+        let written_roots = &mem_usage.written;
+        let atomic_roots = &mem_usage.atomic;
         if let Some(pred_gv) = meta.fc_predicate_global {
             if let Some(fc) = self.fc_map.get(&pred_gv) {
                 self.used_fc_ids.insert(fc.spec_id);
@@ -1079,6 +1325,7 @@ impl<'a> LowerCtx<'a> {
         }
         if meta.addr_space == 3 {
             // Dynamic threadgroup shared memory pointer parameter.
+            self.has_user_workgroup_mem = true;
             let max_wg_bytes = self.options.effective_max_workgroup_memory();
             let bytes = self.options.dynamic_threadgroup_bytes.clamp(4, max_wg_bytes);
             self.total_workgroup_bytes = self
@@ -1203,10 +1450,16 @@ impl<'a> LowerCtx<'a> {
             }
             let is_atomic = atomic_roots.contains(&arg_val_id);
             let is_written = written_roots.contains(&arg_val_id);
-            // Read-only storage buffers (`var<storage, read>`) are uniform in WGSL,
-            // and WebGPU forbids read-write storage buffers in vertex shaders.
+            // Read-only storage buffers (`var<storage, read>` / SPIR-V `NonWritable`) are uniform
+            // in WGSL, avoid unnecessary storage write barriers on Vulkan, and are required in
+            // WebGPU vertex shaders. Infer `read_only` for unwritten non-atomic `device` buffers
+            // whenever write provenance is closed across the shader.
             let read_only = self.entry_meta.stage == ShaderStageKind::Vertex
-                || (!is_atomic && !is_written && (meta.addr_space == 2 || !meta.is_writable));
+                || (!is_atomic
+                    && !is_written
+                    && (!mem_usage.has_unknown_write_provenance
+                        || meta.addr_space == 2
+                        || !meta.is_writable));
             let access = if read_only {
                 naga::StorageAccess::LOAD
             } else {
@@ -1545,6 +1798,7 @@ impl<'a> LowerCtx<'a> {
                 continue;
             }
             if gv.addr_space == 3 {
+                self.has_user_workgroup_mem = true;
                 let (sz, _) = self.air.type_layout(gv.value_ty, 0)?;
                 self.total_workgroup_bytes = self
                     .total_workgroup_bytes

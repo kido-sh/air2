@@ -548,6 +548,8 @@ fn rewrite_coop_mem_line(
 /// NDC coordinates remain untouched and Vulkan render passes handle Y-up via negative viewport height.
 /// `force_loop_bounding` is disabled because WebGPU's 64-bit loop-fuel counter is not a GPU
 /// watchdog on Vulkan and adds register pressure and branches across every loop.
+/// `emit_int_div_checks` is disabled because integer division/modulo by zero or signed `INT_MIN / -1`
+/// overflow is undefined behavior in both Metal and Vulkan SPIR-V, avoiding extra guard selects.
 #[cfg(any(feature = "spv", test))]
 pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
     let naga_stage = graphics::to_naga_stage(lowered.stage);
@@ -571,7 +573,7 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
         force_loop_bounding: false,
         ray_query_initialization_tracking: true,
         trace_ray_argument_validation: true,
-        emit_int_div_checks: true,
+        emit_int_div_checks: false,
         ..Default::default()
     };
     spv_opts
