@@ -10,9 +10,11 @@
 mod cfg;
 mod expr;
 mod helper_fn;
+mod i64_math;
 mod inline;
 mod intrinsics;
 mod memory;
+mod ptr;
 mod reroll;
 mod setup;
 mod simdgroup_matrix;
