@@ -6246,11 +6246,35 @@ struct Compiler {
       if (!rty->isFPOrFPVectorTy() || ci->getArgOperand(0)->getType() != rty) {
         return spv.fail("ldexp intrinsic operand type mismatch");
       }
-      llvm::Type *exp_ty = ci->getArgOperand(1)->getType();
+      llvm::Value *exp_val = ci->getArgOperand(1);
+      llvm::Type *exp_ty = exp_val->getType();
       if (!is_nonbool_int(exp_ty)) return spv.fail("ldexp exponent must be integer");
+      uint32_t r_lanes = vec_lanes(rty);
+      uint32_t exp_lanes = vec_lanes(exp_ty);
+      if (exp_lanes != r_lanes && exp_lanes != 1u) {
+        return spv.fail("ldexp exponent vector lane mismatch");
+      }
       uint32_t x = get_val(ci->getArgOperand(0));
-      uint32_t e = get_val(ci->getArgOperand(1));
+      uint32_t e = get_val(exp_val);
       if (!x || !e) return false;
+      uint32_t exp_bits = exp_ty->getScalarSizeInBits();
+      bool already_i32 = (exp_bits == 32u) ||
+                         (exp_ty->isIntegerTy(64) && is_i64_index_only(exp_val));
+      if (!already_i32) {
+        uint32_t i32_ty = spv.get_int(32);
+        uint32_t dst_ty = (exp_lanes > 1u) ? spv.get_vec(i32_ty, exp_lanes) : i32_ty;
+        uint32_t conv = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSConvert, {dst_ty, conv, e});
+        e = conv;
+      }
+      if (r_lanes > 1u && exp_lanes == 1u) {
+        uint32_t vec_i32_ty = spv.get_vec(spv.get_int(32), r_lanes);
+        uint32_t splat = spv.alloc_id();
+        std::vector<uint32_t> ops = {vec_i32_ty, splat};
+        for (uint32_t i = 0; i < r_lanes; i++) ops.push_back(e);
+        spv.emit_op_vec(cur_body, spv::OpCompositeConstruct, ops);
+        e = splat;
+      }
       if (rty->getScalarType()->isBFloatTy()) {
         llvm::Type *f32_llvm = make_f32_llvm_ty(rty);
         uint32_t f32_spv = spv.map_llvm_type(f32_llvm);
@@ -8117,7 +8141,42 @@ struct Compiler {
       case llvm::Instruction::AShr: op = spv::OpShiftRightArithmetic; break;
       case llvm::Instruction::And: op = is_bool ? spv::OpLogicalAnd : spv::OpBitwiseAnd; break;
       case llvm::Instruction::Or: op = is_bool ? spv::OpLogicalOr : spv::OpBitwiseOr; break;
-      case llvm::Instruction::Xor: op = is_bool ? spv::OpLogicalNotEqual : spv::OpBitwiseXor; break;
+      case llvm::Instruction::Xor:
+        if (is_bool) {
+          /* Avoid OpLogicalNotEqual (miscompiled on ARM Mali Vulkan drivers). */
+          if (rty == spv.get_bool()) {
+            uint32_t ct = spv.get_const_bool(true);
+            uint32_t cf = spv.get_const_bool(false);
+            if (b == ct) {
+              uint32_t nid = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpLogicalNot, {rty, nid, a});
+              val_map[bo] = nid;
+              return spv.error.empty();
+            }
+            if (a == ct) {
+              uint32_t nid = spv.alloc_id();
+              spv.emit_op(cur_body, spv::OpLogicalNot, {rty, nid, b});
+              val_map[bo] = nid;
+              return spv.error.empty();
+            }
+            if (b == cf) {
+              val_map[bo] = a;
+              return spv.error.empty();
+            }
+            if (a == cf) {
+              val_map[bo] = b;
+              return spv.error.empty();
+            }
+          }
+          uint32_t not_b = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpLogicalNot, {rty, not_b, b});
+          uint32_t sel = spv.alloc_id();
+          spv.emit_op(cur_body, spv::OpSelect, {rty, sel, a, not_b, b});
+          val_map[bo] = sel;
+          return spv.error.empty();
+        }
+        op = spv::OpBitwiseXor;
+        break;
       default: return spv.fail("unsupported binary operator");
       }
       uint32_t id = spv.alloc_id();
@@ -8236,10 +8295,43 @@ struct Compiler {
       if (!a || !b) return false;
       bool is_bool = op_ty->getScalarType()->isIntegerTy(1);
       auto pred = ic->getPredicate();
+      if (is_bool && pred == llvm::ICmpInst::ICMP_NE) {
+        /* Avoid OpLogicalNotEqual (miscompiled on ARM Mali Vulkan drivers). */
+        if (rty == spv.get_bool()) {
+          uint32_t ct = spv.get_const_bool(true);
+          uint32_t cf = spv.get_const_bool(false);
+          if (b == ct) {
+            uint32_t nid = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpLogicalNot, {rty, nid, a});
+            val_map[ic] = nid;
+            return spv.error.empty();
+          }
+          if (a == ct) {
+            uint32_t nid = spv.alloc_id();
+            spv.emit_op(cur_body, spv::OpLogicalNot, {rty, nid, b});
+            val_map[ic] = nid;
+            return spv.error.empty();
+          }
+          if (b == cf) {
+            val_map[ic] = a;
+            return spv.error.empty();
+          }
+          if (a == cf) {
+            val_map[ic] = b;
+            return spv.error.empty();
+          }
+        }
+        uint32_t not_b = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpLogicalNot, {rty, not_b, b});
+        uint32_t sel = spv.alloc_id();
+        spv.emit_op(cur_body, spv::OpSelect, {rty, sel, a, not_b, b});
+        val_map[ic] = sel;
+        return spv.error.empty();
+      }
       spv::Op op = spv::OpNop;
       switch (pred) {
       case llvm::ICmpInst::ICMP_EQ: op = is_bool ? spv::OpLogicalEqual : spv::OpIEqual; break;
-      case llvm::ICmpInst::ICMP_NE: op = is_bool ? spv::OpLogicalNotEqual : spv::OpINotEqual; break;
+      case llvm::ICmpInst::ICMP_NE: op = spv::OpINotEqual; break;
       case llvm::ICmpInst::ICMP_UGT: op = spv::OpUGreaterThan; break;
       case llvm::ICmpInst::ICMP_UGE: op = spv::OpUGreaterThanEqual; break;
       case llvm::ICmpInst::ICMP_ULT: op = spv::OpULessThan; break;

@@ -1176,3 +1176,204 @@ entry:
         }
     }
 }
+
+#[test]
+fn ldexp_normalizes_exponent_width_and_vector_splat_and_rejects_mismatch() {
+    let ir_valid = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+declare <4 x float> @air.fast_ldexp.v4f32.i32(<4 x float>, i32)
+declare <4 x half> @air.fast_ldexp.v4f16.v4i16(<4 x half>, <4 x i16>)
+declare <4 x half> @air.fast_ldexp.v4f16.i16(<4 x half>, i16)
+declare <4 x bfloat> @air.fast_ldexp.v4bf16.i16(<4 x bfloat>, i16)
+
+define void @ldexp_variants(ptr addrspace(1) readonly %in_f,
+                            ptr addrspace(1) readonly %in_h,
+                            ptr addrspace(1) readonly %in_bf,
+                            ptr addrspace(1) writeonly %out_f,
+                            ptr addrspace(1) writeonly %out_h,
+                            ptr addrspace(1) writeonly %out_bf,
+                            i32 %tid) {
+entry:
+  %pf = getelementptr inbounds <4 x float>, ptr addrspace(1) %in_f, i32 %tid
+  %vf = load <4 x float>, ptr addrspace(1) %pf, align 16
+  %rf = call <4 x float> @air.fast_ldexp.v4f32.i32(<4 x float> %vf, i32 %tid)
+  %of = getelementptr inbounds <4 x float>, ptr addrspace(1) %out_f, i32 %tid
+  store <4 x float> %rf, ptr addrspace(1) %of, align 16
+
+  %ph = getelementptr inbounds <4 x half>, ptr addrspace(1) %in_h, i32 %tid
+  %vh = load <4 x half>, ptr addrspace(1) %ph, align 8
+  %e16 = trunc i32 %tid to i16
+  %rh1 = call <4 x half> @air.fast_ldexp.v4f16.v4i16(<4 x half> %vh, <4 x i16> <i16 1, i16 -2, i16 3, i16 -4>)
+  %rh2 = call <4 x half> @air.fast_ldexp.v4f16.i16(<4 x half> %rh1, i16 %e16)
+  %oh = getelementptr inbounds <4 x half>, ptr addrspace(1) %out_h, i32 %tid
+  store <4 x half> %rh2, ptr addrspace(1) %oh, align 8
+
+  %pb = getelementptr inbounds <4 x bfloat>, ptr addrspace(1) %in_bf, i32 %tid
+  %vb = load <4 x bfloat>, ptr addrspace(1) %pb, align 8
+  %rb = call <4 x bfloat> @air.fast_ldexp.v4bf16.i16(<4 x bfloat> %vb, i16 %e16)
+  %ob = getelementptr inbounds <4 x bfloat>, ptr addrspace(1) %out_bf, i32 %tid
+  store <4 x bfloat> %rb, ptr addrspace(1) %ob, align 8
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @ldexp_variants, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7, !8, !9}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!7 = !{i32 4, !"air.buffer", !"air.location_index", i32 4, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!8 = !{i32 5, !"air.buffer", !"air.location_index", i32 5, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!9 = !{i32 6, !"air.thread_position_in_grid"}
+"#;
+    let bc_valid = assemble_ir_to_bitcode(ir_valid);
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let spv = compile_bitcode_to_spirv(&bc_valid, "ldexp_variants", &caps)
+        .expect("valid ldexp width/splat variants must compile");
+    let info = inspect_spirv(&spv.words);
+    // OpSConvert = 114, OpCompositeConstruct = 80, OpExtInst = 12
+    assert!(info.opcodes.contains(&114), "narrow ldexp exponent must emit OpSConvert");
+    assert!(info.opcodes.contains(&80), "scalar ldexp exponent for vector must splat via OpCompositeConstruct");
+    assert!(info.opcodes.contains(&12), "ldexp must emit OpExtInst GLSLstd450Ldexp");
+
+    // Verify Naga SPIR-V frontend + validator accepts every Ldexp instruction's exact types.
+    let mut parsed_types: std::collections::HashMap<u32, (u16, Vec<u32>)> = std::collections::HashMap::new();
+    let mut val_types: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut pos = 5usize;
+    let mut checked_ldexp = 0usize;
+    while pos < spv.words.len() {
+        let wc = (spv.words[pos] >> 16) as usize;
+        let op = (spv.words[pos] & 0xFFFF) as u16;
+        let inst = &spv.words[pos..pos + wc];
+        match op {
+            21..=23 => {
+                // OpTypeInt (21), OpTypeFloat (22), OpTypeVector (23)
+                parsed_types.insert(inst[1], (op, inst[2..].to_vec()));
+            }
+            12 => {
+                // OpExtInst: [hdr, res_ty, res_id, set, ext_op, args...]
+                val_types.insert(inst[2], inst[1]);
+                if inst[4] == 53 {
+                    // GLSLstd450Ldexp == 53
+                    checked_ldexp += 1;
+                    let x_ty_id = *val_types.get(&inst[5]).expect("ldexp x type");
+                    let e_ty_id = *val_types.get(&inst[6]).expect("ldexp exp type");
+                    let (x_op, x_ops) = &parsed_types[&x_ty_id];
+                    let (e_op, e_ops) = &parsed_types[&e_ty_id];
+                    assert_eq!(*x_op, 23, "ldexp x should be vector");
+                    assert_eq!(*e_op, 23, "ldexp exp must be vector matching x");
+                    assert_eq!(x_ops[1], e_ops[1], "ldexp exp vector lane count must match x");
+                    let (e_elem_op, e_elem_ops) = &parsed_types[&e_ops[0]];
+                    assert_eq!(*e_elem_op, 21, "ldexp exp element must be OpTypeInt");
+                    assert_eq!(e_elem_ops[0], 32, "ldexp exp element width must be 32-bit");
+                }
+            }
+            _ => {
+                if wc >= 3 && matches!(op, 61 | 80 | 114 | 115 | 124 | 126 | 128 | 196 | 197 | 199 | 200 | 202) {
+                    val_types.insert(inst[2], inst[1]);
+                }
+            }
+        }
+        pos += wc;
+    }
+    assert_eq!(checked_ldexp, 4, "expected all 4 Ldexp calls (f32, 2x f16, bf16) validated");
+
+    // Mismatched non-scalar exponent vector (<4 x float> with <2 x i32>) must fail cleanly.
+    let ir_bad = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+declare <4 x float> @air.fast_ldexp.v4f32.v2i32(<4 x float>, <2 x i32>)
+
+define void @ldexp_bad(ptr addrspace(1) readonly %in_f,
+                       ptr addrspace(1) writeonly %out_f,
+                       i32 %tid) {
+entry:
+  %pf = getelementptr inbounds <4 x float>, ptr addrspace(1) %in_f, i32 %tid
+  %vf = load <4 x float>, ptr addrspace(1) %pf, align 16
+  %rf = call <4 x float> @air.fast_ldexp.v4f32.v2i32(<4 x float> %vf, <2 x i32> <i32 1, i32 2>)
+  %of = getelementptr inbounds <4 x float>, ptr addrspace(1) %out_f, i32 %tid
+  store <4 x float> %rf, ptr addrspace(1) %of, align 16
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @ldexp_bad, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.thread_position_in_grid"}
+"#;
+    let bc_bad = assemble_ir_to_bitcode(ir_bad);
+    let err = compile_bitcode_to_spirv(&bc_bad, "ldexp_bad", &caps)
+        .expect_err("ldexp with mismatched vector lanes must fail");
+    assert!(
+        err.to_string().contains("lane mismatch"),
+        "expected ldexp lane mismatch error, got: {err}"
+    );
+}
+
+#[test]
+fn bool_xor_and_icmp_ne_never_emit_op_logical_not_equal() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+define void @bool_ops_no_lne(ptr addrspace(1) readonly %in_u,
+                             ptr addrspace(1) writeonly %out_u,
+                             i32 %tid) {
+entry:
+  %p0 = getelementptr inbounds i32, ptr addrspace(1) %in_u, i32 %tid
+  %a = load i32, ptr addrspace(1) %p0, align 4
+  %i1 = add i32 %tid, 1
+  %p1 = getelementptr inbounds i32, ptr addrspace(1) %in_u, i32 %i1
+  %b = load i32, ptr addrspace(1) %p1, align 4
+  %ba = icmp ne i32 %a, 0
+  %bb = icmp ne i32 %b, 0
+  %x1 = xor i1 %ba, %bb
+  %x2 = xor i1 %ba, true
+  %n1 = icmp ne i1 %x1, %x2
+
+  %pv0 = getelementptr inbounds <2 x i32>, ptr addrspace(1) %in_u, i32 %tid
+  %va = load <2 x i32>, ptr addrspace(1) %pv0, align 8
+  %pv1 = getelementptr inbounds <2 x i32>, ptr addrspace(1) %in_u, i32 %i1
+  %vb = load <2 x i32>, ptr addrspace(1) %pv1, align 8
+  %vba = icmp ne <2 x i32> %va, zeroinitializer
+  %vbb = icmp ne <2 x i32> %vb, zeroinitializer
+  %vx = xor <2 x i1> %vba, %vbb
+  %vn = icmp ne <2 x i1> %vx, %vba
+  %vn0 = extractelement <2 x i1> %vn, i32 0
+  %comb = or i1 %n1, %vn0
+  %res = zext i1 %comb to i32
+  %po = getelementptr inbounds i32, ptr addrspace(1) %out_u, i32 %tid
+  store i32 %res, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @bool_ops_no_lne, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.thread_position_in_grid"}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+    for profile in [TargetProfile::VulkanGeneric, TargetProfile::MaliPanvk] {
+        let caps = TargetCaps::from_profile(profile);
+        let spv = compile_bitcode_to_spirv(&bc, "bool_ops_no_lne", &caps)
+            .expect("bool xor and icmp ne must compile cleanly");
+        let info = inspect_spirv(&spv.words);
+        // OpLogicalNotEqual = 165, OpLogicalNot = 168, OpSelect = 169
+        assert!(
+            !info.opcodes.contains(&165),
+            "{profile:?}: air2-llvm must NEVER emit OpLogicalNotEqual (165)"
+        );
+        assert!(
+            info.opcodes.contains(&168) && info.opcodes.contains(&169),
+            "{profile:?}: bool xor/ne should lower via OpLogicalNot + OpSelect"
+        );
+    }
+}
