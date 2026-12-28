@@ -136,10 +136,11 @@ impl<'a> LowerCtx<'a> {
                 global,
                 atomic,
                 read_only,
+                elem,
             } => (
                 0,
                 global.index(),
-                0,
+                elem as u32,
                 (u8::from(atomic) << 1) | u8::from(read_only),
             ),
             PtrBase::Workgroup { global, atomic } => (1, global.index(), 0, u8::from(atomic)),

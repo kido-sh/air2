@@ -376,6 +376,19 @@ pub fn lower_shader(
 }
 
 
+/// Element layout of a Naga `AddressSpace::Storage` buffer binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StorageElemKind {
+    /// Generic byte/word-addressable `array<u32>` (4-byte stride; always sound).
+    U32,
+    /// Provably 8-byte-aligned `array<vec2<u32>>` (8-byte stride).
+    Vec2U32,
+    /// Provably 16-byte-aligned `array<vec4<u32>>` (16-byte stride).
+    Vec4U32,
+    /// Native 2-byte-aligned `array<f16>` (2-byte stride; requires `has_float16 && has_storage_16bit`).
+    F16,
+}
+
 /// Backing storage classification for a pointer value in `air2naga`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PtrBase {
@@ -383,6 +396,7 @@ pub(crate) enum PtrBase {
         global: naga::Handle<naga::GlobalVariable>,
         atomic: bool,
         read_only: bool,
+        elem: StorageElemKind,
     },
     Immediate {
         global: naga::Handle<naga::GlobalVariable>,
@@ -536,6 +550,7 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) binding_infos: Vec<BufferBindingInfo>,
     pub(crate) immediate_buffer: Option<ImmediateBufferInfo>,
     immediate_candidates: HashMap<ValueId, u32>,
+    storage_elem_kinds: HashMap<ValueId, StorageElemKind>,
     pub(crate) graphics: GraphicsReflection,
     pub(crate) stage_return_plan: Option<StageReturnPlan>,
     pub(crate) helper_ret_naga_ty: Option<(TypeId, naga::Handle<naga::Type>)>,
@@ -560,6 +575,10 @@ pub(crate) struct LowerCtx<'a> {
     ty_u64: Option<naga::Handle<naga::Type>>,
     ty_f16: Option<naga::Handle<naga::Type>>,
     ty_vec2_f16: Option<naga::Handle<naga::Type>>,
+    ty_vec2_u32: Option<naga::Handle<naga::Type>>,
+    ty_arr_vec2_u32_dyn: Option<naga::Handle<naga::Type>>,
+    ty_arr_vec4_u32_dyn: Option<naga::Handle<naga::Type>>,
+    ty_arr_f16_dyn: Option<naga::Handle<naga::Type>>,
 
     // Type lowering cache (AirType TypeId -> Naga Type Handle for non-pointer value types).
     type_cache: HashMap<TypeId, naga::Handle<naga::Type>>,
@@ -799,6 +818,7 @@ impl<'a> LowerCtx<'a> {
             binding_infos: Vec::new(),
             immediate_buffer: None,
             immediate_candidates: HashMap::new(),
+            storage_elem_kinds: HashMap::new(),
             graphics: GraphicsReflection::default(),
             stage_return_plan: None,
             helper_ret_naga_ty: None,
@@ -821,6 +841,10 @@ impl<'a> LowerCtx<'a> {
             ty_u64: None,
             ty_f16: None,
             ty_vec2_f16: None,
+            ty_vec2_u32: None,
+            ty_arr_vec2_u32_dyn: None,
+            ty_arr_vec4_u32_dyn: None,
+            ty_arr_f16_dyn: None,
             type_cache: HashMap::new(),
             naga_size_cache: HashMap::new(),
             ptr_bases: HashMap::new(),
@@ -936,6 +960,83 @@ impl<'a> LowerCtx<'a> {
         h
     }
 
+    pub(crate) fn ensure_ty_vec2_u32(&mut self) -> naga::Handle<naga::Type> {
+        if let Some(h) = self.ty_vec2_u32 {
+            return h;
+        }
+        let h = add_type(
+            &mut self.module,
+            naga::TypeInner::Vector {
+                size: naga::VectorSize::Bi,
+                scalar: naga::Scalar::U32,
+            },
+            None,
+        );
+        self.ty_vec2_u32 = Some(h);
+        h
+    }
+
+    pub(crate) fn ensure_ty_arr_vec2_u32_dyn(&mut self) -> naga::Handle<naga::Type> {
+        if let Some(h) = self.ty_arr_vec2_u32_dyn {
+            return h;
+        }
+        let base = self.ensure_ty_vec2_u32();
+        let h = add_type(
+            &mut self.module,
+            naga::TypeInner::Array {
+                base,
+                size: naga::ArraySize::Dynamic,
+                stride: 8,
+            },
+            None,
+        );
+        self.ty_arr_vec2_u32_dyn = Some(h);
+        h
+    }
+
+    pub(crate) fn ensure_ty_arr_vec4_u32_dyn(&mut self) -> naga::Handle<naga::Type> {
+        if let Some(h) = self.ty_arr_vec4_u32_dyn {
+            return h;
+        }
+        let base = add_type(
+            &mut self.module,
+            naga::TypeInner::Vector {
+                size: naga::VectorSize::Quad,
+                scalar: naga::Scalar::U32,
+            },
+            None,
+        );
+        let h = add_type(
+            &mut self.module,
+            naga::TypeInner::Array {
+                base,
+                size: naga::ArraySize::Dynamic,
+                stride: 16,
+            },
+            None,
+        );
+        self.ty_arr_vec4_u32_dyn = Some(h);
+        h
+    }
+
+    pub(crate) fn ensure_ty_arr_f16_dyn(&mut self) -> naga::Handle<naga::Type> {
+        let base = self.ensure_ty_f16();
+        if let Some(h) = self.ty_arr_f16_dyn {
+            return h;
+        }
+        let h = add_type(
+            &mut self.module,
+            naga::TypeInner::Array {
+                base,
+                size: naga::ArraySize::Dynamic,
+                stride: 2,
+            },
+            None,
+        );
+        self.ty_arr_f16_dyn = Some(h);
+        h
+    }
+
     pub(super) fn build_module(&mut self) -> Result<(), AirError> {
         // 0. Static 4-byte pointer alignment analysis (enables word-offset pointer PHIs,
         // aligned 32-bit `llvm.memcpy`/`memset`/`memmove` copies, coalesced sub-word vector
@@ -945,6 +1046,7 @@ impl<'a> LowerCtx<'a> {
         // 1. Pre-scan pointer origins to detect which buffers / workgroup vars / textures / samplers are used.
         let mem_usage = self.prescan_memory_usage();
         self.immediate_candidates = self.analyze_immediate_candidates(&mem_usage);
+        self.storage_elem_kinds = self.analyze_storage_elem_kinds(&mem_usage);
         let gscan = self.prescan_graphics_resources();
 
         // 1b. Decide once whether static-workgroup MMA will use `_air2_mma_scratch`

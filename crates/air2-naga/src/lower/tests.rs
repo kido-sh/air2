@@ -16614,6 +16614,7 @@ fn pointer_bearing_aggregate_alloca_load_and_memcpy_preserve_write_and_atomic_pr
                 global: st_gv,
                 atomic: false,
                 read_only: false,
+                elem: super::StorageElemKind::U32,
             },
             PtrBase::Workgroup {
                 global: wg_gv,
@@ -17717,5 +17718,373 @@ fn real_apple_fixtures_validate_with_native_int64_and_float16_spirv() {
     assert!(
         total_validated >= 20,
         "expected >= 20 real Apple fixture shaders validated, got {total_validated}"
+    );
+}
+
+#[test]
+fn aligned_vec4_and_vec2_storage_buffers_emit_coalesced_vector_views() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_v4f32 = push_ty(&mut m, AirType::Vector { elem: ty_f32, len: 4 });
+    let ty_v4i32 = push_ty(&mut m, AirType::Vector { elem: ty_i32, len: 4 });
+    let ty_v2f32 = push_ty(&mut m, AirType::Vector { elem: ty_f32, len: 2 });
+    let ty_ptr_v4f32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_v4f32),
+            addr_space: 1,
+        },
+    );
+    let ty_ptr_v4i32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_v4i32),
+            addr_space: 1,
+        },
+    );
+    let ty_ptr_v2f32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_v2f32),
+            addr_space: 1,
+        },
+    );
+    let ty_ptr_f32 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![
+                ty_ptr_v4f32, // buf_0: aligned <4 x f32> -> array<vec4<u32>>
+                ty_ptr_v4i32, // buf_1: aligned <4 x i32> -> array<vec4<u32>>
+                ty_ptr_v2f32, // buf_2: aligned <2 x f32> -> array<vec2<u32>>
+                ty_ptr_v4f32, // buf_3: mixed <4 x f32> + scalar f32 -> array<u32>
+                ty_ptr_f32,   // buf_4: +4 byte misaligned <4 x f32> -> array<u32>
+                ty_i32,       // gid
+            ],
+            vararg: false,
+        },
+    );
+
+    m.module_values.push(AirValue { ty: ty_fn, kind: AirValueKind::Function(0) });
+    for c in 0..=5u64 {
+        m.module_values.push(AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(c)),
+        });
+    }
+    let c0 = 1;
+    let c1 = 2;
+    let c2 = 3;
+    let c3 = 4;
+    let c4 = 5;
+    let c5 = 6;
+
+    let base = m.module_values.len();
+    let (a_b0, a_b1, a_b2, a_b3, a_b4, a_gid) =
+        (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+    let mut local_values = vec![
+        AirValue { ty: ty_ptr_v4f32, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_v4i32, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_ptr_v2f32, kind: AirValueKind::Arg(2) },
+        AirValue { ty: ty_ptr_v4f32, kind: AirValueKind::Arg(3) },
+        AirValue { ty: ty_ptr_f32, kind: AirValueKind::Arg(4) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(5) },
+    ];
+    let mut push_inst_val = |ty: TypeId| -> ValueId {
+        let id = base + local_values.len();
+        local_values.push(AirValue { ty, kind: AirValueKind::Inst });
+        id
+    };
+
+    // buf_0: aligned <4 x f32> load + add + store
+    let p0 = push_inst_val(ty_ptr_v4f32);
+    let v0 = push_inst_val(ty_v4f32);
+    let v0_add = push_inst_val(ty_v4f32);
+    // buf_1: aligned <4 x i32> load + add + store
+    let p1 = push_inst_val(ty_ptr_v4i32);
+    let v1 = push_inst_val(ty_v4i32);
+    let v1_add = push_inst_val(ty_v4i32);
+    // buf_2: aligned <2 x f32> load + add + store
+    let p2 = push_inst_val(ty_ptr_v2f32);
+    let v2 = push_inst_val(ty_v2f32);
+    let v2_add = push_inst_val(ty_v2f32);
+    // buf_3: <4 x f32> load AND scalar f32 store (mixed -> must stay array<u32>)
+    let p3_vec = push_inst_val(ty_ptr_v4f32);
+    let v3 = push_inst_val(ty_v4f32);
+    let v3_lane = push_inst_val(ty_f32);
+    let p3_f32 = push_inst_val(ty_ptr_f32);
+    let p3_elem = push_inst_val(ty_ptr_f32);
+    // buf_4: base + 1 f32 (+4 bytes, misaligned for vec4) bitcast to <4 x f32>*
+    let p4_off = push_inst_val(ty_ptr_f32);
+    let p4_vec = push_inst_val(ty_ptr_v4f32);
+    let p4_idx = push_inst_val(ty_ptr_v4f32);
+    let v4 = push_inst_val(ty_v4f32);
+
+    let insts = vec![
+        AirInst::Gep { result: p0, ty: ty_ptr_v4f32, source_elem_ty: Some(ty_v4f32), base: a_b0, indices: vec![a_gid] },
+        AirInst::Load { result: v0, ty: ty_v4f32, ptr: p0, align: 16 },
+        AirInst::BinOp { result: v0_add, ty: ty_v4f32, op: BinOp::FAdd, lhs: v0, rhs: v0 },
+        AirInst::Store { ptr: p0, val: v0_add, align: 16 },
+
+        AirInst::Gep { result: p1, ty: ty_ptr_v4i32, source_elem_ty: Some(ty_v4i32), base: a_b1, indices: vec![a_gid] },
+        AirInst::Load { result: v1, ty: ty_v4i32, ptr: p1, align: 16 },
+        AirInst::BinOp { result: v1_add, ty: ty_v4i32, op: BinOp::Add, lhs: v1, rhs: v1 },
+        AirInst::Store { ptr: p1, val: v1_add, align: 16 },
+
+        AirInst::Gep { result: p2, ty: ty_ptr_v2f32, source_elem_ty: Some(ty_v2f32), base: a_b2, indices: vec![a_gid] },
+        AirInst::Load { result: v2, ty: ty_v2f32, ptr: p2, align: 8 },
+        AirInst::BinOp { result: v2_add, ty: ty_v2f32, op: BinOp::FAdd, lhs: v2, rhs: v2 },
+        AirInst::Store { ptr: p2, val: v2_add, align: 8 },
+
+        AirInst::Gep { result: p3_vec, ty: ty_ptr_v4f32, source_elem_ty: Some(ty_v4f32), base: a_b3, indices: vec![a_gid] },
+        AirInst::Load { result: v3, ty: ty_v4f32, ptr: p3_vec, align: 16 },
+        AirInst::ExtractElement { result: v3_lane, ty: ty_f32, vec: v3, index: c0 },
+        AirInst::Cast { result: p3_f32, ty: ty_ptr_f32, op: CastOp::BitCast, operand: a_b3 },
+        AirInst::Gep { result: p3_elem, ty: ty_ptr_f32, source_elem_ty: Some(ty_f32), base: p3_f32, indices: vec![a_gid] },
+        AirInst::Store { ptr: p3_elem, val: v3_lane, align: 4 },
+
+        AirInst::Gep { result: p4_off, ty: ty_ptr_f32, source_elem_ty: Some(ty_f32), base: a_b4, indices: vec![c1] },
+        AirInst::Cast { result: p4_vec, ty: ty_ptr_v4f32, op: CastOp::BitCast, operand: p4_off },
+        AirInst::Gep { result: p4_idx, ty: ty_ptr_v4f32, source_elem_ty: Some(ty_v4f32), base: p4_vec, indices: vec![a_gid] },
+        AirInst::Load { result: v4, ty: ty_v4f32, ptr: p4_idx, align: 4 },
+        AirInst::Store { ptr: p4_idx, val: v4, align: 4 },
+
+        AirInst::Ret { val: None },
+    ];
+
+    m.functions.push(AirFunction {
+        name: "coalesced_vec_storage_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_v4f32, ty_ptr_v4i32, ty_ptr_v2f32, ty_ptr_v4f32, ty_ptr_f32, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks: vec![AirBasicBlock { insts }],
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_nums: Vec<MdId> = [c0, c1, c2, c3, c4, c5]
+        .iter()
+        .map(|&v| add_md(AirMd::Value { ty: ty_i32, val: v }))
+        .collect();
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_gid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let mut arg_mds = Vec::new();
+    for i in 0..5usize {
+        let a = add_md(AirMd::Node(vec![
+            Some(m_nums[i]), Some(m_buf), Some(m_loc), Some(m_nums[i]), Some(m_rw), Some(m_as), Some(m_nums[1]),
+        ]));
+        arg_mds.push(Some(a));
+    }
+    let a5 = add_md(AirMd::Node(vec![Some(m_nums[5]), Some(m_gid)]));
+    arg_mds.push(Some(a5));
+    let args_md = add_md(AirMd::Node(arg_mds));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_kernel(&m, "coalesced_vec_storage_kernel", &CompileOptions::default())
+        .expect("coalesced vec storage lowering must succeed");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        wgsl.contains("var<storage, read_write> buf_0_: array<vec4<u32>>"),
+        "buf_0 (<4 x f32> aligned) should use array<vec4<u32>>:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("var<storage, read_write> buf_1_: array<vec4<u32>>"),
+        "buf_1 (<4 x i32> aligned) should use array<vec4<u32>>:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("var<storage, read_write> buf_2_: array<vec2<u32>>"),
+        "buf_2 (<2 x f32> aligned) should use array<vec2<u32>>:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("var<storage, read_write> buf_3_: array<u32>"),
+        "buf_3 (mixed vec4 + scalar) must fall back to array<u32>:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("var<storage, read_write> buf_4_: array<u32>"),
+        "buf_4 (+4B misaligned vec4) must fall back to array<u32>:\n{wgsl}"
+    );
+}
+
+#[test]
+fn native_16bit_storage_buffer_eliminates_atomics_for_scalar_half_stores() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_f16 = push_ty(&mut m, AirType::Half);
+    let ty_ptr_f16 = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_f16),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_f16, ty_ptr_f16, ty_i32],
+            vararg: false,
+        },
+    );
+
+    m.module_values.push(AirValue { ty: ty_fn, kind: AirValueKind::Function(0) });
+    m.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) });
+    m.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) });
+    m.module_values.push(AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) });
+    m.module_values.push(AirValue { ty: ty_f16, kind: AirValueKind::Const(AirConst::Float16(0x3C00)) });
+
+    let base = m.module_values.len();
+    let (v_in, v_out, v_gid, v_pin, v_pout, v_x, v_y) =
+        (base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6);
+    let local_values = vec![
+        AirValue { ty: ty_ptr_f16, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_f16, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+        AirValue { ty: ty_ptr_f16, kind: AirValueKind::Inst },
+        AirValue { ty: ty_ptr_f16, kind: AirValueKind::Inst },
+        AirValue { ty: ty_f16, kind: AirValueKind::Inst },
+        AirValue { ty: ty_f16, kind: AirValueKind::Inst },
+    ];
+    let blocks = vec![AirBasicBlock {
+        insts: vec![
+            AirInst::Gep { result: v_pin, ty: ty_ptr_f16, source_elem_ty: Some(ty_f16), base: v_in, indices: vec![v_gid] },
+            AirInst::Gep { result: v_pout, ty: ty_ptr_f16, source_elem_ty: Some(ty_f16), base: v_out, indices: vec![v_gid] },
+            AirInst::Load { result: v_x, ty: ty_f16, ptr: v_pin, align: 2 },
+            AirInst::BinOp { result: v_y, ty: ty_f16, op: BinOp::FAdd, lhs: v_x, rhs: 4 },
+            AirInst::Store { ptr: v_pout, val: v_y, align: 2 },
+            AirInst::Ret { val: None },
+        ],
+    }];
+    m.functions.push(AirFunction {
+        name: "scalar_half_storage_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_f16, ty_ptr_f16, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks,
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_ro = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_gid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_ro), Some(m_as), Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![
+        Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1),
+    ]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_gid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    // 1. Native f16 + 16-bit storage: zero atomics, array<f16> SSBOs, StorageBuffer16BitAccess only.
+    let opts_16bit = CompileOptions {
+        has_float16: true,
+        has_storage_16bit: true,
+        ..Default::default()
+    };
+    let lowered_16 =
+        lower_kernel(&m, "scalar_half_storage_kernel", &opts_16bit).expect("16-bit storage lower");
+    assert!(
+        lowered_16.bindings.iter().all(|b| !b.atomic),
+        "native 16-bit storage should eliminate atomic<u32> RMW on scalar half stores: {:?}",
+        lowered_16.bindings
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words = crate::to_spirv(&lowered_16).expect("16-bit storage to_spirv");
+        let caps = spv_capabilities(&words);
+        assert!(caps.contains(&9), "expected Float16 (9): {caps:?}");
+        assert!(caps.contains(&4433), "expected StorageBuffer16BitAccess (4433): {caps:?}");
+        assert!(!caps.contains(&4434), "unexpected UniformAndStorageBuffer16BitAccess (4434): {caps:?}");
+        assert!(!caps.contains(&4436), "unexpected StorageInputOutput16 (4436): {caps:?}");
+        let ops = collect_spv_opcodes(&words);
+        assert!(
+            !ops.contains(&227) && !ops.contains(&238) && !ops.contains(&239),
+            "native 16-bit storage must emit ZERO atomic ops"
+        );
+        validate_spirv_roundtrip_with_caps(&words, naga::valid::Capabilities::all(), true);
+    }
+
+    // 2. Native f16 WITHOUT 16-bit storage: output stays atomic<u32>, zero 4433/4434 caps.
+    let opts_f16_only = CompileOptions {
+        has_float16: true,
+        has_storage_16bit: false,
+        ..Default::default()
+    };
+    let lowered_f16 =
+        lower_kernel(&m, "scalar_half_storage_kernel", &opts_f16_only).expect("f16-only lower");
+    assert!(
+        lowered_f16.bindings.iter().any(|b| b.binding == 1 && b.atomic),
+        "without has_storage_16bit, scalar half store must keep atomic<u32>"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words = crate::to_spirv(&lowered_f16).expect("f16-only to_spirv");
+        let caps = spv_capabilities(&words);
+        assert!(caps.contains(&9), "expected Float16 (9): {caps:?}");
+        assert!(!caps.contains(&4433) && !caps.contains(&4434), "must strip 16-bit storage caps: {caps:?}");
+        validate_spirv_roundtrip_with_caps(&words, naga::valid::Capabilities::SHADER_FLOAT16, true);
+    }
+
+    // 3. Default conservative mode: valid WGSL + SPIR-V with f32 widening and zero 16-bit caps.
+    let lowered_compat =
+        lower_kernel(&m, "scalar_half_storage_kernel", &CompileOptions::default())
+            .expect("compat scalar half lower");
+    let _ = assert_valid_wgsl_and_spirv(
+        &lowered_compat,
+        naga::ShaderStage::Compute,
+        &lowered_compat.entry_point,
     );
 }

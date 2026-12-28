@@ -143,15 +143,18 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    /// Returns `Some(delta_mod_4)` when every dynamic GEP step is statically proven to be a
-    /// multiple of 4 bytes, so the GEP shifts alignment modulo 4 by `delta_mod_4` (`0..4`).
-    /// Returns `None` if any dynamic step has unknown modulo-4 alignment.
-    fn gep_step_align4_rem(
+    /// Returns `Some(delta_mod_m)` when every dynamic GEP step is statically proven to be a
+    /// multiple of `modulus` bytes (where `modulus` is a power of two <= 16), so the GEP shifts
+    /// alignment modulo `modulus` by `delta_mod_m` (`0..modulus`).
+    /// Returns `None` if any dynamic step has unknown modulo-`modulus` alignment.
+    fn gep_step_align_rem(
         &self,
         base_id: ValueId,
         source_elem_ty: Option<TypeId>,
         indices: &[ValueId],
+        modulus: u32,
     ) -> Option<u8> {
+        debug_assert!(modulus.is_power_of_two() && modulus <= 16);
         let mut probe_ty = match source_elem_ty {
             Some(t) => t,
             None => {
@@ -164,14 +167,14 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         };
-        let dyn_step_mod4_zero = |stride: u32, idx_val: ValueId| -> bool {
-            if (stride & 3) == 0 {
-                true
-            } else if (stride & 1) == 0 {
-                self.val_known_multiple_of(idx_val, 2, 0)
+        let dyn_step_mod_zero = |stride: u32, idx_val: ValueId| -> bool {
+            let g = if stride == 0 {
+                modulus
             } else {
-                self.val_known_multiple_of(idx_val, 4, 0)
-            }
+                (1u32 << stride.trailing_zeros()).min(modulus)
+            };
+            let req = modulus / g;
+            req <= 1 || self.val_known_multiple_of(idx_val, req, 0)
         };
         let mut acc_const: i64 = 0;
         for (step, &idx_val) in indices.iter().enumerate() {
@@ -179,7 +182,7 @@ impl<'a> LowerCtx<'a> {
                 let (stride, _) = self.air.type_layout(probe_ty, 0).ok()?;
                 if let Some(cidx) = self.const_i64(idx_val) {
                     acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
-                } else if !dyn_step_mod4_zero(stride, idx_val) {
+                } else if !dyn_step_mod_zero(stride, idx_val) {
                     return None;
                 }
             } else {
@@ -195,7 +198,7 @@ impl<'a> LowerCtx<'a> {
                         let (stride, _) = self.air.type_layout(elem, 0).ok()?;
                         if let Some(cidx) = self.const_i64(idx_val) {
                             acc_const = acc_const.wrapping_add(cidx.wrapping_mul(stride as i64));
-                        } else if !dyn_step_mod4_zero(stride, idx_val) {
+                        } else if !dyn_step_mod_zero(stride, idx_val) {
                             return None;
                         }
                         probe_ty = elem;
@@ -204,7 +207,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
-        Some((acc_const & 3) as u8)
+        Some((acc_const & i64::from(modulus - 1)) as u8)
     }
 
     /// Returns true when a memory access through `ptr` with LLVM alignment `align` is guaranteed
@@ -484,11 +487,18 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Monotone fixed-point dataflow analysis proving pointer alignment modulo 4.
-    /// Returns `(ptr_align4, ptr_misaligned4)`:
-    /// - `ptr_align4`: pointer ValueIds guaranteed 4-byte aligned on every execution path.
-    /// - `ptr_misaligned4`: pointer ValueIds with a statically known non-multiple-of-4 constant
-    ///   offset on at least one path (prevents trusting an inaccurate `align >= 4` annotation).
     pub(super) fn compute_ptr_align4(&self) -> (BTreeSet<ValueId>, BTreeSet<ValueId>) {
+        self.compute_ptr_align_mod(4)
+    }
+
+    /// Monotone fixed-point dataflow analysis proving pointer alignment modulo `modulus`
+    /// (`modulus` power of two in `2..=16`). Returns `(aligned, misaligned)`.
+    pub(super) fn compute_ptr_align_mod(
+        &self,
+        modulus: u32,
+    ) -> (BTreeSet<ValueId>, BTreeSet<ValueId>) {
+        debug_assert!(modulus.is_power_of_two() && (2..=16).contains(&modulus));
+        let mod_mask = (modulus - 1) as u8;
         let join = |a: Option<PtrAlign4>, b: Option<PtrAlign4>| -> Option<PtrAlign4> {
             match (a, b) {
                 (None, x) | (x, None) => x,
@@ -506,7 +516,7 @@ impl<'a> LowerCtx<'a> {
         };
         let apply_gep = |base_st: Option<PtrAlign4>, step_rem: Option<u8>| -> Option<PtrAlign4> {
             match (base_st, step_rem) {
-                (Some(PtrAlign4::Exact(b)), Some(d)) => Some(PtrAlign4::Exact((b + d) & 3)),
+                (Some(PtrAlign4::Exact(b)), Some(d)) => Some(PtrAlign4::Exact((b + d) & mod_mask)),
                 (Some(PtrAlign4::Misaligned), _) => Some(PtrAlign4::Misaligned),
                 (Some(PtrAlign4::Unknown), _) => Some(PtrAlign4::Unknown),
                 (Some(PtrAlign4::Exact(_)), None) => Some(PtrAlign4::Unknown),
@@ -520,16 +530,18 @@ impl<'a> LowerCtx<'a> {
         let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
         let mut ptr_parents: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
 
-        // Roots guaranteed 4-byte aligned (entry buffer args start at byte offset 0;
-        // helper pointer params inherit exact/word/dynamic alignment from their PtrInfo offset).
         for (i, &pty) in self.func.param_tys.iter().enumerate() {
             if matches!(self.air.get_type(pty), Ok(AirType::Pointer { .. })) {
                 let vid = self.func.arg_value_base + i;
                 let init_st = if self.is_helper_fn {
                     match self.ptr_info.get(&vid).map(|p| p.offset) {
-                        Some(ByteOffset::Const(c)) => PtrAlign4::Exact((c & 3) as u8),
-                        Some(ByteOffset::WordDynamic(_)) => PtrAlign4::Exact(0),
-                        Some(ByteOffset::Dynamic(_)) | None => PtrAlign4::Unknown,
+                        Some(ByteOffset::Const(c)) => {
+                            PtrAlign4::Exact((c & i64::from(mod_mask)) as u8)
+                        }
+                        Some(ByteOffset::WordDynamic(_)) if modulus <= 4 => PtrAlign4::Exact(0),
+                        Some(ByteOffset::WordDynamic(_)) | Some(ByteOffset::Dynamic(_)) | None => {
+                            PtrAlign4::Unknown
+                        }
                     }
                 } else {
                     PtrAlign4::Exact(0)
@@ -691,7 +703,7 @@ impl<'a> LowerCtx<'a> {
                         indices,
                     }) => apply_gep(
                         state.get(base).copied().flatten(),
-                        self.gep_step_align4_rem(*base, *source_elem_ty, indices),
+                        self.gep_step_align_rem(*base, *source_elem_ty, indices, modulus),
                     ),
                     AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
                         state.get(val).copied().flatten()
@@ -718,7 +730,7 @@ impl<'a> LowerCtx<'a> {
                         } => {
                             let next = apply_gep(
                                 state.get(base).copied().flatten(),
-                                self.gep_step_align4_rem(*base, *source_elem_ty, indices),
+                                self.gep_step_align_rem(*base, *source_elem_ty, indices, modulus),
                             );
                             let cur = state.get(result).copied().flatten();
                             let merged = join(cur, next);
@@ -1582,6 +1594,322 @@ impl<'a> LowerCtx<'a> {
         false
     }
 
+    /// Classify entry storage buffers eligible for coalesced aligned `vec4<u32>` / `vec2<u32>`
+    /// or native `f16` storage views instead of generic byte-addressable `array<u32>`.
+    ///
+    /// A storage buffer is promoted ONLY when write/atomic provenance is closed, the buffer never
+    /// participates in multi-origin pointer merges (`PtrBase::Multi`), allocas/aggregates, atomics,
+    /// `PtrToInt`, `llvm.mem*`, `simdgroup_matrix`, or helper calls, and EVERY load and store
+    /// targeting it has a matching homogeneous type and alignment.
+    pub(super) fn analyze_storage_elem_kinds(
+        &self,
+        mem_usage: &MemoryUsagePrescan,
+    ) -> HashMap<ValueId, super::StorageElemKind> {
+        use super::StorageElemKind;
+        if self.is_helper_fn
+            || mem_usage.has_unknown_write_provenance
+            || mem_usage.has_unknown_atomic_provenance
+        {
+            return HashMap::new();
+        }
+
+        #[derive(Clone, Copy)]
+        struct CandidateState {
+            has_access: bool,
+            can_vec4: bool,
+            can_vec2: bool,
+            can_f16: bool,
+            disqualified: bool,
+        }
+
+        let allow_f16_storage = self.use_native_f16() && self.options.has_storage_16bit;
+        let mut candidates: HashMap<ValueId, CandidateState> = HashMap::new();
+        for (i, arg_kind) in self.entry_meta.args.iter().enumerate() {
+            let ShaderArgKind::Buffer(meta) = arg_kind else {
+                continue;
+            };
+            let arg_val_id = self.func.arg_value_base + i;
+            if meta.addr_space == 3
+                || !mem_usage.accessed.contains(&arg_val_id)
+                || self.immediate_candidates.contains_key(&arg_val_id)
+            {
+                continue;
+            }
+            if let Some(pred_gv) = meta.fc_predicate_global {
+                if self.is_fc_predicate_statically_false(pred_gv) {
+                    continue;
+                }
+            }
+            candidates.insert(
+                arg_val_id,
+                CandidateState {
+                    has_access: false,
+                    can_vec4: true,
+                    can_vec2: true,
+                    can_f16: allow_f16_storage,
+                    disqualified: false,
+                },
+            );
+        }
+        if candidates.is_empty() {
+            return HashMap::new();
+        }
+
+        // Build direct pointer provenance graph (without alloca/aggregate merges; any pointer
+        // escaping into an alloca, aggregate, or multi-root merge disqualifies its root).
+        let mut parent: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        for bb in &self.func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    AirInst::Gep { result, base, .. } => {
+                        parent.entry(*result).or_default().push(*base);
+                    }
+                    AirInst::Cast {
+                        result,
+                        op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                        operand,
+                        ..
+                    } => {
+                        parent.entry(*result).or_default().push(*operand);
+                    }
+                    AirInst::Freeze { result, val, .. } => {
+                        parent.entry(*result).or_default().push(*val);
+                    }
+                    AirInst::Phi {
+                        result, incoming, ..
+                    } => {
+                        let e = parent.entry(*result).or_default();
+                        for &(v, _) in incoming {
+                            e.push(v);
+                        }
+                    }
+                    AirInst::Select {
+                        result,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        let e = parent.entry(*result).or_default();
+                        e.push(*true_val);
+                        e.push(*false_val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mod_val_count = self.air.module_values.len();
+        for (vid, v) in self
+            .air
+            .module_values
+            .iter()
+            .enumerate()
+            .chain(
+                self.func
+                    .local_values
+                    .iter()
+                    .enumerate()
+                    .map(|(li, v)| (mod_val_count + li, v)),
+            )
+        {
+            match &v.kind {
+                AirValueKind::Const(AirConst::ConstGep { base, .. }) => {
+                    parent.entry(vid).or_default().push(*base);
+                }
+                AirValueKind::Const(AirConst::ConstCast { val, .. }) => {
+                    parent.entry(vid).or_default().push(*val);
+                }
+                _ => {}
+            }
+        }
+
+        let find_roots = |start: ValueId| -> Vec<ValueId> {
+            let mut roots = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![start];
+            while let Some(v) = stack.pop() {
+                if !seen.insert(v) {
+                    continue;
+                }
+                if let Some(ps) = parent.get(&v) {
+                    for &p in ps {
+                        stack.push(p);
+                    }
+                } else {
+                    roots.push(v);
+                }
+            }
+            roots
+        };
+
+        let (align16, misaligned16) = self.compute_ptr_align_mod(16);
+        let (align8, misaligned8) = self.compute_ptr_align_mod(8);
+        let (align2, misaligned2) = if allow_f16_storage {
+            self.compute_ptr_align_mod(2)
+        } else {
+            (BTreeSet::new(), BTreeSet::new())
+        };
+
+        let disqualify_roots = |cands: &mut HashMap<ValueId, CandidateState>, vid: ValueId| {
+            for r in find_roots(vid) {
+                if let Some(st) = cands.get_mut(&r) {
+                    st.disqualified = true;
+                }
+            }
+        };
+
+        let check_access = |cands: &mut HashMap<ValueId, CandidateState>,
+                                ptr: ValueId,
+                                ty_id: TypeId,
+                                align: u32| {
+            let roots = find_roots(ptr);
+            if roots.len() != 1 {
+                for r in roots {
+                    if let Some(st) = cands.get_mut(&r) {
+                        st.disqualified = true;
+                    }
+                }
+                return;
+            }
+            let Some(st) = cands.get_mut(&roots[0]) else {
+                return;
+            };
+            if st.disqualified {
+                return;
+            }
+            st.has_access = true;
+            let ty = match self.air.get_type(ty_id) {
+                Ok(t) => t,
+                Err(_) => {
+                    st.disqualified = true;
+                    return;
+                }
+            };
+            let is_a16 = align16.contains(&ptr) || (align >= 16 && !misaligned16.contains(&ptr));
+            let is_a8 = align8.contains(&ptr) || (align >= 8 && !misaligned8.contains(&ptr));
+            let is_a2 = align2.contains(&ptr) || (align >= 2 && !misaligned2.contains(&ptr));
+
+            let ok_vec4 = is_a16
+                && matches!(
+                    ty,
+                    AirType::Vector { elem, len: 4 }
+                        if matches!(self.air.get_type(*elem), Ok(AirType::Float | AirType::Int(32)))
+                );
+            let ok_vec2 = is_a8
+                && match ty {
+                    AirType::Vector { elem, len: 2 } => {
+                        matches!(self.air.get_type(*elem), Ok(AirType::Float | AirType::Int(32)))
+                    }
+                    AirType::Vector { elem, len: 4 } => {
+                        matches!(self.air.get_type(*elem), Ok(AirType::Half))
+                    }
+                    _ => false,
+                };
+            let ok_f16 = allow_f16_storage
+                && is_a2
+                && match ty {
+                    AirType::Half => true,
+                    AirType::Vector { elem, len } => {
+                        matches!(*len, 2..=4 | 8)
+                            && matches!(self.air.get_type(*elem), Ok(AirType::Half))
+                    }
+                    _ => false,
+                };
+
+            st.can_vec4 &= ok_vec4;
+            st.can_vec2 &= ok_vec2;
+            st.can_f16 &= ok_f16;
+            if !st.can_vec4 && !st.can_vec2 && !st.can_f16 {
+                st.disqualified = true;
+            }
+        };
+
+        for bb in &self.func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    AirInst::Load { ty, ptr, align, .. } => {
+                        check_access(&mut candidates, *ptr, *ty, *align);
+                    }
+                    AirInst::Store { ptr, val, align } => {
+                        if let Ok(v) = self.air.resolve_value(self.func, *val) {
+                            if matches!(self.air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
+                                disqualify_roots(&mut candidates, *val);
+                            }
+                            check_access(&mut candidates, *ptr, v.ty, *align);
+                        } else {
+                            disqualify_roots(&mut candidates, *ptr);
+                        }
+                    }
+                    AirInst::AtomicRmw { ptr, .. } => {
+                        disqualify_roots(&mut candidates, *ptr);
+                    }
+                    AirInst::Call { args, .. } => {
+                        for &a in args {
+                            disqualify_roots(&mut candidates, a);
+                        }
+                    }
+                    AirInst::Cast {
+                        op: CastOp::PtrToInt,
+                        operand,
+                        ..
+                    } => {
+                        disqualify_roots(&mut candidates, *operand);
+                    }
+                    AirInst::InsertValue { elem, .. } => {
+                        disqualify_roots(&mut candidates, *elem);
+                    }
+                    AirInst::Phi { incoming, .. } => {
+                        let mut distinct = BTreeSet::new();
+                        for &(v, _) in incoming {
+                            for r in find_roots(v) {
+                                distinct.insert(r);
+                            }
+                        }
+                        if distinct.len() > 1 {
+                            for r in distinct {
+                                if let Some(st) = candidates.get_mut(&r) {
+                                    st.disqualified = true;
+                                }
+                            }
+                        }
+                    }
+                    AirInst::Select {
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        let mut distinct = BTreeSet::new();
+                        for r in find_roots(*true_val).into_iter().chain(find_roots(*false_val)) {
+                            distinct.insert(r);
+                        }
+                        if distinct.len() > 1 {
+                            for r in distinct {
+                                if let Some(st) = candidates.get_mut(&r) {
+                                    st.disqualified = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut result = HashMap::new();
+        for (root, st) in candidates {
+            if st.disqualified || !st.has_access {
+                continue;
+            }
+            if st.can_vec4 {
+                result.insert(root, StorageElemKind::Vec4U32);
+            } else if st.can_vec2 {
+                result.insert(root, StorageElemKind::Vec2U32);
+            } else if st.can_f16 {
+                result.insert(root, StorageElemKind::F16);
+            }
+        }
+        result
+    }
+
     /// Returns true when `<len x elem>` is a sub-word vector whose total byte size is a non-zero
     /// multiple of 4 bytes and is lowered via coalesced 32-bit word packing/unpacking when
     /// 4-byte aligned (`<4k x i8>`, `<2k x i16>`, `<2k x half>`, `<2k x bfloat>`).
@@ -1826,10 +2154,16 @@ impl<'a> LowerCtx<'a> {
                     return Ok(());
                 }
             }
-            let is_atomic = atomic_roots.contains(&arg_val_id)
-                || (mem_usage.has_unknown_atomic_provenance
-                    && meta.addr_space == 1
-                    && meta.is_writable);
+            let elem_kind = self
+                .storage_elem_kinds
+                .get(&arg_val_id)
+                .copied()
+                .unwrap_or(super::StorageElemKind::U32);
+            let is_atomic = elem_kind == super::StorageElemKind::U32
+                && (atomic_roots.contains(&arg_val_id)
+                    || (mem_usage.has_unknown_atomic_provenance
+                        && meta.addr_space == 1
+                        && meta.is_writable));
             let is_written = written_roots.contains(&arg_val_id);
             // Read-only storage buffers (`var<storage, read>` / SPIR-V `NonWritable`) are uniform
             // in WGSL, avoid unnecessary storage write barriers on Vulkan, and are required in
@@ -1846,10 +2180,17 @@ impl<'a> LowerCtx<'a> {
             } else {
                 naga::StorageAccess::LOAD | naga::StorageAccess::STORE
             };
-            let arr_ty = if is_atomic && !read_only {
-                self.ty_arr_atomic_u32_dyn
-            } else {
-                self.ty_arr_u32_dyn
+            let arr_ty = match elem_kind {
+                super::StorageElemKind::U32 => {
+                    if is_atomic && !read_only {
+                        self.ty_arr_atomic_u32_dyn
+                    } else {
+                        self.ty_arr_u32_dyn
+                    }
+                }
+                super::StorageElemKind::Vec2U32 => self.ensure_ty_arr_vec2_u32_dyn(),
+                super::StorageElemKind::Vec4U32 => self.ensure_ty_arr_vec4_u32_dyn(),
+                super::StorageElemKind::F16 => self.ensure_ty_arr_f16_dyn(),
             };
             let gv = self.module.global_variables.append(
                 naga::GlobalVariable {
@@ -1875,6 +2216,7 @@ impl<'a> LowerCtx<'a> {
                 global: gv,
                 atomic: is_atomic && !read_only,
                 read_only,
+                elem: elem_kind,
             };
             self.ptr_bases.insert(arg_val_id, base);
             self.ptr_info.insert(

@@ -7,7 +7,7 @@ use air2_core::air_ir::{AirType, AtomicRmwOp, TypeId};
 use air2_core::error::AirError;
 
 use super::{
-    ByteOffset, LowerCtx, PtrBase, PtrInfo, MAX_NAGA_EXPRS, MAX_RECURSION_DEPTH,
+    ByteOffset, LowerCtx, PtrBase, PtrInfo, StorageElemKind, MAX_NAGA_EXPRS, MAX_RECURSION_DEPTH,
     MAX_UNROLLED_AGG_ELEMS, U16_MASK, U8_MASK,
 };
 
@@ -442,6 +442,11 @@ impl<'a> LowerCtx<'a> {
             let nty = self.lower_value_type(ty_id)?;
             return Ok(self.add_pre_emit(naga::Expression::ZeroValue(nty)));
         }
+        if let PtrBase::Storage { global, elem, .. } = pinfo.base {
+            if elem != StorageElemKind::U32 {
+                return self.emit_typed_storage_load(global, elem, pinfo.offset, ty_id, out);
+            }
+        }
 
         match self.air.get_type(ty_id)?.clone() {
             AirType::Int(1) => {
@@ -718,6 +723,22 @@ impl<'a> LowerCtx<'a> {
         if pinfo.base == PtrBase::DisabledFc {
             return Ok(());
         }
+        if let PtrBase::Storage {
+            global,
+            read_only,
+            elem,
+            ..
+        } = pinfo.base
+        {
+            if elem != StorageElemKind::U32 {
+                if read_only {
+                    return Err(AirError::Lower(
+                        "store into read-only buffer/constant".to_string(),
+                    ));
+                }
+                return self.emit_typed_storage_store(global, elem, pinfo.offset, ty_id, val, out);
+            }
+        }
         match self.air.get_type(ty_id)?.clone() {
             AirType::Int(1) => {
                 let cond = self.coerce_to_bool_scalar(val, out);
@@ -894,6 +915,13 @@ impl<'a> LowerCtx<'a> {
                     "dynamic indexing into immediate buffer is unsupported".to_string(),
                 )),
             };
+        }
+        if let PtrBase::Storage { elem, .. } = base {
+            if elem != StorageElemKind::U32 {
+                return Err(AirError::Lower(format!(
+                    "internal error: word_ptr_expr called on typed storage buffer ({elem:?})"
+                )));
+            }
         }
         let base_expr = match base {
             PtrBase::Storage { global, .. }
@@ -1141,6 +1169,542 @@ impl<'a> LowerCtx<'a> {
             base
         } else {
             self.add_byte_offset(base, ByteOffset::Const(i64::from(word_idx * 4)), out)
+        }
+    }
+
+    fn storage_typed_ptr_expr(
+        &mut self,
+        global: naga::Handle<naga::GlobalVariable>,
+        elem: StorageElemKind,
+        offset: ByteOffset,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let base_expr = self.add_pre_emit(naga::Expression::GlobalVariable(global));
+        match elem {
+            StorageElemKind::Vec4U32 => match offset {
+                ByteOffset::Const(c) => {
+                    if (c & 15) != 0 {
+                        return Err(AirError::Lower(format!(
+                            "misaligned constant byte offset {c} for vec4<u32> storage buffer"
+                        )));
+                    }
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: base_expr,
+                            index: (c >> 4) as u32,
+                        },
+                    ))
+                }
+                ByteOffset::WordDynamic(w) => {
+                    let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
+                    let idx = self.emit_u32_bin(naga::BinaryOperator::ShiftRight, w, c2, out);
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::Access {
+                            base: base_expr,
+                            index: idx,
+                        },
+                    ))
+                }
+                ByteOffset::Dynamic(d) => {
+                    let c4 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(4)));
+                    let idx = self.emit_u32_bin(naga::BinaryOperator::ShiftRight, d, c4, out);
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::Access {
+                            base: base_expr,
+                            index: idx,
+                        },
+                    ))
+                }
+            },
+            StorageElemKind::Vec2U32 => match offset {
+                ByteOffset::Const(c) => {
+                    if (c & 7) != 0 {
+                        return Err(AirError::Lower(format!(
+                            "misaligned constant byte offset {c} for vec2<u32> storage buffer"
+                        )));
+                    }
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: base_expr,
+                            index: (c >> 3) as u32,
+                        },
+                    ))
+                }
+                ByteOffset::WordDynamic(w) => {
+                    let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                    let idx = self.emit_u32_bin(naga::BinaryOperator::ShiftRight, w, c1, out);
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::Access {
+                            base: base_expr,
+                            index: idx,
+                        },
+                    ))
+                }
+                ByteOffset::Dynamic(d) => {
+                    let c3 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(3)));
+                    let idx = self.emit_u32_bin(naga::BinaryOperator::ShiftRight, d, c3, out);
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::Access {
+                            base: base_expr,
+                            index: idx,
+                        },
+                    ))
+                }
+            },
+            StorageElemKind::F16 => match offset {
+                ByteOffset::Const(c) => {
+                    if (c & 1) != 0 {
+                        return Err(AirError::Lower(format!(
+                            "misaligned constant byte offset {c} for f16 storage buffer"
+                        )));
+                    }
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: base_expr,
+                            index: (c >> 1) as u32,
+                        },
+                    ))
+                }
+                ByteOffset::WordDynamic(w) => {
+                    let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                    let idx = self.emit_u32_bin(naga::BinaryOperator::ShiftLeft, w, c1, out);
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::Access {
+                            base: base_expr,
+                            index: idx,
+                        },
+                    ))
+                }
+                ByteOffset::Dynamic(d) => {
+                    let c1 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                    let idx = self.emit_u32_bin(naga::BinaryOperator::ShiftRight, d, c1, out);
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::Access {
+                            base: base_expr,
+                            index: idx,
+                        },
+                    ))
+                }
+            },
+            StorageElemKind::U32 => Err(AirError::Lower(
+                "internal error: storage_typed_ptr_expr called for U32".to_string(),
+            )),
+        }
+    }
+
+    fn emit_typed_storage_load(
+        &mut self,
+        global: naga::Handle<naga::GlobalVariable>,
+        elem: StorageElemKind,
+        offset: ByteOffset,
+        ty_id: TypeId,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        match elem {
+            StorageElemKind::Vec4U32 => {
+                let ptr = self.storage_typed_ptr_expr(global, elem, offset, out)?;
+                let raw = self.emit_expr(out, naga::Expression::Load { pointer: ptr });
+                match self.air.get_type(ty_id)?.clone() {
+                    AirType::Vector { elem: ety, len: 4 } => match self.air.get_type(ety)? {
+                        AirType::Float => Ok(self.bitcast_kind(raw, naga::ScalarKind::Float, out)),
+                        AirType::Int(32) => Ok(raw),
+                        other => Err(AirError::Lower(format!(
+                            "unexpected vec4<u32> storage load element {other:?}"
+                        ))),
+                    },
+                    other => Err(AirError::Lower(format!(
+                        "unexpected vec4<u32> storage load type {other:?}"
+                    ))),
+                }
+            }
+            StorageElemKind::Vec2U32 => {
+                let ptr = self.storage_typed_ptr_expr(global, elem, offset, out)?;
+                let raw = self.emit_expr(out, naga::Expression::Load { pointer: ptr });
+                match self.air.get_type(ty_id)?.clone() {
+                    AirType::Vector { elem: ety, len: 2 } => match self.air.get_type(ety)? {
+                        AirType::Float => Ok(self.bitcast_kind(raw, naga::ScalarKind::Float, out)),
+                        AirType::Int(32) => Ok(raw),
+                        other => Err(AirError::Lower(format!(
+                            "unexpected vec2<u32> storage load element {other:?}"
+                        ))),
+                    },
+                    AirType::Vector { elem: ety, len: 4 }
+                        if matches!(self.air.get_type(ety)?, AirType::Half) =>
+                    {
+                        let w0 = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: raw,
+                                index: 0,
+                            },
+                        );
+                        let w1 = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: raw,
+                                index: 1,
+                            },
+                        );
+                        let p0 = self.unpack_u32_to_half_pair(w0, out);
+                        let p1 = self.unpack_u32_to_half_pair(w1, out);
+                        let mut comps = Vec::with_capacity(4);
+                        for p in [p0, p1] {
+                            for lane in 0..2 {
+                                comps.push(self.emit_expr(
+                                    out,
+                                    naga::Expression::AccessIndex {
+                                        base: p,
+                                        index: lane,
+                                    },
+                                ));
+                            }
+                        }
+                        let nty = self.lower_value_type(ty_id)?;
+                        Ok(self.emit_expr(
+                            out,
+                            naga::Expression::Compose {
+                                ty: nty,
+                                components: comps,
+                            },
+                        ))
+                    }
+                    other => Err(AirError::Lower(format!(
+                        "unexpected vec2<u32> storage load type {other:?}"
+                    ))),
+                }
+            }
+            StorageElemKind::F16 => match self.air.get_type(ty_id)?.clone() {
+                AirType::Half => {
+                    let ptr = self.storage_typed_ptr_expr(global, elem, offset, out)?;
+                    Ok(self.emit_expr(out, naga::Expression::Load { pointer: ptr }))
+                }
+                AirType::Vector { elem: ety, len }
+                    if matches!(self.air.get_type(ety)?, AirType::Half) =>
+                {
+                    let base_expr = self.add_pre_emit(naga::Expression::GlobalVariable(global));
+                    let nty = self.lower_value_type(ty_id)?;
+                    let mut comps = Vec::with_capacity(len as usize);
+                    match offset {
+                        ByteOffset::Const(c) => {
+                            if (c & 1) != 0 {
+                                return Err(AirError::Lower(format!(
+                                    "misaligned constant byte offset {c} for f16 vector load"
+                                )));
+                            }
+                            let base_idx = (c >> 1) as u32;
+                            for i in 0..len {
+                                let ptr = self.emit_expr(
+                                    out,
+                                    naga::Expression::AccessIndex {
+                                        base: base_expr,
+                                        index: base_idx.wrapping_add(i),
+                                    },
+                                );
+                                comps.push(self.emit_expr(
+                                    out,
+                                    naga::Expression::Load { pointer: ptr },
+                                ));
+                            }
+                        }
+                        ByteOffset::WordDynamic(w) => {
+                            let c1 =
+                                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                            let base_idx =
+                                self.emit_u32_bin(naga::BinaryOperator::ShiftLeft, w, c1, out);
+                            for i in 0..len {
+                                let idx = if i == 0 {
+                                    base_idx
+                                } else {
+                                    let ci = self.add_pre_emit(naga::Expression::Literal(
+                                        naga::Literal::U32(i),
+                                    ));
+                                    self.emit_u32_bin(naga::BinaryOperator::Add, base_idx, ci, out)
+                                };
+                                let ptr = self.emit_expr(
+                                    out,
+                                    naga::Expression::Access {
+                                        base: base_expr,
+                                        index: idx,
+                                    },
+                                );
+                                comps.push(self.emit_expr(
+                                    out,
+                                    naga::Expression::Load { pointer: ptr },
+                                ));
+                            }
+                        }
+                        ByteOffset::Dynamic(d) => {
+                            let c1 =
+                                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                            let base_idx =
+                                self.emit_u32_bin(naga::BinaryOperator::ShiftRight, d, c1, out);
+                            for i in 0..len {
+                                let idx = if i == 0 {
+                                    base_idx
+                                } else {
+                                    let ci = self.add_pre_emit(naga::Expression::Literal(
+                                        naga::Literal::U32(i),
+                                    ));
+                                    self.emit_u32_bin(naga::BinaryOperator::Add, base_idx, ci, out)
+                                };
+                                let ptr = self.emit_expr(
+                                    out,
+                                    naga::Expression::Access {
+                                        base: base_expr,
+                                        index: idx,
+                                    },
+                                );
+                                comps.push(self.emit_expr(
+                                    out,
+                                    naga::Expression::Load { pointer: ptr },
+                                ));
+                            }
+                        }
+                    }
+                    Ok(self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: nty,
+                            components: comps,
+                        },
+                    ))
+                }
+                other => Err(AirError::Lower(format!(
+                    "unexpected f16 storage load type {other:?}"
+                ))),
+            },
+            StorageElemKind::U32 => Err(AirError::Lower(
+                "internal error: emit_typed_storage_load called for U32".to_string(),
+            )),
+        }
+    }
+
+    fn emit_typed_storage_store(
+        &mut self,
+        global: naga::Handle<naga::GlobalVariable>,
+        elem: StorageElemKind,
+        offset: ByteOffset,
+        ty_id: TypeId,
+        val: naga::Handle<naga::Expression>,
+        out: &mut naga::Block,
+    ) -> Result<(), AirError> {
+        match elem {
+            StorageElemKind::Vec4U32 => {
+                let ptr = self.storage_typed_ptr_expr(global, elem, offset, out)?;
+                let stored = match self.air.get_type(ty_id)?.clone() {
+                    AirType::Vector { elem: ety, len: 4 } => match self.air.get_type(ety)? {
+                        AirType::Float => self.bitcast_kind(val, naga::ScalarKind::Uint, out),
+                        AirType::Int(32) => val,
+                        other => {
+                            return Err(AirError::Lower(format!(
+                                "unexpected vec4<u32> storage store element {other:?}"
+                            )));
+                        }
+                    },
+                    other => {
+                        return Err(AirError::Lower(format!(
+                            "unexpected vec4<u32> storage store type {other:?}"
+                        )));
+                    }
+                };
+                out.push(
+                    naga::Statement::Store {
+                        pointer: ptr,
+                        value: stored,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                Ok(())
+            }
+            StorageElemKind::Vec2U32 => {
+                let ptr = self.storage_typed_ptr_expr(global, elem, offset, out)?;
+                let stored = match self.air.get_type(ty_id)?.clone() {
+                    AirType::Vector { elem: ety, len: 2 } => match self.air.get_type(ety)? {
+                        AirType::Float => self.bitcast_kind(val, naga::ScalarKind::Uint, out),
+                        AirType::Int(32) => val,
+                        other => {
+                            return Err(AirError::Lower(format!(
+                                "unexpected vec2<u32> storage store element {other:?}"
+                            )));
+                        }
+                    },
+                    AirType::Vector { elem: ety, len: 4 }
+                        if matches!(self.air.get_type(ety)?, AirType::Half) =>
+                    {
+                        let l0 = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex { base: val, index: 0 },
+                        );
+                        let l1 = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex { base: val, index: 1 },
+                        );
+                        let l2 = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex { base: val, index: 2 },
+                        );
+                        let l3 = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex { base: val, index: 3 },
+                        );
+                        let w0 = self.pack_half_pair_to_u32(l0, l1, out);
+                        let w1 = self.pack_half_pair_to_u32(l2, l3, out);
+                        let ty_v2u = self.ensure_ty_vec2_u32();
+                        self.emit_expr(
+                            out,
+                            naga::Expression::Compose {
+                                ty: ty_v2u,
+                                components: vec![w0, w1],
+                            },
+                        )
+                    }
+                    other => {
+                        return Err(AirError::Lower(format!(
+                            "unexpected vec2<u32> storage store type {other:?}"
+                        )));
+                    }
+                };
+                out.push(
+                    naga::Statement::Store {
+                        pointer: ptr,
+                        value: stored,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                Ok(())
+            }
+            StorageElemKind::F16 => match self.air.get_type(ty_id)?.clone() {
+                AirType::Half => {
+                    let ptr = self.storage_typed_ptr_expr(global, elem, offset, out)?;
+                    out.push(
+                        naga::Statement::Store {
+                            pointer: ptr,
+                            value: val,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    Ok(())
+                }
+                AirType::Vector { elem: ety, len }
+                    if matches!(self.air.get_type(ety)?, AirType::Half) =>
+                {
+                    let base_expr = self.add_pre_emit(naga::Expression::GlobalVariable(global));
+                    match offset {
+                        ByteOffset::Const(c) => {
+                            if (c & 1) != 0 {
+                                return Err(AirError::Lower(format!(
+                                    "misaligned constant byte offset {c} for f16 vector store"
+                                )));
+                            }
+                            let base_idx = (c >> 1) as u32;
+                            for i in 0..len {
+                                let lane = self.emit_expr(
+                                    out,
+                                    naga::Expression::AccessIndex { base: val, index: i },
+                                );
+                                let ptr = self.emit_expr(
+                                    out,
+                                    naga::Expression::AccessIndex {
+                                        base: base_expr,
+                                        index: base_idx.wrapping_add(i),
+                                    },
+                                );
+                                out.push(
+                                    naga::Statement::Store {
+                                        pointer: ptr,
+                                        value: lane,
+                                    },
+                                    naga::Span::UNDEFINED,
+                                );
+                            }
+                        }
+                        ByteOffset::WordDynamic(w) => {
+                            let c1 =
+                                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                            let base_idx =
+                                self.emit_u32_bin(naga::BinaryOperator::ShiftLeft, w, c1, out);
+                            for i in 0..len {
+                                let lane = self.emit_expr(
+                                    out,
+                                    naga::Expression::AccessIndex { base: val, index: i },
+                                );
+                                let idx = if i == 0 {
+                                    base_idx
+                                } else {
+                                    let ci = self.add_pre_emit(naga::Expression::Literal(
+                                        naga::Literal::U32(i),
+                                    ));
+                                    self.emit_u32_bin(naga::BinaryOperator::Add, base_idx, ci, out)
+                                };
+                                let ptr = self.emit_expr(
+                                    out,
+                                    naga::Expression::Access {
+                                        base: base_expr,
+                                        index: idx,
+                                    },
+                                );
+                                out.push(
+                                    naga::Statement::Store {
+                                        pointer: ptr,
+                                        value: lane,
+                                    },
+                                    naga::Span::UNDEFINED,
+                                );
+                            }
+                        }
+                        ByteOffset::Dynamic(d) => {
+                            let c1 =
+                                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+                            let base_idx =
+                                self.emit_u32_bin(naga::BinaryOperator::ShiftRight, d, c1, out);
+                            for i in 0..len {
+                                let lane = self.emit_expr(
+                                    out,
+                                    naga::Expression::AccessIndex { base: val, index: i },
+                                );
+                                let idx = if i == 0 {
+                                    base_idx
+                                } else {
+                                    let ci = self.add_pre_emit(naga::Expression::Literal(
+                                        naga::Literal::U32(i),
+                                    ));
+                                    self.emit_u32_bin(naga::BinaryOperator::Add, base_idx, ci, out)
+                                };
+                                let ptr = self.emit_expr(
+                                    out,
+                                    naga::Expression::Access {
+                                        base: base_expr,
+                                        index: idx,
+                                    },
+                                );
+                                out.push(
+                                    naga::Statement::Store {
+                                        pointer: ptr,
+                                        value: lane,
+                                    },
+                                    naga::Span::UNDEFINED,
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                other => Err(AirError::Lower(format!(
+                    "unexpected f16 storage store type {other:?}"
+                ))),
+            },
+            StorageElemKind::U32 => Err(AirError::Lower(
+                "internal error: emit_typed_storage_store called for U32".to_string(),
+            )),
         }
     }
 

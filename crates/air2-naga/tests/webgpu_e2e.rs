@@ -5237,3 +5237,267 @@ fn predicated_int_div_rem_inactive_lanes_gpu_numerical_e2e() {
         }
     }
 }
+
+#[test]
+fn coalesced_vec4_vec2_storage_views_gpu_numerical_e2e() {
+    use air2_core::air_ir::*;
+    use std::collections::BTreeMap;
+
+    let mut m = AirModule {
+        types: Vec::new(),
+        globals: Vec::new(),
+        functions: Vec::new(),
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx14.0.0".to_string(),
+        data_layout: String::new(),
+    };
+    let mut push_ty = |t: AirType| -> TypeId {
+        let id = m.types.len();
+        m.types.push(t);
+        id
+    };
+    let ty_void = push_ty(AirType::Void);
+    let ty_i32 = push_ty(AirType::Int(32));
+    let ty_f32 = push_ty(AirType::Float);
+    let ty_v4f32 = push_ty(AirType::Vector { elem: ty_f32, len: 4 });
+    let ty_v4i32 = push_ty(AirType::Vector { elem: ty_i32, len: 4 });
+    let ty_v2f32 = push_ty(AirType::Vector { elem: ty_f32, len: 2 });
+    let ty_ptr_v4f32 = push_ty(AirType::Pointer { pointee: Some(ty_v4f32), addr_space: 1 });
+    let ty_ptr_v4i32 = push_ty(AirType::Pointer { pointee: Some(ty_v4i32), addr_space: 1 });
+    let ty_ptr_v2f32 = push_ty(AirType::Pointer { pointee: Some(ty_v2f32), addr_space: 1 });
+    let ty_ptr_f32 = push_ty(AirType::Pointer { pointee: Some(ty_f32), addr_space: 1 });
+    let ty_fn = push_ty(AirType::Function {
+        ret: ty_void,
+        params: vec![
+            ty_ptr_v4f32, // 0: in_v4f (read)
+            ty_ptr_v4i32, // 1: in_v4i (read)
+            ty_ptr_v2f32, // 2: in_v2f (read)
+            ty_ptr_v4f32, // 3: out_v4f (read_write)
+            ty_ptr_v4i32, // 4: out_v4i (read_write)
+            ty_ptr_v2f32, // 5: out_v2f (read_write)
+            ty_ptr_v4f32, // 6: mixed_buf (read_write: vec4 load + scalar f32 store -> array<u32>)
+            ty_i32,       // 7: gid
+        ],
+        vararg: false,
+    });
+
+    m.module_values.push(AirValue { ty: ty_fn, kind: AirValueKind::Function(0) });
+    for c in 0..=7u64 {
+        m.module_values.push(AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(c)),
+        });
+    }
+    let c_idx: Vec<ValueId> = (1..=8).collect();
+    let c_f32_scale = m.module_values.len();
+    m.module_values.push(AirValue {
+        ty: ty_v4f32,
+        kind: AirValueKind::Const(AirConst::Float32(1.5)),
+    });
+    let c_i32_bias = m.module_values.len();
+    m.module_values.push(AirValue {
+        ty: ty_v4i32,
+        kind: AirValueKind::Const(AirConst::Int(7)),
+    });
+    let c_v2f_bias = m.module_values.len();
+    m.module_values.push(AirValue {
+        ty: ty_v2f32,
+        kind: AirValueKind::Const(AirConst::Float32(0.25)),
+    });
+
+    let base = m.module_values.len();
+    let mut local_values = vec![
+        AirValue { ty: ty_ptr_v4f32, kind: AirValueKind::Arg(0) },
+        AirValue { ty: ty_ptr_v4i32, kind: AirValueKind::Arg(1) },
+        AirValue { ty: ty_ptr_v2f32, kind: AirValueKind::Arg(2) },
+        AirValue { ty: ty_ptr_v4f32, kind: AirValueKind::Arg(3) },
+        AirValue { ty: ty_ptr_v4i32, kind: AirValueKind::Arg(4) },
+        AirValue { ty: ty_ptr_v2f32, kind: AirValueKind::Arg(5) },
+        AirValue { ty: ty_ptr_v4f32, kind: AirValueKind::Arg(6) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(7) },
+    ];
+    let (a0, a1, a2, a3, a4, a5, a6, a_gid) = (
+        base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7,
+    );
+    let mut push_inst = |ty: TypeId| -> ValueId {
+        let id = base + local_values.len();
+        local_values.push(AirValue { ty, kind: AirValueKind::Inst });
+        id
+    };
+
+    let p_in0 = push_inst(ty_ptr_v4f32);
+    let p_out0 = push_inst(ty_ptr_v4f32);
+    let v_in0 = push_inst(ty_v4f32);
+    let v_res0 = push_inst(ty_v4f32);
+
+    let p_in1 = push_inst(ty_ptr_v4i32);
+    let p_out1 = push_inst(ty_ptr_v4i32);
+    let v_in1 = push_inst(ty_v4i32);
+    let v_res1 = push_inst(ty_v4i32);
+
+    let p_in2 = push_inst(ty_ptr_v2f32);
+    let p_out2 = push_inst(ty_ptr_v2f32);
+    let v_in2 = push_inst(ty_v2f32);
+    let v_res2 = push_inst(ty_v2f32);
+
+    let p_mix_v = push_inst(ty_ptr_v4f32);
+    let v_mix = push_inst(ty_v4f32);
+    let v_m0 = push_inst(ty_f32);
+    let v_m3 = push_inst(ty_f32);
+    let v_msum = push_inst(ty_f32);
+    let p_mix_f = push_inst(ty_ptr_f32);
+    let p_mix_out = push_inst(ty_ptr_f32);
+
+    let insts = vec![
+        AirInst::Gep { result: p_in0, ty: ty_ptr_v4f32, source_elem_ty: Some(ty_v4f32), base: a0, indices: vec![a_gid] },
+        AirInst::Gep { result: p_out0, ty: ty_ptr_v4f32, source_elem_ty: Some(ty_v4f32), base: a3, indices: vec![a_gid] },
+        AirInst::Load { result: v_in0, ty: ty_v4f32, ptr: p_in0, align: 16 },
+        AirInst::BinOp { result: v_res0, ty: ty_v4f32, op: BinOp::FMul, lhs: v_in0, rhs: c_f32_scale },
+        AirInst::Store { ptr: p_out0, val: v_res0, align: 16 },
+
+        AirInst::Gep { result: p_in1, ty: ty_ptr_v4i32, source_elem_ty: Some(ty_v4i32), base: a1, indices: vec![a_gid] },
+        AirInst::Gep { result: p_out1, ty: ty_ptr_v4i32, source_elem_ty: Some(ty_v4i32), base: a4, indices: vec![a_gid] },
+        AirInst::Load { result: v_in1, ty: ty_v4i32, ptr: p_in1, align: 16 },
+        AirInst::BinOp { result: v_res1, ty: ty_v4i32, op: BinOp::Add, lhs: v_in1, rhs: c_i32_bias },
+        AirInst::Store { ptr: p_out1, val: v_res1, align: 16 },
+
+        AirInst::Gep { result: p_in2, ty: ty_ptr_v2f32, source_elem_ty: Some(ty_v2f32), base: a2, indices: vec![a_gid] },
+        AirInst::Gep { result: p_out2, ty: ty_ptr_v2f32, source_elem_ty: Some(ty_v2f32), base: a5, indices: vec![a_gid] },
+        AirInst::Load { result: v_in2, ty: ty_v2f32, ptr: p_in2, align: 8 },
+        AirInst::BinOp { result: v_res2, ty: ty_v2f32, op: BinOp::FAdd, lhs: v_in2, rhs: c_v2f_bias },
+        AirInst::Store { ptr: p_out2, val: v_res2, align: 8 },
+
+        AirInst::Gep { result: p_mix_v, ty: ty_ptr_v4f32, source_elem_ty: Some(ty_v4f32), base: a6, indices: vec![a_gid] },
+        AirInst::Load { result: v_mix, ty: ty_v4f32, ptr: p_mix_v, align: 16 },
+        AirInst::ExtractElement { result: v_m0, ty: ty_f32, vec: v_mix, index: c_idx[0] },
+        AirInst::ExtractElement { result: v_m3, ty: ty_f32, vec: v_mix, index: c_idx[3] },
+        AirInst::BinOp { result: v_msum, ty: ty_f32, op: BinOp::FAdd, lhs: v_m0, rhs: v_m3 },
+        AirInst::Cast { result: p_mix_f, ty: ty_ptr_f32, op: CastOp::BitCast, operand: p_mix_v },
+        AirInst::Gep { result: p_mix_out, ty: ty_ptr_f32, source_elem_ty: Some(ty_f32), base: p_mix_f, indices: vec![c_idx[1]] },
+        AirInst::Store { ptr: p_mix_out, val: v_msum, align: 4 },
+        AirInst::Ret { val: None },
+    ];
+
+    m.functions.push(AirFunction {
+        name: "coalesced_vec_views_e2e".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![
+            ty_ptr_v4f32, ty_ptr_v4i32, ty_ptr_v2f32, ty_ptr_v4f32, ty_ptr_v4i32, ty_ptr_v2f32,
+            ty_ptr_v4f32, ty_i32,
+        ],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values,
+        blocks: vec![AirBasicBlock { insts }],
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_nums: Vec<MdId> = c_idx
+        .iter()
+        .map(|&v| add_md(AirMd::Value { ty: ty_i32, val: v }))
+        .collect();
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_ro = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_gid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let mut arg_mds = Vec::new();
+    for i in 0..7usize {
+        let access = if i < 3 { m_ro } else { m_rw };
+        let a = add_md(AirMd::Node(vec![
+            Some(m_nums[i]), Some(m_buf), Some(m_loc), Some(m_nums[i]), Some(access), Some(m_as), Some(m_nums[1]),
+        ]));
+        arg_mds.push(Some(a));
+    }
+    arg_mds.push(Some(add_md(AirMd::Node(vec![Some(m_nums[7]), Some(m_gid)]))));
+    let args_md = add_md(AirMd::Node(arg_mds));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let opts = CompileOptions {
+        workgroup_size: [16, 1, 1],
+        ..Default::default()
+    };
+    let lowered = air2_naga::lower_kernel(&m, "coalesced_vec_views_e2e", &opts).unwrap();
+    let wgsl = to_wgsl(&lowered).unwrap();
+    validate_pure_baseline_wgsl(&wgsl, "coalesced_vec_views_e2e");
+    assert!(wgsl.contains("buf_0_: array<vec4<u32>>"), "buf_0 should be vec4<u32>:\n{wgsl}");
+    assert!(wgsl.contains("buf_1_: array<vec4<u32>>"), "buf_1 should be vec4<u32>:\n{wgsl}");
+    assert!(wgsl.contains("buf_2_: array<vec2<u32>>"), "buf_2 should be vec2<u32>:\n{wgsl}");
+    assert!(wgsl.contains("buf_3_: array<vec4<u32>>"), "buf_3 should be vec4<u32>:\n{wgsl}");
+    assert!(wgsl.contains("buf_4_: array<vec4<u32>>"), "buf_4 should be vec4<u32>:\n{wgsl}");
+    assert!(wgsl.contains("buf_5_: array<vec2<u32>>"), "buf_5 should be vec2<u32>:\n{wgsl}");
+    assert!(wgsl.contains("buf_6_: array<u32>"), "buf_6 (mixed) must stay array<u32>:\n{wgsl}");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = WgpuHarness::try_new_with_subgroups(false) {
+        let n = 16usize;
+        let in_v4f: Vec<f32> = (0..n * 4).map(|i| (i as f32) * 0.5 - 10.0).collect();
+        let in_v4i: Vec<u32> = (0..n * 4).map(|i| ((i as i32) * 3 - 20) as u32).collect();
+        let in_v2f: Vec<f32> = (0..n * 2).map(|i| (i as f32) * 0.75 + 1.0).collect();
+        let out_v4f = vec![0.0f32; n * 4];
+        let out_v4i = vec![0u32; n * 4];
+        let out_v2f = vec![0.0f32; n * 2];
+        let mixed_init: Vec<f32> = (0..n * 4).map(|i| (i as f32) + 0.5).collect();
+
+        let res = gpu.run_compute(
+            &wgsl,
+            &lowered.entry_point,
+            &[
+                (0, &f32_slice_to_bytes(&in_v4f), false),
+                (1, &u32_slice_to_bytes(&in_v4i), false),
+                (2, &f32_slice_to_bytes(&in_v2f), false),
+                (3, &f32_slice_to_bytes(&out_v4f), true),
+                (4, &u32_slice_to_bytes(&out_v4i), true),
+                (5, &f32_slice_to_bytes(&out_v2f), true),
+                (6, &f32_slice_to_bytes(&mixed_init), true),
+            ],
+            [1, 1, 1],
+        );
+
+        let got_v4f = bytes_to_f32_vec(&res[&3]);
+        for i in 0..n * 4 {
+            assert_eq!(got_v4f[i], in_v4f[i] * 1.5, "vec4<f32> lane {i} mismatch");
+        }
+        let got_v4i = bytes_to_u32_vec(&res[&4]);
+        for i in 0..n * 4 {
+            assert_eq!(
+                got_v4i[i],
+                in_v4i[i].wrapping_add(7),
+                "vec4<i32> lane {i} mismatch"
+            );
+        }
+        let got_v2f = bytes_to_f32_vec(&res[&5]);
+        for i in 0..n * 2 {
+            assert_eq!(got_v2f[i], in_v2f[i] + 0.25, "vec2<f32> lane {i} mismatch");
+        }
+        let got_mix = bytes_to_f32_vec(&res[&6]);
+        for t in 0..n {
+            let base_i = t * 4;
+            assert_eq!(got_mix[base_i], mixed_init[base_i], "mixed lane {t}.0");
+            assert_eq!(
+                got_mix[base_i + 1],
+                mixed_init[base_i] + mixed_init[base_i + 3],
+                "mixed lane {t}.1"
+            );
+            assert_eq!(got_mix[base_i + 2], mixed_init[base_i + 2], "mixed lane {t}.2");
+            assert_eq!(got_mix[base_i + 3], mixed_init[base_i + 3], "mixed lane {t}.3");
+        }
+    }
+}
