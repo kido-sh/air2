@@ -33,8 +33,42 @@ pub const TARGET_SPIRV: u32 = 1;
 pub const TARGET_WGSL: u32 = 2;
 /// Built-in target format ID: Vulkan 1.3 GLSL 450 UTF-8 source bytes.
 pub const TARGET_GLSL: u32 = 3;
+/// Built-in target format ID: Versioned binary AIRN blob for direct NIR decoding.
+pub const TARGET_AIRN: u32 = 4;
+/// Built-in target format ID: Direct Vulkan 1.3 PhysicalStorageBuffer64 SPIR-V binary.
+pub const TARGET_SPIRV_BDA: u32 = 5;
 /// First target format ID reserved for caller-defined external backends.
 pub const TARGET_CUSTOM_BASE: u32 = 0x10000;
+
+/// Canonical AIRN binary blob magic word (`"AIRN"` little-endian).
+pub const AIRN_MAGIC: u32 = 0x4E52_4941;
+/// Valid SPIR-V 1.5 version word stored in `word[1]` of AIRN blobs for VkShaderModule passthrough.
+pub const AIRN_SPV_COMPAT_VERSION: u32 = 0x0001_0500;
+
+/// Push-constant root descriptor byte size (root_va: u64, num_buffers: u32, flags: u32).
+pub const ROOT_PUSH_CONST_BYTES: u32 = 16;
+/// Push-constant flag bit indicating dynamic threadgroup base offsets are populated in Root Block.
+pub const ROOT_PUSH_FLAG_HAS_TG_BASES: u32 = 1 << 0;
+/// Maximum number of buffer slots in the read-only Root Block.
+pub const ROOT_BLOCK_MAX_BUFFERS: u32 = 32;
+/// Byte size of one buffer entry `{ host_va: u64, byte_len: u64, access: u32, pad[3]: u32 }`.
+pub const ROOT_BLOCK_BUF_STRIDE: u32 = 32;
+/// Buffer access bit: readable.
+pub const ROOT_BUF_ACCESS_READ: u32 = 1 << 0;
+/// Buffer access bit: writable / atomic.
+pub const ROOT_BUF_ACCESS_WRITE: u32 = 1 << 1;
+/// Byte offset of `tg_base[32]` inside the Root Block.
+pub const ROOT_BLOCK_TG_BASE_OFF: u32 = 1024;
+/// Byte offset of `tg_len[32]` inside the Root Block.
+pub const ROOT_BLOCK_TG_LEN_OFF: u32 = 1152;
+/// Byte offset of `grid_size[3]` inside the Root Block.
+pub const ROOT_BLOCK_GRID_SIZE_OFF: u32 = 1280;
+/// Byte offset of `tg_total_bytes` inside the Root Block.
+pub const ROOT_BLOCK_TG_TOTAL_OFF: u32 = 1292;
+/// Unpadded byte size of the read-only Root Block.
+pub const ROOT_BLOCK_BYTES: u32 = 1296;
+/// 64-byte aligned allocation size of the read-only Root Block.
+pub const ROOT_BLOCK_ALIGNED_BYTES: u32 = 1344;
 
 /// Intermediate Apple AIR payload returned by a [`Frontend`].
 #[derive(Debug, Clone, PartialEq, Eq)]

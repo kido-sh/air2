@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use air2_core::air_ir::{
-    AirFunction, AirInst, AirModule, AirType, AirValueKind, BinOp, BlockId, CastOp, CmpPred,
-    TypeId, UnOp, ValueId,
+    AirConst, AirFunction, AirInst, AirModule, AirType, AirValueKind, BinOp, BlockId, CastOp,
+    CmpPred, TypeId, UnOp, ValueId,
 };
 use air2_core::cfg::{CfgInfo, StructuredNode};
 use air2_core::error::AirError;
@@ -328,7 +328,7 @@ fn propagate_func_ptr_meta(
                     } => {
                         if poisoned.contains(base) {
                             Some(Err(()))
-                        } else if let Some(mut m) = meta.get(base).copied() {
+                        } else if let Some(mut m) = resolve_ptr_val_meta(state, func, *base, &meta) {
                             m.const_offset = m.const_offset.and_then(|base_off| {
                                 let delta = try_const_gep_byte_offset(
                                     state.air,
@@ -465,7 +465,77 @@ fn propagate_func_ptr_meta(
     Ok((meta, alloca_locals))
 }
 
-fn build_lir_ptr(
+fn resolve_ptr_val_meta(
+    state: &LirLowerState<'_>,
+    func: &AirFunction,
+    val_id: ValueId,
+    ptr_meta: &PtrMetaMap,
+) -> Option<TrackedPtrMeta> {
+    if let Some(&m) = ptr_meta.get(&val_id) {
+        return Some(m);
+    }
+    let v = state.air.resolve_value(func, val_id).ok()?;
+    if let AirValueKind::Const(c) = &v.kind {
+        return resolve_const_ptr_meta(state, func, c, ptr_meta, 0);
+    }
+    None
+}
+
+fn resolve_const_ptr_meta(
+    state: &LirLowerState<'_>,
+    func: &AirFunction,
+    c: &AirConst,
+    ptr_meta: &PtrMetaMap,
+    depth: u32,
+) -> Option<TrackedPtrMeta> {
+    if depth > MAX_RECURSION_DEPTH {
+        return None;
+    }
+    match c {
+        AirConst::Null => Some(TrackedPtrMeta {
+            space: PtrSpace::Null,
+            root: PtrRoot::Null,
+            access: PtrAccess::ReadOnly,
+            const_offset: Some(0),
+        }),
+        AirConst::ConstCast {
+            op: CastOp::BitCast | CastOp::AddrSpaceCast,
+            val,
+        } => {
+            if let Some(&m) = ptr_meta.get(val) {
+                return Some(m);
+            }
+            let v = state.air.resolve_value(func, *val).ok()?;
+            if let AirValueKind::Const(inner) = &v.kind {
+                resolve_const_ptr_meta(state, func, inner, ptr_meta, depth + 1)
+            } else {
+                None
+            }
+        }
+        AirConst::ConstGep {
+            source_elem_ty,
+            base,
+            indices,
+        } => {
+            let mut m = if let Some(&bm) = ptr_meta.get(base) {
+                bm
+            } else {
+                let v = state.air.resolve_value(func, *base).ok()?;
+                if let AirValueKind::Const(inner) = &v.kind {
+                    resolve_const_ptr_meta(state, func, inner, ptr_meta, depth + 1)?
+                } else {
+                    return None;
+                }
+            };
+            let delta = try_const_gep_byte_offset(state.air, func, *base, *source_elem_ty, indices)?;
+            m.const_offset = m.const_offset.and_then(|o| o.checked_add(delta));
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn build_lir_ptr(
     state: &LirLowerState<'_>,
     func: &AirFunction,
     ptr: ValueId,
@@ -484,6 +554,25 @@ fn build_lir_ptr(
             align_off: 0,
             access: tracked.access,
         });
+    }
+    if let Ok(v) = state.air.resolve_value(func, ptr) {
+        if let AirValueKind::Const(c) = &v.kind {
+            if let Some(resolved) = resolve_const_ptr_meta(state, func, c, ptr_meta, 0) {
+                return Ok(LirPtr {
+                    val: LirValId(ptr as u32),
+                    space: resolved.space,
+                    root: resolved.root,
+                    const_offset: resolved.const_offset,
+                    align_mul: if resolved.const_offset.is_some_and(|o| (o & 3) == 0) {
+                        align_mul.max(4)
+                    } else {
+                        align_mul
+                    },
+                    align_off: 0,
+                    access: resolved.access,
+                });
+            }
+        }
     }
     if state.pointer_model == PointerModel::Bindful {
         return Err(AirError::Unsupported(format!(
@@ -666,13 +755,26 @@ fn lower_block_insts(
                 ty,
                 ptr,
                 align,
-            } => LirInst::Load {
-                result: LirValId(*result as u32),
-                ty: lower_air_type(state.air, *ty, 0)?,
-                ptr: build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, false)?,
-                align: *align,
-                atomic: false,
-            },
+            } => {
+                let lptr = build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, false)?;
+                let lty = lower_air_type(state.air, *ty, 0)?;
+                if let (PtrSpace::FuncConst, PtrRoot::FuncConst(spec_id)) = (lptr.space, lptr.root)
+                {
+                    LirInst::ReadFuncConst {
+                        result: LirValId(*result as u32),
+                        ty: lty,
+                        spec_id,
+                    }
+                } else {
+                    LirInst::Load {
+                        result: LirValId(*result as u32),
+                        ty: lty,
+                        ptr: lptr,
+                        align: *align,
+                        atomic: false,
+                    }
+                }
+            }
             AirInst::AtomicLoad {
                 result,
                 ty,
@@ -902,6 +1004,18 @@ fn lower_block_insts(
                         kind,
                         args: args.iter().map(|&a| LirValId(a as u32)).collect(),
                     }
+                } else if let Some(intrinsic_inst) = crate::lir_intrinsics::try_lower_intrinsic_call(
+                    state,
+                    func,
+                    cname,
+                    *result,
+                    *ty,
+                    args,
+                    ptr_align4,
+                    ptr_meta,
+                    fn_consts,
+                )? {
+                    intrinsic_inst
                 } else if let Ok(v) = state.air.resolve_value(func, *callee) {
                     if let AirValueKind::Function(fi) = v.kind {
                         if let Some(&lir_fi) = fn_index_map.get(&fi) {

@@ -14,6 +14,7 @@ pub mod i64_liveness;
 pub mod inline;
 pub mod lir;
 pub(crate) mod lir_inst;
+pub(crate) mod lir_intrinsics;
 pub mod lir_lower;
 pub mod prescan;
 pub mod ptr_prov;
@@ -47,9 +48,10 @@ pub use graphics_prescan::{prescan_graphics_resources, GraphicsPrescan};
 pub use i64_liveness::{compute_i64_needs_hi, is_i64_provably_zero_hi, I64LivenessResult};
 pub use inline::{inline_helpers_excluding, prepare_program, PreparedProgram, HELPER_MIN_INSTS};
 pub use lir::{
-    AirLowerOptions, ByteOffset, ConstOffset, LirBarrierFlags, LirBarrierScope, LirBinOp,
-    LirBinding, LirBlock, LirCastOp, LirCmpPred, LirConst, LirEmitter, LirFunc, LirGlobal,
-    LirInst, LirMatrixElem, LirModule, LirParam, LirParamKind, LirPtr, LirStageOutput,
+    f32_to_bf16_bits, f32_to_f16_bits, func_const_to_lir_const, lir_type_layout, AirLowerOptions,
+    ByteOffset, ConstOffset, LirBarrierFlags, LirBarrierScope, LirBinOp, LirBinding, LirBlock,
+    LirCastOp, LirCmpPred, LirConst, LirEmitter, LirFunc, LirGlobal, LirInst, LirMathOp,
+    LirMatrixElem, LirModule, LirParam, LirParamKind, LirProgram, LirPtr, LirStageOutput,
     LirSubgroupKind, LirSubgroupScope, LirTgSlot, LirType, LirUnOp, LirValId, LocalId,
     PointerModel, PtrAccess, PtrBase, PtrInfo, PtrRoot, PtrSpace, RootId, StorageElemKind,
 };
