@@ -219,10 +219,19 @@ pub enum SamplerBorderColor {
     OpaqueWhite,
 }
 
-/// Decoded addressing and coordinate settings from an AIR `__air_sampler_state` word.
+/// Mipmap filter mode decoded from an AIR `constexpr sampler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SamplerMipFilter {
+    None,
+    Nearest,
+    Linear,
+}
+
+/// Decoded addressing, filtering, and coordinate settings from an AIR `__air_sampler_state` word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConstexprSamplerState {
     pub address: [SamplerAddressMode; 3],
+    pub mip_filter: SamplerMipFilter,
     pub pixel_coords: bool,
     pub border_color: SamplerBorderColor,
 }
@@ -230,6 +239,8 @@ pub struct ConstexprSamplerState {
 const AIR_SAMP_ADDR_MASK: u64 = 0x7;
 const AIR_SAMP_T_SHIFT: u32 = 3;
 const AIR_SAMP_R_SHIFT: u32 = 6;
+const AIR_SAMP_MIP_SHIFT: u32 = 13;
+const AIR_SAMP_MIP_MASK: u64 = 0x3;
 const AIR_SAMP_PIXEL_BIT: u64 = 1 << 15;
 const AIR_SAMP_BORDER_SHIFT: u32 = 56;
 const AIR_SAMP_BORDER_MASK: u64 = 0x3;
@@ -242,6 +253,7 @@ impl Default for ConstexprSamplerState {
                 SamplerAddressMode::ClampToEdge,
                 SamplerAddressMode::ClampToEdge,
             ],
+            mip_filter: SamplerMipFilter::None,
             pixel_coords: false,
             border_color: SamplerBorderColor::TransparentBlack,
         }
@@ -258,6 +270,11 @@ impl ConstexprSamplerState {
             3 => SamplerAddressMode::MirroredRepeat,
             _ => SamplerAddressMode::ClampToEdge,
         };
+        let mip_filter = match (w0 >> AIR_SAMP_MIP_SHIFT) & AIR_SAMP_MIP_MASK {
+            1 => SamplerMipFilter::Nearest,
+            2 => SamplerMipFilter::Linear,
+            _ => SamplerMipFilter::None,
+        };
         let border_color = match (w0 >> AIR_SAMP_BORDER_SHIFT) & AIR_SAMP_BORDER_MASK {
             1 => SamplerBorderColor::OpaqueBlack,
             2 => SamplerBorderColor::OpaqueWhite,
@@ -269,6 +286,7 @@ impl ConstexprSamplerState {
                 decode_addr(w0 >> AIR_SAMP_T_SHIFT),
                 decode_addr(w0 >> AIR_SAMP_R_SHIFT),
             ],
+            mip_filter,
             pixel_coords: (w0 & AIR_SAMP_PIXEL_BIT) != 0,
             border_color,
         }
@@ -1152,13 +1170,20 @@ mod tests {
     fn decodes_constexpr_sampler_air_word() {
         let repeat_norm = ConstexprSamplerState::decode_air_word(0x007b_ff00_0008_0a92);
         assert_eq!(repeat_norm.address, [SamplerAddressMode::Repeat; 3]);
+        assert_eq!(repeat_norm.mip_filter, SamplerMipFilter::None);
         assert!(!repeat_norm.pixel_coords);
         assert_eq!(repeat_norm.border_color, SamplerBorderColor::TransparentBlack);
 
         let edge_pixel = ConstexprSamplerState::decode_air_word(0x007b_ff00_0008_8049);
         assert_eq!(edge_pixel.address, [SamplerAddressMode::ClampToEdge; 3]);
+        assert_eq!(edge_pixel.mip_filter, SamplerMipFilter::None);
         assert!(edge_pixel.pixel_coords);
         assert_eq!(edge_pixel.border_color, SamplerBorderColor::TransparentBlack);
+
+        let mip_nearest = ConstexprSamplerState::decode_air_word(0x007b_ff00_0008_2049);
+        assert_eq!(mip_nearest.mip_filter, SamplerMipFilter::Nearest);
+        let mip_linear = ConstexprSamplerState::decode_air_word(0x007b_ff00_0008_4049);
+        assert_eq!(mip_linear.mip_filter, SamplerMipFilter::Linear);
 
         let mirror_norm = ConstexprSamplerState::decode_air_word(0x007b_ff00_0008_00db);
         assert_eq!(

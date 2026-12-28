@@ -39,7 +39,8 @@ pub use graphics_ir::{
     detect_air_entry_stage, is_signed_metal_type_name, parse_air_entry, parse_texture_type_name,
     parse_user_locn, strip_user_tag, AccelStructArgMeta, ConstexprSamplerMeta,
     ConstexprSamplerState, InterpolationMode, SamplerAddressMode, SamplerArgMeta,
-    SamplerBorderColor, SamplingMode, ShaderArgKind, ShaderEntryMeta, ShaderStageKind,
+    SamplerBorderColor, SamplerMipFilter, SamplingMode, ShaderArgKind, ShaderEntryMeta,
+    ShaderStageKind,
     StageOutputKind, StageOutputMeta, TextureAccess, TextureArgMeta, TextureDim, TextureSampleKind,
     VaryingMeta, VertexInputMeta,
 };

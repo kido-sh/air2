@@ -23,8 +23,8 @@ use air2_core::air_ir::{
 use air2_core::error::AirError;
 use air2_core::graphics_ir::{
     is_signed_metal_type_name, strip_user_tag, ConstexprSamplerState, InterpolationMode,
-    SamplerAddressMode, SamplerBorderColor, SamplingMode, ShaderArgKind, ShaderStageKind,
-    StageOutputKind, TextureAccess, TextureDim, TextureSampleKind, VaryingMeta,
+    SamplerAddressMode, SamplerBorderColor, SamplerMipFilter, SamplingMode, ShaderArgKind,
+    ShaderStageKind, StageOutputKind, TextureAccess, TextureDim, TextureSampleKind, VaryingMeta,
 };
 
 use crate::air2naga::{add_type, sanitize_ident, to_vec_size, ByteOffset, LowerCtx, PtrBase, PtrInfo};
@@ -2177,15 +2177,13 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         val: ValueId,
         out: &mut naga::Block,
-    ) -> ConstexprSamplerState {
+    ) -> Option<ConstexprSamplerState> {
         if let Ok(p) = self.eval_ptr(val, out) {
             if let PtrBase::Sampler { global, .. } = p.base {
-                if let Some(&st) = self.constexpr_sampler_states.get(&global) {
-                    return st;
-                }
+                return self.constexpr_sampler_states.get(&global).copied();
             }
         }
-        ConstexprSamplerState::default()
+        None
     }
 
     fn wrap_texture_residency_result(
@@ -2410,40 +2408,79 @@ impl<'a> LowerCtx<'a> {
         // WGSL and Naga reject non-gather `ImageSample` on `Sampled { kind: Uint | Sint }`,
         // and Vulkan forbids linear-filtering samplers on integer formats. Lower integer
         // texture `.sample()` to nearest-neighbor `ImageLoad` with decoded sampler addressing
-        // (or per-channel `gather` for cube/cube-array textures).
+        // (or coordinate-selected per-channel `gather` for cube/cube-array textures).
         if is_int_sample {
+            let samp_state = self.resolve_sampler_state(args[1], out);
+            let mip_disabled = samp_state
+                .is_some_and(|st| st.mip_filter == SamplerMipFilter::None);
             let explicit_lod = if is_grad {
-                None
+                if mip_disabled {
+                    None
+                } else {
+                    return Err(AirError::Lower(
+                        "integer texture sampling with explicit gradients and mip filtering is unsupported"
+                            .to_string(),
+                    ));
+                }
             } else if is_explicit_lod_name {
                 let lod_vid = *args
                     .get(idx)
                     .ok_or_else(|| AirError::Lower(format!("'{name}' missing lod arg")))?;
-                if self.const_f32(lod_vid) == Some(0.0) {
+                if mip_disabled || self.const_f32(lod_vid) == Some(0.0) {
                     None
                 } else {
                     Some(self.eval_value(lod_vid, out)?)
                 }
             } else {
-                let is_lod = args
-                    .get(idx)
-                    .and_then(|&v| self.const_bool(v))
-                    .unwrap_or(false);
+                // Standard Apple AIR form: `(i1 is_explicit_level, float lod_or_bias, ...)`.
+                let is_lod_opt = args.get(idx).and_then(|&v| self.const_bool(v));
                 let lod_vid = args.get(idx + 1).copied();
                 let in_fragment = self.entry_meta.stage == ShaderStageKind::Fragment;
-                if is_lod || in_fragment {
-                    match lod_vid {
-                        Some(lv) if self.const_f32(lv) != Some(0.0) => {
-                            Some(self.eval_value(lv, out)?)
+                match is_lod_opt {
+                    Some(true) => {
+                        if mip_disabled {
+                            None
+                        } else {
+                            match lod_vid {
+                                Some(lv) if self.const_f32(lv) != Some(0.0) => {
+                                    Some(self.eval_value(lv, out)?)
+                                }
+                                _ => None,
+                            }
                         }
-                        _ => None,
                     }
-                } else {
-                    None
+                    Some(false) => {
+                        if in_fragment && !mip_disabled {
+                            let has_nonzero_bias =
+                                lod_vid.is_some_and(|lv| self.const_f32(lv) != Some(0.0));
+                            if has_nonzero_bias {
+                                return Err(AirError::Lower(
+                                    "integer texture sampling with fragment LOD bias and mip filtering is unsupported"
+                                        .to_string(),
+                                ));
+                            }
+                            return Err(AirError::Lower(
+                                "integer texture sampling with implicit fragment LOD and mip filtering is unsupported"
+                                    .to_string(),
+                            ));
+                        }
+                        None
+                    }
+                    None => {
+                        if args.get(idx).is_some() && !mip_disabled {
+                            return Err(AirError::Lower(
+                                "integer texture sampling with dynamic LOD/bias selector and mip filtering is unsupported"
+                                    .to_string(),
+                            ));
+                        }
+                        None
+                    }
                 }
             };
             let sampled = self.emit_integer_texture_sample(
                 image,
                 args[1],
+                samp_state,
                 dim,
                 sample_kind,
                 coordinate,
@@ -2568,6 +2605,7 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         image: naga::Handle<naga::Expression>,
         sampler_vid: ValueId,
+        samp_state_opt: Option<ConstexprSamplerState>,
         dim: TextureDim,
         sample_kind: TextureSampleKind,
         coordinate: naga::Handle<naga::Expression>,
@@ -2592,10 +2630,381 @@ impl<'a> LowerCtx<'a> {
         );
 
         // Cube / CubeArray images do not support `ImageLoad` in WGSL or SPIR-V,
-        // but Naga allows per-channel `ImageSample { gather: Some(c), level: Zero }`
-        // on integer `Sampled` cube images.
+        // so lower mip-0 integer cube sampling to per-channel `ImageSample { gather }`
+        // and select the exact nearest-texel quadrant from projected face UVs.
         if matches!(dim, TextureDim::Cube | TextureDim::CubeArray) {
+            if explicit_lod.is_some() {
+                return Err(AirError::Lower(
+                    "integer cube texture sampling with non-zero explicit LOD is unsupported"
+                        .to_string(),
+                ));
+            }
             let (sampler, _) = self.resolve_sampler_handle(sampler_vid, out)?;
+            let rx = self.emit_expr(
+                out,
+                naga::Expression::AccessIndex {
+                    base: coordinate,
+                    index: 0,
+                },
+            );
+            let ry = self.emit_expr(
+                out,
+                naga::Expression::AccessIndex {
+                    base: coordinate,
+                    index: 1,
+                },
+            );
+            let rz = self.emit_expr(
+                out,
+                naga::Expression::AccessIndex {
+                    base: coordinate,
+                    index: 2,
+                },
+            );
+            let ax = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Abs,
+                    arg: rx,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let ay = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Abs,
+                    arg: ry,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let az = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Abs,
+                    arg: rz,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let neg_rx = self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::Negate,
+                    expr: rx,
+                },
+            );
+            let neg_ry = self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::Negate,
+                    expr: ry,
+                },
+            );
+            let neg_rz = self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::Negate,
+                    expr: rz,
+                },
+            );
+            let zero_f = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)));
+            let half_f = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.5)));
+            let one_f = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(1.0)));
+            let eps_f = self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(1e-30)));
+
+            let ax_ge_ay = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::GreaterEqual,
+                    left: ax,
+                    right: ay,
+                },
+            );
+            let ax_ge_az = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::GreaterEqual,
+                    left: ax,
+                    right: az,
+                },
+            );
+            let is_x = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::LogicalAnd,
+                    left: ax_ge_ay,
+                    right: ax_ge_az,
+                },
+            );
+            let ay_ge_az = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::GreaterEqual,
+                    left: ay,
+                    right: az,
+                },
+            );
+            let not_x = self.emit_expr(
+                out,
+                naga::Expression::Unary {
+                    op: naga::UnaryOperator::LogicalNot,
+                    expr: is_x,
+                },
+            );
+            let is_y = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::LogicalAnd,
+                    left: not_x,
+                    right: ay_ge_az,
+                },
+            );
+            let rx_pos = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::GreaterEqual,
+                    left: rx,
+                    right: zero_f,
+                },
+            );
+            let ry_pos = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::GreaterEqual,
+                    left: ry,
+                    right: zero_f,
+                },
+            );
+            let rz_pos = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::GreaterEqual,
+                    left: rz,
+                    right: zero_f,
+                },
+            );
+
+            // Cube face projection table (Vulkan/WGSL):
+            //   +X: (-rz, -ry)  -X: (+rz, -ry)
+            //   +Y: (+rx, +rz)  -Y: (+rx, -rz)
+            //   +Z: (+rx, -ry)  -Z: (-rx, -ry)
+            let sc_x = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: rx_pos,
+                    accept: neg_rz,
+                    reject: rz,
+                },
+            );
+            let tc_y = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: ry_pos,
+                    accept: rz,
+                    reject: neg_rz,
+                },
+            );
+            let sc_z = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: rz_pos,
+                    accept: rx,
+                    reject: neg_rx,
+                },
+            );
+            let sc_yz = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: is_y,
+                    accept: rx,
+                    reject: sc_z,
+                },
+            );
+            let sc = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: is_x,
+                    accept: sc_x,
+                    reject: sc_yz,
+                },
+            );
+            let tc_yz = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: is_y,
+                    accept: tc_y,
+                    reject: neg_ry,
+                },
+            );
+            let tc = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: is_x,
+                    accept: neg_ry,
+                    reject: tc_yz,
+                },
+            );
+            let ma_yz = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: is_y,
+                    accept: ay,
+                    reject: az,
+                },
+            );
+            let ma_raw = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: is_x,
+                    accept: ax,
+                    reject: ma_yz,
+                },
+            );
+            let ma = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Max,
+                    arg: ma_raw,
+                    arg1: Some(eps_f),
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let sc_div = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Divide,
+                    left: sc,
+                    right: ma,
+                },
+            );
+            let tc_div = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Divide,
+                    left: tc,
+                    right: ma,
+                },
+            );
+            let sc_p1 = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Add,
+                    left: sc_div,
+                    right: one_f,
+                },
+            );
+            let tc_p1 = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Add,
+                    left: tc_div,
+                    right: one_f,
+                },
+            );
+            let s_norm = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: sc_p1,
+                    right: half_f,
+                },
+            );
+            let t_norm = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: tc_p1,
+                    right: half_f,
+                },
+            );
+
+            let dims_u = self.emit_expr(
+                out,
+                naga::Expression::ImageQuery {
+                    image,
+                    query: naga::ImageQuery::Size { level: None },
+                },
+            );
+            let dims_f = self.emit_expr(
+                out,
+                naga::Expression::As {
+                    expr: dims_u,
+                    target: naga::Scalar::F32,
+                },
+            );
+            let dim_w = self.emit_expr(
+                out,
+                naga::Expression::AccessIndex {
+                    base: dims_f,
+                    index: 0,
+                },
+            );
+            let dim_h = self.emit_expr(
+                out,
+                naga::Expression::AccessIndex {
+                    base: dims_f,
+                    index: 1,
+                },
+            );
+            let u_px = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: s_norm,
+                    right: dim_w,
+                },
+            );
+            let v_px = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left: t_norm,
+                    right: dim_h,
+                },
+            );
+            let fu = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Fract,
+                    arg: u_px,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let fv = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Fract,
+                    arg: v_px,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let u_hi = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::GreaterEqual,
+                    left: fu,
+                    right: half_f,
+                },
+            );
+            let v_hi = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::GreaterEqual,
+                    left: fv,
+                    right: half_f,
+                },
+            );
+
             let mut chans = Vec::with_capacity(4);
             for comp in [
                 naga::SwizzleComponent::X,
@@ -2617,14 +3026,67 @@ impl<'a> LowerCtx<'a> {
                         clamp_to_edge: false,
                     },
                 );
-                let lane0 = self.emit_expr(
+                // Gather footprint around (i0, j0) = (floor(u - 0.5), floor(v - 0.5)):
+                //   lane 0 = (i0, j1), lane 1 = (i1, j1),
+                //   lane 2 = (i1, j0), lane 3 = (i0, j0).
+                // Nearest texel (floor(u), floor(v)) selects:
+                //   fu >= 0.5 && fv <  0.5 -> lane 0
+                //   fu <  0.5 && fv <  0.5 -> lane 1
+                //   fu <  0.5 && fv >= 0.5 -> lane 2
+                //   fu >= 0.5 && fv >= 0.5 -> lane 3
+                let g0 = self.emit_expr(
                     out,
                     naga::Expression::AccessIndex {
                         base: gathered,
                         index: 0,
                     },
                 );
-                chans.push(lane0);
+                let g1 = self.emit_expr(
+                    out,
+                    naga::Expression::AccessIndex {
+                        base: gathered,
+                        index: 1,
+                    },
+                );
+                let g2 = self.emit_expr(
+                    out,
+                    naga::Expression::AccessIndex {
+                        base: gathered,
+                        index: 2,
+                    },
+                );
+                let g3 = self.emit_expr(
+                    out,
+                    naga::Expression::AccessIndex {
+                        base: gathered,
+                        index: 3,
+                    },
+                );
+                let top = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: u_hi,
+                        accept: g0,
+                        reject: g1,
+                    },
+                );
+                let bot = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: u_hi,
+                        accept: g3,
+                        reject: g2,
+                    },
+                );
+                let ch = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: v_hi,
+                        accept: bot,
+                        reject: top,
+                    },
+                );
+                chans.push(ch);
             }
             return Ok(self.emit_expr(
                 out,
@@ -2635,7 +3097,12 @@ impl<'a> LowerCtx<'a> {
             ));
         }
 
-        let samp_state = self.resolve_sampler_state(sampler_vid, out);
+        let samp_state = samp_state_opt.ok_or_else(|| {
+            AirError::Lower(
+                "integer texture sampling requires a decoded constexpr sampler (runtime [[sampler]] addressing/coords cannot be lowered to ImageLoad)"
+                    .to_string(),
+            )
+        })?;
         let zero_u = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
         let lod_u32 = if let Some(lod_f) = explicit_lod {
             let num_levels = self.emit_expr(
@@ -2671,10 +3138,10 @@ impl<'a> LowerCtx<'a> {
                     target: naga::Scalar::F32,
                 },
             );
-            let floored = self.emit_expr(
+            let rounded = self.emit_expr(
                 out,
                 naga::Expression::Math {
-                    fun: naga::MathFunction::Floor,
+                    fun: naga::MathFunction::Round,
                     arg: lod_f,
                     arg1: None,
                     arg2: None,
@@ -2686,7 +3153,7 @@ impl<'a> LowerCtx<'a> {
                 out,
                 naga::Expression::Math {
                     fun: naga::MathFunction::Clamp,
-                    arg: floored,
+                    arg: rounded,
                     arg1: Some(zero_f),
                     arg2: Some(max_lod_f),
                     arg3: None,
@@ -3345,12 +3812,53 @@ impl<'a> LowerCtx<'a> {
             )
         };
 
+        let clamped_array_index = if let Some(ai) = array_index {
+            let num_layers = self.emit_expr(
+                out,
+                naga::Expression::ImageQuery {
+                    image,
+                    query: naga::ImageQuery::NumLayers,
+                },
+            );
+            let one_u = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(1)));
+            let safe_layers = self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Max,
+                    arg: num_layers,
+                    arg1: Some(one_u),
+                    arg2: None,
+                    arg3: None,
+                },
+            );
+            let max_layer = self.emit_expr(
+                out,
+                naga::Expression::Binary {
+                    op: naga::BinaryOperator::Subtract,
+                    left: safe_layers,
+                    right: one_u,
+                },
+            );
+            Some(self.emit_expr(
+                out,
+                naga::Expression::Math {
+                    fun: naga::MathFunction::Min,
+                    arg: ai,
+                    arg1: Some(max_layer),
+                    arg2: None,
+                    arg3: None,
+                },
+            ))
+        } else {
+            None
+        };
+
         let loaded = self.emit_expr(
             out,
             naga::Expression::ImageLoad {
                 image,
                 coordinate: texel_coord,
-                array_index,
+                array_index: clamped_array_index,
                 sample: if is_ms { Some(zero_u) } else { None },
                 level: if is_ms { None } else { Some(lod_u32) },
             },

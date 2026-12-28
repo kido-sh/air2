@@ -3833,3 +3833,410 @@ fn signed_i64_negative_cmp_and_long_chain_gpu_numerical_e2e() {
         }
     }
 }
+
+#[test]
+fn integer_cube_texture_sample_selects_exact_nearest_texel_gpu_e2e() {
+    use air2_core::air_ir::{
+        AirBasicBlock, AirConst, AirFunction, AirGlobal, AirInst, AirMd, AirModule, AirType,
+        AirValue, AirValueKind, BinOp, MdId, TypeId, ValueId,
+    };
+    use std::collections::BTreeMap;
+
+    // Kernel:
+    //   binding 32 (tex 0): texturecube<uint, sample>
+    //   binding 48 (constexpr samp 0): clamp_to_edge, mip_filter::none
+    //   binding 0 (buf 0): input float4 directions (xyz used)
+    //   binding 1 (buf 1): output uint4 sampled texels
+    let mut m = AirModule {
+        types: Vec::new(),
+        globals: Vec::new(),
+        functions: Vec::new(),
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        sections: Vec::new(),
+        target_triple: "air64-apple-macosx15.0.0".to_string(),
+        data_layout: String::new(),
+    };
+    let mut push_ty = |t: AirType| -> TypeId {
+        let id = m.types.len();
+        m.types.push(t);
+        id
+    };
+    let ty_void = push_ty(AirType::Void);
+    let ty_i32 = push_ty(AirType::Int(32));
+    let ty_i8 = push_ty(AirType::Int(8));
+    let ty_i1 = push_ty(AirType::Int(1));
+    let ty_f32 = push_ty(AirType::Float);
+    let ty_v3f = push_ty(AirType::Vector { elem: ty_f32, len: 3 });
+    let ty_v4i = push_ty(AirType::Vector { elem: ty_i32, len: 4 });
+    let ty_ptr1 = push_ty(AirType::Pointer { pointee: None, addr_space: 1 });
+    let ty_ptr2 = push_ty(AirType::Pointer { pointee: None, addr_space: 2 });
+    let ty_res = push_ty(AirType::Struct { name: None, fields: vec![ty_v4i, ty_i8], packed: false });
+    let ty_i64 = push_ty(AirType::Int(64));
+    let ty_samp_arr = push_ty(AirType::Array { elem: ty_i64, len: 2 });
+    let ty_kfn = push_ty(AirType::Function {
+        ret: ty_void,
+        params: vec![ty_ptr1, ty_ptr1, ty_ptr1, ty_i32],
+        vararg: false,
+    });
+    let ty_ifn = push_ty(AirType::Function {
+        ret: ty_res,
+        params: vec![ty_ptr1, ty_ptr2, ty_v3f, ty_i1, ty_f32, ty_f32, ty_i32],
+        vararg: false,
+    });
+
+    m.module_values = vec![
+        AirValue { ty: ty_kfn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_ifn, kind: AirValueKind::Function(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) }, // 2
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) }, // 3
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) }, // 4
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(3)) }, // 5
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(4)) }, // 6
+        AirValue { ty: ty_i1, kind: AirValueKind::Const(AirConst::Int(0)) },  // 7
+        AirValue { ty: ty_f32, kind: AirValueKind::Const(AirConst::Float32(0.0)) }, // 8
+        AirValue { ty: ty_v3f, kind: AirValueKind::Const(AirConst::Null) }, // 9
+        AirValue { ty: ty_samp_arr, kind: AirValueKind::Const(AirConst::Data(vec![0x007b_ff00_0008_0049, 0])) }, // 10
+        AirValue { ty: ty_ptr2, kind: AirValueKind::Global(0) }, // 11
+    ];
+    m.globals.push(AirGlobal {
+        name: "__air_sampler_state".to_string(),
+        value_id: 11,
+        value_ty: ty_samp_arr,
+        ptr_ty: ty_ptr2,
+        addr_space: 2,
+        is_const: true,
+        section: String::new(),
+        init_val: Some(10),
+        strtab_range: None,
+    });
+
+    let base = m.module_values.len();
+    let mut locals = vec![
+        AirValue { ty: ty_ptr1, kind: AirValueKind::Arg(0) }, // tex
+        AirValue { ty: ty_ptr1, kind: AirValueKind::Arg(1) }, // dirs (buf 0)
+        AirValue { ty: ty_ptr1, kind: AirValueKind::Arg(2) }, // out  (buf 1)
+        AirValue { ty: ty_i32, kind: AirValueKind::Arg(3) },  // gid
+    ];
+    let (a_tex, a_dirs, a_out, a_gid) = (base, base + 1, base + 2, base + 3);
+    let mut push_v = |ty: TypeId| -> ValueId {
+        let id = base + locals.len();
+        locals.push(AirValue { ty, kind: AirValueKind::Inst });
+        id
+    };
+    let v_b = push_v(ty_i32);
+    let v_i1 = push_v(ty_i32);
+    let v_i2 = push_v(ty_i32);
+    let v_p0 = push_v(ty_ptr1);
+    let v_p1 = push_v(ty_ptr1);
+    let v_p2 = push_v(ty_ptr1);
+    let v_dx = push_v(ty_f32);
+    let v_dy = push_v(ty_f32);
+    let v_dz = push_v(ty_f32);
+    let v_c0 = push_v(ty_v3f);
+    let v_c1 = push_v(ty_v3f);
+    let v_c2 = push_v(ty_v3f);
+    let v_res = push_v(ty_res);
+    let v_vec = push_v(ty_v4i);
+    let v_op = push_v(ty_ptr1);
+
+    m.functions = vec![
+        AirFunction {
+            name: "sample_cube_nearest".to_string(),
+            value_id: 0,
+            func_ty: ty_kfn,
+            ret_ty: ty_void,
+            param_tys: vec![ty_ptr1, ty_ptr1, ty_ptr1, ty_i32],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: locals,
+            blocks: vec![AirBasicBlock {
+                insts: vec![
+                    AirInst::BinOp { result: v_b, ty: ty_i32, op: BinOp::Mul, lhs: a_gid, rhs: 6 },
+                    AirInst::BinOp { result: v_i1, ty: ty_i32, op: BinOp::Add, lhs: v_b, rhs: 3 },
+                    AirInst::BinOp { result: v_i2, ty: ty_i32, op: BinOp::Add, lhs: v_b, rhs: 4 },
+                    AirInst::Gep { result: v_p0, ty: ty_ptr1, source_elem_ty: Some(ty_f32), base: a_dirs, indices: vec![v_b] },
+                    AirInst::Gep { result: v_p1, ty: ty_ptr1, source_elem_ty: Some(ty_f32), base: a_dirs, indices: vec![v_i1] },
+                    AirInst::Gep { result: v_p2, ty: ty_ptr1, source_elem_ty: Some(ty_f32), base: a_dirs, indices: vec![v_i2] },
+                    AirInst::Load { result: v_dx, ty: ty_f32, ptr: v_p0, align: 4 },
+                    AirInst::Load { result: v_dy, ty: ty_f32, ptr: v_p1, align: 4 },
+                    AirInst::Load { result: v_dz, ty: ty_f32, ptr: v_p2, align: 4 },
+                    AirInst::InsertElement { result: v_c0, ty: ty_v3f, vec: 9, elem: v_dx, index: 2 },
+                    AirInst::InsertElement { result: v_c1, ty: ty_v3f, vec: v_c0, elem: v_dy, index: 3 },
+                    AirInst::InsertElement { result: v_c2, ty: ty_v3f, vec: v_c1, elem: v_dz, index: 4 },
+                    AirInst::Call {
+                        result: Some(v_res),
+                        ty: ty_res,
+                        callee: 1,
+                        args: vec![a_tex, 11, v_c2, 7, 8, 8, 2],
+                    },
+                    AirInst::ExtractValue { result: v_vec, ty: ty_v4i, agg: v_res, indices: vec![0] },
+                    AirInst::Gep { result: v_op, ty: ty_ptr1, source_elem_ty: Some(ty_v4i), base: a_out, indices: vec![a_gid] },
+                    AirInst::Store { ptr: v_op, val: v_vec, align: 16 },
+                    AirInst::Ret { val: None },
+                ],
+            }],
+        },
+        AirFunction {
+            name: "air.sample_texture_cube.u.v4i32".to_string(),
+            value_id: 1,
+            func_ty: ty_ifn,
+            ret_ty: ty_res,
+            param_tys: vec![ty_ptr1, ty_ptr2, ty_v3f, ty_i1, ty_f32, ty_f32, ty_i32],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+    ];
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_kfn, val: 0 });
+    let empty = add_md(AirMd::Node(vec![]));
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_3 = add_md(AirMd::Value { ty: ty_i32, val: 5 });
+    let m_tex = add_md(AirMd::String("air.texture".to_string()));
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rd = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tn = add_md(AirMd::String("air.arg_type_name".to_string()));
+    let m_tval = add_md(AirMd::String("texturecube<uint, sample>".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_tex), Some(m_loc), Some(m_0), Some(m_rd), Some(m_tn), Some(m_tval)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rd), Some(m_as), Some(m_1)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_buf), Some(m_loc), Some(m_1), Some(m_rw), Some(m_as), Some(m_1)]));
+    let a3 = add_md(AirMd::Node(vec![Some(m_3), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2), Some(a3)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    let m_ss = add_md(AirMd::String("air.sampler_state".to_string()));
+    let m_gv = add_md(AirMd::Value { ty: ty_ptr2, val: 11 });
+    let ss_node = add_md(AirMd::Node(vec![Some(m_ss), Some(m_gv)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+    m.named_metadata.insert("air.sampler_states".to_string(), vec![ss_node]);
+
+    // Test all 6 faces x all 4 sub-texel quadrants (fu, fv) around texel (1, 2) on a 4x4 cube!
+    // Quadrant offsets inside texel (1, 2): (1.25, 2.25), (1.75, 2.25), (1.25, 2.75), (1.75, 2.75).
+    const FACE_DIM: u32 = 4;
+    let quadrants: [(f32, f32); 4] = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+    let mut dirs_f32: Vec<f32> = Vec::new();
+    let mut expected_rgba: Vec<[u32; 4]> = Vec::new();
+    for face in 0u32..6 {
+        for &(qf_u, qf_v) in &quadrants {
+            let tx = 1u32;
+            let ty = 2u32;
+            let s = (tx as f32 + qf_u) / FACE_DIM as f32;
+            let t = (ty as f32 + qf_v) / FACE_DIM as f32;
+            let sc = 2.0 * s - 1.0;
+            let tc = 2.0 * t - 1.0;
+            // Inverse of Vulkan/WGSL cube projection table:
+            let (rx, ry, rz) = match face {
+                0 => (1.0, -tc, -sc),  // +X: sc=-rz, tc=-ry
+                1 => (-1.0, -tc, sc),  // -X: sc=+rz, tc=-ry
+                2 => (sc, 1.0, tc),    // +Y: sc=+rx, tc=+rz
+                3 => (sc, -1.0, -tc),  // -Y: sc=+rx, tc=-rz
+                4 => (sc, -tc, 1.0),   // +Z: sc=+rx, tc=-ry
+                _ => (-sc, -tc, -1.0), // -Z: sc=-rx, tc=-ry
+            };
+            dirs_f32.extend_from_slice(&[rx, ry, rz, 0.0]);
+            expected_rgba.push([face + 1, tx + 10, ty + 20, face * 100 + ty * 10 + tx]);
+        }
+    }
+
+    let num_samples = expected_rgba.len() as u32;
+    let opts = CompileOptions {
+        workgroup_size: [num_samples, 1, 1],
+        ..Default::default()
+    };
+    let lowered = air2_naga::lower_kernel(&m, "sample_cube_nearest", &opts)
+        .expect("lower integer cube nearest kernel");
+    let wgsl = to_wgsl(&lowered).expect("to_wgsl");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = WgpuHarness::try_new_with_subgroups(false) {
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("int-cube-tex"),
+            size: wgpu::Extent3d {
+                width: FACE_DIM,
+                height: FACE_DIM,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::Cube),
+        });
+        let mut tex_words = Vec::with_capacity((FACE_DIM * FACE_DIM * 6 * 4) as usize);
+        for face in 0u32..6 {
+            for y in 0u32..FACE_DIM {
+                for x in 0u32..FACE_DIM {
+                    tex_words.extend_from_slice(&[
+                        face + 1,
+                        x + 10,
+                        y + 20,
+                        face * 100 + y * 10 + x,
+                    ]);
+                }
+            }
+        }
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &u32_slice_to_bytes(&tex_words),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(FACE_DIM * 16),
+                rows_per_image: Some(FACE_DIM),
+            },
+            wgpu::Extent3d {
+                width: FACE_DIM,
+                height: FACE_DIM,
+                depth_or_array_layers: 6,
+            },
+        );
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let in_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cube-dirs"),
+            size: (dirs_f32.len() * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&in_buf, 0, &f32_slice_to_bytes(&dirs_f32));
+        let out_size = (expected_rgba.len() * 16) as u64;
+        let out_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cube-out"),
+            size: out_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cube-rb"),
+            size: out_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sm = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("int-cube-sm"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let bgl = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("int-cube-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 32,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 48,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+            ],
+        });
+        let pl = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("int-cube-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipe = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("int-cube-pipe"),
+            layout: Some(&pl),
+            module: &sm,
+            entry_point: Some(&lowered.entry_point),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("int-cube-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: in_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: out_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 32, resource: wgpu::BindingResource::TextureView(&tex_view) },
+                wgpu::BindGroupEntry { binding: 48, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&out_buf, 0, &readback, 0, out_size);
+        gpu.queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let got = bytes_to_u32_vec(&slice.get_mapped_range().unwrap());
+        for (i, exp) in expected_rgba.iter().enumerate() {
+            let actual = [got[i * 4], got[i * 4 + 1], got[i * 4 + 2], got[i * 4 + 3]];
+            assert_eq!(
+                actual, *exp,
+                "cube sample {i} (face {}, quad {}) must select exact nearest texel",
+                i / 4,
+                i % 4
+            );
+        }
+    }
+}

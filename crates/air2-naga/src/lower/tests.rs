@@ -12229,15 +12229,15 @@ fn sample_uint_texture2d_constexpr_repeat_lowers_to_image_load() {
 
 #[test]
 fn sample_sint_texture2d_border_pixel_offset_lod_lowers_to_image_load() {
-    // constexpr sampler(coord::pixel, address::clamp_to_border, border_color::opaque_black)
+    // constexpr sampler(coord::pixel, address::clamp_to_border, border_color::opaque_black, mip_filter::nearest)
     let m = build_integer_texture_sample_module(
         "sample_sint_border_pixel_lod",
         "texture2d<int, sample>",
         "air.sample_texture_2d.s.v4i32",
         false,
-        Some(0x017b_ff00_0008_8000),
+        Some(0x017b_ff00_0008_a000),
         [2, 1],
-        Some(1.0),
+        Some(1.4),
     );
     let lowered = lower_kernel(&m, "sample_sint_border_pixel_lod", &CompileOptions::default())
         .expect("sampling texture2d<int> with border+pixel+offset+lod must lower cleanly");
@@ -12249,13 +12249,36 @@ fn sample_sint_texture2d_border_pixel_offset_lod_lowers_to_image_load() {
     assert!(
         wgsl.contains("textureLoad(")
             && wgsl.contains("textureNumLevels(")
+            && wgsl.contains("round(")
             && wgsl.contains("select("),
-        "expected pixel-coord clamp_to_border + explicit LOD textureLoad in WGSL:\n{wgsl}"
+        "expected pixel-coord clamp_to_border + rounded explicit LOD textureLoad in WGSL:\n{wgsl}"
+    );
+
+    // Same shader with `mip_filter::none` (bits 13..14 = 0) must ignore non-zero LOD and load mip 0.
+    let m_nomip = build_integer_texture_sample_module(
+        "sample_sint_border_pixel_nomip",
+        "texture2d<int, sample>",
+        "air.sample_texture_2d.s.v4i32",
+        false,
+        Some(0x017b_ff00_0008_8000),
+        [2, 1],
+        Some(2.0),
+    );
+    let lowered_nomip = lower_kernel(&m_nomip, "sample_sint_border_pixel_nomip", &CompileOptions::default())
+        .expect("mip_filter::none with explicit LOD must lower cleanly to mip 0");
+    let wgsl_nomip = assert_valid_wgsl_and_spirv(
+        &lowered_nomip,
+        naga::ShaderStage::Compute,
+        &lowered_nomip.entry_point,
+    );
+    assert!(
+        wgsl_nomip.contains("textureLoad(") && !wgsl_nomip.contains("textureNumLevels("),
+        "mip_filter::none must ignore explicit LOD and sample mip 0:\n{wgsl_nomip}"
     );
 }
 
 #[test]
-fn sample_uint_texture2d_mirrored_repeat_and_runtime_sampler() {
+fn sample_uint_texture2d_mirrored_repeat_and_runtime_sampler_rejection() {
     // Mirrored repeat constexpr sampler with non-zero texel offset.
     let m_mirror = build_integer_texture_sample_module(
         "sample_uint_mirror",
@@ -12275,7 +12298,8 @@ fn sample_uint_texture2d_mirrored_repeat_and_runtime_sampler() {
     );
     assert!(wgsl_mirror.contains("textureLoad("));
 
-    // Runtime [[sampler(0)]] argument (defaults to normalized clamp_to_edge).
+    // Runtime [[sampler(0)]] argument on non-cube integer texture must fail closed
+    // instead of silently dropping runtime addressing/pixel-coord state.
     let m_rt = build_integer_texture_sample_module(
         "sample_uint_runtime_samp",
         "texture2d<uint, sample>",
@@ -12285,18 +12309,16 @@ fn sample_uint_texture2d_mirrored_repeat_and_runtime_sampler() {
         [0, 0],
         None,
     );
-    let lowered_rt = lower_kernel(&m_rt, "sample_uint_runtime_samp", &CompileOptions::default())
-        .expect("runtime-sampler integer texture sample must lower cleanly");
-    let wgsl_rt = assert_valid_wgsl_and_spirv(
-        &lowered_rt,
-        naga::ShaderStage::Compute,
-        &lowered_rt.entry_point,
+    let err = lower_kernel(&m_rt, "sample_uint_runtime_samp", &CompileOptions::default())
+        .expect_err("runtime [[sampler]] on non-cube integer texture must fail closed");
+    assert!(
+        err.to_string().contains("constexpr sampler"),
+        "expected constexpr sampler error, got: {err}"
     );
-    assert!(wgsl_rt.contains("textureLoad("));
 }
 
 #[test]
-fn sample_uint_texturecube_lowers_to_per_channel_gather() {
+fn sample_uint_texturecube_lowers_to_coord_selected_gather_and_rejects_lod() {
     let m = build_integer_texture_sample_module(
         "sample_uint_cube",
         "texturecube<uint, sample>",
@@ -12307,15 +12329,222 @@ fn sample_uint_texturecube_lowers_to_per_channel_gather() {
         None,
     );
     let lowered = lower_kernel(&m, "sample_uint_cube", &CompileOptions::default())
-        .expect("sampling texturecube<uint> must lower to per-channel gather");
+        .expect("sampling texturecube<uint> must lower to coordinate-selected gather");
     let wgsl = assert_valid_wgsl_and_spirv(
         &lowered,
         naga::ShaderStage::Compute,
         &lowered.entry_point,
     );
     assert!(
-        wgsl.contains("textureGather("),
-        "cube integer texture sample should lower via textureGather:\n{wgsl}"
+        wgsl.contains("textureGather(")
+            && wgsl.contains("textureDimensions(")
+            && wgsl.contains("fract(")
+            && wgsl.contains("select("),
+        "cube integer texture sample must select gather quadrant via face UV:\n{wgsl}"
+    );
+
+    // Non-zero explicit LOD with `mip_filter::nearest` on cube integer texture must fail closed.
+    let m_lod = build_integer_texture_sample_module(
+        "sample_uint_cube_lod",
+        "texturecube<uint, sample>",
+        "air.sample_texture_cube.u.v4i32",
+        true,
+        Some(0x007b_ff00_0008_2049),
+        [0, 0],
+        Some(1.0),
+    );
+    let err = lower_kernel(&m_lod, "sample_uint_cube_lod", &CompileOptions::default())
+        .expect_err("cube integer sample with non-zero explicit LOD must fail closed");
+    assert!(
+        err.to_string().contains("cube"),
+        "expected cube explicit LOD error, got: {err}"
+    );
+}
+
+#[test]
+fn sample_uint_texture2d_array_clamps_layer_and_rejects_grad_with_mip_filter() {
+    // Build a texture2d_array<uint, sample> kernel and verify `textureNumLayers` clamping.
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_i8 = push_ty(&mut m, AirType::Int(8));
+    let ty_i1 = push_ty(&mut m, AirType::Int(1));
+    let ty_f32 = push_ty(&mut m, AirType::Float);
+    let ty_v2f = push_ty(&mut m, AirType::Vector { elem: ty_f32, len: 2 });
+    let ty_v4i = push_ty(&mut m, AirType::Vector { elem: ty_i32, len: 4 });
+    let ty_v2i = push_ty(&mut m, AirType::Vector { elem: ty_i32, len: 2 });
+    let ty_ptr1 = push_ty(&mut m, AirType::Pointer { pointee: None, addr_space: 1 });
+    let ty_ptr2 = push_ty(&mut m, AirType::Pointer { pointee: None, addr_space: 2 });
+    let ty_res = push_ty(&mut m, AirType::Struct { name: None, fields: vec![ty_v4i, ty_i8], packed: false });
+    let ty_i64 = push_ty(&mut m, AirType::Int(64));
+    let ty_samp_arr = push_ty(&mut m, AirType::Array { elem: ty_i64, len: 2 });
+    let ty_kfn = push_ty(&mut m, AirType::Function { ret: ty_void, params: vec![ty_ptr1, ty_ptr1, ty_i32], vararg: false });
+    // air.sample_texture_2d_array.u.v4i32(tex, samp, coord, array_idx, has_off, off, is_lod, lod, min_lod, flags)
+    let ty_ifn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_res,
+            params: vec![ty_ptr1, ty_ptr2, ty_v2f, ty_i32, ty_i1, ty_v2i, ty_i1, ty_f32, ty_f32, ty_i32],
+            vararg: false,
+        },
+    );
+
+    // 0: kernel, 1: intr, 2: i32 0, 3: i32 1, 4: i32 2, 5: i1 false, 6: f32 0.0, 7: v2i 0, 8: v2f (0.5, 0.5),
+    // 9: sampler init, 10: sampler global
+    m.module_values = vec![
+        AirValue { ty: ty_kfn, kind: AirValueKind::Function(0) },
+        AirValue { ty: ty_ifn, kind: AirValueKind::Function(1) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(1)) },
+        AirValue { ty: ty_i32, kind: AirValueKind::Const(AirConst::Int(2)) },
+        AirValue { ty: ty_i1, kind: AirValueKind::Const(AirConst::Int(0)) },
+        AirValue { ty: ty_f32, kind: AirValueKind::Const(AirConst::Float32(0.0)) },
+        AirValue { ty: ty_v2i, kind: AirValueKind::Const(AirConst::Data(vec![0, 0])) },
+        AirValue {
+            ty: ty_v2f,
+            kind: AirValueKind::Const(AirConst::Data(vec![
+                0.5_f32.to_bits() as u64,
+                0.5_f32.to_bits() as u64,
+            ])),
+        },
+        AirValue { ty: ty_samp_arr, kind: AirValueKind::Const(AirConst::Data(vec![0x007b_ff00_0008_0049, 0])) },
+        AirValue { ty: ty_ptr2, kind: AirValueKind::Global(0) },
+    ];
+    m.globals.push(air2_core::air_ir::AirGlobal {
+        name: "__air_sampler_state".to_string(),
+        value_id: 10,
+        value_ty: ty_samp_arr,
+        ptr_ty: ty_ptr2,
+        addr_space: 2,
+        is_const: true,
+        section: String::new(),
+        init_val: Some(9),
+        strtab_range: None,
+    });
+    let base = m.module_values.len();
+    let (a_tex, a_out, a_gid) = (base, base + 1, base + 2);
+    let (v_s, v_vec, v_ptr) = (base + 3, base + 4, base + 5);
+    m.functions = vec![
+        AirFunction {
+            name: "sample_uint_array".to_string(),
+            value_id: 0,
+            func_ty: ty_kfn,
+            ret_ty: ty_void,
+            param_tys: vec![ty_ptr1, ty_ptr1, ty_i32],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: vec![
+                AirValue { ty: ty_ptr1, kind: AirValueKind::Arg(0) },
+                AirValue { ty: ty_ptr1, kind: AirValueKind::Arg(1) },
+                AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+                AirValue { ty: ty_res, kind: AirValueKind::Inst },
+                AirValue { ty: ty_v4i, kind: AirValueKind::Inst },
+                AirValue { ty: ty_ptr1, kind: AirValueKind::Inst },
+            ],
+            blocks: vec![AirBasicBlock {
+                insts: vec![
+                    AirInst::Call {
+                        result: Some(v_s),
+                        ty: ty_res,
+                        callee: 1,
+                        args: vec![a_tex, 10, 8, a_gid, 5, 7, 5, 6, 6, 2],
+                    },
+                    AirInst::ExtractValue { result: v_vec, ty: ty_v4i, agg: v_s, indices: vec![0] },
+                    AirInst::Gep { result: v_ptr, ty: ty_ptr1, source_elem_ty: Some(ty_v4i), base: a_out, indices: vec![a_gid] },
+                    AirInst::Store { ptr: v_ptr, val: v_vec, align: 16 },
+                    AirInst::Ret { val: None },
+                ],
+            }],
+        },
+        AirFunction {
+            name: "air.sample_texture_2d_array.u.v4i32".to_string(),
+            value_id: 1,
+            func_ty: ty_ifn,
+            ret_ty: ty_res,
+            param_tys: vec![ty_ptr1, ty_ptr2, ty_v2f, ty_i32, ty_i1, ty_v2i, ty_i1, ty_f32, ty_f32, ty_i32],
+            is_proto: true,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: Vec::new(),
+            blocks: Vec::new(),
+        },
+    ];
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_kfn, val: 0 });
+    let empty = add_md(AirMd::Node(vec![]));
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 4 });
+    let m_tex = add_md(AirMd::String("air.texture".to_string()));
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rd = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tn = add_md(AirMd::String("air.arg_type_name".to_string()));
+    let m_tval = add_md(AirMd::String("texture2d_array<uint, sample>".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_tex), Some(m_loc), Some(m_0), Some(m_rd), Some(m_tn), Some(m_tval)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_0), Some(m_rw), Some(m_as), Some(m_1)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    let m_ss = add_md(AirMd::String("air.sampler_state".to_string()));
+    let m_gv = add_md(AirMd::Value { ty: ty_ptr2, val: 10 });
+    let ss_node = add_md(AirMd::Node(vec![Some(m_ss), Some(m_gv)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+    m.named_metadata.insert("air.sampler_states".to_string(), vec![ss_node]);
+
+    let lowered = lower_kernel(&m, "sample_uint_array", &CompileOptions::default())
+        .expect("texture2d_array<uint> must lower cleanly");
+    let wgsl = crate::to_wgsl(&lowered).expect("WGSL emit for texture2d_array<uint>");
+    let reparsed = naga::front::wgsl::parse_str(&wgsl)
+        .unwrap_or_else(|e| panic!("WGSL reparse failed:\n{wgsl}\n{e:?}"));
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator
+        .validate(&reparsed)
+        .unwrap_or_else(|e| panic!("WGSL validation failed:\n{wgsl}\n{e:?}"));
+    assert!(
+        wgsl.contains("textureNumLayers(") && wgsl.contains("textureLoad("),
+        "integer texture2d_array ImageLoad must clamp layer via textureNumLayers:\n{wgsl}"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let words = crate::to_spirv(&lowered).expect("SPIR-V emit for texture2d_array<uint>");
+        assert!(words.len() > 5 && words[0] == 0x0723_0203);
+        let ops = collect_spv_opcodes(&words);
+        // OpImageQuerySizeLod = 103, OpImageFetch = 95
+        assert!(ops.contains(&103), "SPIR-V must emit OpImageQuerySizeLod for array layer clamp");
+        assert!(ops.contains(&95), "SPIR-V must emit OpImageFetch for integer texture2d_array");
+    }
+
+    // Gradient sampling with `mip_filter::nearest` must fail closed.
+    let m_grad = build_integer_texture_sample_module(
+        "sample_uint_grad_mip",
+        "texture2d<uint, sample>",
+        "air.sample_texture_2d_grad.u.v4i32",
+        false,
+        Some(0x007b_ff00_0008_2049),
+        [0, 0],
+        None,
+    );
+    let err = lower_kernel(&m_grad, "sample_uint_grad_mip", &CompileOptions::default())
+        .expect_err("gradient integer sample with mip_filter::nearest must fail closed");
+    assert!(
+        err.to_string().contains("gradients"),
+        "expected gradient error, got: {err}"
     );
 }
 
