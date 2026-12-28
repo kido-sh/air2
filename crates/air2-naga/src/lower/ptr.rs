@@ -79,7 +79,7 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn is_const_word_oob(&self, base: PtrBase, offset: ByteOffset) -> bool {
         match (self.fixed_word_len(base), offset) {
-            (Some(num_words), ByteOffset::Const(c)) => (c >> 2) >= num_words,
+            (Some(num_words), ByteOffset::Const(c)) => c < 0 || ((c >> 2) as u64) >= (num_words as u64),
             _ => false,
         }
     }
@@ -95,10 +95,13 @@ impl<'a> LowerCtx<'a> {
         }
         match (self.fixed_word_len(base), offset) {
             (Some(num_words), ByteOffset::Const(c)) => {
-                let Some(end_byte) = c.checked_add(byte_len - 1) else {
+                if c < 0 {
+                    return true;
+                }
+                let Some(end_byte) = (c as u64).checked_add((byte_len - 1) as u64) else {
                     return true;
                 };
-                (end_byte >> 2) >= num_words
+                (end_byte >> 2) >= (num_words as u64)
             }
             _ => false,
         }
@@ -552,7 +555,7 @@ impl<'a> LowerCtx<'a> {
         base_id: ValueId,
         source_elem_ty: Option<TypeId>,
         indices: &[ValueId],
-    ) -> Option<u32> {
+    ) -> Option<i64> {
         if indices.is_empty() {
             return Some(0);
         }
@@ -593,7 +596,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
-        Some(acc as u32)
+        Some(acc)
     }
 
     pub(super) fn compute_gep(
@@ -795,13 +798,13 @@ impl<'a> LowerCtx<'a> {
         }
 
         let delta = if all_word_aligned {
-            match (acc_dyn, acc_const as i32) {
-                (None, c) => ByteOffset::Const(c as u32),
+            match (acc_dyn, acc_const) {
+                (None, c) => ByteOffset::Const(c),
                 (Some(w), 0) => ByteOffset::WordDynamic(w),
                 (Some(w), c) => {
                     let words = c >> 2;
                     let (op, mag) = if words < 0 {
-                        (naga::BinaryOperator::Subtract, words.unsigned_abs())
+                        (naga::BinaryOperator::Subtract, words.unsigned_abs() as u32)
                     } else {
                         (naga::BinaryOperator::Add, words as u32)
                     };
@@ -818,15 +821,20 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         } else {
-            match (acc_dyn, acc_const as u32) {
+            match (acc_dyn, acc_const) {
                 (None, c) => ByteOffset::Const(c),
                 (Some(d), 0) => ByteOffset::Dynamic(d),
                 (Some(d), c) => {
-                    let cl = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c)));
+                    let (op, mag) = if c < 0 {
+                        (naga::BinaryOperator::Subtract, c.unsigned_abs() as u32)
+                    } else {
+                        (naga::BinaryOperator::Add, c as u32)
+                    };
+                    let cl = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(mag)));
                     let sum = self.emit_expr(
                         out,
                         naga::Expression::Binary {
-                            op: naga::BinaryOperator::Add,
+                            op,
                             left: d,
                             right: cl,
                         },
@@ -852,9 +860,9 @@ impl<'a> LowerCtx<'a> {
             | (ByteOffset::WordDynamic(w), ByteOffset::Const(c))
                 if (c & 3) == 0 =>
             {
-                let words = (c as i32) >> 2;
+                let words = c >> 2;
                 let (op, mag) = if words < 0 {
-                    (naga::BinaryOperator::Subtract, words.unsigned_abs())
+                    (naga::BinaryOperator::Subtract, words.unsigned_abs() as u32)
                 } else {
                     (naga::BinaryOperator::Add, words as u32)
                 };
@@ -884,11 +892,16 @@ impl<'a> LowerCtx<'a> {
             | (ByteOffset::Dynamic(d), ByteOffset::Const(0)) => ByteOffset::Dynamic(d),
             (ByteOffset::Const(c), ByteOffset::Dynamic(d))
             | (ByteOffset::Dynamic(d), ByteOffset::Const(c)) => {
-                let cl = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c)));
+                let (op, mag) = if c < 0 {
+                    (naga::BinaryOperator::Subtract, c.unsigned_abs() as u32)
+                } else {
+                    (naga::BinaryOperator::Add, c as u32)
+                };
+                let cl = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(mag)));
                 let sum = self.emit_expr(
                     out,
                     naga::Expression::Binary {
-                        op: naga::BinaryOperator::Add,
+                        op,
                         left: d,
                         right: cl,
                     },
@@ -930,7 +943,7 @@ impl<'a> LowerCtx<'a> {
     ) -> naga::Handle<naga::Expression> {
         match offset {
             ByteOffset::Const(c) => {
-                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c)))
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c as u32)))
             }
             ByteOffset::WordDynamic(w) => {
                 let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));
@@ -954,7 +967,7 @@ impl<'a> LowerCtx<'a> {
     ) -> naga::Handle<naga::Expression> {
         match offset {
             ByteOffset::Const(c) => self.add_pre_emit(naga::Expression::Literal(
-                naga::Literal::U32(((c as i32) >> 2) as u32),
+                naga::Literal::U32((c >> 2) as u32),
             )),
             ByteOffset::WordDynamic(w) => w,
             ByteOffset::Dynamic(h) => {
@@ -1118,7 +1131,7 @@ impl<'a> LowerCtx<'a> {
             ));
         }
         let slot_off = match pinfo.offset {
-            ByteOffset::Const(c) => Some(c),
+            ByteOffset::Const(c) => u32::try_from(c).ok(),
             ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => None,
         };
         let loaded_base = match pinfo.base {
@@ -1180,7 +1193,7 @@ impl<'a> LowerCtx<'a> {
         if let PtrBase::Local { local } = pinfo.base {
             let is_dyn = self.alloca_dyn_ptr_accesses.contains(&local);
             let base_off = match pinfo.offset {
-                ByteOffset::Const(c) => Some(c),
+                ByteOffset::Const(c) => u32::try_from(c).ok(),
                 ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => None,
             };
             for (path, field_off) in ptr_fields {
@@ -1204,7 +1217,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     let tag_p = self.add_byte_offset(
                         pinfo,
-                        ByteOffset::Const(field_off.wrapping_add(4)),
+                        ByteOffset::Const(i64::from(field_off) + 4),
                         out,
                     );
                     let tag = self.load_u32_word(tag_p, out)?;
@@ -1237,7 +1250,13 @@ impl<'a> LowerCtx<'a> {
                 None
             } else {
                 match pinfo.offset {
-                    ByteOffset::Const(c) => Some(c),
+                    ByteOffset::Const(c) => match u32::try_from(c) {
+                        Ok(so) => Some(so),
+                        Err(_) => {
+                            self.mark_alloca_dyn_ptr_access(local)?;
+                            None
+                        }
+                    },
                     ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => {
                         self.mark_alloca_dyn_ptr_access(local)?;
                         None
@@ -1316,7 +1335,13 @@ impl<'a> LowerCtx<'a> {
                 None
             } else {
                 match pinfo.offset {
-                    ByteOffset::Const(c) => Some(c),
+                    ByteOffset::Const(c) => match u32::try_from(c) {
+                        Ok(so) => Some(so),
+                        Err(_) => {
+                            self.mark_alloca_dyn_ptr_access(local)?;
+                            None
+                        }
+                    },
                     ByteOffset::WordDynamic(_) | ByteOffset::Dynamic(_) => {
                         self.mark_alloca_dyn_ptr_access(local)?;
                         None
@@ -1360,7 +1385,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let tag_p = self.add_byte_offset(
                     pinfo,
-                    ByteOffset::Const(field_off.wrapping_add(4)),
+                    ByteOffset::Const(i64::from(field_off) + 4),
                     out,
                 );
                 self.store_u32_word(tag_p, tag, out)?;

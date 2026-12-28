@@ -478,7 +478,7 @@ impl<'a> LowerCtx<'a> {
             }
             AirType::Half => {
                 if let ByteOffset::Const(off) = pinfo.offset {
-                    if off % 2 != 0 {
+                    if (off & 1) != 0 {
                         let u16_val = self.load_u16(pinfo, out)?;
                         let unpacked = self.emit_expr(
                             out,
@@ -517,7 +517,7 @@ impl<'a> LowerCtx<'a> {
                 );
                 match pinfo.offset {
                     ByteOffset::Const(off) => {
-                        let lane = (off >> 1) & 1;
+                        let lane = ((off >> 1) & 1) as u32;
                         Ok(self.emit_expr(
                             out,
                             naga::Expression::AccessIndex {
@@ -601,7 +601,7 @@ impl<'a> LowerCtx<'a> {
                 // Fast path for `<2 x half>` at 4-byte aligned offset.
                 if len == 2 && matches!(self.air.get_type(elem)?, AirType::Half) {
                     if let ByteOffset::Const(off) = pinfo.offset {
-                        if off % 4 == 0 {
+                        if (off & 3) == 0 {
                             let w = self.load_u32_word(pinfo, out)?;
                             return Ok(self.emit_expr(
                                 out,
@@ -646,7 +646,7 @@ impl<'a> LowerCtx<'a> {
                     let byte_off = i
                         .checked_mul(es)
                         .ok_or_else(|| AirError::Lower("vector load offset overflow".to_string()))?;
-                    let ep = self.add_byte_offset(base_pinfo, ByteOffset::Const(byte_off), out);
+                    let ep = self.add_byte_offset(base_pinfo, ByteOffset::Const(i64::from(byte_off)), out);
                     comps.push(self.emit_mem_load(ep, elem, out, depth + 1)?);
                 }
                 Ok(self.emit_expr(
@@ -675,7 +675,7 @@ impl<'a> LowerCtx<'a> {
                     let byte_off = i
                         .checked_mul(es)
                         .ok_or_else(|| AirError::Lower("array load offset overflow".to_string()))?;
-                    let ep = self.add_byte_offset(pinfo, ByteOffset::Const(byte_off), out);
+                    let ep = self.add_byte_offset(pinfo, ByteOffset::Const(i64::from(byte_off)), out);
                     comps.push(self.emit_mem_load(ep, elem, out, depth + 1)?);
                 }
                 Ok(self.emit_expr(
@@ -700,7 +700,7 @@ impl<'a> LowerCtx<'a> {
                 let offsets = self.air.struct_field_offsets(ty_id)?;
                 let mut comps = Vec::with_capacity(fields.len());
                 for (foff, fty) in offsets {
-                    let fp = self.add_byte_offset(pinfo, ByteOffset::Const(foff), out);
+                    let fp = self.add_byte_offset(pinfo, ByteOffset::Const(i64::from(foff)), out);
                     comps.push(self.emit_mem_load(fp, fty, out, depth + 1)?);
                 }
                 Ok(self.emit_expr(
@@ -830,7 +830,7 @@ impl<'a> LowerCtx<'a> {
                 // Fast path for `<2 x half>` at 4-byte aligned offset.
                 if len == 2 && matches!(self.air.get_type(elem)?, AirType::Half) {
                     if let ByteOffset::Const(off) = pinfo.offset {
-                        if off % 4 == 0 {
+                        if (off & 3) == 0 {
                             let packed = self.emit_expr(
                                 out,
                                 naga::Expression::Math {
@@ -872,7 +872,7 @@ impl<'a> LowerCtx<'a> {
                     let byte_off = i
                         .checked_mul(es)
                         .ok_or_else(|| AirError::Lower("vector store offset overflow".to_string()))?;
-                    let ep = self.add_byte_offset(base_pinfo, ByteOffset::Const(byte_off), out);
+                    let ep = self.add_byte_offset(base_pinfo, ByteOffset::Const(i64::from(byte_off)), out);
                     self.emit_mem_store(ep, elem, lane, out, depth + 1)?;
                 }
                 Ok(())
@@ -897,7 +897,7 @@ impl<'a> LowerCtx<'a> {
                     let byte_off = i
                         .checked_mul(es)
                         .ok_or_else(|| AirError::Lower("array store offset overflow".to_string()))?;
-                    let ep = self.add_byte_offset(pinfo, ByteOffset::Const(byte_off), out);
+                    let ep = self.add_byte_offset(pinfo, ByteOffset::Const(i64::from(byte_off)), out);
                     self.emit_mem_store(ep, elem, item, out, depth + 1)?;
                 }
                 Ok(())
@@ -921,7 +921,7 @@ impl<'a> LowerCtx<'a> {
                             index: i as u32,
                         },
                     );
-                    let fp = self.add_byte_offset(pinfo, ByteOffset::Const(foff), out);
+                    let fp = self.add_byte_offset(pinfo, ByteOffset::Const(i64::from(foff)), out);
                     self.emit_mem_store(fp, fty, fv, out, depth + 1)?;
                 }
                 Ok(())
@@ -943,7 +943,11 @@ impl<'a> LowerCtx<'a> {
             let base_expr = self.add_pre_emit(naga::Expression::GlobalVariable(global));
             return match offset {
                 ByteOffset::Const(c) => {
-                    let word_idx = c >> 2;
+                    let word_idx = u32::try_from(c >> 2).map_err(|_| {
+                        AirError::Lower(format!(
+                            "immediate buffer byte offset {c} out of bounds ({num_words} words)"
+                        ))
+                    })?;
                     if word_idx >= num_words {
                         return Err(AirError::Lower(format!(
                             "immediate buffer word index {word_idx} out of bounds ({num_words} words)"
@@ -989,7 +993,7 @@ impl<'a> LowerCtx<'a> {
                 out,
                 naga::Expression::AccessIndex {
                     base: base_expr,
-                    index: c >> 2,
+                    index: (c >> 2) as u32,
                 },
             )),
             ByteOffset::WordDynamic(widx) => Ok(self.emit_expr(
@@ -1058,7 +1062,7 @@ impl<'a> LowerCtx<'a> {
             });
         }
         if let ByteOffset::Const(c) = pinfo.offset {
-            let rem = c & 3;
+            let rem = (c & 3) as u32;
             if rem != 0 {
                 let aligned = c & !3;
                 let next_word = aligned
@@ -1160,7 +1164,7 @@ impl<'a> LowerCtx<'a> {
         if let ByteOffset::Const(c) = pinfo.offset {
             if (c & 3) != 0 {
                 for bi in 0..4u32 {
-                    let byte_off = c.checked_add(bi).ok_or_else(|| {
+                    let byte_off = c.checked_add(i64::from(bi)).ok_or_else(|| {
                         AirError::Lower("unaligned u32 store offset overflow".to_string())
                     })?;
                     let b = if bi == 0 {
@@ -1446,7 +1450,7 @@ impl<'a> LowerCtx<'a> {
     ) -> naga::Handle<naga::Expression> {
         match offset {
             ByteOffset::Const(c) => self.add_pre_emit(naga::Expression::Literal(
-                naga::Literal::U32((c & sub_mask) << 3),
+                naga::Literal::U32(((c as u32) & sub_mask) << 3),
             )),
             ByteOffset::WordDynamic(_) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)))

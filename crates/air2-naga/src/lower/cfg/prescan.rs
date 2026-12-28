@@ -422,7 +422,10 @@ impl<'a> LowerCtx<'a> {
                             match self.ptr_bases.get(ptr).copied() {
                                 Some(PtrBase::Local { local }) => {
                                     match self.static_const_off(&const_gep_off, *ptr) {
-                                        Some(ConstOffset::Const(slot_off)) => {
+                                        Some(ConstOffset::Const(slot_off))
+                                            if u32::try_from(slot_off).is_ok() =>
+                                        {
+                                            let slot_off = slot_off as u32;
                                             if val_is_ptr {
                                                 self.record_ptr_slot_write(
                                                     &mut alloca_ptr_write_offs,
@@ -526,7 +529,8 @@ impl<'a> LowerCtx<'a> {
                                                 }
                                             }
                                         }
-                                        Some(ConstOffset::Dynamic) => {
+                                        Some(ConstOffset::Dynamic)
+                                        | Some(ConstOffset::Const(_)) => {
                                             if self.alloca_clobbered_locals.insert(local) {
                                                 changed = true;
                                             }
@@ -578,7 +582,10 @@ impl<'a> LowerCtx<'a> {
                         {
                             Some(PtrBase::Local { local }) => {
                                 match self.static_const_off(&const_gep_off, *ptr) {
-                                    Some(ConstOffset::Const(slot_off)) => {
+                                    Some(ConstOffset::Const(slot_off))
+                                        if u32::try_from(slot_off).is_ok() =>
+                                    {
+                                        let slot_off = slot_off as u32;
                                         match self.air.type_layout(*ty, 0) {
                                             Ok((sz, _)) => {
                                                 self.record_clobbered_range(
@@ -596,7 +603,7 @@ impl<'a> LowerCtx<'a> {
                                             }
                                         }
                                     }
-                                    Some(ConstOffset::Dynamic) => {
+                                    Some(ConstOffset::Dynamic) | Some(ConstOffset::Const(_)) => {
                                         if self.alloca_clobbered_locals.insert(local) {
                                             changed = true;
                                         }
@@ -671,17 +678,19 @@ impl<'a> LowerCtx<'a> {
                                             self.static_const_off(&const_gep_off, dst),
                                             self.const_u32(args[2]),
                                         ) {
-                                            (Some(ConstOffset::Const(dst_off)), Some(len)) => {
+                                            (Some(ConstOffset::Const(dst_off)), Some(len))
+                                                if u32::try_from(dst_off).is_ok() =>
+                                            {
                                                 self.record_clobbered_range(
                                                     &mut alloca_clobbered_ranges,
                                                     local,
-                                                    dst_off,
+                                                    dst_off as u32,
                                                     len,
                                                     &mut changed,
                                                 );
                                             }
                                             (Some(ConstOffset::Dynamic), _)
-                                            | (Some(ConstOffset::Const(_)), None) => {
+                                            | (Some(ConstOffset::Const(_)), _) => {
                                                 if self.alloca_clobbered_locals.insert(local) {
                                                     changed = true;
                                                 }
@@ -717,7 +726,10 @@ impl<'a> LowerCtx<'a> {
                         } if matches!(self.air.get_type(*ty), Ok(AirType::Pointer { .. })) => {
                             if let Some(&PtrBase::Local { local }) = self.ptr_bases.get(ptr) {
                                 match self.static_const_off(&const_gep_off, *ptr) {
-                                    Some(ConstOffset::Const(slot_off)) => {
+                                    Some(ConstOffset::Const(slot_off))
+                                        if u32::try_from(slot_off).is_ok() =>
+                                    {
+                                        let slot_off = slot_off as u32;
                                         let is_dyn = self.alloca_dyn_ptr_accesses.contains(&local);
                                         let lookup_off = if is_dyn { None } else { Some(slot_off) };
                                         if let Some(&b) =
@@ -755,7 +767,7 @@ impl<'a> LowerCtx<'a> {
                                             );
                                         }
                                     }
-                                    Some(ConstOffset::Dynamic) => {
+                                    Some(ConstOffset::Dynamic) | Some(ConstOffset::Const(_)) => {
                                         if self.mark_alloca_dyn_ptr_access(local)? {
                                             changed = true;
                                         }
@@ -800,7 +812,10 @@ impl<'a> LowerCtx<'a> {
                                 );
                                 if !ptr_fields.is_empty() {
                                     match self.static_const_off(&const_gep_off, *ptr) {
-                                        Some(ConstOffset::Const(base_off)) => {
+                                        Some(ConstOffset::Const(base_off))
+                                            if u32::try_from(base_off).is_ok() =>
+                                        {
+                                            let base_off = base_off as u32;
                                             let is_dyn =
                                                 self.alloca_dyn_ptr_accesses.contains(&local);
                                             for (path, field_off) in ptr_fields {
@@ -821,7 +836,8 @@ impl<'a> LowerCtx<'a> {
                                                 }
                                             }
                                         }
-                                        Some(ConstOffset::Dynamic) => {
+                                        Some(ConstOffset::Dynamic)
+                                        | Some(ConstOffset::Const(_)) => {
                                             if self.mark_alloca_dyn_ptr_access(local)? {
                                                 changed = true;
                                             }

@@ -31,7 +31,7 @@ pub(super) enum HelperParamBinding {
     /// Scalar `AirType::Int(64)` passed as two `u32` arguments `(lo, hi)`.
     I64Pair,
     /// Pointer parameter specialized to a fixed module-global `PtrBase` and constant byte offset.
-    FixedConstOffset(PtrBase, u32),
+    FixedConstOffset(PtrBase, i64),
     /// Pointer parameter specialized to a fixed module-global `PtrBase` with a 4B-aligned word offset argument.
     FixedWordOffset(PtrBase),
     /// Pointer parameter specialized to a fixed module-global `PtrBase` with a dynamic byte offset argument.
@@ -41,7 +41,7 @@ pub(super) enum HelperParamBinding {
     /// Multi-origin pointer parameter (module-global/null/disabled arms) with dynamic byte offset + tag args.
     MultiByteOffset(u32),
     /// Function-local `array<u32, num_words>` pointer argument with constant byte offset.
-    LocalConstOffset { num_words: u32, const_off: u32 },
+    LocalConstOffset { num_words: u32, const_off: i64 },
     /// Function-local `array<u32, num_words>` pointer argument with dynamic 4B word offset.
     LocalWordOffset { num_words: u32 },
     /// Function-local `array<u32, num_words>` pointer argument with dynamic byte offset.
@@ -229,14 +229,15 @@ impl<'a> LowerCtx<'a> {
                     | PtrBase::PrivateConst { .. } => match pinfo.offset {
                         ByteOffset::Const(c) if (c & 3) == 0 => {
                             let w_expr = self.add_pre_emit(naga::Expression::Literal(
-                                naga::Literal::U32(((c as i32) >> 2) as u32),
+                                naga::Literal::U32((c >> 2) as u32),
                             ));
                             bindings.push(HelperParamBinding::FixedWordOffset(pinfo.base));
                             call_args.push(w_expr);
                         }
                         ByteOffset::Const(c) => {
-                            let b_expr =
-                                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c)));
+                            let b_expr = self.add_pre_emit(naga::Expression::Literal(
+                                naga::Literal::U32(c as u32),
+                            ));
                             bindings.push(HelperParamBinding::FixedByteOffset(pinfo.base));
                             call_args.push(b_expr);
                         }
@@ -267,7 +268,7 @@ impl<'a> LowerCtx<'a> {
                         match pinfo.offset {
                             ByteOffset::Const(c) if (c & 3) == 0 => {
                                 let w_expr = self.add_pre_emit(naga::Expression::Literal(
-                                    naga::Literal::U32(((c as i32) >> 2) as u32),
+                                    naga::Literal::U32((c >> 2) as u32),
                                 ));
                                 bindings.push(HelperParamBinding::MultiWordOffset(multi_id));
                                 call_args.push(w_expr);
@@ -275,7 +276,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             ByteOffset::Const(c) => {
                                 let b_expr = self.add_pre_emit(naga::Expression::Literal(
-                                    naga::Literal::U32(c),
+                                    naga::Literal::U32(c as u32),
                                 ));
                                 bindings.push(HelperParamBinding::MultiByteOffset(multi_id));
                                 call_args.push(b_expr);

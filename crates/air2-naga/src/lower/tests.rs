@@ -14352,6 +14352,188 @@ fn negative_word_aligned_gep_offset_subtracts_words() {
 }
 
 #[test]
+fn large_positive_and_negative_gep_byte_offsets_preserve_sign() {
+    let mut air = empty_air_module();
+    let ty_void = air.types.len();
+    air.types.push(AirType::Void);
+    let ty_i32 = air.types.len();
+    air.types.push(AirType::Int(32));
+    let ty_f32 = air.types.len();
+    air.types.push(AirType::Float);
+    let ty_ptr_ro = air.types.len();
+    air.types.push(AirType::Pointer {
+        pointee: Some(ty_f32),
+        addr_space: 2,
+    });
+    let ty_ptr_rw = air.types.len();
+    air.types.push(AirType::Pointer {
+        pointee: Some(ty_f32),
+        addr_space: 1,
+    });
+    let ty_fn = air.types.len();
+    air.types.push(AirType::Function {
+        ret: ty_void,
+        params: vec![ty_ptr_ro, ty_ptr_rw, ty_i32],
+        vararg: false,
+    });
+
+    // Module values: 0 = fn, 1 = 0, 2 = 1, 3 = 2, 4 = -1 (-4B), 5 = +0x2000_0000 (+2 GiB / 4)
+    air.module_values.push(AirValue {
+        ty: ty_fn,
+        kind: AirValueKind::Function(0),
+    });
+    for c in [0u64, 1, 2, (-1i64) as u64, 0x2000_0000u64] {
+        air.module_values.push(AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(c)),
+        });
+    }
+    let c_neg1 = 4usize; // -1 word (-4 bytes)
+    let c_pos_2gib_words = 5usize; // +0x2000_0000 words (+0x8000_0000 bytes = +2 GiB)
+
+    let arg_base = air.module_values.len(); // 6
+    let v_in = arg_base;
+    let v_out = arg_base + 1;
+    let v_tid = arg_base + 2;
+    let lbase = arg_base + 3;
+    let v_dyn_base = lbase;
+    let v_neg_ptr = lbase + 1;
+    let v_pos_dyn_ptr = lbase + 2;
+    let v_pos_const_ptr = lbase + 3;
+    let v_a = lbase + 4;
+    let v_b = lbase + 5;
+    let v_c = lbase + 6;
+    let v_ab = lbase + 7;
+    let v_abc = lbase + 8;
+    let v_out_ptr = lbase + 9;
+
+    air.functions.push(AirFunction {
+        name: "signed_and_2gib_gep_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_ro, ty_ptr_rw, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: arg_base,
+        local_values: vec![
+            AirValue { ty: ty_ptr_ro, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr_rw, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_ptr_ro, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_ro, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_ro, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_ro, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_rw, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Gep {
+                    result: v_dyn_base,
+                    ty: ty_ptr_ro,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_in,
+                    indices: vec![v_tid],
+                },
+                // Negative word displacement (-4 bytes) off dynamic pointer.
+                AirInst::Gep {
+                    result: v_neg_ptr,
+                    ty: ty_ptr_ro,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_dyn_base,
+                    indices: vec![c_neg1],
+                },
+                // +2 GiB byte displacement (+0x8000_0000 bytes = +536870912 words) off dynamic pointer.
+                AirInst::Gep {
+                    result: v_pos_dyn_ptr,
+                    ty: ty_ptr_ro,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_dyn_base,
+                    indices: vec![c_pos_2gib_words],
+                },
+                // +2 GiB constant byte displacement directly off buffer base.
+                AirInst::Gep {
+                    result: v_pos_const_ptr,
+                    ty: ty_ptr_ro,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_in,
+                    indices: vec![c_pos_2gib_words],
+                },
+                AirInst::Load { result: v_a, ty: ty_f32, ptr: v_neg_ptr, align: 4 },
+                AirInst::Load { result: v_b, ty: ty_f32, ptr: v_pos_dyn_ptr, align: 4 },
+                AirInst::Load { result: v_c, ty: ty_f32, ptr: v_pos_const_ptr, align: 4 },
+                AirInst::BinOp { result: v_ab, ty: ty_f32, op: BinOp::FAdd, lhs: v_a, rhs: v_b },
+                AirInst::BinOp { result: v_abc, ty: ty_f32, op: BinOp::FAdd, lhs: v_ab, rhs: v_c },
+                AirInst::Gep {
+                    result: v_out_ptr,
+                    ty: ty_ptr_rw,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_out,
+                    indices: vec![v_tid],
+                },
+                AirInst::Store { ptr: v_out_ptr, val: v_abc, align: 4 },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_ro = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_1), Some(m_ro)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_1), Some(m_rw)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let empty_md = add_md(AirMd::Node(vec![]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty_md), Some(args_md)]));
+    air.metadata = md;
+    air.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_shader(
+        &air,
+        "signed_and_2gib_gep_kernel",
+        Some(ShaderStageKind::Compute),
+        &CompileOptions::default(),
+    )
+    .expect("signed and +2 GiB GEP kernel must lower cleanly");
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        "signed_and_2gib_gep_kernel",
+    );
+    assert!(
+        wgsl.contains("- 1u"),
+        "expected negative GEP word subtraction (- 1u) in WGSL:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("+ 536870912u") && wgsl.contains("[536870912]"),
+        "expected +2 GiB positive GEP word offsets (+ 536870912u and [536870912]) in WGSL:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("- 536870912u") && !wgsl.contains("3758096384u"),
+        "+2 GiB positive GEP offset must not wrap negative:\n{wgsl}"
+    );
+}
+
+#[test]
 fn outlined_helper_preserves_i64_hi_words_and_inlines_nested_i64_aggregates() {
     // Part 1: Outlined scalar `i64` helper (`>= 24` insts, called twice) must lower
     // `i64` params as `(lo: u32, hi: u32)` pairs and return `vec2<u32>`.

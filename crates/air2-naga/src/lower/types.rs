@@ -1552,7 +1552,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
         let mut acc = self.load_u8(pinfo, out)?;
         for bi in 1..4u32 {
-            let bp = self.add_byte_offset(pinfo, ByteOffset::Const(bi), out);
+            let bp = self.add_byte_offset(pinfo, ByteOffset::Const(i64::from(bi)), out);
             let b = self.load_u8(bp, out)?;
             let sh = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(bi * 8)));
             let shifted = self.emit_expr(

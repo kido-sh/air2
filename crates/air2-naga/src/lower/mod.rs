@@ -400,7 +400,7 @@ pub(crate) enum PtrBase {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ByteOffset {
-    Const(u32),
+    Const(i64),
     /// Byte offset equal to `word_idx * 4` (guaranteed 4-byte aligned, avoids `* 4 >> 2`).
     WordDynamic(naga::Handle<naga::Expression>),
     Dynamic(naga::Handle<naga::Expression>),
@@ -461,8 +461,8 @@ pub(super) enum MmaScratchMode {
 /// Absence in a map represents lattice bottom (not yet observed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConstOffset {
-    /// Every observed definition or store carries this exact byte offset.
-    Const(u32),
+    /// Every observed definition or store carries this exact signed byte offset.
+    Const(i64),
     /// Multiple distinct offsets, runtime offset, or clobbered storage.
     Dynamic,
 }
@@ -485,7 +485,7 @@ pub(super) struct PtrPhiVar {
     /// True when statically proven 4-byte aligned (`offset_var` stores u32 word offsets).
     word_aligned: bool,
     /// Statically proven constant byte offset across all incoming/spilled definitions, if any.
-    const_offset: Option<u32>,
+    const_offset: Option<i64>,
 }
 
 pub(crate) struct LowerCtx<'a> {

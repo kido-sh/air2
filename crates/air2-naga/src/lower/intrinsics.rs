@@ -199,17 +199,17 @@ impl<'a> LowerCtx<'a> {
                 );
                 let words = len / 4;
                 for wi in 0..words {
-                    let dp = self.add_byte_offset(dst_w, ByteOffset::Const(wi * 4), out);
+                    let dp = self.add_byte_offset(dst_w, ByteOffset::Const(i64::from(wi) * 4), out);
                     self.store_u32_word(dp, word, out)?;
                 }
                 for bi in (words * 4)..len {
-                    let p = self.add_byte_offset(dst, ByteOffset::Const(bi), out);
+                    let p = self.add_byte_offset(dst, ByteOffset::Const(i64::from(bi)), out);
                     self.store_u8(p, byte_val, out)?;
                 }
                 return Ok(());
             }
             for off in 0..len {
-                let p = self.add_byte_offset(dst, ByteOffset::Const(off), out);
+                let p = self.add_byte_offset(dst, ByteOffset::Const(i64::from(off)), out);
                 self.store_u8(p, byte_val, out)?;
             }
             return Ok(());
@@ -250,11 +250,11 @@ impl<'a> LowerCtx<'a> {
                     let words = (len / 4) as usize;
                     let mut buf = Vec::with_capacity(words);
                     for wi in 0..words {
-                        let sp = self.add_byte_offset(src_w, ByteOffset::Const((wi as u32) * 4), out);
+                        let sp = self.add_byte_offset(src_w, ByteOffset::Const((wi as i64) * 4), out);
                         buf.push(self.load_u32_word(sp, out)?);
                     }
                     for (wi, w) in buf.into_iter().enumerate() {
-                        let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as u32) * 4), out);
+                        let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as i64) * 4), out);
                         self.store_u32_word(dp, w, out)?;
                     }
                 } else if dst_aligned4 && (len & 3) == 0 {
@@ -262,22 +262,22 @@ impl<'a> LowerCtx<'a> {
                     let words = (len / 4) as usize;
                     let mut buf = Vec::with_capacity(words);
                     for wi in 0..words {
-                        let sp = self.add_byte_offset(src, ByteOffset::Const((wi as u32) * 4), out);
+                        let sp = self.add_byte_offset(src, ByteOffset::Const((wi as i64) * 4), out);
                         buf.push(self.load_u32_packed_bytes(sp, out)?);
                     }
                     for (wi, w) in buf.into_iter().enumerate() {
-                        let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as u32) * 4), out);
+                        let dp = self.add_byte_offset(dst_w, ByteOffset::Const((wi as i64) * 4), out);
                         self.store_u32_word(dp, w, out)?;
                     }
                 } else {
                     // Buffer all bytes before writing back so overlapping src/dst never corrupts data.
                     let mut bytes = Vec::with_capacity(len as usize);
                     for bi in 0..len {
-                        let sp = self.add_byte_offset(src, ByteOffset::Const(bi), out);
+                        let sp = self.add_byte_offset(src, ByteOffset::Const(i64::from(bi)), out);
                         bytes.push(self.load_u8(sp, out)?);
                     }
                     for (bi, b) in bytes.into_iter().enumerate() {
-                        let dp = self.add_byte_offset(dst, ByteOffset::Const(bi as u32), out);
+                        let dp = self.add_byte_offset(dst, ByteOffset::Const(bi as i64), out);
                         self.store_u8(dp, b, out)?;
                     }
                 }
@@ -286,14 +286,14 @@ impl<'a> LowerCtx<'a> {
                 let dst_w = norm_word_ptr(self, dst, out);
                 let words = len / 4;
                 for wi in 0..words {
-                    let off = ByteOffset::Const(wi * 4);
+                    let off = ByteOffset::Const(i64::from(wi) * 4);
                     let sp = self.add_byte_offset(src_w, off, out);
                     let dp = self.add_byte_offset(dst_w, off, out);
                     let w = self.load_u32_word(sp, out)?;
                     self.store_u32_word(dp, w, out)?;
                 }
                 for bi in (words * 4)..len {
-                    let off = ByteOffset::Const(bi);
+                    let off = ByteOffset::Const(i64::from(bi));
                     let sp = self.add_byte_offset(src, off, out);
                     let dp = self.add_byte_offset(dst, off, out);
                     let b = self.load_u8(sp, out)?;
@@ -306,14 +306,14 @@ impl<'a> LowerCtx<'a> {
                 let dst_w = norm_word_ptr(self, dst, out);
                 let words = len / 4;
                 for wi in 0..words {
-                    let off = ByteOffset::Const(wi * 4);
+                    let off = ByteOffset::Const(i64::from(wi) * 4);
                     let sp = self.add_byte_offset(src, off, out);
                     let dp = self.add_byte_offset(dst_w, off, out);
                     let w = self.load_u32_packed_bytes(sp, out)?;
                     self.store_u32_word(dp, w, out)?;
                 }
                 for bi in (words * 4)..len {
-                    let off = ByteOffset::Const(bi);
+                    let off = ByteOffset::Const(i64::from(bi));
                     let sp = self.add_byte_offset(src, off, out);
                     let dp = self.add_byte_offset(dst, off, out);
                     let b = self.load_u8(sp, out)?;
@@ -321,7 +321,7 @@ impl<'a> LowerCtx<'a> {
                 }
             } else {
                 for bi in 0..len {
-                    let off = ByteOffset::Const(bi);
+                    let off = ByteOffset::Const(i64::from(bi));
                     let sp = self.add_byte_offset(src, off, out);
                     let dp = self.add_byte_offset(dst, off, out);
                     let b = self.load_u8(sp, out)?;
