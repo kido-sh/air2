@@ -46,7 +46,7 @@ pub use graphics_ir::{
 };
 pub use link::{
     air_types_compatible, link_visible_functions, parse_visible_function_refs,
-    visible_callee_signature_compatible,
+    parse_visible_function_refs_for_entry, visible_callee_signature_compatible,
 };
 pub use metallib::{
     extract_metallib_subset, extract_metallib_subset_with_spec, fn_type_name, match_subset_pattern,

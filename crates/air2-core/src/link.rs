@@ -74,6 +74,192 @@ pub fn parse_visible_function_refs(air: &AirModule) -> Vec<(usize, String)> {
     out
 }
 
+fn visit_module_value_refs(
+    air: &AirModule,
+    val_id: ValueId,
+    visited_vals: &mut HashSet<ValueId>,
+    visited_fns: &mut HashSet<usize>,
+    worklist: &mut Vec<usize>,
+) {
+    if val_id >= air.module_values.len() || !visited_vals.insert(val_id) {
+        return;
+    }
+    match &air.module_values[val_id].kind {
+        AirValueKind::Function(fn_idx) => {
+            if visited_fns.insert(*fn_idx) {
+                worklist.push(*fn_idx);
+            }
+        }
+        AirValueKind::Global(gi) => {
+            if let Some(init_val) = air.globals.get(*gi).and_then(|g| g.init_val) {
+                visit_module_value_refs(air, init_val, visited_vals, visited_fns, worklist);
+            }
+        }
+        AirValueKind::Const(c) => match c {
+            AirConst::Aggregate(elems) => {
+                for &e in elems {
+                    visit_module_value_refs(air, e, visited_vals, visited_fns, worklist);
+                }
+            }
+            AirConst::ConstGep { base, indices, .. } => {
+                visit_module_value_refs(air, *base, visited_vals, visited_fns, worklist);
+                for &idx in indices {
+                    visit_module_value_refs(air, idx, visited_vals, visited_fns, worklist);
+                }
+            }
+            AirConst::ConstCast { val, .. } => {
+                visit_module_value_refs(air, *val, visited_vals, visited_fns, worklist);
+            }
+            AirConst::ConstBinOp { lhs, rhs, .. } => {
+                visit_module_value_refs(air, *lhs, visited_vals, visited_fns, worklist);
+                visit_module_value_refs(air, *rhs, visited_vals, visited_fns, worklist);
+            }
+            AirConst::Null
+            | AirConst::Undef
+            | AirConst::Poison
+            | AirConst::Int(_)
+            | AirConst::Float16(_)
+            | AirConst::BFloat16(_)
+            | AirConst::Float32(_)
+            | AirConst::Float64(_)
+            | AirConst::Data(_) => {}
+        },
+        AirValueKind::Arg(_) | AirValueKind::Inst | AirValueKind::ForwardRef => {}
+    }
+}
+
+fn collect_reachable_functions(air: &AirModule, entry_idx: usize) -> HashSet<usize> {
+    let mut visited_fns = HashSet::new();
+    let mut visited_vals = HashSet::new();
+    let mut worklist = Vec::new();
+    if entry_idx < air.functions.len() {
+        visited_fns.insert(entry_idx);
+        worklist.push(entry_idx);
+    }
+
+    while let Some(fn_idx) = worklist.pop() {
+        let Some(func) = air.functions.get(fn_idx) else {
+            continue;
+        };
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    AirInst::BinOp { lhs, rhs, .. } | AirInst::Cmp { lhs, rhs, .. } => {
+                        visit_module_value_refs(air, *lhs, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *rhs, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::UnOp { operand, .. } | AirInst::Cast { operand, .. } => {
+                        visit_module_value_refs(air, *operand, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::Select {
+                        cond,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        visit_module_value_refs(air, *cond, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *true_val, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *false_val, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::Load { ptr, .. } => {
+                        visit_module_value_refs(air, *ptr, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::Store { ptr, val, .. } | AirInst::AtomicRmw { ptr, val, .. } => {
+                        visit_module_value_refs(air, *ptr, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *val, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::Gep { base, indices, .. } => {
+                        visit_module_value_refs(air, *base, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        for &idx in indices {
+                            visit_module_value_refs(air, idx, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        }
+                    }
+                    AirInst::Alloca { count, .. } => {
+                        visit_module_value_refs(air, *count, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::Phi { incoming, .. } => {
+                        for &(v, _) in incoming {
+                            visit_module_value_refs(air, v, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        }
+                    }
+                    AirInst::Call { callee, args, .. } => {
+                        visit_module_value_refs(air, *callee, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        for &a in args {
+                            visit_module_value_refs(air, a, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        }
+                    }
+                    AirInst::ExtractElement { vec, index, .. } => {
+                        visit_module_value_refs(air, *vec, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *index, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::InsertElement {
+                        vec, elem, index, ..
+                    } => {
+                        visit_module_value_refs(air, *vec, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *elem, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *index, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::ShuffleVector { v1, v2, mask, .. } => {
+                        visit_module_value_refs(air, *v1, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *v2, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *mask, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::ExtractValue { agg, .. } => {
+                        visit_module_value_refs(air, *agg, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::InsertValue { agg, elem, .. } => {
+                        visit_module_value_refs(air, *agg, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        visit_module_value_refs(air, *elem, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::Freeze { val, .. } => {
+                        visit_module_value_refs(air, *val, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::Ret { val } => {
+                        if let Some(v) = val {
+                            visit_module_value_refs(air, *v, &mut visited_vals, &mut visited_fns, &mut worklist);
+                        }
+                    }
+                    AirInst::CondBr { cond, .. } | AirInst::Switch { cond, .. } => {
+                        visit_module_value_refs(air, *cond, &mut visited_vals, &mut visited_fns, &mut worklist);
+                    }
+                    AirInst::Fence | AirInst::Br { .. } | AirInst::Unreachable => {}
+                }
+            }
+        }
+    }
+
+    visited_fns
+}
+
+/// Discover externally declared visible function references reachable from `entry_name`
+/// (including transitive callees), falling back to module-wide discovery when `entry_name`
+/// is `None`.
+pub fn parse_visible_function_refs_for_entry(
+    air: &AirModule,
+    entry_name: Option<&str>,
+) -> Vec<(usize, String)> {
+    let all_refs = parse_visible_function_refs(air);
+    if all_refs.is_empty() {
+        return all_refs;
+    }
+    let Some(name) = entry_name else {
+        return all_refs;
+    };
+    let Some(entry_idx) = air
+        .functions
+        .iter()
+        .position(|f| !f.blocks.is_empty() && f.name == name)
+        .or_else(|| air.functions.iter().position(|f| f.name == name))
+    else {
+        return Vec::new();
+    };
+    let reachable = collect_reachable_functions(air, entry_idx);
+    all_refs
+        .into_iter()
+        .filter(|(fn_idx, _)| reachable.contains(fn_idx))
+        .collect()
+}
+
 /// Resolve and merge any visible functions referenced by `module` from sibling
 /// entries in `archive`. Returns the number of visible functions linked.
 pub fn link_visible_functions(
@@ -1165,5 +1351,159 @@ mod tests {
             vec![0, 2],
         );
         assert!(!visible_callee_signature_compatible(&caller, 0, &bad_pointee, 0));
+    }
+
+    #[test]
+    fn visible_function_refs_scoped_to_entry_and_transitive_callees() {
+        let m = AirModule {
+            types: vec![
+                AirType::Float,                                      // 0
+                AirType::Function { ret: 0, params: vec![0], vararg: false }, // 1
+            ],
+            globals: Vec::new(),
+            functions: vec![
+                // 0: direct_caller -> calls custom_fn.MTL_VISIBLE_FN_REF (4)
+                AirFunction {
+                    name: "direct_caller".to_string(),
+                    value_id: 0,
+                    func_ty: 1,
+                    ret_ty: 0,
+                    param_tys: vec![0],
+                    is_proto: false,
+                    section: String::new(),
+                    blocks: vec![AirBasicBlock {
+                        insts: vec![
+                            AirInst::Call {
+                                result: Some(6),
+                                ty: 0,
+                                callee: 4,
+                                args: vec![5],
+                            },
+                            AirInst::Ret { val: Some(6) },
+                        ],
+                    }],
+                    local_values: vec![
+                        AirValue { ty: 0, kind: AirValueKind::Arg(0) },
+                        AirValue { ty: 0, kind: AirValueKind::Inst },
+                    ],
+                    arg_value_base: 5,
+                    strtab_range: None,
+                },
+                // 1: transitive_caller -> calls helper_calls_visible (2)
+                AirFunction {
+                    name: "transitive_caller".to_string(),
+                    value_id: 1,
+                    func_ty: 1,
+                    ret_ty: 0,
+                    param_tys: vec![0],
+                    is_proto: false,
+                    section: String::new(),
+                    blocks: vec![AirBasicBlock {
+                        insts: vec![
+                            AirInst::Call {
+                                result: Some(6),
+                                ty: 0,
+                                callee: 2,
+                                args: vec![5],
+                            },
+                            AirInst::Ret { val: Some(6) },
+                        ],
+                    }],
+                    local_values: vec![
+                        AirValue { ty: 0, kind: AirValueKind::Arg(0) },
+                        AirValue { ty: 0, kind: AirValueKind::Inst },
+                    ],
+                    arg_value_base: 5,
+                    strtab_range: None,
+                },
+                // 2: helper_calls_visible -> calls custom_fn.MTL_VISIBLE_FN_REF (4)
+                AirFunction {
+                    name: "helper_calls_visible".to_string(),
+                    value_id: 2,
+                    func_ty: 1,
+                    ret_ty: 0,
+                    param_tys: vec![0],
+                    is_proto: false,
+                    section: String::new(),
+                    blocks: vec![AirBasicBlock {
+                        insts: vec![
+                            AirInst::Call {
+                                result: Some(6),
+                                ty: 0,
+                                callee: 4,
+                                args: vec![5],
+                            },
+                            AirInst::Ret { val: Some(6) },
+                        ],
+                    }],
+                    local_values: vec![
+                        AirValue { ty: 0, kind: AirValueKind::Arg(0) },
+                        AirValue { ty: 0, kind: AirValueKind::Inst },
+                    ],
+                    arg_value_base: 5,
+                    strtab_range: None,
+                },
+                // 3: sibling_plain -> no visible function calls
+                AirFunction {
+                    name: "sibling_plain".to_string(),
+                    value_id: 3,
+                    func_ty: 1,
+                    ret_ty: 0,
+                    param_tys: vec![0],
+                    is_proto: false,
+                    section: String::new(),
+                    blocks: vec![AirBasicBlock {
+                        insts: vec![AirInst::Ret { val: Some(5) }],
+                    }],
+                    local_values: vec![AirValue { ty: 0, kind: AirValueKind::Arg(0) }],
+                    arg_value_base: 5,
+                    strtab_range: None,
+                },
+                // 4: custom_fn.MTL_VISIBLE_FN_REF
+                AirFunction {
+                    name: "custom_fn.MTL_VISIBLE_FN_REF".to_string(),
+                    value_id: 4,
+                    func_ty: 1,
+                    ret_ty: 0,
+                    param_tys: vec![0],
+                    is_proto: true,
+                    section: "air.externally_defined".to_string(),
+                    blocks: Vec::new(),
+                    local_values: Vec::new(),
+                    arg_value_base: 5,
+                    strtab_range: None,
+                },
+            ],
+            module_values: vec![
+                AirValue { ty: 1, kind: AirValueKind::Function(0) },
+                AirValue { ty: 1, kind: AirValueKind::Function(1) },
+                AirValue { ty: 1, kind: AirValueKind::Function(2) },
+                AirValue { ty: 1, kind: AirValueKind::Function(3) },
+                AirValue { ty: 1, kind: AirValueKind::Function(4) },
+            ],
+            metadata: vec![
+                AirMd::String("air.visible_function_reference".to_string()),
+                AirMd::Value { ty: 1, val: 4 },
+                AirMd::String("custom_fn".to_string()),
+                AirMd::Node(vec![Some(0), Some(1), Some(2)]),
+            ],
+            named_metadata: BTreeMap::from([(
+                "air.visible_function_references".to_string(),
+                vec![3],
+            )]),
+            sections: Vec::new(),
+            target_triple: "air64-apple-macosx27.0.0".to_string(),
+            data_layout: String::new(),
+        };
+
+        let expected = vec![(4, "custom_fn".to_string())];
+        assert_eq!(parse_visible_function_refs_for_entry(&m, Some("direct_caller")), expected);
+        assert_eq!(
+            parse_visible_function_refs_for_entry(&m, Some("transitive_caller")),
+            expected
+        );
+        assert!(parse_visible_function_refs_for_entry(&m, Some("sibling_plain")).is_empty());
+        assert!(parse_visible_function_refs_for_entry(&m, Some("missing_kernel")).is_empty());
+        assert_eq!(parse_visible_function_refs_for_entry(&m, None), expected);
     }
 }

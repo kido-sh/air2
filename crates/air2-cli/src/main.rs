@@ -195,7 +195,7 @@ fn cli_compute_requires_naga(data: &[u8], is_raw_bc: bool, name: &str) -> bool {
     let Ok(air) = air2_core::bitcode::parse_bitcode(raw) else {
         return false;
     };
-    if !air2_core::parse_visible_function_refs(&air).is_empty() {
+    if !air2_core::parse_visible_function_refs_for_entry(&air, Some(name)).is_empty() {
         return true;
     }
     let Ok(entry) = parse_air_entry(&air, name, Some(ShaderStageKind::Compute)) else {

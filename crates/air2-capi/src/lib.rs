@@ -599,7 +599,7 @@ fn inspect_compute_routing(input: &[u8], is_metallib: bool, name: &str) -> Compu
             )
         });
     }
-    if !air2_core::parse_visible_function_refs(&air).is_empty() {
+    if !air2_core::parse_visible_function_refs_for_entry(&air, Some(name)).is_empty() {
         hints.uses_visible_functions = true;
     }
     for f in &air.functions {
@@ -2216,5 +2216,173 @@ kernel void tg_copy(
         assert_eq!(ginfo.fn_type, METALLIB_FN_COMPUTE);
         assert_eq!(ginfo.accel_struct_mask, 1 << 0);
         unsafe { air2_result_free(&mut res_ok) };
+    }
+
+    #[cfg(feature = "llvm")]
+    #[test]
+    fn capi_visible_function_routing_scoped_to_entry_kernel() {
+        use std::io::Write;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        let llvm_as = std::env::var("AIR2_LLVM_CONFIG")
+            .or_else(|_| std::env::var("LLVM_CONFIG"))
+            .ok()
+            .and_then(|cfg| PathBuf::from(cfg).parent().map(|d| d.join("llvm-as")))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                [
+                    "/opt/homebrew/opt/llvm/bin/llvm-as",
+                    "/usr/local/opt/llvm/bin/llvm-as",
+                ]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+            })
+            .or_else(|| {
+                ["llvm-as-23", "llvm-as-22", "llvm-as-21", "llvm-as-20", "llvm-as"]
+                    .into_iter()
+                    .find(|cand| Command::new(cand).arg("--version").output().is_ok())
+                    .map(PathBuf::from)
+            })
+            .expect("llvm-as required when llvm feature is enabled");
+
+        const MULTI_KERNEL_IR: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+declare float @custom_op.MTL_VISIBLE_FN_REF(float)
+
+define internal float @invoke_visible(float %x) {
+entry:
+  %r = call float @custom_op.MTL_VISIBLE_FN_REF(float %x)
+  ret float %r
+}
+
+define void @visible_caller_kernel(ptr addrspace(1) readonly %in_f,
+                                   ptr addrspace(1) writeonly %out_f,
+                                   i32 %tid) {
+entry:
+  %pi = getelementptr inbounds float, ptr addrspace(1) %in_f, i32 %tid
+  %v = load float, ptr addrspace(1) %pi, align 4
+  %r = call float @invoke_visible(float %v)
+  %po = getelementptr inbounds float, ptr addrspace(1) %out_f, i32 %tid
+  store float %r, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+define void @plain_sibling_kernel(ptr addrspace(1) readonly %in_f,
+                                  ptr addrspace(1) writeonly %out_f,
+                                  i32 %tid) {
+entry:
+  %pi = getelementptr inbounds float, ptr addrspace(1) %in_f, i32 %tid
+  %v = load float, ptr addrspace(1) %pi, align 4
+  %r = fadd float %v, 1.0
+  %po = getelementptr inbounds float, ptr addrspace(1) %out_f, i32 %tid
+  store float %r, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+!air.kernel = !{!0, !6}
+!air.visible_function_references = !{!8}
+!0 = !{ptr @visible_caller_kernel, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.thread_position_in_grid"}
+!6 = !{ptr @plain_sibling_kernel, !1, !2}
+!8 = !{!"air.visible_function_reference", ptr @custom_op.MTL_VISIBLE_FN_REF, !"custom_op"}
+"#;
+
+        let mut child = Command::new(llvm_as)
+            .args(["-o", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn llvm-as");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(MULTI_KERNEL_IR.as_bytes())
+            .expect("write IR");
+        let out = child.wait_with_output().expect("wait llvm-as");
+        assert!(
+            out.status.success(),
+            "llvm-as failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bc = out.stdout;
+
+        // Visible-function routing hint must trigger only for visible_caller_kernel.
+        assert!(
+            inspect_compute_routing(&bc, false, "visible_caller_kernel").uses_visible_functions
+        );
+        assert!(
+            !inspect_compute_routing(&bc, false, "plain_sibling_kernel").uses_visible_functions
+        );
+
+        let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_caps_init_preset(caps.as_mut_ptr(), TargetProfile::VulkanGeneric as u32)
+            },
+            Air2Status::Ok
+        );
+        let caps = unsafe { caps.assume_init() };
+        let mut err = [0 as c_char; 512];
+
+        // 1. visible_caller_kernel routes to air2-naga (preserves kernel entry name).
+        let vis_name = CString::new("visible_caller_kernel").unwrap();
+        let mut res_vis = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_bitcode_spirv(
+                    bc.as_ptr(),
+                    bc.len(),
+                    vis_name.as_ptr(),
+                    &caps,
+                    res_vis.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok,
+            "visible_caller_kernel error: {}",
+            c_buf_to_string(&err)
+        );
+        let mut res_vis = unsafe { res_vis.assume_init() };
+        let vis_entry = unsafe { CStr::from_ptr(res_vis.entry_point) }
+            .to_str()
+            .unwrap();
+        assert_eq!(vis_entry, "visible_caller_kernel");
+        unsafe { air2_result_free(&mut res_vis) };
+
+        // 2. plain_sibling_kernel stays on air2-llvm (emits canonical "main" entry point).
+        let plain_name = CString::new("plain_sibling_kernel").unwrap();
+        let mut res_plain = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        assert_eq!(
+            unsafe {
+                air2_compile_bitcode_spirv(
+                    bc.as_ptr(),
+                    bc.len(),
+                    plain_name.as_ptr(),
+                    &caps,
+                    res_plain.as_mut_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok,
+            "plain_sibling_kernel error: {}",
+            c_buf_to_string(&err)
+        );
+        let mut res_plain = unsafe { res_plain.assume_init() };
+        let plain_entry = unsafe { CStr::from_ptr(res_plain.entry_point) }
+            .to_str()
+            .unwrap();
+        assert_eq!(plain_entry, "main");
+        unsafe { air2_result_free(&mut res_plain) };
     }
 }
