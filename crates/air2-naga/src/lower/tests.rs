@@ -14164,3 +14164,189 @@ fn dynamic_workgroup_barrier_flags_include_texture_barrier() {
         "dynamic workgroup barrier flags must include textureBarrier, storageBarrier, and workgroupBarrier:\n{wgsl}"
     );
 }
+
+#[test]
+fn negative_word_aligned_gep_offset_subtracts_words() {
+    let mut air = empty_air_module();
+    let ty_void = air.types.len();
+    air.types.push(AirType::Void);
+    let ty_i32 = air.types.len();
+    air.types.push(AirType::Int(32));
+    let ty_f32 = air.types.len();
+    air.types.push(AirType::Float);
+    let ty_ptr_ro = air.types.len();
+    air.types.push(AirType::Pointer {
+        pointee: Some(ty_f32),
+        addr_space: 2,
+    });
+    let ty_ptr_rw = air.types.len();
+    air.types.push(AirType::Pointer {
+        pointee: Some(ty_f32),
+        addr_space: 1,
+    });
+    let ty_fn = air.types.len();
+    air.types.push(AirType::Function {
+        ret: ty_void,
+        params: vec![ty_ptr_ro, ty_ptr_rw, ty_i32],
+        vararg: false,
+    });
+
+    // Module values: 0 = fn, 1 = i32 0, 2 = i32 1, 3 = i32 2, 4 = i32 8, 5 = i32 -2, 6 = i32 -1
+    air.module_values.push(AirValue {
+        ty: ty_fn,
+        kind: AirValueKind::Function(0),
+    });
+    for c in [0u64, 1, 2, 8, (-2i64) as u64, (-1i64) as u64] {
+        air.module_values.push(AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(c)),
+        });
+    }
+    let c_stride = 4usize; // 8 words
+    let c_neg2 = 5usize; // -2 words (-8 bytes)
+    let c_neg1 = 6usize; // -1 word (-4 bytes)
+
+    let arg_base = air.module_values.len(); // 7
+    let v_in = arg_base; // ptr addrspace(2)
+    let v_out = arg_base + 1; // ptr addrspace(1)
+    let v_tid = arg_base + 2; // i32
+    let lbase = arg_base + 3;
+    let v_mul = lbase;
+    let v_base_ptr = lbase + 1;
+    let v_prev_a = lbase + 2;
+    let v_prev_b = lbase + 3;
+    let v_load_a = lbase + 4;
+    let v_load_b = lbase + 5;
+    let v_sum = lbase + 6;
+    let v_out_ptr = lbase + 7;
+
+    air.functions.push(AirFunction {
+        name: "neg_gep_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_ro, ty_ptr_rw, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: arg_base,
+        local_values: vec![
+            AirValue { ty: ty_ptr_ro, kind: AirValueKind::Arg(0) },
+            AirValue { ty: ty_ptr_rw, kind: AirValueKind::Arg(1) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Arg(2) },
+            AirValue { ty: ty_i32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_ro, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_ro, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_ro, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_f32, kind: AirValueKind::Inst },
+            AirValue { ty: ty_ptr_rw, kind: AirValueKind::Inst },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::BinOp {
+                    result: v_mul,
+                    ty: ty_i32,
+                    op: BinOp::Mul,
+                    lhs: v_tid,
+                    rhs: c_stride,
+                },
+                AirInst::Gep {
+                    result: v_base_ptr,
+                    ty: ty_ptr_ro,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_in,
+                    indices: vec![v_mul],
+                },
+                AirInst::Gep {
+                    result: v_prev_a,
+                    ty: ty_ptr_ro,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_base_ptr,
+                    indices: vec![c_neg2],
+                },
+                AirInst::Gep {
+                    result: v_prev_b,
+                    ty: ty_ptr_ro,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_base_ptr,
+                    indices: vec![c_neg1],
+                },
+                AirInst::Load {
+                    result: v_load_a,
+                    ty: ty_f32,
+                    ptr: v_prev_a,
+                    align: 4,
+                },
+                AirInst::Load {
+                    result: v_load_b,
+                    ty: ty_f32,
+                    ptr: v_prev_b,
+                    align: 4,
+                },
+                AirInst::BinOp {
+                    result: v_sum,
+                    ty: ty_f32,
+                    op: BinOp::FAdd,
+                    lhs: v_load_a,
+                    rhs: v_load_b,
+                },
+                AirInst::Gep {
+                    result: v_out_ptr,
+                    ty: ty_ptr_rw,
+                    source_elem_ty: Some(ty_f32),
+                    base: v_out,
+                    indices: vec![v_tid],
+                },
+                AirInst::Store {
+                    ptr: v_out_ptr,
+                    val: v_sum,
+                    align: 4,
+                },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |x: AirMd| -> MdId {
+        let id = md.len();
+        md.push(x);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: 1 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: 2 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: 3 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_ro = add_md(AirMd::String("air.read".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_position_in_grid".to_string()));
+    let a0 = add_md(AirMd::Node(vec![Some(m_0), Some(m_buf), Some(m_loc), Some(m_0), Some(m_1), Some(m_ro)]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_buf), Some(m_loc), Some(m_1), Some(m_1), Some(m_rw)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+    let empty_md = add_md(AirMd::Node(vec![]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty_md), Some(args_md)]));
+    air.metadata = md;
+    air.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_shader(
+        &air,
+        "neg_gep_kernel",
+        Some(ShaderStageKind::Compute),
+        &CompileOptions::default(),
+    )
+    .expect("negative GEP kernel must lower cleanly");
+    let wgsl = assert_valid_wgsl_and_spirv(&lowered, naga::ShaderStage::Compute, "neg_gep_kernel");
+    assert!(
+        !wgsl.contains("1073741822u") && !wgsl.contains("1073741823u"),
+        "negative byte GEP must not shift logically to 0x3ffffffe/0x3fffffff:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("- 2u") && wgsl.contains("- 1u"),
+        "expected signed word subtraction (- 2u and - 1u) in WGSL:\n{wgsl}"
+    );
+}

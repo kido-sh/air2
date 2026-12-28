@@ -795,16 +795,21 @@ impl<'a> LowerCtx<'a> {
         }
 
         let delta = if all_word_aligned {
-            match (acc_dyn, acc_const as u32) {
-                (None, c) => ByteOffset::Const(c),
+            match (acc_dyn, acc_const as i32) {
+                (None, c) => ByteOffset::Const(c as u32),
                 (Some(w), 0) => ByteOffset::WordDynamic(w),
                 (Some(w), c) => {
-                    let cw =
-                        self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c >> 2)));
+                    let words = c >> 2;
+                    let (op, mag) = if words < 0 {
+                        (naga::BinaryOperator::Subtract, words.unsigned_abs())
+                    } else {
+                        (naga::BinaryOperator::Add, words as u32)
+                    };
+                    let cw = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(mag)));
                     let sum = self.emit_expr(
                         out,
                         naga::Expression::Binary {
-                            op: naga::BinaryOperator::Add,
+                            op,
                             left: w,
                             right: cw,
                         },
@@ -847,11 +852,17 @@ impl<'a> LowerCtx<'a> {
             | (ByteOffset::WordDynamic(w), ByteOffset::Const(c))
                 if (c & 3) == 0 =>
             {
-                let cw = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c >> 2)));
+                let words = (c as i32) >> 2;
+                let (op, mag) = if words < 0 {
+                    (naga::BinaryOperator::Subtract, words.unsigned_abs())
+                } else {
+                    (naga::BinaryOperator::Add, words as u32)
+                };
+                let cw = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(mag)));
                 let sum = self.emit_expr(
                     out,
                     naga::Expression::Binary {
-                        op: naga::BinaryOperator::Add,
+                        op,
                         left: w,
                         right: cw,
                     },
@@ -942,9 +953,9 @@ impl<'a> LowerCtx<'a> {
         out: &mut naga::Block,
     ) -> naga::Handle<naga::Expression> {
         match offset {
-            ByteOffset::Const(c) => {
-                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c >> 2)))
-            }
+            ByteOffset::Const(c) => self.add_pre_emit(naga::Expression::Literal(
+                naga::Literal::U32(((c as i32) >> 2) as u32),
+            )),
             ByteOffset::WordDynamic(w) => w,
             ByteOffset::Dynamic(h) => {
                 let c2 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(2)));

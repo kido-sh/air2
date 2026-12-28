@@ -224,8 +224,9 @@ impl<'a> LowerCtx<'a> {
                     | PtrBase::Workgroup { .. }
                     | PtrBase::PrivateConst { .. } => match pinfo.offset {
                         ByteOffset::Const(c) if (c & 3) == 0 => {
-                            let w_expr =
-                                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(c >> 2)));
+                            let w_expr = self.add_pre_emit(naga::Expression::Literal(
+                                naga::Literal::U32(((c as i32) >> 2) as u32),
+                            ));
                             bindings.push(HelperParamBinding::FixedWordOffset(pinfo.base));
                             call_args.push(w_expr);
                         }
@@ -262,7 +263,7 @@ impl<'a> LowerCtx<'a> {
                         match pinfo.offset {
                             ByteOffset::Const(c) if (c & 3) == 0 => {
                                 let w_expr = self.add_pre_emit(naga::Expression::Literal(
-                                    naga::Literal::U32(c >> 2),
+                                    naga::Literal::U32(((c as i32) >> 2) as u32),
                                 ));
                                 bindings.push(HelperParamBinding::MultiWordOffset(multi_id));
                                 call_args.push(w_expr);
