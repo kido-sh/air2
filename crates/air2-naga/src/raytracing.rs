@@ -57,20 +57,7 @@ pub(crate) struct RayIntersectResult {
     pub flip_front_face: bool,
 }
 
-/// Returns true if an AIR intrinsic callee name belongs to `metal::raytracing`.
-pub(crate) fn is_raytracing_intrinsic(name: &str) -> bool {
-    name == "air.intersect"
-        || name.starts_with("air.intersect.")
-        || name == "air.get_null_intersection_function_table"
-        || name.starts_with("air.allocate_intersection_query")
-        || name.starts_with("air.deallocate_intersection_query")
-        || name.starts_with("air.reset_intersection_query")
-        || name.starts_with("air.next_intersection_query")
-        || name.starts_with("air.commit_triangle_intersection_intersection_query")
-        || name.starts_with("air.abort_intersection_query")
-        || name.contains("_intersection_query.")
-        || name.ends_with("_intersection_query")
-}
+pub(crate) use air2_lower::is_raytracing_intrinsic;
 
 fn has_dot_tag(name: &str, tag: &str) -> bool {
     name.split('.').any(|part| part == tag)

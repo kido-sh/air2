@@ -1,0 +1,11 @@
+[package]
+name = "air2-lower"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Backend-agnostic Apple AIR lowering analysis and canonical LIR"
+
+[dependencies]
+air2-core = { path = "../air2-core" }

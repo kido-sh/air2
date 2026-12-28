@@ -591,8 +591,10 @@ fn inst_uses_any<V>(inst: &AirInst, set: &BTreeMap<ValueId, V>) -> bool {
             false_val,
             ..
         } => has(*cond) || has(*true_val) || has(*false_val),
-        AirInst::Load { ptr, .. } => has(*ptr),
-        AirInst::Store { val, ptr, .. } => has(*val) || has(*ptr),
+        AirInst::Load { ptr, .. } | AirInst::AtomicLoad { ptr, .. } => has(*ptr),
+        AirInst::Store { val, ptr, .. } | AirInst::AtomicStore { val, ptr, .. } => {
+            has(*val) || has(*ptr)
+        }
         AirInst::AtomicRmw { ptr, val, .. } => has(*ptr) || has(*val),
         AirInst::Alloca { count, .. } => has(*count),
         AirInst::Gep { base, indices, .. } => has(*base) || indices.iter().copied().any(has),

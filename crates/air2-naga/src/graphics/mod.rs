@@ -262,14 +262,19 @@ pub(crate) struct StageReturnPlan {
     pub fields: Vec<StageOutputFieldPlan>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct GraphicsPrescan {
-    pub used_textures: BTreeSet<ValueId>,
-    pub written_textures: BTreeSet<ValueId>,
-    pub depth_textures: BTreeSet<ValueId>,
-    pub used_samplers: BTreeSet<ValueId>,
-    pub comparison_samplers: BTreeSet<ValueId>,
-    pub referenced_args: BTreeSet<ValueId>,
+pub(crate) use air2_lower::GraphicsPrescan;
+
+impl<'a> crate::air2naga::LowerCtx<'a> {
+    pub(crate) fn effective_bind_group(&self) -> u32 {
+        match self.entry_meta.stage {
+            ShaderStageKind::Compute | ShaderStageKind::Vertex => self.options.bind_group,
+            ShaderStageKind::Fragment => self.options.fragment_bind_group,
+        }
+    }
+
+    pub(crate) fn prescan_graphics_resources(&self) -> GraphicsPrescan {
+        air2_lower::prescan_graphics_resources(self.air, self.func, self.helpers)
+    }
 }
 
 pub(crate) fn to_naga_stage(stage: ShaderStageKind) -> naga::ShaderStage {
@@ -339,7 +344,6 @@ pub(super) struct ResolvedTexture {
 
 
 mod int_sample;
-mod prescan;
 mod stage_args;
 mod stage_outputs;
 mod texture_ops;

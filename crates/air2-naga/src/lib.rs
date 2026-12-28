@@ -23,6 +23,7 @@ pub use air2_core::{
     INPUT_ATT_BIND_BASE, INPUT_METALLIB, METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT,
     METALLIB_FN_VERTEX, SAMP_BIND_BASE, TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
 };
+pub use air2_lower::LirTgSlot;
 pub use air2naga::{
     lower_kernel, lower_shader, BufferBindingInfo, CompileOptions, ImmediateBufferInfo,
     LoweredKernel, MAX_IMMEDIATE_BYTES,
@@ -45,6 +46,7 @@ pub struct CompiledWgsl {
     pub stage: ShaderStageKind,
     pub workgroup_size: [u32; 3],
     pub bindings: Vec<BufferBindingInfo>,
+    pub tg_slots: Vec<LirTgSlot>,
     pub immediate_buffer: Option<ImmediateBufferInfo>,
     pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
@@ -107,6 +109,7 @@ pub struct CompiledSpirv {
     pub stage: ShaderStageKind,
     pub workgroup_size: [u32; 3],
     pub bindings: Vec<BufferBindingInfo>,
+    pub tg_slots: Vec<LirTgSlot>,
     pub immediate_buffer: Option<ImmediateBufferInfo>,
     pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
@@ -681,6 +684,7 @@ fn lowered_to_compiled_wgsl(lowered: LoweredKernel) -> Result<CompiledWgsl, AirE
         stage: lowered.stage,
         workgroup_size: lowered.workgroup_size,
         bindings: lowered.bindings,
+        tg_slots: lowered.tg_slots,
         immediate_buffer: lowered.immediate_buffer,
         graphics: lowered.graphics,
         function_constants: lowered.function_constants,
@@ -805,6 +809,7 @@ fn lowered_to_compiled_spirv(
         stage: lowered.stage,
         workgroup_size,
         bindings: lowered.bindings,
+        tg_slots: lowered.tg_slots,
         immediate_buffer: lowered.immediate_buffer,
         graphics: lowered.graphics,
         function_constants: lowered.function_constants,

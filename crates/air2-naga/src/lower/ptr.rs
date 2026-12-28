@@ -3,12 +3,41 @@
 
 //! Pointer provenance, multi-origin tagged dispatch, GEP lowering, and pointer instruction helpers.
 
+use std::collections::HashMap;
+
 use air2_core::air_ir::{AirConst, AirType, AirValueKind, CastOp, CmpPred, TypeId, ValueId};
 use air2_core::error::AirError;
+use air2_lower::PtrBaseOps;
 
 use super::{
     ByteOffset, ConstOffset, LowerCtx, PtrBase, PtrInfo, MAX_MULTI_PTR_BASES, MAX_RECURSION_DEPTH,
 };
+
+impl PtrBaseOps for PtrBase {
+    type Local = naga::Handle<naga::LocalVariable>;
+
+    fn null_base() -> Self {
+        PtrBase::Null
+    }
+
+    fn as_local(self) -> Option<naga::Handle<naga::LocalVariable>> {
+        match self {
+            PtrBase::Local { local } => Some(local),
+            _ => None,
+        }
+    }
+
+    fn as_multi(self) -> Option<u32> {
+        match self {
+            PtrBase::Multi(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn is_null(self) -> bool {
+        self == PtrBase::Null
+    }
+}
 
 impl<'a> LowerCtx<'a> {
     // -----------------------------------------------------------------------
@@ -177,12 +206,23 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn merge_ptr_bases(&mut self, a: PtrBase, b: PtrBase) -> Result<PtrBase, AirError> {
+    pub(super) fn merge_ptr_bases_in(
+        multi_ptr_sets: &mut Vec<Vec<PtrBase>>,
+        multi_ptr_intern: &mut HashMap<Vec<PtrBase>, u32>,
+        a: PtrBase,
+        b: PtrBase,
+    ) -> Result<PtrBase, AirError> {
         if a == b {
             return Ok(a);
         }
-        let mut combined = self.expand_ptr_base(a);
-        combined.extend(self.expand_ptr_base(b));
+        let mut combined = match a {
+            PtrBase::Multi(id) => multi_ptr_sets[id as usize].clone(),
+            single => vec![single],
+        };
+        match b {
+            PtrBase::Multi(id) => combined.extend(multi_ptr_sets[id as usize].iter().copied()),
+            single => combined.push(single),
+        }
         combined.sort_by_key(|&base| Self::ptr_base_sort_key(base));
         combined.dedup();
         if combined.len() == 1 {
@@ -210,35 +250,22 @@ impl<'a> LowerCtx<'a> {
                 combined.len()
             )));
         }
-        if let Some(&id) = self.multi_ptr_intern.get(&combined) {
+        if let Some(&id) = multi_ptr_intern.get(&combined) {
             return Ok(PtrBase::Multi(id));
         }
-        let id = u32::try_from(self.multi_ptr_sets.len())
+        let id = u32::try_from(multi_ptr_sets.len())
             .map_err(|_| AirError::Lower("multi-origin pointer table overflow".to_string()))?;
-        self.multi_ptr_sets.push(combined.clone());
-        self.multi_ptr_intern.insert(combined, id);
+        multi_ptr_sets.push(combined.clone());
+        multi_ptr_intern.insert(combined, id);
         Ok(PtrBase::Multi(id))
     }
 
-    pub(super) fn is_undef_or_poison(&self, vid: ValueId) -> bool {
-        self.air
-            .resolve_value(self.func, vid)
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.kind, AirValueKind::Const(AirConst::Undef | AirConst::Poison))
-            })
+    pub(super) fn merge_ptr_bases(&mut self, a: PtrBase, b: PtrBase) -> Result<PtrBase, AirError> {
+        Self::merge_ptr_bases_in(&mut self.multi_ptr_sets, &mut self.multi_ptr_intern, a, b)
     }
 
-    pub(super) fn static_ptr_base(&self, vid: ValueId) -> Option<PtrBase> {
-        if let Some(&b) = self.ptr_bases.get(&vid) {
-            return Some(b);
-        }
-        if let Ok(v) = self.air.resolve_value(self.func, vid) {
-            if matches!(v.kind, AirValueKind::Const(AirConst::Null)) {
-                return Some(PtrBase::Null);
-            }
-        }
-        None
+    pub(super) fn is_undef_or_poison(&self, vid: ValueId) -> bool {
+        air2_lower::is_undef_or_poison(self.air, self.func, vid)
     }
 
     pub(super) fn offset_is_word_aligned(offset: ByteOffset) -> bool {
@@ -550,55 +577,6 @@ impl<'a> LowerCtx<'a> {
     // -----------------------------------------------------------------------
     // GEP address arithmetic & pointer evaluation
     // -----------------------------------------------------------------------
-
-    pub(super) fn try_const_gep_delta(
-        &self,
-        base_id: ValueId,
-        source_elem_ty: Option<TypeId>,
-        indices: &[ValueId],
-    ) -> Option<i64> {
-        if indices.is_empty() {
-            return Some(0);
-        }
-        let mut cur_ty = match source_elem_ty {
-            Some(t) => t,
-            None => {
-                let bv = self.air.resolve_value(self.func, base_id).ok()?;
-                match self.air.get_type(bv.ty).ok()? {
-                    AirType::Pointer {
-                        pointee: Some(pt), ..
-                    } => *pt,
-                    _ => return None,
-                }
-            }
-        };
-        let mut acc: i64 = 0;
-        for (step, &idx_val) in indices.iter().enumerate() {
-            if step == 0 {
-                let (stride, _) = self.air.type_layout(cur_ty, 0).ok()?;
-                let cidx = self.const_i64(idx_val)?;
-                acc = acc.wrapping_add(cidx.wrapping_mul(stride as i64));
-            } else {
-                match self.air.get_type(cur_ty).ok()? {
-                    AirType::Struct { .. } => {
-                        let field_idx = self.const_u32(idx_val)?;
-                        let (foff, fty) = self.air.struct_field_offset(cur_ty, field_idx).ok()?;
-                        acc = acc.wrapping_add(foff as i64);
-                        cur_ty = fty;
-                    }
-                    AirType::Array { elem, .. } | AirType::Vector { elem, .. } => {
-                        let elem = *elem;
-                        let (stride, _) = self.air.type_layout(elem, 0).ok()?;
-                        let cidx = self.const_i64(idx_val)?;
-                        acc = acc.wrapping_add(cidx.wrapping_mul(stride as i64));
-                        cur_ty = elem;
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        Some(acc)
-    }
 
     pub(super) fn compute_gep(
         &mut self,
@@ -1176,7 +1154,7 @@ impl<'a> LowerCtx<'a> {
         let loaded_ptr = if let PtrBase::Multi(id) = loaded_base {
             let tag_p = self.add_byte_offset(pinfo, ByteOffset::Const(4), out);
             let tag = self.load_u32_word(tag_p, out)?;
-            PtrInfo::multi(id, loaded_offset, tag)
+            PtrInfo::with_tag(PtrBase::Multi(id), loaded_offset, tag)
         } else {
             PtrInfo::single(loaded_base, loaded_offset)
         };
@@ -1225,7 +1203,7 @@ impl<'a> LowerCtx<'a> {
                     if let Some(top) = self.agg_ptr_scope_stack.last_mut() {
                         top.insert(
                             (result, path),
-                            PtrInfo::multi(id, ByteOffset::Dynamic(cur), tag),
+                            PtrInfo::with_tag(PtrBase::Multi(id), ByteOffset::Dynamic(cur), tag),
                         );
                     }
                 }
@@ -1460,7 +1438,7 @@ impl<'a> LowerCtx<'a> {
                             reject: f_tag,
                         },
                     );
-                    PtrInfo::multi(id, new_offset, sel_tag)
+                    PtrInfo::with_tag(PtrBase::Multi(id), new_offset, sel_tag)
                 } else {
                     PtrInfo::single(merged_base, new_offset)
                 };

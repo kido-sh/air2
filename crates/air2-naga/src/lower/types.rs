@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
 use air2_core::air_ir::{
-    AirConst, AirInst, AirType, AirValueKind, CastOp, FunctionConstantValue, TypeId, ValueId,
+    AirConst, AirType, AirValueKind, CastOp, FunctionConstantValue, TypeId, ValueId,
 };
 use air2_core::error::AirError;
 
@@ -1892,51 +1892,15 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(crate) fn const_u32(&self, val_id: ValueId) -> Option<u32> {
-        let v = self.air.resolve_value(self.func, val_id).ok()?;
-        match v.kind {
-            AirValueKind::Const(AirConst::Int(n)) => Some(n as u32),
-            AirValueKind::Const(AirConst::Null) => Some(0),
-            _ => None,
-        }
+        air2_lower::const_u32(self.air, self.func, val_id)
     }
 
     pub(super) fn const_u64(&self, val_id: ValueId) -> Option<u64> {
-        let v = self.air.resolve_value(self.func, val_id).ok()?;
-        match v.kind {
-            AirValueKind::Const(AirConst::Int(n)) => {
-                let bits = match self.air.get_type(v.ty).ok()? {
-                    AirType::Int(b) => *b,
-                    _ => 64,
-                };
-                if bits > 0 && bits < 64 {
-                    Some(n & ((1u64 << bits) - 1))
-                } else {
-                    Some(n)
-                }
-            }
-            AirValueKind::Const(AirConst::Null) => Some(0),
-            _ => None,
-        }
+        air2_lower::const_u64(self.air, self.func, val_id)
     }
 
     pub(super) fn const_i64(&self, val_id: ValueId) -> Option<i64> {
-        let v = self.air.resolve_value(self.func, val_id).ok()?;
-        match v.kind {
-            AirValueKind::Const(AirConst::Int(n)) => {
-                let bits = match self.air.get_type(v.ty).ok()? {
-                    AirType::Int(b) => *b,
-                    _ => 64,
-                };
-                if bits > 0 && bits < 64 {
-                    let sh = 64 - bits;
-                    Some(((n << sh) as i64) >> sh)
-                } else {
-                    Some(n as i64)
-                }
-            }
-            AirValueKind::Const(AirConst::Null) => Some(0),
-            _ => None,
-        }
+        air2_lower::const_i64(self.air, self.func, val_id)
     }
 
     pub(super) fn extract_const_int_vec(
@@ -1970,11 +1934,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(crate) fn callee_name(&self, val_id: ValueId) -> Option<&str> {
-        let v = self.air.resolve_value(self.func, val_id).ok()?;
-        match v.kind {
-            AirValueKind::Function(idx) => Some(self.air.functions[idx].name.as_str()),
-            _ => None,
-        }
+        air2_lower::callee_name(self.air, self.func, val_id)
     }
 
     // -----------------------------------------------------------------------
@@ -2360,22 +2320,6 @@ pub(crate) fn to_vec_size(len: u32) -> Result<naga::VectorSize, AirError> {
     }
 }
 
-pub(crate) fn sanitize_ident(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 2);
-    for (i, ch) in name.chars().enumerate() {
-        let valid = ch.is_ascii_alphanumeric() || ch == '_';
-        if i == 0 && ch.is_ascii_digit() {
-            out.push('_');
-        }
-        out.push(if valid { ch } else { '_' });
-    }
-    if out.is_empty() || out == "_" || out.starts_with("__") {
-        format!("kido_{out}")
-    } else {
-        out
-    }
-}
-
 /// Convert IEEE-754 binary16 bit pattern to `f32`.
 pub(super) fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1) << 31;
@@ -2401,76 +2345,4 @@ pub(super) fn f16_bits_to_f32(bits: u16) -> f32 {
         sign | ((exp + F16_TO_F32_EXP) << F32_EXP_SHIFT) | (frac << F16_TO_F32_FRAC)
     };
     f32::from_bits(f32_bits)
-}
-
-pub(crate) fn for_each_inst_operand(inst: &AirInst, f: &mut impl FnMut(ValueId)) {
-    match inst {
-        AirInst::BinOp { lhs, rhs, .. } | AirInst::Cmp { lhs, rhs, .. } => {
-            f(*lhs);
-            f(*rhs);
-        }
-        AirInst::UnOp { operand, .. } | AirInst::Cast { operand, .. } => f(*operand),
-        AirInst::Select {
-            cond,
-            true_val,
-            false_val,
-            ..
-        } => {
-            f(*cond);
-            f(*true_val);
-            f(*false_val);
-        }
-        AirInst::Load { ptr, .. } => f(*ptr),
-        AirInst::Store { ptr, val, .. } | AirInst::AtomicRmw { ptr, val, .. } => {
-            f(*ptr);
-            f(*val);
-        }
-        AirInst::Gep { base, indices, .. } => {
-            f(*base);
-            for &i in indices {
-                f(i);
-            }
-        }
-        AirInst::Alloca { count, .. } => f(*count),
-        AirInst::Phi { incoming, .. } => {
-            for &(v, _) in incoming {
-                f(v);
-            }
-        }
-        AirInst::Call { callee, args, .. } => {
-            f(*callee);
-            for &a in args {
-                f(a);
-            }
-        }
-        AirInst::ExtractElement { vec, index, .. } => {
-            f(*vec);
-            f(*index);
-        }
-        AirInst::InsertElement {
-            vec, elem, index, ..
-        } => {
-            f(*vec);
-            f(*elem);
-            f(*index);
-        }
-        AirInst::ShuffleVector { v1, v2, mask, .. } => {
-            f(*v1);
-            f(*v2);
-            f(*mask);
-        }
-        AirInst::ExtractValue { agg, .. } => f(*agg),
-        AirInst::InsertValue { agg, elem, .. } => {
-            f(*agg);
-            f(*elem);
-        }
-        AirInst::Freeze { val, .. } => f(*val),
-        AirInst::Ret { val } => {
-            if let Some(v) = val {
-                f(*v);
-            }
-        }
-        AirInst::CondBr { cond, .. } | AirInst::Switch { cond, .. } => f(*cond),
-        AirInst::Fence | AirInst::Br { .. } | AirInst::Unreachable => {}
-    }
 }

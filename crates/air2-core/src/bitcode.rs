@@ -1522,11 +1522,22 @@ impl ModuleDecoder {
                                 1u32.checked_shl(align_enc - 1).unwrap_or(0)
                             };
                             produced_ty = Some(ty);
-                            AirInst::Load {
-                                result: cur_id,
-                                ty,
-                                ptr,
-                                align,
+                            if rec.code == FUNC_CODE_INST_LOADATOMIC {
+                                let ordering = rec.ops.get(op_i + 2).copied().unwrap_or(0) as u8;
+                                AirInst::AtomicLoad {
+                                    result: cur_id,
+                                    ty,
+                                    ptr,
+                                    align,
+                                    ordering,
+                                }
+                            } else {
+                                AirInst::Load {
+                                    result: cur_id,
+                                    ty,
+                                    ptr,
+                                    align,
+                                }
                             }
                         }
                         FUNC_CODE_INST_STORE
@@ -1563,7 +1574,20 @@ impl ModuleDecoder {
                             } else {
                                 1u32.checked_shl(align_enc - 1).unwrap_or(0)
                             };
-                            AirInst::Store { ptr, val, align }
+                            if matches!(
+                                rec.code,
+                                FUNC_CODE_INST_STOREATOMIC | FUNC_CODE_INST_STOREATOMIC_OLD
+                            ) {
+                                let ordering = rec.ops.get(op_i + 2).copied().unwrap_or(0) as u8;
+                                AirInst::AtomicStore {
+                                    ptr,
+                                    val,
+                                    align,
+                                    ordering,
+                                }
+                            } else {
+                                AirInst::Store { ptr, val, align }
+                            }
                         }
                         FUNC_CODE_INST_GEP
                         | FUNC_CODE_INST_GEP_OLD

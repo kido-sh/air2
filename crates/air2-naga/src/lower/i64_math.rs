@@ -1153,16 +1153,7 @@ impl<'a> LowerCtx<'a> {
     /// Return true if an `AirType::Int(64)` value is provably in `[0, 2^32 - 1]`
     /// (upper 32 bits are statically guaranteed to be zero).
     pub(super) fn is_i64_provably_zero_hi(&self, vid: ValueId) -> bool {
-        if let Ok(v) = self.air.resolve_value(self.func, vid) {
-            if matches!(self.air.get_type(v.ty), Ok(AirType::Int(64))) {
-                match v.kind {
-                    AirValueKind::Const(AirConst::Null) => return true,
-                    AirValueKind::Const(AirConst::Int(n)) => return (n >> 32) == 0,
-                    _ => {}
-                }
-            }
-        }
-        self.i64_zero_hi_vals.contains(&vid)
+        air2_lower::is_i64_provably_zero_hi(self.air, self.func, &self.i64_zero_hi_vals, vid)
     }
 
     pub(super) fn emit_i64_cmp_operands(

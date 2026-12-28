@@ -11,7 +11,6 @@ mod cfg;
 mod expr;
 mod helper_fn;
 mod i64_math;
-mod inline;
 mod intrinsics;
 mod memory;
 mod ptr;
@@ -39,30 +38,24 @@ use air2_core::graphics_ir::{
 
 use crate::graphics::{to_naga_stage, GraphicsReflection, PendingColorInput, StageReturnPlan};
 
-pub(crate) use self::setup::MemoryUsagePrescan;
-pub(crate) use self::types::{add_type, for_each_inst_operand, sanitize_ident, to_vec_size};
-use self::helper_fn::HelperKey;
-use self::inline::prepare_program;
-
-pub(super) const DEFAULT_MAX_WORKGROUP_BYTES: u32 = 32 * 1024;
-pub(super) const HARD_MAX_WORKGROUP_BYTES: u32 = 64 * 1024;
+pub(crate) use air2_lower::{
+    for_each_inst_operand, sanitize_ident, ConstOffset, LirTgSlot, MemoryUsagePrescan,
+    StorageElemKind,
+};
+#[cfg(test)]
+pub(super) use air2_lower::inline;
+pub(super) use air2_lower::{
+    prepare_program, DEFAULT_MAX_WORKGROUP_BYTES, DEF_DYN_TG_BYTES, DEF_WG_SIZE,
+    HARD_MAX_WORKGROUP_BYTES, MAX_ALLOCA_BYTES, MAX_ARRAY_LEN, MAX_MEMOP_UNROLL_BYTES,
+    MAX_MULTI_PTR_BASES, MAX_RECURSION_DEPTH, MAX_TOTAL_ALLOCA_BYTES, MAX_TOTAL_CONST_GLOBAL_WORDS,
+    MAX_UNROLLED_AGG_ELEMS, WEBGPU_MIN_WG_MEM,
+};
 /// Maximum byte size supported for Naga `AddressSpace::Immediate` (`64 * 4` bytes).
-pub const MAX_IMMEDIATE_BYTES: u32 = 256;
-pub(super) const MAX_ALLOCA_BYTES: u32 = 16 * 1024;
-pub(super) const MAX_TOTAL_ALLOCA_BYTES: u32 = 64 * 1024;
-pub(super) const MAX_TOTAL_CONST_GLOBAL_WORDS: usize = 65_536;
-pub(super) const MAX_NAGA_EXPRS: usize = 131_072;
-pub(super) const MAX_UNROLLED_AGG_ELEMS: usize = 4096;
-pub(super) const MAX_INLINE_CALLS: usize = 512;
-pub(super) const MAX_INLINED_INSTS: usize = 131_072;
-pub(super) const MAX_MEMOP_UNROLL_BYTES: u32 = 4096;
-pub(super) const MAX_RECURSION_DEPTH: u32 = 24;
-pub(super) const MAX_ARRAY_LEN: u32 = 65_536;
-pub(super) const MAX_MULTI_PTR_BASES: usize = 16;
+pub const MAX_IMMEDIATE_BYTES: u32 = air2_lower::MAX_IMMEDIATE_BYTES;
+pub(crate) use self::types::{add_type, to_vec_size};
+use self::helper_fn::HelperKey;
 
-pub(super) const DEF_WG_SIZE: [u32; 3] = [64, 1, 1];
-pub(super) const DEF_DYN_TG_BYTES: u32 = 16 * 1024;
-pub(super) const WEBGPU_MIN_WG_MEM: u32 = 16 * 1024;
+pub(super) const MAX_NAGA_EXPRS: usize = 131_072;
 
 pub(super) const U8_MASK: u32 = 0xFF;
 pub(super) const U16_MASK: u32 = 0xFFFF;
@@ -92,7 +85,6 @@ pub(super) const MMA_DUAL_VEC2S: u32 = 72;
 pub(super) const MMA_SINGLE_VEC2S: u32 = 40;
 pub(super) const SGM_STAGE_FLOATS: u32 = 192;
 
-pub(super) type PendingInlineCall = (usize, usize, usize, Option<ValueId>, Vec<ValueId>);
 pub(super) type PhiBlockEntry = (ValueId, TypeId, Vec<(ValueId, BlockId)>);
 
 /// Compilation options for `air2naga`.
@@ -224,6 +216,30 @@ impl CompileOptions {
                 .min(caps.max_workgroup_memory);
         }
     }
+
+    /// Convert into backend-agnostic [`air2_lower::AirLowerOptions`].
+    pub fn to_air_lower_options(&self) -> air2_lower::AirLowerOptions {
+        air2_lower::AirLowerOptions {
+            workgroup_size: self.workgroup_size,
+            function_constants: self.function_constants.clone(),
+            emit_overrides_for_unspecified: self.emit_overrides_for_unspecified,
+            dynamic_threadgroup_bytes: self.dynamic_threadgroup_bytes,
+            max_workgroup_memory: self.max_workgroup_memory,
+            bind_group: self.bind_group,
+            fragment_bind_group: self.fragment_bind_group,
+            pointer_model: air2_lower::PointerModel::Bindful,
+            has_int64: self.has_int64,
+            has_float16: self.has_float16,
+            has_storage_16bit: self.has_storage_16bit,
+            has_subgroup_extended_types: self.has_subgroup_extended_types,
+            allow_non_wgsl_builtins: self.allow_non_wgsl_builtins,
+            allow_stencil_export: self.allow_stencil_export,
+            matrix_tier: self.matrix_tier,
+            grid_size: self.grid_size,
+            local_size_spec_id_base: self.local_size_spec_id_base,
+            max_immediate_bytes: self.max_immediate_bytes,
+        }
+    }
 }
 
 /// Metadata describing a storage buffer binding emitted in the Naga module.
@@ -252,6 +268,7 @@ pub struct LoweredKernel {
     pub stage: ShaderStageKind,
     pub workgroup_size: [u32; 3],
     pub bindings: Vec<BufferBindingInfo>,
+    pub tg_slots: Vec<LirTgSlot>,
     pub immediate_buffer: Option<ImmediateBufferInfo>,
     pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
@@ -363,6 +380,7 @@ pub fn lower_shader(
         stage: entry_meta.stage,
         workgroup_size,
         bindings: ctx.binding_infos,
+        tg_slots: ctx.tg_slots,
         immediate_buffer: ctx.immediate_buffer,
         graphics: ctx.graphics,
         function_constants: ctx.used_fc_ids.into_iter().collect(),
@@ -373,20 +391,6 @@ pub fn lower_shader(
         module: ctx.module,
         module_info,
     })
-}
-
-
-/// Element layout of a Naga `AddressSpace::Storage` buffer binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum StorageElemKind {
-    /// Generic byte/word-addressable `array<u32>` (4-byte stride; always sound).
-    U32,
-    /// Provably 8-byte-aligned `array<vec2<u32>>` (8-byte stride).
-    Vec2U32,
-    /// Provably 16-byte-aligned `array<vec4<u32>>` (16-byte stride).
-    Vec4U32,
-    /// Native 2-byte-aligned `array<f16>` (2-byte stride; requires `has_float16 && has_storage_16bit`).
-    F16,
 }
 
 /// Backing storage classification for a pointer value in `air2naga`.
@@ -445,51 +449,8 @@ pub(crate) enum PtrBase {
     Multi(u32),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ByteOffset {
-    Const(i64),
-    /// Byte offset equal to `word_idx * 4` (guaranteed 4-byte aligned, avoids `* 4 >> 2`).
-    WordDynamic(naga::Handle<naga::Expression>),
-    Dynamic(naga::Handle<naga::Expression>),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PtrInfo {
-    pub(crate) base: PtrBase,
-    pub(crate) offset: ByteOffset,
-    /// Runtime candidate-base index (`u32`) when `base` is `PtrBase::Multi(_)`.
-    pub(crate) tag: Option<naga::Handle<naga::Expression>>,
-}
-
-impl PtrInfo {
-    pub(crate) const fn single(base: PtrBase, offset: ByteOffset) -> Self {
-        Self {
-            base,
-            offset,
-            tag: None,
-        }
-    }
-
-    pub(crate) const fn multi(
-        id: u32,
-        offset: ByteOffset,
-        tag: naga::Handle<naga::Expression>,
-    ) -> Self {
-        Self {
-            base: PtrBase::Multi(id),
-            offset,
-            tag: Some(tag),
-        }
-    }
-
-    pub(crate) const fn with_offset(self, offset: ByteOffset) -> Self {
-        Self {
-            base: self.base,
-            offset,
-            tag: self.tag,
-        }
-    }
-}
+pub(crate) type ByteOffset = air2_lower::ByteOffset<naga::Handle<naga::Expression>>;
+pub(crate) type PtrInfo = air2_lower::PtrInfo<PtrBase, naga::Handle<naga::Expression>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MmaScratchMode {
@@ -502,25 +463,6 @@ pub(super) enum MmaScratchMode {
     /// Compact single-tile fallback (`40 vec2<f32>/sg` = 320 B/sg):
     /// reused stride-5 tile -> 4 `workgroupBarrier()` per MMA.
     SingleTile,
-}
-
-/// Monotone constant-offset lattice for pointer provenance analysis.
-/// Absence in a map represents lattice bottom (not yet observed).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConstOffset {
-    /// Every observed definition or store carries this exact signed byte offset.
-    Const(i64),
-    /// Multiple distinct offsets, runtime offset, or clobbered storage.
-    Dynamic,
-}
-
-impl ConstOffset {
-    pub(crate) fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Const(a), Self::Const(b)) if a == b => Self::Const(a),
-            _ => Self::Dynamic,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -548,6 +490,7 @@ pub(crate) struct LowerCtx<'a> {
     pub(crate) entry_point_name: String,
     pub(crate) used_capabilities: naga::valid::Capabilities,
     pub(crate) binding_infos: Vec<BufferBindingInfo>,
+    pub(crate) tg_slots: Vec<LirTgSlot>,
     pub(crate) immediate_buffer: Option<ImmediateBufferInfo>,
     immediate_candidates: HashMap<ValueId, u32>,
     storage_elem_kinds: HashMap<ValueId, StorageElemKind>,
@@ -850,6 +793,7 @@ impl<'a> LowerCtx<'a> {
             entry_point_name: ep_name,
             used_capabilities: naga::valid::Capabilities::empty(),
             binding_infos: Vec::new(),
+            tg_slots: Vec::new(),
             immediate_buffer: None,
             immediate_candidates: HashMap::new(),
             storage_elem_kinds: HashMap::new(),
@@ -1082,6 +1026,15 @@ impl<'a> LowerCtx<'a> {
         let mem_usage = self.prescan_memory_usage();
         self.immediate_candidates = self.analyze_immediate_candidates(&mem_usage);
         self.storage_elem_kinds = self.analyze_storage_elem_kinds(&mem_usage);
+        self.tg_slots = air2_lower::inspect_dynamic_tg_slots(
+            self.air,
+            self.func,
+            self.helpers,
+            self.entry_meta,
+            self.fc_map,
+            &self.options.to_air_lower_options(),
+            &mem_usage,
+        )?;
         let gscan = self.prescan_graphics_resources();
 
         // 1b. Decide once whether static-workgroup MMA will use `_air2_mma_scratch`

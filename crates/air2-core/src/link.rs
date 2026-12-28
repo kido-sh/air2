@@ -191,10 +191,12 @@ fn collect_reachable_functions(air: &AirModule, entry_idx: usize) -> HashSet<usi
                         visit(*true_val);
                         visit(*false_val);
                     }
-                    AirInst::Load { ptr, .. } => {
+                    AirInst::Load { ptr, .. } | AirInst::AtomicLoad { ptr, .. } => {
                         visit(*ptr);
                     }
-                    AirInst::Store { ptr, val, .. } | AirInst::AtomicRmw { ptr, val, .. } => {
+                    AirInst::Store { ptr, val, .. }
+                    | AirInst::AtomicStore { ptr, val, .. }
+                    | AirInst::AtomicRmw { ptr, val, .. } => {
                         visit(*ptr);
                         visit(*val);
                     }
@@ -928,12 +930,15 @@ fn remap_inst_in_place(inst: &mut AirInst, ty_base: usize, map_val: &impl Fn(Val
         }
         AirInst::Load {
             result, ty, ptr, ..
+        }
+        | AirInst::AtomicLoad {
+            result, ty, ptr, ..
         } => {
             *result = map_val(*result);
             *ty += ty_base;
             *ptr = map_val(*ptr);
         }
-        AirInst::Store { ptr, val, .. } => {
+        AirInst::Store { ptr, val, .. } | AirInst::AtomicStore { ptr, val, .. } => {
             *ptr = map_val(*ptr);
             *val = map_val(*val);
         }

@@ -12,29 +12,29 @@ use air2_core::air_ir::{
 use air2_core::error::AirError;
 use air2_core::link::air_types_compatible;
 
-use crate::raytracing::is_raytracing_intrinsic;
-
-use super::{
-    PendingInlineCall, MAX_INLINED_INSTS, MAX_INLINE_CALLS, MAX_RECURSION_DEPTH,
+use crate::air_util::{
+    is_raytracing_intrinsic, MAX_INLINED_INSTS, MAX_INLINE_CALLS, MAX_RECURSION_DEPTH,
 };
 
-/// Minimum AIR instruction count before outlining a repeatedly-called helper as a Naga function.
-/// Tiny leaf helpers below this threshold are inlined directly for zero call overhead.
-pub(super) const HELPER_MIN_INSTS: usize = 24;
+type PendingInlineCall = (usize, usize, usize, Option<ValueId>, Vec<ValueId>);
 
-/// Prepared entry function and outlined helper functions ready for Naga lowering.
-pub(super) struct PreparedProgram {
-    pub(super) entry: AirFunction,
-    pub(super) helpers: BTreeMap<usize, AirFunction>,
+/// Minimum AIR instruction count before outlining a repeatedly-called helper function.
+/// Tiny leaf helpers below this threshold are inlined directly for zero call overhead.
+pub const HELPER_MIN_INSTS: usize = 24;
+
+/// Prepared entry function and outlined helper functions ready for backend lowering.
+pub struct PreparedProgram {
+    pub entry: AirFunction,
+    pub helpers: BTreeMap<usize, AirFunction>,
 }
 
-/// Analyze the module call graph, choose which repeated helpers should be emitted as Naga
-/// `module.functions` (`OpFunction` + `OpFunctionCall`), and selectively inline all other callees.
-pub(super) fn prepare_program(
-    air: &AirModule,
-    root_idx: usize,
-) -> Result<PreparedProgram, AirError> {
-    let root = &air.functions[root_idx];
+/// Analyze the module call graph, choose which repeated helpers should be preserved as
+/// standalone functions, and selectively inline all other callees.
+pub fn prepare_program(air: &AirModule, root_idx: usize) -> Result<PreparedProgram, AirError> {
+    let root = air
+        .functions
+        .get(root_idx)
+        .ok_or_else(|| AirError::Lower(format!("invalid root function index {root_idx}")))?;
     let preserved = select_outlined_helpers(air, root_idx)?;
 
     let mut entry = inline_helpers_excluding(air, root, &preserved)?;
@@ -53,11 +53,8 @@ pub(super) fn prepare_program(
 }
 
 /// Select defined helper function indices reachable from `root_idx` that should be preserved
-/// as Naga functions rather than eagerly inlined into every call site.
-fn select_outlined_helpers(
-    air: &AirModule,
-    root_idx: usize,
-) -> Result<BTreeSet<usize>, AirError> {
+/// as outlined functions rather than eagerly inlined into every call site.
+fn select_outlined_helpers(air: &AirModule, root_idx: usize) -> Result<BTreeSet<usize>, AirError> {
     let n_fns = air.functions.len();
     let mut direct_callees: Vec<BTreeMap<usize, usize>> = vec![BTreeMap::new(); n_fns];
     for (fi, f) in air.functions.iter().enumerate() {
@@ -123,8 +120,7 @@ fn select_outlined_helpers(
         if !supported {
             continue;
         }
-        let sig_ok = helper_signature_is_supported(air, f)
-            && helper_pointer_params_are_safe(air, f);
+        let sig_ok = helper_signature_is_supported(air, f) && helper_pointer_params_are_safe(air, f);
         sig_eligible[fi] = sig_ok;
         let insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
         if sig_ok && insts >= HELPER_MIN_INSTS {
@@ -392,7 +388,10 @@ fn helper_body_is_supported(
     for bb in &f.blocks {
         for inst in &bb.insts {
             match inst {
-                AirInst::AtomicRmw { .. } | AirInst::Fence => return false,
+                AirInst::AtomicLoad { .. }
+                | AirInst::AtomicStore { .. }
+                | AirInst::AtomicRmw { .. }
+                | AirInst::Fence => return false,
                 AirInst::Call { callee, .. } => {
                     let Ok(AirValue {
                         kind: AirValueKind::Function(ci),
@@ -781,8 +780,8 @@ fn collect_local_ptr_origins(air: &AirModule, f: &AirFunction) -> HashMap<ValueI
 }
 
 /// Inline non-declaration helper functions called by `root`, skipping any function in `preserved`
-/// (which will be lowered as a standalone Naga function and invoked via `Statement::Call`).
-pub(super) fn inline_helpers_excluding(
+/// (which will be lowered as a standalone function and invoked via a call instruction).
+pub fn inline_helpers_excluding(
     air: &AirModule,
     root: &AirFunction,
     preserved: &BTreeSet<usize>,
@@ -1060,10 +1059,34 @@ fn remap_inst(
             ptr: rv(*ptr),
             align: *align,
         },
+        AirInst::AtomicLoad {
+            result,
+            ty,
+            ptr,
+            align,
+            ordering,
+        } => AirInst::AtomicLoad {
+            result: rv(*result),
+            ty: *ty,
+            ptr: rv(*ptr),
+            align: *align,
+            ordering: *ordering,
+        },
         AirInst::Store { ptr, val, align } => AirInst::Store {
             ptr: rv(*ptr),
             val: rv(*val),
             align: *align,
+        },
+        AirInst::AtomicStore {
+            ptr,
+            val,
+            align,
+            ordering,
+        } => AirInst::AtomicStore {
+            ptr: rv(*ptr),
+            val: rv(*val),
+            align: *align,
+            ordering: *ordering,
         },
         AirInst::Gep {
             result,

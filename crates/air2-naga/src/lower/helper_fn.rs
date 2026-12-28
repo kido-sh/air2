@@ -555,7 +555,11 @@ impl<'a> LowerCtx<'a> {
                     mod_ptr_bases.insert(param_vid, PtrBase::Multi(multi_id));
                     mod_ptr_info.insert(
                         param_vid,
-                        PtrInfo::multi(multi_id, ByteOffset::WordDynamic(off_expr), tag_expr),
+                        PtrInfo::with_tag(
+                            PtrBase::Multi(multi_id),
+                            ByteOffset::WordDynamic(off_expr),
+                            tag_expr,
+                        ),
                     );
                 }
                 HelperParamBinding::MultiByteOffset(multi_id) => {
@@ -582,7 +586,11 @@ impl<'a> LowerCtx<'a> {
                     mod_ptr_bases.insert(param_vid, PtrBase::Multi(multi_id));
                     mod_ptr_info.insert(
                         param_vid,
-                        PtrInfo::multi(multi_id, ByteOffset::Dynamic(off_expr), tag_expr),
+                        PtrInfo::with_tag(
+                            PtrBase::Multi(multi_id),
+                            ByteOffset::Dynamic(off_expr),
+                            tag_expr,
+                        ),
                     );
                 }
                 HelperParamBinding::LocalConstOffset {

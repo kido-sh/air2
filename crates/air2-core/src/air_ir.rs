@@ -206,10 +206,23 @@ pub enum AirInst {
         ptr: ValueId,
         align: u32,
     },
+    AtomicLoad {
+        result: ValueId,
+        ty: TypeId,
+        ptr: ValueId,
+        align: u32,
+        ordering: u8,
+    },
     Store {
         ptr: ValueId,
         val: ValueId,
         align: u32,
+    },
+    AtomicStore {
+        ptr: ValueId,
+        val: ValueId,
+        align: u32,
+        ordering: u8,
     },
     Gep {
         result: ValueId,
@@ -320,6 +333,7 @@ impl AirInst {
             | Self::Cmp { result, .. }
             | Self::Select { result, .. }
             | Self::Load { result, .. }
+            | Self::AtomicLoad { result, .. }
             | Self::Gep { result, .. }
             | Self::Alloca { result, .. }
             | Self::Phi { result, .. }
@@ -443,6 +457,10 @@ pub struct KernelArgMeta {
     pub is_writable: bool,
     /// Optional declared buffer byte size from Apple AIR `"air.buffer_size"` metadata.
     pub buffer_size: Option<u32>,
+    /// Optional declared pointee type byte size from Apple AIR `"air.arg_type_size"` metadata.
+    pub arg_type_size: Option<u32>,
+    /// Optional declared pointee type alignment from Apple AIR `"air.arg_type_align_size"` metadata.
+    pub arg_type_align: Option<u32>,
     pub builtin: Option<AirBuiltin>,
     /// Optional global `ValueId` holding the implicit predicate for `[[function_constant(P)]]`
     /// conditional kernel buffer arguments.
@@ -766,6 +784,8 @@ impl AirModule {
                 is_readonly: false,
                 is_writable: false,
                 buffer_size: None,
+                arg_type_size: None,
+                arg_type_align: None,
                 builtin: None,
                 fc_predicate_global: None,
                 fc_predicate_name: None,
@@ -833,6 +853,7 @@ impl AirModule {
             };
             if tag == "air.buffer" {
                 am.is_buffer = true;
+                let mut has_explicit_addr_space = false;
                 for j in (tag_idx + 1)..entry.len() {
                     let Some(k_md) = entry[j] else { continue };
                     let Some(key) = self.md_str(k_md) else {
@@ -849,6 +870,7 @@ impl AirModule {
                             am.addr_space = self.md_u32(v_md).ok_or_else(|| {
                                 AirError::Lower("invalid air.address_space".to_string())
                             })?;
+                            has_explicit_addr_space = true;
                         }
                     } else if key == "air.read" {
                         am.is_readonly = true;
@@ -860,9 +882,25 @@ impl AirModule {
                                 am.buffer_size = Some(sz);
                             }
                         }
+                    } else if key == "air.arg_type_size" {
+                        if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
+                            if let Some(sz) = self.md_u32(v_md) {
+                                if sz > 0 {
+                                    am.arg_type_size = Some(sz);
+                                }
+                            }
+                        }
+                    } else if key == "air.arg_type_align_size" {
+                        if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
+                            if let Some(al) = self.md_u32(v_md) {
+                                if al > 0 {
+                                    am.arg_type_align = Some(al);
+                                }
+                            }
+                        }
                     }
                 }
-                if am.addr_space == 0 {
+                if !has_explicit_addr_space {
                     if let Ok(AirType::Pointer { addr_space, .. }) =
                         self.get_type(func.param_tys[aidx_u])
                     {

@@ -41,7 +41,7 @@ test:
 	$(CARGO) test --workspace
 
 wasm-check:
-	$(CARGO) check -p air2-core -p air2-naga --target wasm32-unknown-unknown
+	$(CARGO) check -p air2-core -p air2-lower -p air2-naga --target wasm32-unknown-unknown
 
 capi-test:
 	$(CARGO) build -p air2-capi

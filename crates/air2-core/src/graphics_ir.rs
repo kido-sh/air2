@@ -590,10 +590,13 @@ fn parse_stage_inputs(
                     is_readonly: false,
                     is_writable: false,
                     buffer_size: None,
+                    arg_type_size: None,
+                    arg_type_align: None,
                     builtin: None,
                     fc_predicate_global: fc_pred_gv,
                     fc_predicate_name: fc_pred_name,
                 };
+                let mut has_explicit_addr_space = false;
                 for j in (tag_idx + 1)..entry.len() {
                     let Some(key) = entry[j].and_then(|id| air.md_str(id)) else {
                         continue;
@@ -609,6 +612,7 @@ fn parse_stage_inputs(
                                 km.addr_space = air.md_u32(v_md).ok_or_else(|| {
                                     AirError::Lower("invalid air.address_space".to_string())
                                 })?;
+                                has_explicit_addr_space = true;
                             }
                         }
                         "air.read" => km.is_readonly = true,
@@ -620,10 +624,28 @@ fn parse_stage_inputs(
                                 }
                             }
                         }
+                        "air.arg_type_size" => {
+                            if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
+                                if let Some(sz) = air.md_u32(v_md) {
+                                    if sz > 0 {
+                                        km.arg_type_size = Some(sz);
+                                    }
+                                }
+                            }
+                        }
+                        "air.arg_type_align_size" => {
+                            if let Some(v_md) = entry.get(j + 1).and_then(|o| *o) {
+                                if let Some(al) = air.md_u32(v_md) {
+                                    if al > 0 {
+                                        km.arg_type_align = Some(al);
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
-                if km.addr_space == 0 {
+                if !has_explicit_addr_space {
                     if let Ok(AirType::Pointer { addr_space, .. }) =
                         air.get_type(func.param_tys[aidx_u])
                     {

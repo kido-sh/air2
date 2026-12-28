@@ -9,6 +9,6 @@ pub use crate::lower::{
 };
 
 pub(crate) use crate::lower::{
-    add_type, for_each_inst_operand, sanitize_ident, to_vec_size, ByteOffset, LowerCtx, PtrBase,
+    add_type, sanitize_ident, to_vec_size, ByteOffset, LowerCtx, PtrBase,
     PtrInfo,
 };

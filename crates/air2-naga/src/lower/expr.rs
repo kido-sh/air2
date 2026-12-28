@@ -467,7 +467,21 @@ impl<'a> LowerCtx<'a> {
                 ty,
                 ptr,
                 align,
+            }
+            | AirInst::AtomicLoad {
+                result,
+                ty,
+                ptr,
+                align,
+                ..
             } => {
+                if matches!(inst, AirInst::AtomicLoad { .. })
+                    && !matches!(self.air.get_type(*ty)?, AirType::Int(32) | AirType::Float)
+                {
+                    return Err(AirError::Unsupported(
+                        "atomic load only supports 32-bit scalar types".to_string(),
+                    ));
+                }
                 let mut pinfo = self.eval_ptr(*ptr, out)?;
                 if matches!(pinfo.offset, ByteOffset::Dynamic(_))
                     && (self.ptr_align4.contains(ptr)
@@ -515,9 +529,19 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
             }
-            AirInst::Store { ptr, val, align } => {
+            AirInst::Store { ptr, val, align } | AirInst::AtomicStore { ptr, val, align, .. } => {
                 let mut pinfo = self.eval_ptr(*ptr, out)?;
                 let val_ty = self.air.resolve_value(self.func, *val)?.ty;
+                if matches!(inst, AirInst::AtomicStore { .. })
+                    && !matches!(
+                        self.air.get_type(val_ty)?,
+                        AirType::Int(32) | AirType::Float
+                    )
+                {
+                    return Err(AirError::Unsupported(
+                        "atomic store only supports 32-bit scalar types".to_string(),
+                    ));
+                }
                 if matches!(pinfo.offset, ByteOffset::Dynamic(_))
                     && (self.ptr_align4.contains(ptr)
                         || (self.is_ptr_word_aligned(*ptr, *align)

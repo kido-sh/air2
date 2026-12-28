@@ -114,75 +114,18 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(in crate::lower) fn collect_loop_headers(nodes: &[StructuredNode], out: &mut BTreeSet<BlockId>) {
-        for node in nodes {
-            match node {
-                StructuredNode::Loop { header, body } => {
-                    out.insert(*header);
-                    Self::collect_loop_headers(body, out);
-                }
-                StructuredNode::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    Self::collect_loop_headers(then_body, out);
-                    Self::collect_loop_headers(else_body, out);
-                }
-                StructuredNode::Switch {
-                    cases,
-                    default_body,
-                    ..
-                } => {
-                    for (_, b) in cases {
-                        Self::collect_loop_headers(b, out);
-                    }
-                    Self::collect_loop_headers(default_body, out);
-                }
-                _ => {}
-            }
-        }
+    pub(in crate::lower) fn collect_loop_headers(
+        nodes: &[StructuredNode],
+        out: &mut BTreeSet<BlockId>,
+    ) {
+        air2_lower::collect_loop_headers(nodes, out);
     }
 
-    pub(in crate::lower) fn collect_node_blocks(nodes: &[StructuredNode], out: &mut BTreeSet<BlockId>) {
-        for node in nodes {
-            match node {
-                StructuredNode::BasicBlock(bi) => {
-                    out.insert(*bi);
-                }
-                StructuredNode::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    Self::collect_node_blocks(then_body, out);
-                    Self::collect_node_blocks(else_body, out);
-                }
-                StructuredNode::Switch {
-                    cases,
-                    default_body,
-                    ..
-                } => {
-                    for (_, b) in cases {
-                        Self::collect_node_blocks(b, out);
-                    }
-                    Self::collect_node_blocks(default_body, out);
-                }
-                StructuredNode::Loop { header, body } => {
-                    out.insert(*header);
-                    Self::collect_node_blocks(body, out);
-                }
-                StructuredNode::StateMachine { blocks, .. } => {
-                    for &bi in blocks {
-                        out.insert(bi);
-                    }
-                }
-                StructuredNode::PhiEdge { .. }
-                | StructuredNode::Break
-                | StructuredNode::Continue
-                | StructuredNode::Return(_) => {}
-            }
-        }
+    pub(in crate::lower) fn collect_node_blocks(
+        nodes: &[StructuredNode],
+        out: &mut BTreeSet<BlockId>,
+    ) {
+        air2_lower::collect_node_blocks(nodes, out);
     }
 
     /// Conservative AIR-level workgroup uniformity check matching W3C WGSL Section 14.3:
@@ -298,7 +241,7 @@ impl<'a> LowerCtx<'a> {
                                 .iter()
                                 .all(|&idx| self.is_air_value_workgroup_uniform(idx, depth + 1))
                     }
-                    AirInst::Load { ptr, .. } => match self.ptr_bases.get(ptr).copied() {
+                    AirInst::Load { ptr, .. } | AirInst::AtomicLoad { ptr, .. } => match self.ptr_bases.get(ptr).copied() {
                         Some(PtrBase::Storage {
                             read_only: true,
                             atomic: false,
@@ -925,7 +868,7 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
             let is_void_side_effect = match inst {
-                AirInst::Store { .. } => true,
+                AirInst::Store { .. } | AirInst::AtomicStore { .. } => true,
                 AirInst::Call {
                     callee,
                     result: None,
@@ -952,7 +895,9 @@ impl<'a> LowerCtx<'a> {
                 continue;
             }
             let valued_atomic = match inst {
-                AirInst::AtomicRmw { result, ty, .. } => Some((*result, *ty)),
+                AirInst::AtomicRmw { result, ty, .. } | AirInst::AtomicLoad { result, ty, .. } => {
+                    Some((*result, *ty))
+                }
                 AirInst::Call {
                     callee,
                     result: Some(res),

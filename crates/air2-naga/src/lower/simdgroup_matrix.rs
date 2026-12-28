@@ -29,21 +29,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn simdgroup_mat_elem_type(&self, ty_id: TypeId) -> Result<(TypeId, u32), AirError> {
-        let AirType::Vector { elem, len: 64 } = self.air.get_type(ty_id)? else {
-            return Err(AirError::Lower(
-                "expected 64-element simdgroup_matrix vector type".to_string(),
-            ));
-        };
-        let elem_bytes = match self.air.get_type(*elem)? {
-            AirType::Float => 4u32,
-            AirType::Half | AirType::BFloat => 2u32,
-            other => {
-                return Err(AirError::Lower(format!(
-                    "unsupported simdgroup_matrix element type {other:?}"
-                )));
-            }
-        };
-        Ok((*elem, elem_bytes))
+        air2_lower::simdgroup_mat_elem_type(self.air, ty_id)
     }
 
     /// Compute `(sg_base, lane32, row, col0)` for Apple Silicon's exact 32-lane 8x8 Morton layout.
