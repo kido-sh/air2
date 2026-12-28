@@ -2587,12 +2587,16 @@ entry:
             SpirvBackendChoice::LlvmDirect
         );
 
-        // Capability plumbing forwards hardware Int64/Float16/16-bit/8-bit flags accurately.
+        // Capability plumbing forwards hardware Int64/Float16/16-bit/subgroup-extended flags accurately.
         let vk_opts = spirv_compile_options_from_caps(Some(ShaderStageKind::Compute), &vk);
         assert!(vk_opts.has_int64);
         assert!(vk_opts.has_float16);
         assert!(vk_opts.has_storage_16bit);
-        assert!(vk_opts.has_storage_8bit);
+        assert!(!vk_opts.has_subgroup_extended_types);
+        let mut vk_ext = vk;
+        vk_ext.has_subgroup_extended_types = true;
+        let vk_ext_opts = spirv_compile_options_from_caps(Some(ShaderStageKind::Compute), &vk_ext);
+        assert!(vk_ext_opts.has_subgroup_extended_types);
         let v3d_opts = spirv_compile_options_from_caps(Some(ShaderStageKind::Compute), &v3d);
         assert!(!v3d_opts.has_int64);
         assert!(v3d_opts.has_float16);

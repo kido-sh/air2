@@ -48,6 +48,7 @@ const OP_CAPABILITY: u16 = 17;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VEC: u16 = 23;
+const OP_TYPE_MATRIX: u16 = 24;
 const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;

@@ -579,9 +579,21 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
         emit_int_div_checks: false,
         ..Default::default()
     };
+    let has_tg_dyn_slot = module.global_variables.iter().any(|(_, gv)| {
+        gv.space == naga::AddressSpace::WorkGroup
+            && gv
+                .name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("tg_dyn_slot_"))
+    });
     spv_opts
         .flags
         .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
+    if has_tg_dyn_slot {
+        // Guarantee canonical `OpName %var "tg_dyn_slot_<slot>"` emission for dynamic
+        // threadgroup arrays even if Naga's default WriterFlags ever drops DEBUG.
+        spv_opts.flags.insert(naga::back::spv::WriterFlags::DEBUG);
+    }
 
     let pipe_opts = naga::back::spv::PipelineOptions {
         shader_stage: naga_stage,
@@ -640,18 +652,23 @@ pub fn compile_air_bitcode_with_stage(
     lower_shader(&air, shader_name, stage_hint, options)
 }
 
+fn wgsl_compile_options(options: &CompileOptions) -> CompileOptions {
+    let mut wgsl_opts = options.clone();
+    wgsl_opts.local_size_spec_id_base = 0;
+    wgsl_opts.has_int64 = false;
+    wgsl_opts.has_float16 = false;
+    wgsl_opts.has_storage_16bit = false;
+    wgsl_opts.has_subgroup_extended_types = false;
+    wgsl_opts
+}
+
 /// Compile raw Apple AIR bitcode directly to validated WebGPU WGSL.
 pub fn compile_bitcode_kernel_to_wgsl(
     bitcode: &[u8],
     kernel_name: &str,
     options: &CompileOptions,
 ) -> Result<CompiledWgsl, AirError> {
-    let mut wgsl_opts = options.clone();
-    wgsl_opts.local_size_spec_id_base = 0;
-    wgsl_opts.has_int64 = false;
-    wgsl_opts.has_float16 = false;
-    wgsl_opts.has_storage_16bit = false;
-    wgsl_opts.has_storage_8bit = false;
+    let wgsl_opts = wgsl_compile_options(options);
     let lowered = compile_air_bitcode(bitcode, kernel_name, &wgsl_opts)?;
     lowered_to_compiled_wgsl(lowered)
 }
@@ -726,12 +743,7 @@ pub fn compile_metallib_kernel_to_wgsl(
     kernel_name: &str,
     options: &CompileOptions,
 ) -> Result<CompiledWgsl, AirError> {
-    let mut wgsl_opts = options.clone();
-    wgsl_opts.local_size_spec_id_base = 0;
-    wgsl_opts.has_int64 = false;
-    wgsl_opts.has_float16 = false;
-    wgsl_opts.has_storage_16bit = false;
-    wgsl_opts.has_storage_8bit = false;
+    let wgsl_opts = wgsl_compile_options(options);
     let lowered = compile_metallib_kernel_to_naga(data, kernel_name, &wgsl_opts)?;
     lowered_to_compiled_wgsl(lowered)
 }
@@ -743,12 +755,7 @@ pub fn compile_metallib_shader_to_wgsl(
     stage_hint: Option<ShaderStageKind>,
     options: &CompileOptions,
 ) -> Result<CompiledWgsl, AirError> {
-    let mut wgsl_opts = options.clone();
-    wgsl_opts.local_size_spec_id_base = 0;
-    wgsl_opts.has_int64 = false;
-    wgsl_opts.has_float16 = false;
-    wgsl_opts.has_storage_16bit = false;
-    wgsl_opts.has_storage_8bit = false;
+    let wgsl_opts = wgsl_compile_options(options);
     let lowered = compile_metallib_shader_to_naga(data, shader_name, stage_hint, &wgsl_opts)?;
     lowered_to_compiled_wgsl(lowered)
 }

@@ -1920,6 +1920,14 @@ bool Compiler::compile(air2spv_result_t *out,
               {spv.main_fn_id, static_cast<uint32_t>(spv::ExecutionModeLocalSizeId),
                spv.spec_lx, spv.spec_ly, spv.spec_lz});
 
+  /* 6b. Canonical OpName annotations for dynamic threadgroup arrays */
+  if (!spv.debug_names.empty()) {
+    if (words.size() > kMaxSpirvWords - spv.debug_names.size()) {
+      return spv.fail("SPIR-V binary exceeds size cap");
+    }
+    words.insert(words.end(), spv.debug_names.begin(), spv.debug_names.end());
+  }
+
   /* 7. Annotations */
   if (words.size() > kMaxSpirvWords - spv.annotations.size()) {
     return spv.fail("SPIR-V binary exceeds size cap");

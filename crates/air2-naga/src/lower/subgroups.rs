@@ -8,18 +8,15 @@ use std::num::NonZeroU32;
 use air2_core::air_ir::{AirBuiltin, AirType, TypeId, ValueId};
 use air2_core::caps::SubgroupMatrixTier;
 use air2_core::error::AirError;
+use air2_core::graphics_ir::ShaderStageKind;
 
 use super::{add_type, LowerCtx};
 
 impl<'a> LowerCtx<'a> {
-    /// Lazily allocate the compact reused workgroup scratchpad (`wg_total` u32 words, max 4 KiB)
-    /// for pure Tier 2 (Baseline) subgroup and quadgroup emulation without `enable subgroups;`.
-    pub(super) fn get_or_create_sg_emul_var(
+    fn alloc_sg_emul_array_var(
         &mut self,
+        name: &str,
     ) -> Result<naga::Handle<naga::GlobalVariable>, AirError> {
-        if let Some(gv) = self.sg_emul_var {
-            return Ok(gv);
-        }
         let wg_total = self.options.workgroup_size[0]
             .saturating_mul(self.options.workgroup_size[1])
             .saturating_mul(self.options.workgroup_size[2])
@@ -46,9 +43,9 @@ impl<'a> LowerCtx<'a> {
             },
             None,
         );
-        let gv = self.module.global_variables.append(
+        Ok(self.module.global_variables.append(
             naga::GlobalVariable {
-                name: Some("_air2_sg_emul".to_string()),
+                name: Some(name.to_string()),
                 space: naga::AddressSpace::WorkGroup,
                 binding: None,
                 ty: arr_ty,
@@ -56,9 +53,474 @@ impl<'a> LowerCtx<'a> {
                 memory_decorations: naga::MemoryDecorations::empty(),
             },
             naga::Span::UNDEFINED,
-        );
+        ))
+    }
+
+    /// Lazily allocate the compact reused workgroup scratchpad (`wg_total` u32 words, max 4 KiB)
+    /// for pure Tier 2 (Baseline) subgroup and quadgroup emulation without `enable subgroups;`.
+    pub(super) fn get_or_create_sg_emul_var(
+        &mut self,
+    ) -> Result<naga::Handle<naga::GlobalVariable>, AirError> {
+        if let Some(gv) = self.sg_emul_var {
+            return Ok(gv);
+        }
+        let gv = self.alloc_sg_emul_array_var("_air2_sg_emul")?;
         self.sg_emul_var = Some(gv);
         Ok(gv)
+    }
+
+    /// Lazily allocate the high-word companion scratchpad (`wg_total` u32 words) used alongside
+    /// `_air2_sg_emul` when emulating 64-bit integer subgroup collectives.
+    pub(super) fn get_or_create_sg_emul_hi_var(
+        &mut self,
+    ) -> Result<naga::Handle<naga::GlobalVariable>, AirError> {
+        if let Some(gv) = self.sg_emul_hi_var {
+            return Ok(gv);
+        }
+        let gv = self.alloc_sg_emul_array_var("_air2_sg_emul_hi")?;
+        self.sg_emul_hi_var = Some(gv);
+        Ok(gv)
+    }
+
+    fn store_sg_emul_slot(
+        &mut self,
+        scratch_lo: naga::Handle<naga::Expression>,
+        scratch_hi: Option<naga::Handle<naga::Expression>>,
+        idx: naga::Handle<naga::Expression>,
+        val: naga::Handle<naga::Expression>,
+        scalar: naga::Scalar,
+        out: &mut naga::Block,
+    ) {
+        if let Some(hi_base) = scratch_hi {
+            let u64_val = if scalar.kind == naga::ScalarKind::Sint {
+                self.bitcast_kind(val, naga::ScalarKind::Uint, out)
+            } else {
+                val
+            };
+            let (lo, hi) = self.split_u64_to_u32_pair(u64_val, out);
+            let lo_ptr = self.emit_expr(
+                out,
+                naga::Expression::Access {
+                    base: scratch_lo,
+                    index: idx,
+                },
+            );
+            let hi_ptr = self.emit_expr(
+                out,
+                naga::Expression::Access {
+                    base: hi_base,
+                    index: idx,
+                },
+            );
+            out.push(
+                naga::Statement::Store {
+                    pointer: lo_ptr,
+                    value: lo,
+                },
+                naga::Span::UNDEFINED,
+            );
+            out.push(
+                naga::Statement::Store {
+                    pointer: hi_ptr,
+                    value: hi,
+                },
+                naga::Span::UNDEFINED,
+            );
+        } else {
+            let word = self.pack_scalar_to_u32(val, scalar, out);
+            let ptr = self.emit_expr(
+                out,
+                naga::Expression::Access {
+                    base: scratch_lo,
+                    index: idx,
+                },
+            );
+            out.push(
+                naga::Statement::Store {
+                    pointer: ptr,
+                    value: word,
+                },
+                naga::Span::UNDEFINED,
+            );
+        }
+    }
+
+    fn load_sg_emul_slot(
+        &mut self,
+        scratch_lo: naga::Handle<naga::Expression>,
+        scratch_hi: Option<naga::Handle<naga::Expression>>,
+        idx: naga::Handle<naga::Expression>,
+        scalar: naga::Scalar,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        if let Some(hi_base) = scratch_hi {
+            let lo_ptr = self.emit_expr(
+                out,
+                naga::Expression::Access {
+                    base: scratch_lo,
+                    index: idx,
+                },
+            );
+            let hi_ptr = self.emit_expr(
+                out,
+                naga::Expression::Access {
+                    base: hi_base,
+                    index: idx,
+                },
+            );
+            let lo = self.emit_expr(out, naga::Expression::Load { pointer: lo_ptr });
+            let hi = self.emit_expr(out, naga::Expression::Load { pointer: hi_ptr });
+            let combined = self.combine_u32_pair_to_u64(lo, hi, out);
+            if scalar.kind == naga::ScalarKind::Sint {
+                self.bitcast_kind(combined, naga::ScalarKind::Sint, out)
+            } else {
+                combined
+            }
+        } else {
+            let ptr = self.emit_expr(
+                out,
+                naga::Expression::Access {
+                    base: scratch_lo,
+                    index: idx,
+                },
+            );
+            let word = self.emit_expr(out, naga::Expression::Load { pointer: ptr });
+            self.unpack_u32_to_scalar(word, scalar, out)
+        }
+    }
+
+    fn naga_type_is_i64(&self, nty: naga::Handle<naga::Type>) -> bool {
+        match self.module.types[nty].inner {
+            naga::TypeInner::Scalar(s) | naga::TypeInner::Vector { scalar: s, .. } => {
+                s.width == 8 && matches!(s.kind, naga::ScalarKind::Uint | naga::ScalarKind::Sint)
+            }
+            _ => false,
+        }
+    }
+
+    /// Emit a hardware `SubgroupGather`, splitting 64-bit integer values into two 32-bit
+    /// `u32` gathers whenever the target lacks `shaderSubgroupExtendedTypes`.
+    fn emit_hw_subgroup_gather(
+        &mut self,
+        mode: naga::GatherMode,
+        argument: naga::Handle<naga::Expression>,
+        nty: naga::Handle<naga::Type>,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        if !self.options.has_subgroup_extended_types {
+            match self.module.types[nty].inner {
+                naga::TypeInner::Scalar(s)
+                    if s.width == 8
+                        && matches!(s.kind, naga::ScalarKind::Uint | naga::ScalarKind::Sint) =>
+                {
+                    let u64_val = if s.kind == naga::ScalarKind::Sint {
+                        self.bitcast_kind(argument, naga::ScalarKind::Uint, out)
+                    } else {
+                        argument
+                    };
+                    let (lo, hi) = self.split_u64_to_u32_pair(u64_val, out);
+                    let r_lo =
+                        self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: self.ty_u32 });
+                    out.push(
+                        naga::Statement::SubgroupGather {
+                            mode,
+                            argument: lo,
+                            result: r_lo,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    let r_hi =
+                        self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: self.ty_u32 });
+                    out.push(
+                        naga::Statement::SubgroupGather {
+                            mode,
+                            argument: hi,
+                            result: r_hi,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    let comb = self.combine_u32_pair_to_u64(r_lo, r_hi, out);
+                    return if s.kind == naga::ScalarKind::Sint {
+                        self.bitcast_kind(comb, naga::ScalarKind::Sint, out)
+                    } else {
+                        comb
+                    };
+                }
+                naga::TypeInner::Vector { size, scalar: s }
+                    if s.width == 8
+                        && matches!(s.kind, naga::ScalarKind::Uint | naga::ScalarKind::Sint) =>
+                {
+                    let u64_vec = if s.kind == naga::ScalarKind::Sint {
+                        self.bitcast_kind(argument, naga::ScalarKind::Uint, out)
+                    } else {
+                        argument
+                    };
+                    let n = size as u32;
+                    let mut lo_lanes = Vec::with_capacity(n as usize);
+                    let mut hi_lanes = Vec::with_capacity(n as usize);
+                    for i in 0..n {
+                        let lane = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: u64_vec,
+                                index: i,
+                            },
+                        );
+                        let (lo, hi) = self.split_u64_to_u32_pair(lane, out);
+                        lo_lanes.push(lo);
+                        hi_lanes.push(hi);
+                    }
+                    let vec_u32_ty = add_type(
+                        &mut self.module,
+                        naga::TypeInner::Vector {
+                            size,
+                            scalar: naga::Scalar::U32,
+                        },
+                        None,
+                    );
+                    let lo_vec = self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: vec_u32_ty,
+                            components: lo_lanes,
+                        },
+                    );
+                    let hi_vec = self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: vec_u32_ty,
+                            components: hi_lanes,
+                        },
+                    );
+                    let r_lo = self.add_pre_emit(naga::Expression::SubgroupOperationResult {
+                        ty: vec_u32_ty,
+                    });
+                    out.push(
+                        naga::Statement::SubgroupGather {
+                            mode,
+                            argument: lo_vec,
+                            result: r_lo,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    let r_hi = self.add_pre_emit(naga::Expression::SubgroupOperationResult {
+                        ty: vec_u32_ty,
+                    });
+                    out.push(
+                        naga::Statement::SubgroupGather {
+                            mode,
+                            argument: hi_vec,
+                            result: r_hi,
+                        },
+                        naga::Span::UNDEFINED,
+                    );
+                    let mut out_lanes = Vec::with_capacity(n as usize);
+                    for i in 0..n {
+                        let l = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: r_lo,
+                                index: i,
+                            },
+                        );
+                        let h = self.emit_expr(
+                            out,
+                            naga::Expression::AccessIndex {
+                                base: r_hi,
+                                index: i,
+                            },
+                        );
+                        out_lanes.push(self.combine_u32_pair_to_u64(l, h, out));
+                    }
+                    let vec_u64_ty = add_type(
+                        &mut self.module,
+                        naga::TypeInner::Vector {
+                            size,
+                            scalar: naga::Scalar::U64,
+                        },
+                        None,
+                    );
+                    let comb = self.emit_expr(
+                        out,
+                        naga::Expression::Compose {
+                            ty: vec_u64_ty,
+                            components: out_lanes,
+                        },
+                    );
+                    return if s.kind == naga::ScalarKind::Sint {
+                        self.bitcast_kind(comb, naga::ScalarKind::Sint, out)
+                    } else {
+                        comb
+                    };
+                }
+                _ => {}
+            }
+        }
+        let res = self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: nty });
+        out.push(
+            naga::Statement::SubgroupGather {
+                mode,
+                argument,
+                result: res,
+            },
+            naga::Span::UNDEFINED,
+        );
+        res
+    }
+
+    /// Emit a bitwise (`And`/`Or`/`Xor`) hardware `SubgroupCollectiveOperation` on 64-bit integers
+    /// by splitting into two 32-bit `u32` collectives when `shaderSubgroupExtendedTypes` is absent.
+    fn emit_hw_i64_bitwise_collective(
+        &mut self,
+        op: naga::SubgroupOperation,
+        collective_op: naga::CollectiveOperation,
+        argument: naga::Handle<naga::Expression>,
+        nty: naga::Handle<naga::Type>,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        match self.module.types[nty].inner {
+            naga::TypeInner::Scalar(s) => {
+                let u64_val = if s.kind == naga::ScalarKind::Sint {
+                    self.bitcast_kind(argument, naga::ScalarKind::Uint, out)
+                } else {
+                    argument
+                };
+                let (lo, hi) = self.split_u64_to_u32_pair(u64_val, out);
+                let r_lo =
+                    self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: self.ty_u32 });
+                out.push(
+                    naga::Statement::SubgroupCollectiveOperation {
+                        op,
+                        collective_op,
+                        argument: lo,
+                        result: r_lo,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                let r_hi =
+                    self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: self.ty_u32 });
+                out.push(
+                    naga::Statement::SubgroupCollectiveOperation {
+                        op,
+                        collective_op,
+                        argument: hi,
+                        result: r_hi,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                let comb = self.combine_u32_pair_to_u64(r_lo, r_hi, out);
+                if s.kind == naga::ScalarKind::Sint {
+                    self.bitcast_kind(comb, naga::ScalarKind::Sint, out)
+                } else {
+                    comb
+                }
+            }
+            naga::TypeInner::Vector { size, scalar: s } => {
+                let u64_vec = if s.kind == naga::ScalarKind::Sint {
+                    self.bitcast_kind(argument, naga::ScalarKind::Uint, out)
+                } else {
+                    argument
+                };
+                let n = size as u32;
+                let mut lo_lanes = Vec::with_capacity(n as usize);
+                let mut hi_lanes = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let lane = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: u64_vec,
+                            index: i,
+                        },
+                    );
+                    let (lo, hi) = self.split_u64_to_u32_pair(lane, out);
+                    lo_lanes.push(lo);
+                    hi_lanes.push(hi);
+                }
+                let vec_u32_ty = add_type(
+                    &mut self.module,
+                    naga::TypeInner::Vector {
+                        size,
+                        scalar: naga::Scalar::U32,
+                    },
+                    None,
+                );
+                let lo_vec = self.emit_expr(
+                    out,
+                    naga::Expression::Compose {
+                        ty: vec_u32_ty,
+                        components: lo_lanes,
+                    },
+                );
+                let hi_vec = self.emit_expr(
+                    out,
+                    naga::Expression::Compose {
+                        ty: vec_u32_ty,
+                        components: hi_lanes,
+                    },
+                );
+                let r_lo = self
+                    .add_pre_emit(naga::Expression::SubgroupOperationResult { ty: vec_u32_ty });
+                out.push(
+                    naga::Statement::SubgroupCollectiveOperation {
+                        op,
+                        collective_op,
+                        argument: lo_vec,
+                        result: r_lo,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                let r_hi = self
+                    .add_pre_emit(naga::Expression::SubgroupOperationResult { ty: vec_u32_ty });
+                out.push(
+                    naga::Statement::SubgroupCollectiveOperation {
+                        op,
+                        collective_op,
+                        argument: hi_vec,
+                        result: r_hi,
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                let mut out_lanes = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let l = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: r_lo,
+                            index: i,
+                        },
+                    );
+                    let h = self.emit_expr(
+                        out,
+                        naga::Expression::AccessIndex {
+                            base: r_hi,
+                            index: i,
+                        },
+                    );
+                    out_lanes.push(self.combine_u32_pair_to_u64(l, h, out));
+                }
+                let vec_u64_ty = add_type(
+                    &mut self.module,
+                    naga::TypeInner::Vector {
+                        size,
+                        scalar: naga::Scalar::U64,
+                    },
+                    None,
+                );
+                let comb = self.emit_expr(
+                    out,
+                    naga::Expression::Compose {
+                        ty: vec_u64_ty,
+                        components: out_lanes,
+                    },
+                );
+                if s.kind == naga::ScalarKind::Sint {
+                    self.bitcast_kind(comb, naga::ScalarKind::Sint, out)
+                } else {
+                    comb
+                }
+            }
+            _ => unreachable!("expected scalar or vector i64 type"),
+        }
     }
 
     pub(super) fn workgroup_total_threads(&self) -> u32 {
@@ -230,6 +692,11 @@ impl<'a> LowerCtx<'a> {
         scalar: naga::Scalar,
         out: &mut naga::Block,
     ) -> naga::Handle<naga::Expression> {
+        if scalar.width == 8
+            && matches!(scalar.kind, naga::ScalarKind::Uint | naga::ScalarKind::Sint)
+        {
+            self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+        }
         match (op, scalar.kind, scalar.width) {
             (naga::SubgroupOperation::Add | naga::SubgroupOperation::Or | naga::SubgroupOperation::Xor, naga::ScalarKind::Float, _) => {
                 self.add_pre_emit(naga::Expression::Literal(naga::Literal::F32(0.0)))
@@ -392,8 +859,16 @@ impl<'a> LowerCtx<'a> {
         group_width: u32,
         out: &mut naga::Block,
     ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let is_i64 = scalar.width == 8
+            && matches!(scalar.kind, naga::ScalarKind::Uint | naga::ScalarKind::Sint);
         let gv = self.get_or_create_sg_emul_var()?;
         let scratch_base = self.add_pre_emit(naga::Expression::GlobalVariable(gv));
+        let scratch_hi = if is_i64 {
+            let gv_hi = self.get_or_create_sg_emul_hi_var()?;
+            Some(self.add_pre_emit(naga::Expression::GlobalVariable(gv_hi)))
+        } else {
+            None
+        };
         let local_idx = self.ensure_naga_builtin_arg(AirBuiltin::LocalInvocationIndex)?;
         let wg_total = self.workgroup_total_threads();
         let lane_mask = group_width - 1;
@@ -415,21 +890,7 @@ impl<'a> LowerCtx<'a> {
             raw_val
         };
 
-        let word = self.pack_scalar_to_u32(eff_val, scalar, out);
-        let my_ptr = self.emit_expr(
-            out,
-            naga::Expression::Access {
-                base: scratch_base,
-                index: local_idx,
-            },
-        );
-        out.push(
-            naga::Statement::Store {
-                pointer: my_ptr,
-                value: word,
-            },
-            naga::Span::UNDEFINED,
-        );
+        self.store_sg_emul_slot(scratch_base, scratch_hi, local_idx, eff_val, scalar, out);
         out.push(
             naga::Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
             naga::Span::UNDEFINED,
@@ -457,8 +918,10 @@ impl<'a> LowerCtx<'a> {
             let mut stride = 1u32;
             while stride < group_width && stride < wg_total {
                 let stage_mask = (stride << 1) - 1;
-                let sm_lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(stage_mask)));
-                let st_lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(stride)));
+                let sm_lit =
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(stage_mask)));
+                let st_lit =
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(stride)));
                 let rem = self.emit_expr(
                     out,
                     naga::Expression::Binary {
@@ -504,25 +967,29 @@ impl<'a> LowerCtx<'a> {
                     is_pair_root
                 };
                 let mut combine_blk = naga::Block::new();
-                let lhs_word = self.emit_expr(&mut combine_blk, naga::Expression::Load { pointer: my_ptr });
-                let partner_ptr = self.emit_expr(
+                let lhs_val = self.load_sg_emul_slot(
+                    scratch_base,
+                    scratch_hi,
+                    local_idx,
+                    acc_scalar,
                     &mut combine_blk,
-                    naga::Expression::Access {
-                        base: scratch_base,
-                        index: partner_idx,
-                    },
                 );
-                let rhs_word = self.emit_expr(&mut combine_blk, naga::Expression::Load { pointer: partner_ptr });
-                let lhs_val = self.unpack_u32_to_scalar(lhs_word, acc_scalar, &mut combine_blk);
-                let rhs_val = self.unpack_u32_to_scalar(rhs_word, acc_scalar, &mut combine_blk);
-                let combined = self.emit_sg_emul_combine_scalar(op, lhs_val, rhs_val, &mut combine_blk);
-                let combined_word = self.pack_scalar_to_u32(combined, acc_scalar, &mut combine_blk);
-                combine_blk.push(
-                    naga::Statement::Store {
-                        pointer: my_ptr,
-                        value: combined_word,
-                    },
-                    naga::Span::UNDEFINED,
+                let rhs_val = self.load_sg_emul_slot(
+                    scratch_base,
+                    scratch_hi,
+                    partner_idx,
+                    acc_scalar,
+                    &mut combine_blk,
+                );
+                let combined =
+                    self.emit_sg_emul_combine_scalar(op, lhs_val, rhs_val, &mut combine_blk);
+                self.store_sg_emul_slot(
+                    scratch_base,
+                    scratch_hi,
+                    local_idx,
+                    combined,
+                    acc_scalar,
+                    &mut combine_blk,
                 );
                 out.push(
                     naga::Statement::If {
@@ -547,28 +1014,29 @@ impl<'a> LowerCtx<'a> {
                     right: bmask,
                 },
             );
-            let read_ptr = self.emit_expr(
-                out,
-                naga::Expression::Access {
-                    base: scratch_base,
-                    index: read_idx,
-                },
-            );
-            let res_word = self.emit_expr(out, naga::Expression::Load { pointer: read_ptr });
+            let res_val = self.load_sg_emul_slot(scratch_base, scratch_hi, read_idx, scalar, out);
             out.push(
                 naga::Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
                 naga::Span::UNDEFINED,
             );
-            return Ok(self.unpack_u32_to_scalar(res_word, scalar, out));
+            return Ok(res_val);
         }
 
-        let acc_ty = match acc_scalar.kind {
-            naga::ScalarKind::Uint => self.ty_u32,
-            naga::ScalarKind::Float => self.ty_f32,
-            naga::ScalarKind::Sint => {
+        let acc_ty = match (acc_scalar.kind, acc_scalar.width) {
+            (naga::ScalarKind::Uint, 8) => {
+                self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                add_type(&mut self.module, naga::TypeInner::Scalar(naga::Scalar::U64), None)
+            }
+            (naga::ScalarKind::Sint, 8) => {
+                self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                add_type(&mut self.module, naga::TypeInner::Scalar(naga::Scalar::I64), None)
+            }
+            (naga::ScalarKind::Uint, _) => self.ty_u32,
+            (naga::ScalarKind::Float, _) => self.ty_f32,
+            (naga::ScalarKind::Sint, _) => {
                 add_type(&mut self.module, naga::TypeInner::Scalar(naga::Scalar::I32), None)
             }
-            naga::ScalarKind::Bool => self.ty_bool,
+            (naga::ScalarKind::Bool, _) => self.ty_bool,
             _ => self.ty_u32,
         };
         let acc_var = self.naga_fn.local_variables.append(
@@ -680,26 +1148,23 @@ impl<'a> LowerCtx<'a> {
                 right: cur_i,
             },
         );
-        let slot_ptr = self.emit_expr(
+        let elem_val = self.load_sg_emul_slot(
+            scratch_base,
+            scratch_hi,
+            slot_idx,
+            acc_scalar,
             &mut loop_body,
-            naga::Expression::Access {
-                base: scratch_base,
-                index: slot_idx,
-            },
         );
-        let elem_word =
-            self.emit_expr(&mut loop_body, naga::Expression::Load { pointer: slot_ptr });
-        let elem_val = self.unpack_u32_to_scalar(elem_word, acc_scalar, &mut loop_body);
         let cur_acc = self.emit_expr(&mut loop_body, naga::Expression::Load { pointer: acc_ptr });
         let next_acc = self.emit_sg_emul_combine_scalar(op, cur_acc, elem_val, &mut loop_body);
         let write_val = if is_exclusive { cur_acc } else { next_acc };
-        let write_word = self.pack_scalar_to_u32(write_val, acc_scalar, &mut loop_body);
-        loop_body.push(
-            naga::Statement::Store {
-                pointer: slot_ptr,
-                value: write_word,
-            },
-            naga::Span::UNDEFINED,
+        self.store_sg_emul_slot(
+            scratch_base,
+            scratch_hi,
+            slot_idx,
+            write_val,
+            acc_scalar,
+            &mut loop_body,
         );
         loop_body.push(
             naga::Statement::Store {
@@ -745,12 +1210,12 @@ impl<'a> LowerCtx<'a> {
             naga::Span::UNDEFINED,
         );
 
-        let res_word = self.emit_expr(out, naga::Expression::Load { pointer: my_ptr });
+        let res_val = self.load_sg_emul_slot(scratch_base, scratch_hi, local_idx, scalar, out);
         out.push(
             naga::Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
             naga::Span::UNDEFINED,
         );
-        Ok(self.unpack_u32_to_scalar(res_word, scalar, out))
+        Ok(res_val)
     }
 
     pub(super) fn emit_sg_emul_collective(
@@ -934,14 +1399,11 @@ impl<'a> LowerCtx<'a> {
             let is_signed_minmax = matches!(base, "min" | "max") && stem.contains(".s.");
             for mask in [1u32, 2u32] {
                 let mask_lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(mask)));
-                let peer = self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: nty });
-                out.push(
-                    naga::Statement::SubgroupGather {
-                        mode: naga::GatherMode::ShuffleXor(mask_lit),
-                        argument: cur,
-                        result: peer,
-                    },
-                    naga::Span::UNDEFINED,
+                let peer = self.emit_hw_subgroup_gather(
+                    naga::GatherMode::ShuffleXor(mask_lit),
+                    cur,
+                    nty,
+                    out,
                 );
                 cur = match base {
                     "sum" => self.emit_expr(
@@ -1099,14 +1561,11 @@ impl<'a> LowerCtx<'a> {
                     right: qoff,
                 },
             );
-            let res = self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: nty });
-            out.push(
-                naga::Statement::SubgroupGather {
-                    mode: naga::GatherMode::Shuffle(target),
-                    argument,
-                    result: res,
-                },
-                naga::Span::UNDEFINED,
+            let res = self.emit_hw_subgroup_gather(
+                naga::GatherMode::Shuffle(target),
+                argument,
+                nty,
+                out,
             );
             return Ok(Some(if widen_f16 {
                 self.adapt_f32_to_air_float(res, ret_ty, out)
@@ -1151,14 +1610,11 @@ impl<'a> LowerCtx<'a> {
                 }));
             }
             self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
-            let res = self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: nty });
-            out.push(
-                naga::Statement::SubgroupGather {
-                    mode: naga::GatherMode::ShuffleXor(qxor),
-                    argument,
-                    result: res,
-                },
-                naga::Span::UNDEFINED,
+            let res = self.emit_hw_subgroup_gather(
+                naga::GatherMode::ShuffleXor(qxor),
+                argument,
+                nty,
+                out,
             );
             return Ok(Some(if widen_f16 {
                 self.adapt_f32_to_air_float(res, ret_ty, out)
@@ -1340,7 +1796,30 @@ impl<'a> LowerCtx<'a> {
             };
             let signed_minmax =
                 matches!(base, "min" | "max") && stem.contains(".s.");
-            if baseline {
+            let avoid_i64_sg =
+                !self.options.has_subgroup_extended_types && self.naga_type_is_i64(nty);
+            if !baseline
+                && avoid_i64_sg
+                && matches!(
+                    op,
+                    naga::SubgroupOperation::And
+                        | naga::SubgroupOperation::Or
+                        | naga::SubgroupOperation::Xor
+                )
+                && matches!(collective_op, naga::CollectiveOperation::Reduce)
+            {
+                self.used_capabilities |= naga::valid::Capabilities::SUBGROUP;
+                let res =
+                    self.emit_hw_i64_bitwise_collective(op, collective_op, raw_arg, nty, out);
+                return Ok(Some(res));
+            }
+            if baseline || avoid_i64_sg {
+                if !baseline && self.entry_meta.stage != ShaderStageKind::Compute {
+                    return Err(AirError::Lower(
+                        "64-bit subgroup collective in non-compute stage requires shaderSubgroupExtendedTypes"
+                            .to_string(),
+                    ));
+                }
                 if signed_minmax {
                     let s_arg = self.as_signed(raw_arg, ret_ty, out)?;
                     let s_ty = self.signed_naga_type_like(ret_ty)?;
@@ -1831,15 +2310,7 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     argument
                 };
-                let res = self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: nty });
-                out.push(
-                    naga::Statement::SubgroupGather {
-                        mode: m,
-                        argument,
-                        result: res,
-                    },
-                    naga::Span::UNDEFINED,
-                );
+                let res = self.emit_hw_subgroup_gather(m, argument, nty, out);
                 return Ok(Some(if widen_f16 {
                     self.adapt_f32_to_air_float(res, ret_ty, out)
                 } else {
@@ -1968,25 +2439,17 @@ impl<'a> LowerCtx<'a> {
                         reject: lane,
                     },
                 );
-                let from_data =
-                    self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: nty });
-                out.push(
-                    naga::Statement::SubgroupGather {
-                        mode: naga::GatherMode::Shuffle(data_src),
-                        argument: data,
-                        result: from_data,
-                    },
-                    naga::Span::UNDEFINED,
+                let from_data = self.emit_hw_subgroup_gather(
+                    naga::GatherMode::Shuffle(data_src),
+                    data,
+                    nty,
+                    out,
                 );
-                let from_fill =
-                    self.add_pre_emit(naga::Expression::SubgroupOperationResult { ty: nty });
-                out.push(
-                    naga::Statement::SubgroupGather {
-                        mode: naga::GatherMode::Shuffle(fill_src),
-                        argument: fill,
-                        result: from_fill,
-                    },
-                    naga::Span::UNDEFINED,
+                let from_fill = self.emit_hw_subgroup_gather(
+                    naga::GatherMode::Shuffle(fill_src),
+                    fill,
+                    nty,
+                    out,
                 );
                 let res = self.emit_expr(
                     out,

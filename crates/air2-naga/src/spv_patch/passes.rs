@@ -278,6 +278,7 @@ pub fn strip_unused_16bit_storage_caps(words: &[u32]) -> Result<Vec<u32>, AirErr
     }
 
     let mut has_16bit_cap = false;
+    let mut has_4433 = false;
     let mut has_other_16bit_storage_cap = false;
     let mut types_16bit: HashSet<u32> = HashSet::new();
     let mut ptr_info: HashMap<u32, (u32, u32)> = HashMap::new();
@@ -299,7 +300,11 @@ pub fn strip_unused_16bit_storage_caps(words: &[u32]) -> Result<Vec<u32>, AirErr
 
         match op {
             OP_CAPABILITY if wc >= 2 => match inst[1] {
-                CAP_STORAGE_BUF_16BIT | CAP_UNIFORM_STORAGE_BUF_16BIT => {
+                CAP_STORAGE_BUF_16BIT => {
+                    has_16bit_cap = true;
+                    has_4433 = true;
+                }
+                CAP_UNIFORM_STORAGE_BUF_16BIT => {
                     has_16bit_cap = true;
                 }
                 CAP_STORAGE_PUSH_CONST_16BIT | CAP_STORAGE_IO_16BIT => {
@@ -312,7 +317,7 @@ pub fn strip_unused_16bit_storage_caps(words: &[u32]) -> Result<Vec<u32>, AirErr
                     types_16bit.insert(inst[1]);
                 }
             }
-            OP_TYPE_VEC | OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if wc >= 3 => {
+            OP_TYPE_VEC | OP_TYPE_MATRIX | OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if wc >= 3 => {
                 composite_children.push((inst[1], vec![inst[2]]));
             }
             OP_TYPE_STRUCT if wc >= 2 => {
@@ -360,6 +365,7 @@ pub fn strip_unused_16bit_storage_caps(words: &[u32]) -> Result<Vec<u32>, AirErr
             }
         }
     }
+    let keep_4434 = need_ubo_16bit || (need_ssbo_16bit && !has_4433);
     let keep_ext = need_ssbo_16bit || need_ubo_16bit || has_other_16bit_storage_cap;
 
     let mut out = Vec::with_capacity(words.len());
@@ -376,7 +382,7 @@ pub fn strip_unused_16bit_storage_caps(words: &[u32]) -> Result<Vec<u32>, AirErr
             if inst[1] == CAP_STORAGE_BUF_16BIT && !need_ssbo_16bit {
                 continue;
             }
-            if inst[1] == CAP_UNIFORM_STORAGE_BUF_16BIT && !need_ubo_16bit {
+            if inst[1] == CAP_UNIFORM_STORAGE_BUF_16BIT && !keep_4434 {
                 continue;
             }
         } else if op == OP_EXTENSION

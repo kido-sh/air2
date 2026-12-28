@@ -1080,8 +1080,10 @@ impl<'a> LowerCtx<'a> {
 
         // `copysign(mag, sgn)` -> `(bits(mag) & 0x7FFF_FFFFu) | (bits(sgn) & 0x8000_0000u)`
         if base == "copysign" && args.len() >= 2 {
-            let a0 = self.eval_value(args[0], out)?;
-            let a1 = self.eval_value(args[1], out)?;
+            let a0_raw = self.eval_value(args[0], out)?;
+            let a1_raw = self.eval_value(args[1], out)?;
+            let a0 = self.ensure_f32_expr(a0_raw, out);
+            let a1 = self.ensure_f32_expr(a1_raw, out);
             let b0 = self.bitcast_kind(a0, naga::ScalarKind::Uint, out);
             let b1 = self.bitcast_kind(a1, naga::ScalarKind::Uint, out);
             let m_mag = self.splat_u32_like(ret_ty, F32_ABS_MASK, out)?;
@@ -1110,7 +1112,8 @@ impl<'a> LowerCtx<'a> {
                     right: p1,
                 },
             );
-            return Ok(Some(self.bitcast_kind(comb, naga::ScalarKind::Float, out)));
+            let f32_res = self.bitcast_kind(comb, naga::ScalarKind::Float, out);
+            return Ok(Some(self.adapt_f32_to_air_float(f32_res, ret_ty, out)));
         }
 
         // `llvm.fshl` / `llvm.fshr` (funnel shift)
@@ -1118,21 +1121,27 @@ impl<'a> LowerCtx<'a> {
             let a = self.eval_value(args[0], out)?;
             let b = self.eval_value(args[1], out)?;
             let sh = self.eval_value(args[2], out)?;
-            let mask31 = self.splat_u32_like(ret_ty, 31, out)?;
+            let is_native_i64 = self.use_native_i64() && self.int_elem_bits(ret_ty) == Some(64);
+            let (mask_val, width_val): (u64, u64) = if is_native_i64 {
+                (63, 64)
+            } else {
+                (31, 32)
+            };
+            let mask = self.splat_int_like(ret_ty, mask_val, out)?;
             let sh_m = self.emit_expr(
                 out,
                 naga::Expression::Binary {
                     op: naga::BinaryOperator::And,
                     left: sh,
-                    right: mask31,
+                    right: mask,
                 },
             );
-            let c32 = self.splat_u32_like(ret_ty, 32, out)?;
+            let width = self.splat_int_like(ret_ty, width_val, out)?;
             let inv = self.emit_expr(
                 out,
                 naga::Expression::Binary {
                     op: naga::BinaryOperator::Subtract,
-                    left: c32,
+                    left: width,
                     right: sh_m,
                 },
             );
@@ -1141,10 +1150,10 @@ impl<'a> LowerCtx<'a> {
                 naga::Expression::Binary {
                     op: naga::BinaryOperator::And,
                     left: inv,
-                    right: mask31,
+                    right: mask,
                 },
             );
-            let zero = self.splat_u32_like(ret_ty, 0, out)?;
+            let zero = self.splat_int_like(ret_ty, 0, out)?;
             let is_zero = self.emit_expr(
                 out,
                 naga::Expression::Binary {
@@ -1581,14 +1590,22 @@ impl<'a> LowerCtx<'a> {
                     out,
                     naga::Expression::AccessIndex { base: u, index: 3 },
                 ));
-                let vec4_ty = self.lower_value_type(ret_ty)?;
-                return Ok(Some(self.emit_expr(
+                let vec4_f32_ty = super::add_type(
+                    &mut self.module,
+                    naga::TypeInner::Vector {
+                        size: naga::VectorSize::Quad,
+                        scalar: naga::Scalar::F32,
+                    },
+                    None,
+                );
+                let vec4_f32 = self.emit_expr(
                     out,
                     naga::Expression::Compose {
-                        ty: vec4_ty,
+                        ty: vec4_f32_ty,
                         components: comps,
                     },
-                )));
+                );
+                return Ok(Some(self.adapt_f32_to_air_float(vec4_f32, ret_ty, out)));
             }
         }
 
@@ -1626,7 +1643,8 @@ impl<'a> LowerCtx<'a> {
             )));
         }
         if (base == "isinf" || base == "is_inf") && !args.is_empty() {
-            let a0 = self.eval_value(args[0], out)?;
+            let a0_raw = self.eval_value(args[0], out)?;
+            let a0 = self.ensure_f32_expr(a0_raw, out);
             let bits = self.bitcast_kind(a0, naga::ScalarKind::Uint, out);
             let abs_mask = self.splat_u32_like(ret_ty, F32_ABS_MASK, out)?;
             let exp_mask = self.splat_u32_like(ret_ty, F32_EXP_MASK, out)?;
@@ -1648,7 +1666,8 @@ impl<'a> LowerCtx<'a> {
             )));
         }
         if (base == "isfinite" || base == "is_finite") && !args.is_empty() {
-            let a0 = self.eval_value(args[0], out)?;
+            let a0_raw = self.eval_value(args[0], out)?;
+            let a0 = self.ensure_f32_expr(a0_raw, out);
             let bits = self.bitcast_kind(a0, naga::ScalarKind::Uint, out);
             let exp_mask = self.splat_u32_like(ret_ty, F32_EXP_MASK, out)?;
             let exp = self.emit_expr(
@@ -1740,7 +1759,7 @@ impl<'a> LowerCtx<'a> {
                     arg3: None,
                 },
             );
-            let scale = self.splat_f32_like(ret_ty, std::f32::consts::LOG10_2, out)?;
+            let scale = self.splat_float_like(ret_ty, std::f32::consts::LOG10_2, out)?;
             return Ok(Some(self.emit_expr(
                 out,
                 naga::Expression::Binary {
@@ -1809,227 +1828,72 @@ impl<'a> LowerCtx<'a> {
             )));
         }
         let a0 = self.eval_value(args[0], out)?;
-        let a0_is_i64 = self
+        let a0_ty = self
             .air
             .resolve_value(self.func, args[0])
             .ok()
             .and_then(|v| self.air.get_type(v.ty).ok())
-            .is_some_and(|t| matches!(t, AirType::Int(64)));
-        if a0_is_i64 {
-            let (lo32, hi32_opt) = if self.use_native_i64() {
-                let (lo, hi) = self.split_u64_to_u32_pair(a0, out);
-                (lo, Some(hi))
-            } else {
-                (a0, self.eval_i64_hi_opt(args[0], out)?)
-            };
-            let ret_is_native_i64 =
-                self.use_native_i64() && matches!(self.air.get_type(ret_ty), Ok(AirType::Int(64)));
-            match fun {
-                naga::MathFunction::CountOneBits => {
-                    let lo_cnt = self.emit_expr(
-                        out,
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::CountOneBits,
-                            arg: lo32,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        },
-                    );
-                    let cnt32 = if let Some(hi) = hi32_opt {
-                        let hi_cnt = self.emit_expr(
-                            out,
-                            naga::Expression::Math {
-                                fun: naga::MathFunction::CountOneBits,
-                                arg: hi,
-                                arg1: None,
-                                arg2: None,
-                                arg3: None,
-                            },
-                        );
-                        self.emit_expr(
-                            out,
-                            naga::Expression::Binary {
-                                op: naga::BinaryOperator::Add,
-                                left: lo_cnt,
-                                right: hi_cnt,
-                            },
-                        )
-                    } else {
-                        lo_cnt
-                    };
-                    if ret_is_native_i64 {
-                        self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+            .cloned();
+        let is_i64_bitop = matches!(
+            fun,
+            naga::MathFunction::CountOneBits
+                | naga::MathFunction::CountTrailingZeros
+                | naga::MathFunction::CountLeadingZeros
+                | naga::MathFunction::ReverseBits
+        );
+        if is_i64_bitop {
+            if matches!(a0_ty, Some(AirType::Int(64))) {
+                let (lo32, hi32_opt) = if self.use_native_i64() {
+                    let (lo, hi) = self.split_u64_to_u32_pair(a0, out);
+                    (lo, Some(hi))
+                } else {
+                    (a0, self.eval_i64_hi_opt(args[0], out)?)
+                };
+                let ret_is_native_i64 =
+                    self.use_native_i64() && matches!(self.air.get_type(ret_ty), Ok(AirType::Int(64)));
+                return Ok(Some(self.emit_i64_bitop_scalar(
+                    fun,
+                    lo32,
+                    hi32_opt,
+                    ret_is_native_i64,
+                    out_i64_hi,
+                    out,
+                )));
+            }
+            if self.use_native_i64() {
+                if let Some(AirType::Vector { elem, len }) = a0_ty {
+                    if matches!(self.air.get_type(elem), Ok(AirType::Int(64))) {
+                        let ret_elem_is_native_i64 = self.int_elem_bits(ret_ty) == Some(64);
+                        let mut comps = Vec::with_capacity(len as usize);
+                        let mut unused_hi = None;
+                        for i in 0..len {
+                            let lane = self.emit_expr(
+                                out,
+                                naga::Expression::AccessIndex {
+                                    base: a0,
+                                    index: i,
+                                },
+                            );
+                            let (lo, hi) = self.split_u64_to_u32_pair(lane, out);
+                            comps.push(self.emit_i64_bitop_scalar(
+                                fun,
+                                lo,
+                                Some(hi),
+                                ret_elem_is_native_i64,
+                                &mut unused_hi,
+                                out,
+                            ));
+                        }
+                        let vec_ty = self.lower_value_type(ret_ty)?;
                         return Ok(Some(self.emit_expr(
                             out,
-                            naga::Expression::As {
-                                expr: cnt32,
-                                target: naga::Scalar::U64,
+                            naga::Expression::Compose {
+                                ty: vec_ty,
+                                components: comps,
                             },
                         )));
                     }
-                    return Ok(Some(cnt32));
                 }
-                naga::MathFunction::CountTrailingZeros => {
-                    let lo_ctz = self.emit_expr(
-                        out,
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::CountTrailingZeros,
-                            arg: lo32,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        },
-                    );
-                    let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
-                    let lo_zero = self.emit_expr(
-                        out,
-                        naga::Expression::Binary {
-                            op: naga::BinaryOperator::Equal,
-                            left: lo32,
-                            right: c0,
-                        },
-                    );
-                    let hi_res = if let Some(hi) = hi32_opt {
-                        let hi_ctz = self.emit_expr(
-                            out,
-                            naga::Expression::Math {
-                                fun: naga::MathFunction::CountTrailingZeros,
-                                arg: hi,
-                                arg1: None,
-                                arg2: None,
-                                arg3: None,
-                            },
-                        );
-                        let c32 =
-                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)));
-                        self.emit_expr(
-                            out,
-                            naga::Expression::Binary {
-                                op: naga::BinaryOperator::Add,
-                                left: c32,
-                                right: hi_ctz,
-                            },
-                        )
-                    } else {
-                        self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(64)))
-                    };
-                    let res = self.emit_expr(
-                        out,
-                        naga::Expression::Select {
-                            condition: lo_zero,
-                            accept: hi_res,
-                            reject: lo_ctz,
-                        },
-                    );
-                    if ret_is_native_i64 {
-                        self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
-                        return Ok(Some(self.emit_expr(
-                            out,
-                            naga::Expression::As {
-                                expr: res,
-                                target: naga::Scalar::U64,
-                            },
-                        )));
-                    }
-                    return Ok(Some(res));
-                }
-                naga::MathFunction::CountLeadingZeros => {
-                    let lo_clz = self.emit_expr(
-                        out,
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::CountLeadingZeros,
-                            arg: lo32,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        },
-                    );
-                    let c32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)));
-                    let lo_plus_32 = self.emit_expr(
-                        out,
-                        naga::Expression::Binary {
-                            op: naga::BinaryOperator::Add,
-                            left: c32,
-                            right: lo_clz,
-                        },
-                    );
-                    let res = if let Some(hi) = hi32_opt {
-                        let hi_clz = self.emit_expr(
-                            out,
-                            naga::Expression::Math {
-                                fun: naga::MathFunction::CountLeadingZeros,
-                                arg: hi,
-                                arg1: None,
-                                arg2: None,
-                                arg3: None,
-                            },
-                        );
-                        let c0 =
-                            self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
-                        let hi_zero = self.emit_expr(
-                            out,
-                            naga::Expression::Binary {
-                                op: naga::BinaryOperator::Equal,
-                                left: hi,
-                                right: c0,
-                            },
-                        );
-                        self.emit_expr(
-                            out,
-                            naga::Expression::Select {
-                                condition: hi_zero,
-                                accept: lo_plus_32,
-                                reject: hi_clz,
-                            },
-                        )
-                    } else {
-                        lo_plus_32
-                    };
-                    if ret_is_native_i64 {
-                        self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
-                        return Ok(Some(self.emit_expr(
-                            out,
-                            naga::Expression::As {
-                                expr: res,
-                                target: naga::Scalar::U64,
-                            },
-                        )));
-                    }
-                    return Ok(Some(res));
-                }
-                naga::MathFunction::ReverseBits => {
-                    let rev_lo = self.emit_expr(
-                        out,
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::ReverseBits,
-                            arg: lo32,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        },
-                    );
-                    let rev_hi = if let Some(hi) = hi32_opt {
-                        self.emit_expr(
-                            out,
-                            naga::Expression::Math {
-                                fun: naga::MathFunction::ReverseBits,
-                                arg: hi,
-                                arg1: None,
-                                arg2: None,
-                                arg3: None,
-                            },
-                        )
-                    } else {
-                        self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)))
-                    };
-                    if ret_is_native_i64 {
-                        return Ok(Some(self.combine_u32_pair_to_u64(rev_hi, rev_lo, out)));
-                    }
-                    *out_i64_hi = Some(rev_lo);
-                    return Ok(Some(rev_hi));
-                }
-                _ => {}
             }
         }
         let a1 = if arity >= 2 {
@@ -2222,7 +2086,7 @@ impl<'a> LowerCtx<'a> {
                     right: not_int_y,
                 },
             );
-            let nan_val = self.emit_f32_lit(f32::NAN, out);
+            let nan_val = self.splat_float_like(ret_ty, f32::NAN, out)?;
             let res = self.emit_expr(
                 out,
                 naga::Expression::Select {
@@ -2244,6 +2108,226 @@ impl<'a> LowerCtx<'a> {
             },
         );
         Ok(Some(res))
+    }
+
+    fn emit_i64_bitop_scalar(
+        &mut self,
+        fun: naga::MathFunction,
+        lo32: naga::Handle<naga::Expression>,
+        hi32_opt: Option<naga::Handle<naga::Expression>>,
+        ret_is_native_i64: bool,
+        out_i64_hi: &mut Option<naga::Handle<naga::Expression>>,
+        out: &mut naga::Block,
+    ) -> naga::Handle<naga::Expression> {
+        match fun {
+            naga::MathFunction::CountOneBits => {
+                let lo_cnt = self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun: naga::MathFunction::CountOneBits,
+                        arg: lo32,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    },
+                );
+                let cnt32 = if let Some(hi) = hi32_opt {
+                    let hi_cnt = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::CountOneBits,
+                            arg: hi,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: lo_cnt,
+                            right: hi_cnt,
+                        },
+                    )
+                } else {
+                    lo_cnt
+                };
+                if ret_is_native_i64 {
+                    self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                    self.emit_expr(
+                        out,
+                        naga::Expression::As {
+                            expr: cnt32,
+                            target: naga::Scalar::U64,
+                        },
+                    )
+                } else {
+                    cnt32
+                }
+            }
+            naga::MathFunction::CountTrailingZeros => {
+                let lo_ctz = self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun: naga::MathFunction::CountTrailingZeros,
+                        arg: lo32,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    },
+                );
+                let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                let lo_zero = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: lo32,
+                        right: c0,
+                    },
+                );
+                let hi_res = if let Some(hi) = hi32_opt {
+                    let hi_ctz = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::CountTrailingZeros,
+                            arg: hi,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    let c32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)));
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Add,
+                            left: c32,
+                            right: hi_ctz,
+                        },
+                    )
+                } else {
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(64)))
+                };
+                let res = self.emit_expr(
+                    out,
+                    naga::Expression::Select {
+                        condition: lo_zero,
+                        accept: hi_res,
+                        reject: lo_ctz,
+                    },
+                );
+                if ret_is_native_i64 {
+                    self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                    self.emit_expr(
+                        out,
+                        naga::Expression::As {
+                            expr: res,
+                            target: naga::Scalar::U64,
+                        },
+                    )
+                } else {
+                    res
+                }
+            }
+            naga::MathFunction::CountLeadingZeros => {
+                let lo_clz = self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun: naga::MathFunction::CountLeadingZeros,
+                        arg: lo32,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    },
+                );
+                let c32 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(32)));
+                let lo_plus_32 = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Add,
+                        left: c32,
+                        right: lo_clz,
+                    },
+                );
+                let res = if let Some(hi) = hi32_opt {
+                    let hi_clz = self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::CountLeadingZeros,
+                            arg: hi,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    );
+                    let c0 = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)));
+                    let hi_zero = self.emit_expr(
+                        out,
+                        naga::Expression::Binary {
+                            op: naga::BinaryOperator::Equal,
+                            left: hi,
+                            right: c0,
+                        },
+                    );
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Select {
+                            condition: hi_zero,
+                            accept: lo_plus_32,
+                            reject: hi_clz,
+                        },
+                    )
+                } else {
+                    lo_plus_32
+                };
+                if ret_is_native_i64 {
+                    self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                    self.emit_expr(
+                        out,
+                        naga::Expression::As {
+                            expr: res,
+                            target: naga::Scalar::U64,
+                        },
+                    )
+                } else {
+                    res
+                }
+            }
+            naga::MathFunction::ReverseBits => {
+                let rev_lo = self.emit_expr(
+                    out,
+                    naga::Expression::Math {
+                        fun: naga::MathFunction::ReverseBits,
+                        arg: lo32,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    },
+                );
+                let rev_hi = if let Some(hi) = hi32_opt {
+                    self.emit_expr(
+                        out,
+                        naga::Expression::Math {
+                            fun: naga::MathFunction::ReverseBits,
+                            arg: hi,
+                            arg1: None,
+                            arg2: None,
+                            arg3: None,
+                        },
+                    )
+                } else {
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)))
+                };
+                if ret_is_native_i64 {
+                    self.combine_u32_pair_to_u64(rev_hi, rev_lo, out)
+                } else {
+                    *out_i64_hi = Some(rev_lo);
+                    rev_hi
+                }
+            }
+            _ => unreachable!("unexpected MathFunction in emit_i64_bitop_scalar"),
+        }
     }
 
 }

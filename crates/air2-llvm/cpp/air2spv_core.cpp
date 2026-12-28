@@ -167,6 +167,12 @@ void SpvEmitter::append_string(std::vector<uint32_t> &out, const char *s) {
   }
 }
 
+void SpvEmitter::emit_name(uint32_t target, const char *name) {
+  std::vector<uint32_t> args = {target};
+  append_string(args, name);
+  emit_op_vec(debug_names, spv::OpName, args);
+}
+
 void SpvEmitter::decorate(uint32_t target, spv::Decoration dec, std::initializer_list<uint32_t> lits) {
   size_t nargs = 2u + lits.size();
   if (!check_op_budget(annotations, nargs)) return;

@@ -26,8 +26,8 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use air2_core::air_ir::{
-    AirBuiltin, AirFunction, AirInst, AirModule, AirValue, AirValueKind, BlockId, FuncConstMeta,
-    FunctionConstantValue, TypeId, ValueId,
+    AirBuiltin, AirFunction, AirInst, AirModule, AirType, AirValue, AirValueKind, BlockId,
+    FuncConstMeta, FunctionConstantValue, TypeId, ValueId,
 };
 use air2_core::caps::SubgroupMatrixTier;
 use air2_core::cfg::CfgInfo;
@@ -134,9 +134,9 @@ pub struct CompileOptions {
     /// Target advertises 16-bit storage buffer access (`StorageBuffer16BitAccess`).
     /// Disabled by default for WebGPU WGSL and conservative targets.
     pub has_storage_16bit: bool,
-    /// Target advertises 8-bit storage buffer access (`StorageBuffer8BitAccess`).
-    /// Disabled by default for WebGPU WGSL and conservative targets.
-    pub has_storage_8bit: bool,
+    /// Target advertises Vulkan 1.2 `shaderSubgroupExtendedTypes` (64-bit / 16-bit
+    /// `OpGroupNonUniform*` operations). Disabled by default for conservative targets.
+    pub has_subgroup_extended_types: bool,
     /// Adaptive lowering tier for Apple `simdgroup_matrix_8x8` intrinsics.
     /// `Auto` defaults to Tier 1 (`Subgroups`) when compiling without explicit `TargetCaps`.
     pub matrix_tier: SubgroupMatrixTier,
@@ -180,7 +180,7 @@ impl Default for CompileOptions {
             has_int64: false,
             has_float16: false,
             has_storage_16bit: false,
-            has_storage_8bit: false,
+            has_subgroup_extended_types: false,
             matrix_tier: SubgroupMatrixTier::Auto,
             grid_size: None,
             local_size_spec_id_base: 0,
@@ -214,7 +214,7 @@ impl CompileOptions {
         self.has_int64 = caps.has_int64;
         self.has_float16 = caps.has_float16;
         self.has_storage_16bit = caps.has_storage_16bit;
-        self.has_storage_8bit = caps.has_storage_8bit;
+        self.has_subgroup_extended_types = caps.has_subgroup_extended_types;
         self.allow_stencil_export = caps.has_stencil_export;
         self.max_immediate_bytes = caps.max_immediate_bytes;
         if caps.max_workgroup_memory > 0 {
@@ -680,6 +680,9 @@ pub(crate) struct LowerCtx<'a> {
     /// Lazily allocated compact workgroup scratchpad (`wg_total` u32 words) for Tier 2 (Baseline)
     /// subgroup and quadgroup emulation without `enable subgroups;`.
     sg_emul_var: Option<naga::Handle<naga::GlobalVariable>>,
+    /// Lazily allocated high-word workgroup scratchpad (`wg_total` u32 words) paired with
+    /// `sg_emul_var` when emulating 64-bit integer subgroup collectives.
+    sg_emul_hi_var: Option<naga::Handle<naga::GlobalVariable>>,
     /// Active non-uniform predicate when emitting a barrier-aware predicated region.
     active_pred: Option<naga::Handle<naga::Expression>>,
     /// Map from AIR instruction result ValueId to its defining `(block_idx, inst_idx)`.
@@ -745,6 +748,7 @@ impl<'a> LowerCtx<'a> {
         let baseline = tier == SubgroupMatrixTier::Baseline;
         let mut has_simdgroup_matrix = false;
         let mut has_subgroup_calls = false;
+        let mut has_i64_emul_subgroup_calls = false;
         let mut has_barriers = false;
         let mut val_def_inst = HashMap::new();
         for (bi, bb) in func.blocks.iter().enumerate() {
@@ -752,7 +756,7 @@ impl<'a> LowerCtx<'a> {
                 if let Some(res) = inst.result_id() {
                     val_def_inst.insert(res, (bi, ii));
                 }
-                if let AirInst::Call { callee, .. } = inst {
+                if let AirInst::Call { callee, ty, .. } = inst {
                     if let Ok(AirValue {
                         kind: AirValueKind::Function(fidx),
                         ..
@@ -763,6 +767,36 @@ impl<'a> LowerCtx<'a> {
                             has_simdgroup_matrix = true;
                         } else if cname.starts_with("air.simd_") || cname.starts_with("air.quad_") {
                             has_subgroup_calls = true;
+                            if !baseline
+                                && options.has_int64
+                                && !options.has_subgroup_extended_types
+                                && cname.starts_with("air.simd_")
+                            {
+                                let is_i64_ret = match air.get_type(*ty) {
+                                    Ok(AirType::Int(64)) => true,
+                                    Ok(AirType::Vector { elem, .. }) => {
+                                        matches!(air.get_type(*elem), Ok(AirType::Int(64)))
+                                    }
+                                    _ => false,
+                                };
+                                let stem = cname.strip_prefix("air.simd_").unwrap_or("");
+                                let base = stem.split('.').next().unwrap_or("");
+                                if is_i64_ret
+                                    && matches!(
+                                        base,
+                                        "sum"
+                                            | "product"
+                                            | "min"
+                                            | "max"
+                                            | "prefix_inclusive_sum"
+                                            | "prefix_exclusive_sum"
+                                            | "prefix_inclusive_product"
+                                            | "prefix_exclusive_product"
+                                    )
+                                {
+                                    has_i64_emul_subgroup_calls = true;
+                                }
+                            }
                         } else if cname == "air.wg.barrier"
                             || cname.starts_with("air.wg.barrier.")
                             || cname.starts_with("air.simdgroup.barrier")
@@ -773,7 +807,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
-        let has_emulated_subgroups = baseline && has_subgroup_calls;
+        let has_emulated_subgroups = (baseline && has_subgroup_calls) || has_i64_emul_subgroup_calls;
         if has_emulated_subgroups || has_simdgroup_matrix {
             // Emulated Baseline subgroup ops and scratchpad/staging MMA emit `workgroupBarrier()`,
             // so early non-uniform grid bounds returns must be suppressed just like explicit barriers.
@@ -890,6 +924,7 @@ impl<'a> LowerCtx<'a> {
             mma_acc_var: None,
             sgm_stage_var: None,
             sg_emul_var: None,
+            sg_emul_hi_var: None,
             active_pred: None,
             val_def_inst,
             total_alloca_bytes: 0,

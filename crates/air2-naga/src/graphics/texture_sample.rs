@@ -51,15 +51,17 @@ impl<'a> LowerCtx<'a> {
                     naga::DerivativeControl::None
                 };
                 let v = self.eval_value(a0, out)?;
+                let v_f32 = self.ensure_f32_expr(v, out);
                 let d = self.emit_expr(
                     out,
                     naga::Expression::Derivative {
                         axis,
                         ctrl,
-                        expr: v,
+                        expr: v_f32,
                     },
                 );
-                self.bind_val(r, d, out);
+                let d_out = self.adapt_f32_to_air_float(d, ret_ty, out);
+                self.bind_val(r, d_out, out);
             }
             return Ok(true);
         }

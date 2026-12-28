@@ -1377,3 +1377,77 @@ entry:
         );
     }
 }
+
+#[test]
+fn dynamic_threadgroup_args_emit_canonical_slot_opnames_out_of_order() {
+    let ir = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i16:16:16-i32:32:32-i64:64:64-f16:16:16-f32:32:32"
+
+define void @dyn_tg_slots(ptr addrspace(3) %tg1,
+                          ptr addrspace(3) %tg0,
+                          ptr addrspace(1) writeonly %out,
+                          i32 %tid) {
+entry:
+  %p1 = getelementptr inbounds i32, ptr addrspace(3) %tg1, i32 %tid
+  %p0 = getelementptr inbounds i32, ptr addrspace(3) %tg0, i32 %tid
+  store i32 %tid, ptr addrspace(3) %p1, align 4
+  store i32 7, ptr addrspace(3) %p0, align 4
+  %a = load i32, ptr addrspace(3) %p1, align 4
+  %b = load i32, ptr addrspace(3) %p0, align 4
+  %sum = add i32 %a, %b
+  %po = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %tid
+  store i32 %sum, ptr addrspace(1) %po, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @dyn_tg_slots, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 3}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.thread_index_in_threadgroup"}
+"#;
+    let bc = assemble_ir_to_bitcode(ir);
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let spv = compile_bitcode_to_spirv(&bc, "dyn_tg_slots", &caps)
+        .expect("out-of-order dynamic threadgroup kernel must compile cleanly");
+    let _ = inspect_spirv(&spv.words);
+
+    let mut wg_vars = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    let mut pos = 5usize;
+    while pos < spv.words.len() {
+        let wc = (spv.words[pos] >> 16) as usize;
+        let op = (spv.words[pos] & 0xFFFF) as u16;
+        let inst = &spv.words[pos..pos + wc];
+        pos += wc;
+        if op == 59 && wc >= 4 && inst[3] == 4 {
+            wg_vars.push(inst[2]);
+        } else if op == 5 && wc >= 3 {
+            let mut bytes = Vec::new();
+            'outer: for &w in &inst[2..] {
+                for shift in [0u32, 8, 16, 24] {
+                    let b = ((w >> shift) & 0xFF) as u8;
+                    if b == 0 {
+                        break 'outer;
+                    }
+                    bytes.push(b);
+                }
+            }
+            names.insert(inst[1], String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    assert_eq!(wg_vars.len(), 2, "expected 2 Workgroup OpVariables: {wg_vars:?}");
+    assert_eq!(
+        names.get(&wg_vars[0]).map(String::as_str),
+        Some("tg_dyn_slot_1"),
+        "first dynamic threadgroup var must be named tg_dyn_slot_1: {names:?}"
+    );
+    assert_eq!(
+        names.get(&wg_vars[1]).map(String::as_str),
+        Some("tg_dyn_slot_0"),
+        "second dynamic threadgroup var must be named tg_dyn_slot_0: {names:?}"
+    );
+}

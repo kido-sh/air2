@@ -256,6 +256,7 @@ struct MemArrayInfo {
   ElemKind elem = ElemKind::U32;
   uint32_t total_bytes = 0;
   spv::StorageClass storage = spv::StorageClassWorkgroup;
+  int32_t dyn_tg_slot = -1;
 };
 
 struct FuncConstInfo {
@@ -277,6 +278,7 @@ struct SpvEmitter {
   uint32_t next_id = 1;
   std::set<spv::Capability> caps;
   std::set<std::string> extensions;
+  std::vector<uint32_t> debug_names;
   std::vector<uint32_t> annotations;
   std::vector<uint32_t> types_consts_vars;
   std::vector<uint32_t> interface_vars;
@@ -335,6 +337,7 @@ struct SpvEmitter {
   void emit_op(std::vector<uint32_t> &out, spv::Op op, std::initializer_list<uint32_t> args);
   void emit_op_vec(std::vector<uint32_t> &out, spv::Op op, const std::vector<uint32_t> &args);
   static void append_string(std::vector<uint32_t> &out, const char *s);
+  void emit_name(uint32_t target, const char *name);
   void decorate(uint32_t target, spv::Decoration dec, std::initializer_list<uint32_t> lits = {});
   void member_decorate(uint32_t struct_ty,
                        uint32_t member,

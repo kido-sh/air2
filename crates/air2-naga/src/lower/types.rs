@@ -1623,27 +1623,6 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn splat_f32_like(
-        &mut self,
-        ty_id: TypeId,
-        val: f32,
-        out: &mut naga::Block,
-    ) -> Result<naga::Handle<naga::Expression>, AirError> {
-        let lit = self.emit_f32_lit(val, out);
-        if let AirType::Vector { len, .. } = self.air.get_type(ty_id)? {
-            let vs = to_vec_size(*len)?;
-            Ok(self.emit_expr(
-                out,
-                naga::Expression::Splat {
-                    size: vs,
-                    value: lit,
-                },
-            ))
-        } else {
-            Ok(lit)
-        }
-    }
-
     /// Convert a low-16-bit IEEE bfloat16 pattern in a `u32` into an `f32` expression.
     pub(super) fn bf16_u16_to_f32_expr(
         &mut self,

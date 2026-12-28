@@ -670,7 +670,7 @@ bool Compiler::setup_memory_objects() {
   }
 
   /* 2. Register kernel buffer arguments (device, constant, dynamic threadgroup). */
-  std::vector<llvm::Argument *> dyn_wg_args;
+  std::vector<std::pair<llvm::Argument *, uint32_t>> dyn_wg_args;
   for (unsigned i = 0; i < fn.arg_size(); i++) {
     const KernelArgMeta &am = arg_meta[i];
     if (!am.is_buffer) continue;
@@ -681,7 +681,7 @@ bool Compiler::setup_memory_objects() {
       buffers[am.slot].readonly = (am.is_readonly && !am.is_writable) ||
                                   fn.getArg(i)->onlyReadsMemory();
     } else if (am.addr_space == 3) {
-      dyn_wg_args.push_back(fn.getArg(i));
+      dyn_wg_args.push_back({fn.getArg(i), am.slot});
     } else {
       return spv.fail("unsupported buffer address space in AIR");
     }
@@ -727,12 +727,15 @@ bool Compiler::setup_memory_objects() {
     if (sz < 16u || sz > max_wg - wg_bytes_used) {
       return spv.fail("threadgroup memory exceeds device limit");
     }
-    for (llvm::Argument *arg : dyn_wg_args) {
+    for (const auto &entry : dyn_wg_args) {
+      llvm::Argument *arg = entry.first;
+      uint32_t slot = entry.second;
       if (sz > max_wg - wg_bytes_used) return spv.fail("threadgroup memory exceeds device limit");
       uint32_t idx = static_cast<uint32_t>(wg_arrays.size());
       MemArrayInfo info;
       info.total_bytes = sz;
       info.storage = spv::StorageClassWorkgroup;
+      info.dyn_tg_slot = static_cast<int32_t>(slot);
       wg_arrays.push_back(info);
       wg_arg_map[arg] = idx;
       wg_bytes_used += sz;
@@ -1137,6 +1140,11 @@ bool Compiler::setup_memory_objects() {
         spv::StorageClassWorkgroup, wg_arrays[i].elem, wg_arrays[i].total_bytes,
         &wg_arrays[i].ptr_elem_ty);
     if (!wg_arrays[i].var_id) return false;
+    if (wg_arrays[i].dyn_tg_slot >= 0) {
+      char name_buf[32];
+      std::snprintf(name_buf, sizeof(name_buf), "tg_dyn_slot_%d", wg_arrays[i].dyn_tg_slot);
+      spv.emit_name(wg_arrays[i].var_id, name_buf);
+    }
   }
   for (size_t i = 0; i < fn_arrays.size(); i++) {
     fn_arrays[i].elem = pick_elem(fn_stats[i], false);

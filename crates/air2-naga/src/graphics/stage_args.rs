@@ -52,7 +52,6 @@ impl<'a> LowerCtx<'a> {
         let mut used_tex_slots: BTreeSet<u32> = BTreeSet::new();
         let mut used_samp_slots: BTreeSet<u32> = BTreeSet::new();
         let mut used_color_input_slots: BTreeSet<u32> = BTreeSet::new();
-        let mut dyn_wg_counter = 0u32;
 
         let args_meta = self.entry_meta.args.clone();
         for (i, arg_kind) in args_meta.iter().enumerate() {
@@ -67,7 +66,6 @@ impl<'a> LowerCtx<'a> {
                         bind_group,
                         mem_usage,
                         &mut used_buf_slots,
-                        &mut dyn_wg_counter,
                     )?;
                 }
                 ShaderArgKind::Texture(tm) => {

@@ -1741,9 +1741,9 @@ impl<'a> LowerCtx<'a> {
             roots
         };
 
-        let (align16, misaligned16) = self.compute_ptr_align_mod(16);
-        let (align8, misaligned8) = self.compute_ptr_align_mod(8);
-        let (align2, misaligned2) = if allow_f16_storage {
+        let (align16, _) = self.compute_ptr_align_mod(16);
+        let (align8, _) = self.compute_ptr_align_mod(8);
+        let (align2, _) = if allow_f16_storage {
             self.compute_ptr_align_mod(2)
         } else {
             (BTreeSet::new(), BTreeSet::new())
@@ -1759,8 +1759,7 @@ impl<'a> LowerCtx<'a> {
 
         let check_access = |cands: &mut HashMap<ValueId, CandidateState>,
                                 ptr: ValueId,
-                                ty_id: TypeId,
-                                align: u32| {
+                                ty_id: TypeId| {
             let roots = find_roots(ptr);
             if roots.len() != 1 {
                 for r in roots {
@@ -1784,9 +1783,11 @@ impl<'a> LowerCtx<'a> {
                     return;
                 }
             };
-            let is_a16 = align16.contains(&ptr) || (align >= 16 && !misaligned16.contains(&ptr));
-            let is_a8 = align8.contains(&ptr) || (align >= 8 && !misaligned8.contains(&ptr));
-            let is_a2 = align2.contains(&ptr) || (align >= 2 && !misaligned2.contains(&ptr));
+            // Require strict binding-relative alignment proof; LLVM's align N annotation
+            // only bounds the absolute address and can be invalidated by rebased offsets.
+            let is_a16 = align16.contains(&ptr);
+            let is_a8 = align8.contains(&ptr);
+            let is_a2 = align2.contains(&ptr);
 
             let ok_vec4 = is_a16
                 && matches!(
@@ -1826,15 +1827,15 @@ impl<'a> LowerCtx<'a> {
         for bb in &self.func.blocks {
             for inst in &bb.insts {
                 match inst {
-                    AirInst::Load { ty, ptr, align, .. } => {
-                        check_access(&mut candidates, *ptr, *ty, *align);
+                    AirInst::Load { ty, ptr, .. } => {
+                        check_access(&mut candidates, *ptr, *ty);
                     }
-                    AirInst::Store { ptr, val, align } => {
+                    AirInst::Store { ptr, val, .. } => {
                         if let Ok(v) = self.air.resolve_value(self.func, *val) {
                             if matches!(self.air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
                                 disqualify_roots(&mut candidates, *val);
                             }
-                            check_access(&mut candidates, *ptr, v.ty, *align);
+                            check_access(&mut candidates, *ptr, v.ty);
                         } else {
                             disqualify_roots(&mut candidates, *ptr);
                         }
@@ -1854,7 +1855,7 @@ impl<'a> LowerCtx<'a> {
                     } => {
                         disqualify_roots(&mut candidates, *operand);
                     }
-                    AirInst::InsertValue { elem, .. } => {
+                    AirInst::InsertValue { elem, .. } | AirInst::InsertElement { elem, .. } => {
                         disqualify_roots(&mut candidates, *elem);
                     }
                     AirInst::Phi { incoming, .. } => {
@@ -2002,7 +2003,6 @@ impl<'a> LowerCtx<'a> {
         bind_group: u32,
         mem_usage: &MemoryUsagePrescan,
         used_slots: &mut BTreeSet<u32>,
-        dyn_wg_counter: &mut u32,
     ) -> Result<(), AirError> {
         let accessed_roots = &mem_usage.accessed;
         let written_roots = &mem_usage.written;
@@ -2068,7 +2068,7 @@ impl<'a> LowerCtx<'a> {
             );
             let gv = self.module.global_variables.append(
                 naga::GlobalVariable {
-                    name: Some(format!("tg_dyn_{}", *dyn_wg_counter)),
+                    name: Some(format!("tg_dyn_slot_{}", meta.slot)),
                     space: naga::AddressSpace::WorkGroup,
                     binding: None,
                     ty: arr_ty,
@@ -2077,7 +2077,6 @@ impl<'a> LowerCtx<'a> {
                 },
                 naga::Span::UNDEFINED,
             );
-            *dyn_wg_counter += 1;
             let base = PtrBase::Workgroup {
                 global: gv,
                 atomic: is_atomic,

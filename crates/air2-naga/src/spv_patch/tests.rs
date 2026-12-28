@@ -1676,3 +1676,53 @@ fn patch_logical_not_equal_rewrites_const_and_dynamic_operands() {
     .expect("patched SPIR-V must validate cleanly");
     maybe_run_spirv_val(&patched, "patch_logical_not_equal");
 }
+
+#[test]
+fn strip_unused_16bit_storage_caps_handles_matrix_and_ssbo_only_4434() {
+    // Build a minimal synthetic SPIR-V module declaring ONLY UniformAndStorageBuffer16BitAccess
+    // (4434, without 4433) and a StorageBuffer variable containing an OpTypeMatrix of f16 vectors.
+    let mut w = vec![SPV_MAGIC, 0x0001_0500, 0, 20, 0];
+    w.extend_from_slice(&[pack_hdr(2, OP_CAPABILITY), 1]); // Shader
+    w.extend_from_slice(&[pack_hdr(2, OP_CAPABILITY), 9]); // Float16
+    w.extend_from_slice(&[pack_hdr(2, OP_CAPABILITY), CAP_UNIFORM_STORAGE_BUF_16BIT]); // 4434 only
+    let ext_words = encode_spv_string("SPV_KHR_16bit_storage");
+    w.push(pack_hdr(1 + ext_words.len(), OP_EXTENSION));
+    w.extend_from_slice(&ext_words);
+    w.extend_from_slice(&[pack_hdr(3, OP_MEM_MODEL), 0, 1]);
+    // %1 = OpTypeFloat 16
+    w.extend_from_slice(&[pack_hdr(3, OP_TYPE_FLOAT), 1, 16]);
+    // %2 = OpTypeVector %1 4
+    w.extend_from_slice(&[pack_hdr(4, OP_TYPE_VEC), 2, 1, 4]);
+    // %3 = OpTypeMatrix %2 4
+    w.extend_from_slice(&[pack_hdr(4, OP_TYPE_MATRIX), 3, 2, 4]);
+    // %4 = OpTypeStruct %3
+    w.extend_from_slice(&[pack_hdr(3, OP_TYPE_STRUCT), 4, 3]);
+    // %5 = OpTypePointer StorageBuffer %4
+    w.extend_from_slice(&[pack_hdr(4, OP_TYPE_PTR), 5, SC_STORAGE_BUF, 4]);
+    // %6 = OpVariable %5 StorageBuffer
+    w.extend_from_slice(&[pack_hdr(4, OP_VARIABLE), 5, 6, SC_STORAGE_BUF]);
+
+    let patched = strip_unused_16bit_storage_caps(&w).expect("strip_unused_16bit_storage_caps");
+    let mut caps = Vec::new();
+    let mut exts = Vec::new();
+    let mut pos = SPV_HDR_WORDS;
+    while pos < patched.len() {
+        let wc = (patched[pos] >> 16) as usize;
+        let op = (patched[pos] & 0xFFFF) as u16;
+        let inst = &patched[pos..pos + wc];
+        pos += wc;
+        if op == OP_CAPABILITY && wc >= 2 {
+            caps.push(inst[1]);
+        } else if op == OP_EXTENSION && wc >= 2 {
+            exts.push(decode_spv_string(&inst[1..]));
+        }
+    }
+    assert!(
+        caps.contains(&CAP_UNIFORM_STORAGE_BUF_16BIT),
+        "SSBO containing OpTypeMatrix<f16> with only cap 4434 must preserve cap 4434: {caps:?}"
+    );
+    assert!(
+        exts.iter().any(|e| e == "SPV_KHR_16bit_storage"),
+        "SPV_KHR_16bit_storage extension must be preserved: {exts:?}"
+    );
+}
