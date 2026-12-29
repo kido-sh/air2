@@ -188,6 +188,134 @@ static void run_mutated_fuzz_suite(const uint8_t *seed, size_t seed_len) {
   free(mut);
 }
 
+static size_t push_u32(uint8_t *buf, size_t pos, uint32_t v) {
+  write_le32(buf + pos, v);
+  return pos + 4u;
+}
+
+/* Build a minimal, CRC-signed AIRN v1 blob with one local or private-const global
+ * of caller-supplied byte_size to exercise u32 word-count rounding overflow guards. */
+static size_t build_sized_object_blob(uint8_t *buf,
+                                      size_t cap,
+                                      bool use_private_const_global,
+                                      uint32_t byte_size) {
+  assert(cap >= 512u);
+  memset(buf, 0, cap);
+  size_t p = AIRN_HEADER_BYTES;
+
+  /* 1. Entry metadata: name "k" (len=1, padded to 4B) + 8 metadata words */
+  p = push_u32(buf, p, 1u);
+  buf[p++] = 'k';
+  buf[p++] = 0u;
+  buf[p++] = 0u;
+  buf[p++] = 0u;
+  p = push_u32(buf, p, 0u); /* binding_mask */
+  p = push_u32(buf, p, 0u); /* readonly_mask */
+  p = push_u32(buf, p, 0u); /* num_bindings */
+  p = push_u32(buf, p, 0u); /* num_tg_slots */
+  p = push_u32(buf, p, 0u); /* num_func_consts */
+  p = push_u32(buf, p, 0u); /* tg_total_default */
+  p = push_u32(buf, p, 0u); /* pointer_model */
+  p = push_u32(buf, p, 0u); /* reserved */
+
+  /* 2. Type table: type 0 = void, type 1 = u32, 0 struct fields */
+  buf[p++] = AIRN_TY_VOID; buf[p++] = 0u; buf[p++] = 0u; buf[p++] = 0u;
+  p = push_u32(buf, p, 0u); p = push_u32(buf, p, 0u); p = push_u32(buf, p, 0u);
+  buf[p++] = AIRN_TY_UINT; buf[p++] = 32u; buf[p++] = 1u; buf[p++] = 0u;
+  p = push_u32(buf, p, 0u); p = push_u32(buf, p, 0u); p = push_u32(buf, p, 4u);
+  p = push_u32(buf, p, 0u); /* num_struct_fields */
+
+  /* 4. Optional PrivateConst global */
+  if (use_private_const_global) {
+    p = push_u32(buf, p, 0u);                       /* root_id */
+    p = push_u32(buf, p, AIRN_SPACE_PRIVATE_CONST); /* space */
+    p = push_u32(buf, p, 1u);                       /* type_id (u32) */
+    p = push_u32(buf, p, byte_size);                /* byte_size */
+    p = push_u32(buf, p, 4u);                       /* align */
+    p = push_u32(buf, p, 0u);                       /* flags */
+    p = push_u32(buf, p, 0u);                       /* init_const_id */
+    p = push_u32(buf, p, 0u);                       /* reserved */
+  }
+
+  /* 5. Single entry function "k" with 0 params, optional 1 local, 1 return inst */
+  p = push_u32(buf, p, 1u);
+  buf[p++] = 'k';
+  buf[p++] = 0u;
+  buf[p++] = 0u;
+  buf[p++] = 0u;
+  p = push_u32(buf, p, 1u);                               /* fflags: entry */
+  p = push_u32(buf, p, 0u);                               /* ret_type: void */
+  p = push_u32(buf, p, 0u);                               /* num_params */
+  p = push_u32(buf, p, 0u);                               /* num_ssa_defs */
+  p = push_u32(buf, p, use_private_const_global ? 0u : 1u); /* num_locals */
+  p = push_u32(buf, p, 1u);                               /* num_insts */
+  p = push_u32(buf, p, 0u);                               /* num_phis */
+
+  if (!use_private_const_global) {
+    p = push_u32(buf, p, 0u);        /* lid = 0 */
+    p = push_u32(buf, p, 1u);        /* ety = u32 */
+    p = push_u32(buf, p, 1u);        /* cnt = 1 */
+    p = push_u32(buf, p, byte_size); /* bsz */
+  }
+
+  /* Inst 0: AIRN_OP_RETURN */
+  p = push_u32(buf, p, AIRN_OP_RETURN);
+  p = push_u32(buf, p, AIRN_NO_SSA);
+  p = push_u32(buf, p, 0u);
+  p = push_u32(buf, p, 0u);
+
+  /* Header */
+  size_t h = 0u;
+  h = push_u32(buf, h, AIRN_MAGIC);
+  h = push_u32(buf, h, AIRN_SPV_COMPAT_VERSION);
+  h = push_u32(buf, h, AIRN_VERSION);
+  h = push_u32(buf, h, 0u); /* flags */
+  h = push_u32(buf, h, (uint32_t)(p - AIRN_HEADER_BYTES));
+  h = push_u32(buf, h, 0u); /* crc placeholder */
+  h = push_u32(buf, h, AIRN_ROOT_BLOCK_VERSION);
+  h = push_u32(buf, h, AIRN_STAGE_COMPUTE);
+  h = push_u32(buf, h, 1u);
+  h = push_u32(buf, h, 1u);
+  h = push_u32(buf, h, 1u);
+  h = push_u32(buf, h, 0u); /* local_size_spec_id_base */
+  h = push_u32(buf, h, 2u); /* num_types */
+  h = push_u32(buf, h, 0u); /* num_consts */
+  h = push_u32(buf, h, use_private_const_global ? 1u : 0u); /* num_globals */
+  h = push_u32(buf, h, 1u); /* num_funcs */
+  assert(h == AIRN_HEADER_BYTES);
+
+  resign_crc(buf, p);
+  return p;
+}
+
+static void verify_u32_word_rounding_cap_rejection(void) {
+  uint8_t blob[512];
+  char err[256];
+  airn_mock_nir_shader_t sh;
+
+  static const uint32_t valid_sizes[] = {0u, 1u, 4u, AIRN_MAX_CONST_DATA_BYTES};
+  static const uint32_t invalid_sizes[] = {
+      AIRN_MAX_CONST_DATA_BYTES + 1u,
+      0xFFFFFFFDu,
+      0xFFFFFFFEu,
+      0xFFFFFFFFu,
+  };
+
+  for (int is_global = 0; is_global <= 1; ++is_global) {
+    for (size_t i = 0; i < sizeof(valid_sizes) / sizeof(valid_sizes[0]); ++i) {
+      size_t len = build_sized_object_blob(blob, sizeof(blob), is_global != 0, valid_sizes[i]);
+      airn_status_t st = airn_decode_to_mock_nir(blob, len, &sh, err, sizeof(err));
+      assert(st == AIRN_OK);
+      airn_mock_nir_free(&sh);
+    }
+    for (size_t i = 0; i < sizeof(invalid_sizes) / sizeof(invalid_sizes[0]); ++i) {
+      size_t len = build_sized_object_blob(blob, sizeof(blob), is_global != 0, invalid_sizes[i]);
+      airn_status_t st = airn_decode_to_mock_nir(blob, len, &sh, err, sizeof(err));
+      assert(st == AIRN_ERR_BOUNDS);
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 7) {
     fprintf(stderr,
@@ -210,6 +338,8 @@ int main(int argc, char **argv) {
   run_mutated_fuzz_suite(seed, seed_len);
   free(seed);
 
-  printf("airn_to_nir_test: 6/6 real Apple AIRN blobs + 600 mutated fuzz cases PASSED\n");
+  verify_u32_word_rounding_cap_rejection();
+
+  printf("airn_to_nir_test: 6/6 real Apple AIRN blobs + 600 mutated fuzz cases + u32 cap checks PASSED\n");
   return 0;
 }

@@ -14,8 +14,31 @@
 
 #ifndef AIRN_TEST_STUB_NIR
 #include "compiler/nir/nir_builder.h"
+#ifdef AIRN_MESA_26_SPEC
 #include "compiler/nir/nir_control_flow.h"
 #endif
+#endif
+
+#ifdef AIRN_MESA_26_SPEC
+#define AIRN_NIR_LOAD_GLOBAL(b, comps, bs, addr, ...) \
+  nir_load_global((b), (comps), (bs), (addr), __VA_ARGS__)
+#define AIRN_NIR_STORE_GLOBAL(b, val, addr, ...) \
+  nir_store_global((b), (val), (addr), __VA_ARGS__)
+#else
+#define AIRN_NIR_LOAD_GLOBAL(b, comps, bs, addr, ...) \
+  nir_build_load_global((b), (comps), (bs), (addr), __VA_ARGS__)
+#define AIRN_NIR_STORE_GLOBAL(b, val, addr, ...) \
+  nir_build_store_global((b), (val), (addr), __VA_ARGS__)
+#endif
+
+static inline void airn_mesa_push_loop(nir_builder *b) {
+#ifdef AIRN_MESA_26_SPEC
+  nir_loop *lp = nir_push_loop(b);
+  nir_loop_add_continue_construct(lp);
+#else
+  (void)nir_push_loop(b);
+#endif
+}
 
 typedef struct airn_mesa_ptr {
   nir_def *base_va;   /* u64 for device/shared/static_wg; 0 for local/null */
@@ -288,9 +311,9 @@ static void airn_mesa_load_root_buf(airn_mesa_ctx_t *mc, uint32_t ssa, uint32_t 
   nir_push_if(b, ok);
   {
     uint64_t off = (uint64_t)slot * AIRN_ROOT_BLOCK_BUF_STRIDE;
-    b_va = nir_load_global(b, 1, 64, nir_iadd_imm(b, mc->pc_root_va, off), .align_mul = 8);
-    b_len = nir_load_global(b, 1, 64, nir_iadd_imm(b, mc->pc_root_va, off + 8u), .align_mul = 8);
-    b_acc = nir_load_global(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off + 16u), .align_mul = 4);
+    b_va = AIRN_NIR_LOAD_GLOBAL(b, 1, 64, nir_iadd_imm(b, mc->pc_root_va, off), .align_mul = 8);
+    b_len = AIRN_NIR_LOAD_GLOBAL(b, 1, 64, nir_iadd_imm(b, mc->pc_root_va, off + 8u), .align_mul = 8);
+    b_acc = AIRN_NIR_LOAD_GLOBAL(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off + 16u), .align_mul = 4);
   }
   nir_pop_if(b, NULL);
   mc->ssa_ptrs[ssa].base_va = nir_if_phi(b, b_va, z64);
@@ -318,8 +341,8 @@ static void airn_mesa_load_root_tg(airn_mesa_ctx_t *mc,
   {
     uint64_t off_b = (uint64_t)AIRN_ROOT_BLOCK_TG_BASE_OFF + (uint64_t)slot * 4u;
     uint64_t off_l = (uint64_t)AIRN_ROOT_BLOCK_TG_LEN_OFF + (uint64_t)slot * 4u;
-    t_base = nir_u2uN(b, nir_load_global(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off_b), .align_mul = 4), 64);
-    t_len = nir_u2uN(b, nir_load_global(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off_l), .align_mul = 4), 64);
+    t_base = nir_u2uN(b, AIRN_NIR_LOAD_GLOBAL(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off_b), .align_mul = 4), 64);
+    t_len = nir_u2uN(b, AIRN_NIR_LOAD_GLOBAL(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off_l), .align_mul = 4), 64);
   }
   nir_pop_if(b, NULL);
   mc->ssa_ptrs[ssa].base_va = nir_if_phi(b, t_base, def_base);
@@ -342,7 +365,7 @@ static nir_def *airn_mesa_load_dyn_tg_total(nir_builder *b,
   nir_def *ld64 = NULL;
   nir_push_if(b, ok);
   {
-    nir_def *ld32 = nir_load_global(
+    nir_def *ld32 = AIRN_NIR_LOAD_GLOBAL(
         b, 1, 32, nir_iadd_imm(b, pc_root_va, AIRN_ROOT_BLOCK_TG_TOTAL_OFF), .align_mul = 4);
     ld64 = nir_umin(b, nir_u2uN(b, ld32, 64), cap64);
   }
@@ -367,7 +390,7 @@ static nir_def *airn_mesa_emit_builtin(airn_mesa_ctx_t *mc,
     nir_def *ld = NULL;
     nir_push_if(b, ok);
     {
-      ld = nir_load_global(
+      ld = AIRN_NIR_LOAD_GLOBAL(
           b, 3, 32, nir_iadd_imm(b, mc->pc_root_va, AIRN_ROOT_BLOCK_GRID_SIZE_OFF), .align_mul = 4);
     }
     nir_pop_if(b, NULL);
@@ -699,7 +722,7 @@ static nir_def *airn_mesa_load_word_var_array(nir_builder *b,
   uint32_t eb = bs >= 8u ? (bs / 8u) : 1u;
   uint32_t width = comps * eb;
   for (uint32_t i = 0; i < count; ++i) {
-    if (!vars[i] || lens[i] < width) continue;
+    if (!vars[i] || lens[i] > AIRN_MAX_CONST_DATA_BYTES || lens[i] < width) continue;
     nir_def *is_i = nir_ieq_imm(b, p->obj_id, i);
     nir_def *in_b = nir_uge(b, nir_imm_int64(b, (uint64_t)(lens[i] - width)), p->offset);
     nir_push_if(b, nir_iand(b, is_i, in_b));
@@ -734,7 +757,7 @@ static void airn_mesa_store_word_var_array(nir_builder *b,
   uint32_t eb = bs >= 8u ? (bs / 8u) : 1u;
   uint32_t width = comps * eb;
   for (uint32_t i = 0; i < count; ++i) {
-    if (!vars[i] || lens[i] < width) continue;
+    if (!vars[i] || lens[i] > AIRN_MAX_CONST_DATA_BYTES || lens[i] < width) continue;
     nir_def *is_i = nir_ieq_imm(b, p->obj_id, i);
     nir_def *in_b = nir_uge(b, nir_imm_int64(b, (uint64_t)(lens[i] - width)), p->offset);
     nir_push_if(b, nir_iand(b, is_i, in_b));
@@ -782,8 +805,8 @@ static nir_def *airn_mesa_guarded_load(airn_mesa_ctx_t *mc,
         nir_push_if(b, in_b);
         {
           nir_def *addr = nir_iadd(b, p->base_va, p->offset);
-          ld = nir_load_global(b, 1, 32, addr, .align_mul = 4,
-                               .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+          ld = AIRN_NIR_LOAD_GLOBAL(b, 1, 32, addr, .align_mul = 4,
+                                    .access = ACCESS_COHERENT | ACCESS_VOLATILE);
           nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
                       .memory_semantics = NIR_MEMORY_ACQUIRE, .memory_modes = nir_var_mem_global);
         }
@@ -828,8 +851,8 @@ static nir_def *airn_mesa_guarded_load(airn_mesa_ctx_t *mc,
     nir_push_if(b, in_bounds);
     {
       nir_def *addr = nir_iadd(b, p->base_va, p->offset);
-      loaded = nir_load_global(b, comps, bs, addr, .align_mul = align_mul,
-                               .align_offset = align_off);
+      loaded = AIRN_NIR_LOAD_GLOBAL(b, comps, bs, addr, .align_mul = align_mul,
+                                    .align_offset = align_off);
     }
     nir_pop_if(b, NULL);
     return nir_if_phi(b, loaded, zero);
@@ -896,8 +919,8 @@ static bool airn_mesa_guarded_store(airn_mesa_ctx_t *mc,
   if (p->space == AIRN_SPACE_DEVICE || p->space == AIRN_SPACE_CONSTANT) {
     nir_def *in_bounds = airn_mesa_buf_bounds_check(b, p, width, AIRN_ROOT_BUF_ACCESS_WRITE);
     nir_push_if(b, in_bounds);
-    nir_store_global(b, val, nir_iadd(b, p->base_va, p->offset), .align_mul = align_mul,
-                     .align_offset = align_off);
+    AIRN_NIR_STORE_GLOBAL(b, val, nir_iadd(b, p->base_va, p->offset), .align_mul = align_mul,
+                          .align_offset = align_off);
     nir_pop_if(b, NULL);
   } else if (p->space == AIRN_SPACE_WORKGROUP) {
     nir_def *abs_off = NULL;
@@ -922,7 +945,7 @@ static nir_def *airn_mesa_float_atomic_cas(nir_builder *b,
       ? nir_shared_atomic(b, 32, addr, nir_imm_int(b, 0), .atomic_op = nir_atomic_op_iadd)
       : nir_global_atomic(b, 32, addr, nir_imm_int(b, 0), .atomic_op = nir_atomic_op_iadd);
   nir_store_var(b, cur_v, init, 1u);
-  nir_push_loop(b);
+  airn_mesa_push_loop(b);
   {
     nir_def *old = nir_load_var(b, cur_v);
     nir_def *nxt = NULL;
@@ -1265,7 +1288,7 @@ static void airn_mesa_emit_memcopy(airn_mesa_ctx_t *mc,
   }
   nir_variable *iv = nir_local_variable_create(b->impl, glsl_uint_type(), "airn_mc_i");
   nir_store_var(b, iv, nir_imm_int(b, 0), 1u);
-  nir_push_loop(b);
+  airn_mesa_push_loop(b);
   {
     nir_def *cur = nir_load_var(b, iv);
     nir_push_if(b, nir_uge(b, cur, nir_imm_int(b, byte_len)));
@@ -1294,7 +1317,7 @@ static void airn_mesa_emit_memset(airn_mesa_ctx_t *mc,
   nir_def *b8 = (byte_val->bit_size == 8u) ? byte_val : nir_u2uN(b, byte_val, 8);
   nir_variable *iv = nir_local_variable_create(b->impl, glsl_uint_type(), "airn_ms_i");
   nir_store_var(b, iv, nir_imm_int(b, 0), 1u);
-  nir_push_loop(b);
+  airn_mesa_push_loop(b);
   {
     nir_def *cur = nir_load_var(b, iv);
     nir_push_if(b, nir_uge(b, cur, nir_imm_int(b, byte_len)));

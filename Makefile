@@ -64,8 +64,19 @@ airn-c-test:
 		target/debug/airn_test/half_scale_add.airn
 	$(CC) -std=c11 -Wall -Wextra -Werror -Wtype-limits -fsanitize=address,undefined \
 		-DAIRN_MESA_BUILD=1 -DAIRN_TEST_STUB_NIR=1 -Imesa \
-		mesa/airn_to_nir.c mesa/airn_mesa_build_test.c -o target/debug/airn_mesa_build_test
-	./target/debug/airn_mesa_build_test \
+		mesa/airn_to_nir.c mesa/airn_mesa_build_test.c -o target/debug/airn_mesa_build_test_m25
+	./target/debug/airn_mesa_build_test_m25 \
+		target/debug/airn_test/vec_add.airn \
+		target/debug/airn_test/saxpy_fc.airn \
+		target/debug/airn_test/matmul_tiled.airn \
+		target/debug/airn_test/mandelbrot.airn \
+		target/debug/airn_test/math_intrinsics.airn \
+		target/debug/airn_test/half_scale_add.airn \
+		target/debug/airn_test/atomics_tg_and_ballot.airn
+	$(CC) -std=c11 -Wall -Wextra -Werror -Wtype-limits -fsanitize=address,undefined \
+		-DAIRN_MESA_BUILD=1 -DAIRN_TEST_STUB_NIR=1 -DAIRN_USE_MESA_SHADER_STAGE=1 -DAIRN_MESA_26_SPEC=1 -Imesa \
+		mesa/airn_to_nir.c mesa/airn_mesa_build_test.c -o target/debug/airn_mesa_build_test_m26
+	./target/debug/airn_mesa_build_test_m26 \
 		target/debug/airn_test/vec_add.airn \
 		target/debug/airn_test/saxpy_fc.airn \
 		target/debug/airn_test/matmul_tiled.airn \

@@ -15,11 +15,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef AIRN_USE_MESA_SHADER_STAGE
+typedef enum {
+  MESA_SHADER_VERTEX = 0,
+  MESA_SHADER_FRAGMENT = 4,
+  MESA_SHADER_COMPUTE = 5,
+} mesa_shader_stage;
+#else
 typedef enum {
   MESA_SHADER_VERTEX = 0,
   MESA_SHADER_FRAGMENT = 4,
   MESA_SHADER_COMPUTE = 5,
 } gl_shader_stage;
+#endif
 
 typedef enum {
   SCOPE_NONE = 0,
@@ -100,6 +108,19 @@ struct glsl_type {
   unsigned array_len;
 };
 
+#ifdef AIRN_MESA_26_SPEC
+struct nir_spirv_specialization_entry {
+  uint32_t id;
+  uint32_t size;
+  const uint8_t *data;
+  bool defined_on_module;
+};
+
+struct nir_spirv_specialization {
+  uint32_t num_entries;
+  struct nir_spirv_specialization_entry *entries;
+};
+#else
 struct nir_spirv_specialization {
   uint32_t id;
   union {
@@ -108,9 +129,15 @@ struct nir_spirv_specialization {
   } value;
   bool defined_on_module;
 };
+#endif
 
 struct spirv_to_nir_options {
+#ifdef AIRN_MESA_26_SPEC
+  uint32_t float_controls_execution_mode;
+  uint32_t group_non_uniform_subgroup_size;
+#else
   int dummy;
+#endif
 };
 
 typedef struct nir_shader_compiler_options {
@@ -134,14 +161,27 @@ typedef struct nir_deref_instr {
 } nir_deref_instr;
 
 typedef struct nir_shader_info {
+  bool internal;
   uint32_t workgroup_size[3];
   bool workgroup_size_variable;
   uint32_t shared_size;
+#ifdef AIRN_MESA_26_SPEC
+  uint32_t float_controls_execution_mode;
+  uint32_t api_subgroup_size;
+  uint32_t max_subgroup_size;
+#endif
 } nir_shader_info;
 
 typedef struct nir_function_impl {
   int dummy;
 } nir_function_impl;
+
+struct nir_shader;
+
+typedef struct nir_loop {
+  struct nir_shader *shader;
+  bool has_continue_construct;
+} nir_loop;
 
 typedef struct nir_shader {
   nir_shader_info info;
@@ -158,6 +198,11 @@ typedef struct nir_shader {
   size_t derefs_cap;
   int if_depth;
   int loop_depth;
+  size_t loop_count;
+  size_t continue_construct_count;
+  bool lowered_continue_constructs;
+  bool ran_opt_dce;
+  nir_loop scratch_loop;
   size_t op_count;
 } nir_shader;
 
@@ -208,9 +253,15 @@ static inline nir_deref_instr *stub_new_deref(nir_builder *b, unsigned comps, un
   return d;
 }
 
-static inline nir_builder stub_init_shader(gl_shader_stage st) {
+#ifdef AIRN_USE_MESA_SHADER_STAGE
+static inline nir_builder stub_init_shader(mesa_shader_stage st)
+#else
+static inline nir_builder stub_init_shader(gl_shader_stage st)
+#endif
+{
   (void)st;
   nir_shader *s = (nir_shader *)calloc(1, sizeof(nir_shader));
+  s->info.internal = true;
   nir_builder b;
   b.shader = s;
   b.impl = &s->impl;
@@ -252,6 +303,7 @@ static inline const struct glsl_type *glsl_array_type(const struct glsl_type *el
                                                       unsigned length,
                                                       unsigned stride) {
   (void)stride;
+  assert(length > 0u && length <= AIRN_MAX_CONST_DATA_BYTES / 4u);
   static struct glsl_type arr_ty;
   arr_ty.comps = elem ? elem->comps : 1u;
   arr_ty.bits = elem ? elem->bits : 32u;
@@ -350,9 +402,33 @@ static inline nir_def *nir_if_phi(nir_builder *b, nir_def *t, nir_def *f) {
   nir_def *ref = t ? t : f;
   return stub_new_def(b, ref ? ref->num_components : 1u, ref ? ref->bit_size : 32u);
 }
-static inline void nir_push_loop(nir_builder *b) { b->shader->loop_depth++; b->shader->op_count++; }
+static inline nir_loop *nir_push_loop(nir_builder *b) {
+  b->shader->loop_depth++;
+  b->shader->loop_count++;
+  b->shader->op_count++;
+  b->shader->scratch_loop.shader = b->shader;
+  b->shader->scratch_loop.has_continue_construct = false;
+  return &b->shader->scratch_loop;
+}
 static inline void nir_pop_loop(nir_builder *b, void *nl) { (void)nl; b->shader->loop_depth--; b->shader->op_count++; }
 static inline void nir_jump(nir_builder *b, nir_jump_type jt) { (void)jt; b->shader->op_count++; }
+#ifdef AIRN_MESA_26_SPEC
+static inline void nir_loop_add_continue_construct(nir_loop *loop) {
+  assert(loop != NULL && loop->shader != NULL);
+  loop->has_continue_construct = true;
+  loop->shader->continue_construct_count++;
+}
+static inline bool nir_lower_continue_constructs(nir_shader *s) {
+  assert(s != NULL);
+  s->lowered_continue_constructs = true;
+  return true;
+}
+static inline bool nir_opt_dce(nir_shader *s) {
+  assert(s != NULL);
+  s->ran_opt_dce = true;
+  return false;
+}
+#endif
 
 #define STUB_BIN_SAME(fn) \
   static inline nir_def *fn(nir_builder *b, nir_def *x, nir_def *y) { assert(x->bit_size == y->bit_size); return stub_new_def(b, x->num_components, x->bit_size); }
@@ -437,8 +513,11 @@ static inline nir_def *nir_ishl_imm(nir_builder *b, nir_def *x, unsigned imm) { 
 static inline nir_def *nir_ieq_imm(nir_builder *b, nir_def *x, uint64_t imm) { (void)imm; return stub_new_def(b, x->num_components, 1); }
 static inline nir_def *nir_ine_imm(nir_builder *b, nir_def *x, uint64_t imm) { (void)imm; return stub_new_def(b, x->num_components, 1); }
 static inline nir_def *nir_fmul_imm(nir_builder *b, nir_def *x, double imm) { (void)imm; return stub_new_def(b, x->num_components, x->bit_size); }
-static inline nir_def *nir_ffma(nir_builder *b, nir_def *a, nir_def *x, nir_def *y) { (void)x; (void)y; return stub_new_def(b, a->num_components, a->bit_size); }
+#ifdef AIRN_MESA_26_SPEC
 static inline nir_def *nir_ffma_weak(nir_builder *b, nir_def *a, nir_def *x, nir_def *y) { (void)x; (void)y; return stub_new_def(b, a->num_components, a->bit_size); }
+#else
+static inline nir_def *nir_ffma(nir_builder *b, nir_def *a, nir_def *x, nir_def *y) { (void)x; (void)y; return stub_new_def(b, a->num_components, a->bit_size); }
+#endif
 static inline nir_def *nir_fclamp(nir_builder *b, nir_def *a, nir_def *x, nir_def *y) { (void)x; (void)y; return stub_new_def(b, a->num_components, a->bit_size); }
 static inline nir_def *nir_flrp(nir_builder *b, nir_def *a, nir_def *x, nir_def *y) { (void)x; (void)y; return stub_new_def(b, a->num_components, a->bit_size); }
 static inline nir_def *nir_bcsel(nir_builder *b, nir_def *c, nir_def *t, nir_def *f) {
@@ -481,8 +560,13 @@ static inline nir_def *nir_pack_64_2x32(nir_builder *b, nir_def *v) {
   return stub_new_def(b, 1, 64);
 }
 #define nir_load_push_constant(b, comps, bs, off, ...) ((void)(off), stub_new_def((b), (comps), (bs)))
+#ifdef AIRN_MESA_26_SPEC
 #define nir_load_global(b, comps, bs, addr, ...) ((void)(addr), stub_new_def((b), (comps), (bs)))
 #define nir_store_global(b, val, addr, ...) do { (void)(val); (void)(addr); (b)->shader->op_count++; } while (0)
+#else
+#define nir_build_load_global(b, comps, bs, addr, ...) ((void)(addr), stub_new_def((b), (comps), (bs)))
+#define nir_build_store_global(b, val, addr, ...) do { (void)(val); (void)(addr); (b)->shader->op_count++; } while (0)
+#endif
 #define nir_load_shared(b, comps, bs, off, ...) ((void)(off), stub_new_def((b), (comps), (bs)))
 #define nir_store_shared(b, val, off, ...) do { (void)(val); (void)(off); (b)->shader->op_count++; } while (0)
 #define nir_global_atomic(b, bs, addr, val, ...) ((void)(addr), (void)(val), stub_new_def((b), 1, (bs)))

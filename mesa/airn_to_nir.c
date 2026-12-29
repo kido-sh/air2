@@ -60,6 +60,18 @@ static void set_err(char *buf, size_t cap, const char *fmt, ...) {
 
 static bool is_pow2_u32(uint32_t v) { return v != 0u && (v & (v - 1u)) == 0u; }
 
+static bool airn_bytes_to_words_checked(uint32_t byte_len,
+                                        uint32_t max_bytes,
+                                        uint32_t *out_words) {
+  if (byte_len > max_bytes) return false;
+  uint32_t eff = byte_len > 0u ? byte_len : 4u;
+  if (eff > max_bytes) return false;
+  uint32_t words = (eff / 4u) + ((eff % 4u) != 0u ? 1u : 0u);
+  if (words == 0u || words > (max_bytes / 4u)) return false;
+  if (out_words) *out_words = words;
+  return true;
+}
+
 static bool validate_type_shape(const airn_type_desc_t *td) {
   switch (td->kind) {
   case AIRN_TY_VOID:
@@ -491,6 +503,13 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
 #endif
         static_shared_bytes += gsz;
       } else {
+        if (globals[i].space == AIRN_SPACE_PRIVATE_CONST &&
+            !airn_bytes_to_words_checked(globals[i].byte_size, AIRN_MAX_CONST_DATA_BYTES, NULL)) {
+          set_err(err_buf, err_cap, "AIRN private constant byte_size %u exceeds cap",
+                  globals[i].byte_size);
+          st = AIRN_ERR_BOUNDS;
+          goto cleanup;
+        }
 #ifdef AIRN_MESA_BUILD
         global_byte_len[i] = globals[i].byte_size > 0u ? globals[i].byte_size : 4u;
 #endif
@@ -516,8 +535,8 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
   (void)options;
   nir = nb.shader;
   nir->num_uniforms = AIRN_ROOT_PUSH_CONST_BYTES;
-#ifndef AIRN_TEST_STUB_NIR
   nir->info.internal = false;
+#ifdef AIRN_MESA_26_SPEC
   if (options) {
     nir->info.float_controls_execution_mode = options->float_controls_execution_mode;
     if ((hdr.flags & AIRN_FLAG_HAS_SUBGROUPS) != 0u && options->group_non_uniform_subgroup_size) {
@@ -547,9 +566,10 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
   for (uint32_t gi = 0; gi < hdr.num_globals; ++gi) {
     if (globals[gi].space == AIRN_SPACE_PRIVATE_CONST) {
       uint32_t gsz = global_byte_len[gi];
-      uint32_t words = (gsz + 3u) / 4u;
-      if (words == 0u) words = 1u;
-      if (words > AIRN_MAX_CONST_DATA_BYTES / 4u) { st = AIRN_ERR_BOUNDS; goto cleanup; }
+      uint32_t words = 0u;
+      if (!airn_bytes_to_words_checked(gsz, AIRN_MAX_CONST_DATA_BYTES, &words)) {
+        st = AIRN_ERR_BOUNDS; goto cleanup;
+      }
       global_const_vars[gi] = nir_local_variable_create(
           nb.impl, glsl_array_type(glsl_uint_type(), words, 4u), "airn_pconst");
       nir_deref_instr *bd = nir_build_deref_var(&nb, global_const_vars[gi]);
@@ -709,10 +729,13 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
           ety >= hdr.num_types) {
         st = AIRN_ERR_BOUNDS; goto cleanup;
       }
+      uint32_t words = 0u;
+      if (!airn_bytes_to_words_checked(bsz, AIRN_MAX_CONST_DATA_BYTES, &words)) {
+        set_err(err_buf, err_cap, "AIRN local variable byte_size %u exceeds cap", bsz);
+        st = AIRN_ERR_BOUNDS; goto cleanup;
+      }
 #ifdef AIRN_MESA_BUILD
       uint32_t eff_bsz = bsz > 0u ? bsz : 4u;
-      uint32_t words = (eff_bsz + 3u) / 4u;
-      if (words > AIRN_MAX_CONST_DATA_BYTES / 4u) { st = AIRN_ERR_BOUNDS; goto cleanup; }
       local_byte_len[li] = eff_bsz;
       local_vars[li] = nir_local_variable_create(
           nb.impl, glsl_array_type(glsl_uint_type(), words, 4u), "airn_local");
@@ -1217,14 +1240,7 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
 #ifndef AIRN_MESA_BUILD
         if (!mock_emit(out, MOCK_NIR_LOOP_PUSH, 0, AIRN_NO_SSA, 0, 0, 0, 0)) { st = AIRN_ERR_OOM; goto cleanup; }
 #else
-        {
-#ifndef AIRN_TEST_STUB_NIR
-          nir_loop *airn_lp = nir_push_loop(&nb);
-          nir_loop_add_continue_construct(airn_lp);
-#else
-          nir_push_loop(&nb);
-#endif
-        }
+        airn_mesa_push_loop(&nb);
 #endif
         break;
       case AIRN_OP_LOOP_END:
@@ -1352,7 +1368,7 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
   }
 
 #ifdef AIRN_MESA_BUILD
-#ifndef AIRN_TEST_STUB_NIR
+#ifdef AIRN_MESA_26_SPEC
   nir_lower_continue_constructs(nir);
   nir_opt_dce(nir);
 #endif
@@ -1383,7 +1399,8 @@ nir_shader *airn_to_nir(const uint32_t *words,
                         const char *entry_point_name,
                         const struct spirv_to_nir_options *options,
                         const nir_shader_compiler_options *nir_options) {
-  if (!words || word_count < (AIRN_HEADER_BYTES / 4u) || stage != MESA_SHADER_COMPUTE) {
+  if (!words || word_count < (AIRN_HEADER_BYTES / 4u) ||
+      word_count > (AIRN_MAX_BLOB_BYTES / 4u) || stage != MESA_SHADER_COMPUTE) {
     return NULL;
   }
   nir_shader *nir = NULL;
@@ -1402,7 +1419,8 @@ nir_shader *airn_to_nir(const uint32_t *words,
                         const char *entry_point_name,
                         const struct spirv_to_nir_options *options,
                         const nir_shader_compiler_options *nir_options) {
-  if (!words || word_count < (AIRN_HEADER_BYTES / 4u) || stage != MESA_SHADER_COMPUTE) {
+  if (!words || word_count < (AIRN_HEADER_BYTES / 4u) ||
+      word_count > (AIRN_MAX_BLOB_BYTES / 4u) || stage != MESA_SHADER_COMPUTE) {
     return NULL;
   }
   nir_shader *nir = NULL;
