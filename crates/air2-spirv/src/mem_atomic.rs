@@ -198,6 +198,8 @@ impl<'a> FuncEmitCtx<'a> {
             | SpvPtrVal::PrivateConst { .. }
             | SpvPtrVal::Tagged { .. }
             | SpvPtrVal::PushSsbo { .. }
+            | SpvPtrVal::Texture { .. }
+            | SpvPtrVal::Sampler { .. }
             | SpvPtrVal::Null => {
                 return Ok(self.b.const_null(spv_ty));
             }
@@ -646,6 +648,8 @@ impl<'a> FuncEmitCtx<'a> {
             SpvPtrVal::PrivateConst { .. }
             | SpvPtrVal::Tagged { .. }
             | SpvPtrVal::PushSsbo { .. }
+            | SpvPtrVal::Texture { .. }
+            | SpvPtrVal::Sampler { .. }
             | SpvPtrVal::Null => {}
         }
         Ok(())
@@ -820,12 +824,24 @@ impl<'a> FuncEmitCtx<'a> {
         Ok(ret)
     }
 
-    pub(crate) fn with_ptr_offset(cand: SpvPtrVal, offset: Id) -> SpvPtrVal {
+    pub(crate) fn with_ptr_offset(&mut self, cand: SpvPtrVal, offset: Id) -> SpvPtrVal {
         match cand {
             SpvPtrVal::StaticWg { var_id, byte_size, .. } => SpvPtrVal::StaticWg { var_id, byte_size, offset },
             SpvPtrVal::PrivateConst { var_id, byte_size, .. } => SpvPtrVal::PrivateConst { var_id, byte_size, offset },
             SpvPtrVal::Local { var_id, byte_size, .. } => SpvPtrVal::Local { var_id, byte_size, offset },
             SpvPtrVal::DynTg { tg_base, tg_len, .. } => SpvPtrVal::DynTg { tg_base, tg_len, offset },
+            SpvPtrVal::Buffer { base_va, byte_len, access, .. } => {
+                let ty_u64 = self.b.ty_u64();
+                let off64 = self.b.alloc_id();
+                push_inst(&mut self.body, crate::spv::OP_U_CONVERT, &[ty_u64, off64, offset]);
+                SpvPtrVal::Buffer { base_va, byte_len, access, offset: off64 }
+            }
+            SpvPtrVal::PushSsbo { var_id, read_only, elem_kind, .. } => {
+                let ty_u64 = self.b.ty_u64();
+                let off64 = self.b.alloc_id();
+                push_inst(&mut self.body, crate::spv::OP_U_CONVERT, &[ty_u64, off64, offset]);
+                SpvPtrVal::PushSsbo { var_id, read_only, elem_kind, offset: off64 }
+            }
             other => other,
         }
     }
@@ -858,7 +874,7 @@ impl<'a> FuncEmitCtx<'a> {
             push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
             push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[is_arm, lbl_then, lbl_merge]);
             push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
-            let arm_ptr = Self::with_ptr_offset(cand, offset);
+            let arm_ptr = self.with_ptr_offset(cand, offset);
             let v = self.emit_load(&arm_ptr, ty, align, align_mul, atomic)?;
             push_inst(&mut self.body, OP_STORE, &[res_var, v]);
             push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
@@ -892,7 +908,7 @@ impl<'a> FuncEmitCtx<'a> {
             push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
             push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[is_arm, lbl_then, lbl_merge]);
             push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
-            let arm_ptr = Self::with_ptr_offset(cand, offset);
+            let arm_ptr = self.with_ptr_offset(cand, offset);
             self.emit_store(&arm_ptr, ty, val, align, align_mul, atomic)?;
             push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
             push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
@@ -927,7 +943,7 @@ impl<'a> FuncEmitCtx<'a> {
             push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
             push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[is_arm, lbl_then, lbl_merge]);
             push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
-            let arm_ptr = Self::with_ptr_offset(cand, offset);
+            let arm_ptr = self.with_ptr_offset(cand, offset);
             let v = self.emit_atomic_rmw(&arm_ptr, ty, op, val)?;
             push_inst(&mut self.body, OP_STORE, &[res_var, v]);
             push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
@@ -964,7 +980,7 @@ impl<'a> FuncEmitCtx<'a> {
             push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
             push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[is_arm, lbl_then, lbl_merge]);
             push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
-            let arm_ptr = Self::with_ptr_offset(cand, offset);
+            let arm_ptr = self.with_ptr_offset(cand, offset);
             let v = self.emit_atomic_cas(&arm_ptr, expected_ptr, ty, desired)?;
             push_inst(&mut self.body, OP_STORE, &[res_var, v]);
             push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);

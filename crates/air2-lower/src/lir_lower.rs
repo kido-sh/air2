@@ -7,26 +7,36 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use air2_core::air_ir::{
-    AirConst, AirFunction, AirModule, AirType, AirValueKind, CastOp, TypeId, ValueId,
+    AirBuiltin, AirConst, AirFunction, AirModule, AirType, AirValueKind, CastOp, TypeId, ValueId,
 };
-use air2_core::caps::{SAMP_BIND_BASE, TEX_BIND_BASE};
+use air2_core::caps::{INPUT_ATT_BIND_BASE, SAMP_BIND_BASE, TEX_BIND_BASE};
 use air2_core::error::AirError;
-use air2_core::graphics_ir::{parse_air_entry, ShaderArgKind, ShaderStageKind, TextureAccess};
+use air2_core::graphics_ir::{
+    is_signed_metal_type_name, parse_air_entry, InterpolationMode, ShaderArgKind, ShaderStageKind,
+    StageOutputKind, TextureAccess, TextureSampleKind, VaryingMeta,
+};
 
 use crate::air_util::{
     build_val_def_inst, collect_referenced_module_values, is_fc_predicate_statically_false,
     sanitize_ident, MAX_RECURSION_DEPTH,
 };
 use crate::align::{compute_ptr_align4, try_const_gep_byte_offset};
+use crate::graphics_prescan::prescan_graphics_resources;
 use crate::inline::prepare_program;
 use crate::lir::{
     AirLowerOptions, LirBinding, LirConst, LirGlobal, LirModule, LirParamKind, LirStageOutput,
     LirType, LirValId, PointerModel, PtrAccess, PtrRoot, PtrSpace, RootId, StorageElemKind,
 };
+use crate::lir_graphics::{
+    assign_varying_locations, is_air_bool_scalar_or_vec, is_air_int_scalar_or_vec,
+    LirAccelStructMeta, LirColorInputMeta, LirColorOutputInfo, LirGraphicsMeta, LirSamplerMeta,
+    LirTextureMeta, LirVaryingInfo, LirVertexInputInfo,
+};
+use crate::lir_inst::build_lir_func;
+use crate::lir_types::{lower_air_type_cached, LirTypeCache};
 use crate::prescan::{
     analyze_immediate_candidates, analyze_storage_elem_kinds, prescan_memory_usage,
 };
-use crate::lir_inst::{build_lir_func, lower_air_type_cached, LirTypeCache};
 use crate::push_ssbo::classify_push_ssbo_and_flags;
 use crate::tg_slots::inspect_dynamic_tg_slots;
 
@@ -42,6 +52,7 @@ pub(crate) type PtrMetaMap = HashMap<ValueId, TrackedPtrMeta>;
 
 pub(crate) struct LirLowerState<'a> {
     pub(crate) air: &'a AirModule,
+    pub(crate) stage: ShaderStageKind,
     pub(crate) pointer_model: PointerModel,
     gv_roots: HashMap<ValueId, RootId>,
     select_roots: Vec<Vec<RootId>>,
@@ -246,8 +257,14 @@ impl<'a> LirLowerState<'a> {
             return Ok(());
         };
         if matches!(v.kind, AirValueKind::Const(_)) {
-            let entry = self.lower_air_const_val(Some(func), val_id, 0)?;
-            fn_consts.insert(lir_id, entry);
+            if matches!(self.air.get_type(v.ty), Ok(AirType::Pointer { .. })) {
+                if let Ok(entry) = self.lower_air_const_val(Some(func), val_id, 0) {
+                    fn_consts.insert(lir_id, entry);
+                }
+            } else {
+                let entry = self.lower_air_const_val(Some(func), val_id, 0)?;
+                fn_consts.insert(lir_id, entry);
+            }
         }
         Ok(())
     }
@@ -415,14 +432,33 @@ pub fn lower_air_to_lir(
         options,
         &mem_usage,
     )?;
+    let gscan = prescan_graphics_resources(air, &prepared.entry, &prepared.helpers);
 
     let bind_group = match entry_meta.stage {
         ShaderStageKind::Compute | ShaderStageKind::Vertex => options.bind_group,
         ShaderStageKind::Fragment => options.fragment_bind_group,
     };
 
+    let frag_varyings: Vec<&VaryingMeta> = entry_meta
+        .args
+        .iter()
+        .filter_map(|a| match a {
+            ShaderArgKind::FragmentInput(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    let frag_locations =
+        assign_varying_locations(frag_varyings.into_iter(), &options.varying_locations);
+    let mut frag_var_cursor = 0usize;
+
+    let mut graphics = LirGraphicsMeta {
+        early_fragment_tests: entry_meta.early_fragment_tests,
+        ..Default::default()
+    };
     let mut bindings = Vec::new();
     let mut used_bindings = BTreeSet::new();
+    let mut used_samp_slots = BTreeSet::new();
+    let mut used_color_inputs = BTreeSet::new();
     let mut immediate_slot = None;
     let mut used_fc_ids = BTreeSet::new();
     let mut root_seq = 0u32;
@@ -443,10 +479,20 @@ pub fn lower_air_to_lir(
 
     for (i, arg_kind) in entry_meta.args.iter().enumerate() {
         let arg_val_id = prepared.entry.arg_value_base + i;
+        let param_ty = prepared.entry.param_tys.get(i).copied();
         match arg_kind {
             ShaderArgKind::Builtin(b) => {
+                if *b == AirBuiltin::RenderTargetArrayIndex {
+                    graphics.uses_layer = true;
+                }
                 if i < entry_param_kinds.len() {
-                    entry_param_kinds[i] = LirParamKind::Builtin(*b);
+                    if entry_meta.stage == ShaderStageKind::Fragment
+                        && !gscan.referenced_args.contains(&arg_val_id)
+                    {
+                        entry_param_kinds[i] = LirParamKind::DisabledFc;
+                    } else {
+                        entry_param_kinds[i] = LirParamKind::Builtin(*b);
+                    }
                 }
             }
             ShaderArgKind::Buffer(meta) => {
@@ -555,12 +601,21 @@ pub fn lower_air_to_lir(
                             && meta.addr_space == 1
                             && meta.is_writable));
                 let is_written = mem_usage.written.contains(&arg_val_id);
-                let read_only = entry_meta.stage == ShaderStageKind::Vertex
-                    || (!is_atomic
-                        && !is_written
-                        && (!mem_usage.has_unknown_write_provenance
-                            || meta.addr_space == 2
-                            || !meta.is_writable));
+                let has_write = is_atomic
+                    || is_written
+                    || (mem_usage.has_unknown_write_provenance
+                        && meta.addr_space == 1
+                        && meta.is_writable);
+                if entry_meta.stage == ShaderStageKind::Vertex
+                    && has_write
+                    && !options.has_vertex_stores_and_atomics
+                {
+                    return Err(AirError::Unsupported(
+                        "vertex shader buffer stores or atomics require caps.has_vertex_stores_and_atomics"
+                            .to_string(),
+                    ));
+                }
+                let read_only = !has_write;
                 let space = if meta.addr_space == 2 {
                     PtrSpace::Constant
                 } else {
@@ -623,19 +678,64 @@ pub fn lower_air_to_lir(
                         continue;
                     }
                 }
+                if !gscan.used_textures.contains(&arg_val_id) {
+                    if i < entry_param_kinds.len() {
+                        entry_param_kinds[i] = LirParamKind::DisabledFc;
+                    }
+                    entry_ptr_meta.insert(
+                        arg_val_id,
+                        TrackedPtrMeta {
+                            space: PtrSpace::Null,
+                            root: PtrRoot::DisabledFc,
+                            access: PtrAccess::ReadOnly,
+                            const_offset: Some(0),
+                        },
+                    );
+                    continue;
+                }
+                let is_depth = tm.sample_kind == TextureSampleKind::Depth
+                    || gscan.depth_textures.contains(&arg_val_id);
+                let is_storage = !is_depth
+                    && (matches!(tm.access, TextureAccess::Write | TextureAccess::ReadWrite)
+                        || gscan.written_textures.contains(&arg_val_id));
+                if entry_meta.stage == ShaderStageKind::Vertex
+                    && is_storage
+                    && !options.has_vertex_stores_and_atomics
+                {
+                    return Err(AirError::Unsupported(
+                        "vertex shader storage texture writes require caps.has_vertex_stores_and_atomics"
+                            .to_string(),
+                    ));
+                }
                 let root = RootId(root_seq);
                 root_seq += 1;
+                let binding_idx = TEX_BIND_BASE + tm.slot;
                 register_binding(LirBinding {
                     root,
                     group: bind_group,
-                    binding: TEX_BIND_BASE + tm.slot,
+                    binding: binding_idx,
                     space: PtrSpace::Image,
-                    read_only: !matches!(tm.access, TextureAccess::Write | TextureAccess::ReadWrite),
+                    read_only: !is_storage,
                     atomic: false,
                     elem_kind: StorageElemKind::U32,
                     immediate_bytes: None,
                     push_ssbo_eligible: false,
                 })?;
+                graphics.textures.push(LirTextureMeta {
+                    root,
+                    group: bind_group,
+                    binding: binding_idx,
+                    metal_slot: tm.slot,
+                    dim: tm.dim,
+                    sample_kind: if is_depth {
+                        TextureSampleKind::Depth
+                    } else {
+                        tm.sample_kind
+                    },
+                    access: tm.access,
+                    is_storage,
+                    name: tm.arg_name.clone(),
+                });
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::Binding(root);
                 }
@@ -644,7 +744,7 @@ pub fn lower_air_to_lir(
                     TrackedPtrMeta {
                         space: PtrSpace::Image,
                         root: PtrRoot::Arg(root),
-                        access: if matches!(tm.access, TextureAccess::Write | TextureAccess::ReadWrite) {
+                        access: if is_storage {
                             PtrAccess::ReadWrite
                         } else {
                             PtrAccess::ReadOnly
@@ -679,12 +779,30 @@ pub fn lower_air_to_lir(
                         continue;
                     }
                 }
+                if !gscan.used_samplers.contains(&arg_val_id) {
+                    if i < entry_param_kinds.len() {
+                        entry_param_kinds[i] = LirParamKind::DisabledFc;
+                    }
+                    entry_ptr_meta.insert(
+                        arg_val_id,
+                        TrackedPtrMeta {
+                            space: PtrSpace::Null,
+                            root: PtrRoot::DisabledFc,
+                            access: PtrAccess::ReadOnly,
+                            const_offset: Some(0),
+                        },
+                    );
+                    continue;
+                }
                 let root = RootId(root_seq);
                 root_seq += 1;
+                used_samp_slots.insert(sm.slot);
+                let binding_idx = SAMP_BIND_BASE + sm.slot;
+                let comparison = gscan.comparison_samplers.contains(&arg_val_id);
                 register_binding(LirBinding {
                     root,
                     group: bind_group,
-                    binding: SAMP_BIND_BASE + sm.slot,
+                    binding: binding_idx,
                     space: PtrSpace::Sampler,
                     read_only: true,
                     atomic: false,
@@ -692,6 +810,16 @@ pub fn lower_air_to_lir(
                     immediate_bytes: None,
                     push_ssbo_eligible: false,
                 })?;
+                graphics.samplers.push(LirSamplerMeta {
+                    root,
+                    group: bind_group,
+                    binding: binding_idx,
+                    metal_slot: sm.slot,
+                    comparison,
+                    is_constexpr: false,
+                    state: None,
+                    name: sm.arg_name.clone(),
+                });
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::Binding(root);
                 }
@@ -744,6 +872,14 @@ pub fn lower_air_to_lir(
                     immediate_bytes: None,
                     push_ssbo_eligible: false,
                 })?;
+                graphics.accel_structs.push(LirAccelStructMeta {
+                    root,
+                    group: bind_group,
+                    binding: am.slot,
+                    metal_slot: am.slot,
+                    is_instance: am.is_instance,
+                    name: am.arg_name.clone(),
+                });
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::Binding(root);
                 }
@@ -758,36 +894,170 @@ pub fn lower_air_to_lir(
                 );
             }
             ShaderArgKind::VertexInput(vi) => {
+                let is_bool = param_ty.is_some_and(|t| is_air_bool_scalar_or_vec(air, t));
+                let is_signed = !is_bool && is_signed_metal_type_name(&vi.arg_type_name);
+                graphics.vertex_inputs.push(LirVertexInputInfo {
+                    location: vi.location,
+                    name: vi.arg_name.clone(),
+                    type_name: vi.arg_type_name.clone(),
+                    is_bool,
+                    is_signed,
+                });
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::VertexInput {
                         location: vi.location,
+                        is_bool,
+                        is_signed,
                     };
                 }
             }
             ShaderArgKind::FragmentInput(fi) => {
+                let location = frag_locations[frag_var_cursor];
+                frag_var_cursor += 1;
+                let is_int = param_ty.is_some_and(|t| is_air_int_scalar_or_vec(air, t));
+                let is_bool = param_ty.is_some_and(|t| is_air_bool_scalar_or_vec(air, t));
+                let eff_interp = if is_int || is_bool {
+                    InterpolationMode::Flat
+                } else {
+                    fi.interpolation
+                };
+                graphics.varyings.push(LirVaryingInfo {
+                    user_tag: fi.user_tag.clone(),
+                    name: fi.arg_name.clone(),
+                    location,
+                    interpolation: eff_interp,
+                    sampling: fi.sampling,
+                    is_bool,
+                    is_int,
+                    type_name: fi.arg_type_name.clone(),
+                });
+                let unused = fi.unused && !gscan.referenced_args.contains(&arg_val_id);
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::FragmentInput {
-                        location: fi.explicit_location,
+                        location,
                         user_tag: fi.user_tag.clone(),
-                        interpolation: fi.interpolation,
+                        interpolation: eff_interp,
+                        sampling: fi.sampling,
+                        is_bool,
+                        is_int,
+                        unused,
                     };
                 }
             }
-            ShaderArgKind::RenderTargetInput { index, .. } => {
+            ShaderArgKind::RenderTargetInput {
+                index,
+                arg_type_name,
+                arg_name,
+            } => {
+                if *index >= 8 {
+                    return Err(AirError::Lower(format!(
+                        "fragment color input attachment index {index} out of range (max 8)"
+                    )));
+                }
+                if !used_color_inputs.insert(*index) {
+                    return Err(AirError::Lower(format!(
+                        "duplicate fragment color input attachment index {index}"
+                    )));
+                }
+                let root = RootId(root_seq);
+                root_seq += 1;
+                let is_int = param_ty.is_some_and(|t| is_air_int_scalar_or_vec(air, t));
+                let is_signed = is_int && is_signed_metal_type_name(arg_type_name);
+                let binding_idx = INPUT_ATT_BIND_BASE + *index;
+                graphics.color_inputs.push(LirColorInputMeta {
+                    root,
+                    index: *index,
+                    group: bind_group,
+                    binding: binding_idx,
+                    is_signed,
+                    is_int,
+                    name: arg_name.clone(),
+                    type_name: arg_type_name.clone(),
+                });
                 if i < entry_param_kinds.len() {
-                    entry_param_kinds[i] = LirParamKind::RenderTargetInput { index: *index };
+                    entry_param_kinds[i] = LirParamKind::RenderTargetInput {
+                        index: *index,
+                        root,
+                        is_signed,
+                        is_int,
+                    };
                 }
             }
             ShaderArgKind::Unused => {
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::DisabledFc;
                 }
+                if param_ty.is_some_and(|t| matches!(air.get_type(t), Ok(AirType::Pointer { .. }))) {
+                    entry_ptr_meta.insert(
+                        arg_val_id,
+                        TrackedPtrMeta {
+                            space: PtrSpace::Null,
+                            root: PtrRoot::DisabledFc,
+                            access: PtrAccess::ReadOnly,
+                            const_offset: Some(0),
+                        },
+                    );
+                }
             }
         }
     }
 
-    let referenced = collect_referenced_module_values(air, &prepared.entry, &prepared.helpers);
     let mut gv_roots = HashMap::new();
+    // Bind referenced `!air.sampler_states` constexpr sampler globals to free sampler slots.
+    let mut next_cs_slot = 0u32;
+    for cs in &entry_meta.constexpr_samplers {
+        if !gscan.used_samplers.contains(&cs.global_val_id) {
+            continue;
+        }
+        while used_samp_slots.contains(&next_cs_slot) {
+            next_cs_slot += 1;
+        }
+        if next_cs_slot >= 16 {
+            return Err(AirError::Lower(
+                "constexpr sampler allocation exceeded 16 sampler slots".to_string(),
+            ));
+        }
+        let slot = next_cs_slot;
+        used_samp_slots.insert(slot);
+        next_cs_slot += 1;
+        let root = RootId(root_seq);
+        root_seq += 1;
+        let binding_idx = SAMP_BIND_BASE + slot;
+        let comparison = gscan.comparison_samplers.contains(&cs.global_val_id);
+        register_binding(LirBinding {
+            root,
+            group: bind_group,
+            binding: binding_idx,
+            space: PtrSpace::Sampler,
+            read_only: true,
+            atomic: false,
+            elem_kind: StorageElemKind::U32,
+            immediate_bytes: None,
+            push_ssbo_eligible: false,
+        })?;
+        graphics.samplers.push(LirSamplerMeta {
+            root,
+            group: bind_group,
+            binding: binding_idx,
+            metal_slot: slot,
+            comparison,
+            is_constexpr: true,
+            state: cs.state,
+            name: cs.name.clone(),
+        });
+        gv_roots.insert(cs.global_val_id, root);
+        entry_ptr_meta.insert(
+            cs.global_val_id,
+            TrackedPtrMeta {
+                space: PtrSpace::Sampler,
+                root: PtrRoot::Arg(root),
+                access: PtrAccess::ReadOnly,
+                const_offset: Some(0),
+            },
+        );
+    }
+
+    let referenced = collect_referenced_module_values(air, &prepared.entry, &prepared.helpers);
     for (&gv_id, fc) in &fc_map {
         if referenced.contains(&gv_id) {
             used_fc_ids.insert(fc.spec_id);
@@ -839,14 +1109,38 @@ pub fn lower_air_to_lir(
 
     let mut state = LirLowerState {
         air,
+        stage: entry_meta.stage,
         pointer_model: options.pointer_model,
         gv_roots,
         select_roots: Vec::new(),
         type_cache: LirTypeCache::default(),
     };
 
+    let ret_air_fields: Vec<TypeId> = match air.get_type(prepared.entry.ret_ty) {
+        Ok(AirType::Struct { fields, .. }) => fields.clone(),
+        Ok(AirType::Void) | Err(_) => Vec::new(),
+        Ok(_) => vec![prepared.entry.ret_ty],
+    };
+    let v_varyings: Vec<&VaryingMeta> = entry_meta
+        .outputs
+        .iter()
+        .filter_map(|o| match &o.kind {
+            StageOutputKind::VertexVarying(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    let v_locations = assign_varying_locations(v_varyings.into_iter(), &options.varying_locations);
+    let mut v_cursor = 0usize;
+
     let mut stage_outputs = Vec::new();
     for out_meta in &entry_meta.outputs {
+        let v_loc_for_this = if matches!(out_meta.kind, StageOutputKind::VertexVarying(_)) {
+            let l = v_locations[v_cursor];
+            v_cursor += 1;
+            Some(l)
+        } else {
+            None
+        };
         if let Some(pred_gv) = out_meta.fc_predicate_global {
             if let Some(fc) = fc_map.get(&pred_gv) {
                 used_fc_ids.insert(fc.spec_id);
@@ -860,9 +1154,94 @@ pub fn lower_air_to_lir(
                 continue;
             }
         }
+        let fty = ret_air_fields.get(out_meta.field_index).copied();
+        let mut assigned_loc = None;
+        let mut is_bool = false;
+        let mut is_signed = false;
+        let mut wrap_scalar_array = false;
+        let mut eff_kind = out_meta.kind.clone();
+        match &out_meta.kind {
+            StageOutputKind::Layer => {
+                graphics.uses_layer = true;
+            }
+            StageOutputKind::ClipDistance { count } => {
+                if !options.has_clip_distance {
+                    return Err(AirError::Unsupported(
+                        "vertex [[clip_distance]] requires caps.has_clip_distance".to_string(),
+                    ));
+                }
+                let (eff_count, is_scalar) = match fty.and_then(|t| air.get_type(t).ok()) {
+                    Some(AirType::Array { len, .. }) => (*len as u32, false),
+                    _ => ((*count).max(1), true),
+                };
+                if eff_count == 0 || eff_count > 8 {
+                    return Err(AirError::Lower(format!(
+                        "clip_distance count {eff_count} out of Vulkan range 1..=8"
+                    )));
+                }
+                graphics.clip_distance_count = eff_count;
+                wrap_scalar_array = is_scalar;
+                eff_kind = StageOutputKind::ClipDistance { count: eff_count };
+            }
+            StageOutputKind::VertexVarying(vm) => {
+                let loc = v_loc_for_this.expect("varying location computed");
+                let is_int = fty.is_some_and(|t| is_air_int_scalar_or_vec(air, t));
+                is_bool = fty.is_some_and(|t| is_air_bool_scalar_or_vec(air, t));
+                let eff_interp = if is_int || is_bool {
+                    InterpolationMode::Flat
+                } else {
+                    vm.interpolation
+                };
+                assigned_loc = Some(loc);
+                graphics.varyings.push(LirVaryingInfo {
+                    user_tag: vm.user_tag.clone(),
+                    name: vm.arg_name.clone(),
+                    location: loc,
+                    interpolation: eff_interp,
+                    sampling: vm.sampling,
+                    is_bool,
+                    is_int,
+                    type_name: vm.arg_type_name.clone(),
+                });
+            }
+            StageOutputKind::RenderTarget {
+                index,
+                dual_source_index,
+                arg_type_name,
+                arg_name,
+            } => {
+                is_bool = fty.is_some_and(|t| is_air_bool_scalar_or_vec(air, t));
+                is_signed = !is_bool && is_signed_metal_type_name(arg_type_name);
+                assigned_loc = Some(*index);
+                graphics.color_outputs.push(LirColorOutputInfo {
+                    location: *index,
+                    dual_source_index: *dual_source_index,
+                    name: arg_name.clone(),
+                    type_name: arg_type_name.clone(),
+                    is_bool,
+                    is_signed,
+                });
+            }
+            StageOutputKind::FragDepth => {
+                graphics.writes_depth = true;
+            }
+            StageOutputKind::FragStencil => {
+                graphics.writes_stencil = true;
+                if !options.allow_stencil_export {
+                    return Err(AirError::Unsupported(
+                        "fragment [[stencil]] export requires caps.has_stencil_export".to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
         stage_outputs.push(LirStageOutput {
             field_index: out_meta.field_index,
-            kind: out_meta.kind.clone(),
+            kind: eff_kind,
+            location: assigned_loc,
+            is_bool,
+            is_signed,
+            wrap_scalar_array,
         });
     }
 
@@ -900,7 +1279,11 @@ pub fn lower_air_to_lir(
         let (h_align4, _) = compute_ptr_align4(air, hf, &h_defs, true, &empty_hints);
         let mut h_ptr_meta = HashMap::new();
         for (&gv_id, &meta) in &entry_ptr_meta {
-            if matches!(meta.root, PtrRoot::Global(_) | PtrRoot::FuncConst(_)) {
+            if matches!(
+                meta.root,
+                PtrRoot::Global(_) | PtrRoot::FuncConst(_)
+            ) || meta.space == PtrSpace::Sampler
+            {
                 h_ptr_meta.insert(gv_id, meta);
             }
         }
@@ -967,6 +1350,7 @@ pub fn lower_air_to_lir(
         bindings,
         tg_slots,
         stage_outputs,
+        graphics,
         globals,
         select_roots: state.select_roots,
         immediate_slot,

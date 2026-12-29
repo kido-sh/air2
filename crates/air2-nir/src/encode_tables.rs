@@ -349,8 +349,8 @@ pub(crate) fn encode_subgroup(k: LirSubgroupKind) -> u16 {
     }
 }
 
-pub(crate) fn encode_math(op: LirMathOp) -> u16 {
-    match op {
+pub(crate) fn encode_math(op: LirMathOp) -> Result<u16, AirError> {
+    let code = match op {
         LirMathOp::FAbs => 0,
         LirMathOp::SAbs => 1,
         LirMathOp::FSign => 2,
@@ -421,7 +421,13 @@ pub(crate) fn encode_math(op: LirMathOp) -> u16 {
         LirMathOp::Mul24 => 67,
         LirMathOp::MulHiS => 68,
         LirMathOp::MulHiU => 69,
-    }
+        other => {
+            return Err(AirError::Unsupported(format!(
+                "math op {other:?} is unsupported in AIRN v1 compute"
+            )));
+        }
+    };
+    Ok(code)
 }
 
 pub(crate) fn write_u32(out: &mut Vec<u8>, v: u32) {

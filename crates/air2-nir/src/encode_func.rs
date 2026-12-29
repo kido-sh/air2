@@ -885,9 +885,10 @@ impl<'a> FuncEncCtx<'a> {
                 }
                 let ty_id = self.types.intern(ty);
                 let ssa = self.alloc_ssa_for(*result, ty);
+                let subop = encode_math(*op)?;
                 self.insts.push(EncInst {
                     opcode: AIRN_OP_MATH,
-                    subop: encode_math(*op),
+                    subop,
                     result_ssa: ssa,
                     type_id: ty_id,
                     extra: eargs,
@@ -1337,7 +1338,14 @@ impl<'a> FuncEncCtx<'a> {
                 });
                 Ok(())
             }
-            LirInst::Discard | LirInst::Call { .. } => Err(AirError::Unsupported(format!(
+            LirInst::Discard
+            | LirInst::Call { .. }
+            | LirInst::Derivative { .. }
+            | LirInst::TexSample { .. }
+            | LirInst::TexRead { .. }
+            | LirInst::TexWrite { .. }
+            | LirInst::TexQuery { .. }
+            | LirInst::SaturatingCast { .. } => Err(AirError::Unsupported(format!(
                 "instruction {inst:?} is unsupported in AIRN v1 compute"
             ))),
         }

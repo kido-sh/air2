@@ -12,20 +12,25 @@ use air2_core::error::AirError;
 use air2_core::graphics_ir::ShaderStageKind;
 use air2_core::{BDA_GFX_FRAG_SSBO_BASE, BDA_SET_PUSH_SSBO};
 use air2_lower::{
-    lir_type_layout, AirLowerOptions, LirBinding, LirBlock, LirFunc, LirInst, LirParamKind,
-    LirProgram, LirType, LirValId, LocalId, PtrSpace, RootId, StorageElemKind,
+    AirLowerOptions, LirBinding, LirBlock, LirFunc, LirInst, LirParamKind, LirProgram, LirType,
+    LirValId, LocalId, PtrSpace, RootId, StorageElemKind,
 };
 
-use crate::emit_helpers::{serialize_lir_const_words, spv_inst_def_id};
+use crate::emit_helpers::spv_inst_def_id;
+use crate::graphics::StageOutputPlan;
+use crate::helpers::HelperSpecKey;
+use crate::ops_ext::serialize_lir_const_words;
 use crate::push_ssbo::declare_push_ssbo_var;
 use crate::root_block::{LoadedPushRoot, RootPushBlock};
 use crate::spv::{
-    push_inst, Id, SpvBuilder, BI_WORKGROUP_SIZE, DEC_BUILTIN, OP_BRANCH, OP_BRANCH_CONDITIONAL,
-    OP_COMPOSITE_EXTRACT, OP_COMPOSITE_INSERT, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD,
-    OP_LOOP_MERGE, OP_RETURN, OP_SELECT, OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_UNREACHABLE,
-    OP_VARIABLE, OP_VECTOR_EXTRACT_DYNAMIC, OP_VECTOR_INSERT_DYNAMIC, OP_VECTOR_SHUFFLE,
-    SC_FUNCTION, SC_PRIVATE, SC_WORKGROUP,
+    push_inst, Id, SpvBuilder, BI_WORKGROUP_SIZE, DEC_BUILTIN, EXEC_MODE_EARLY_FRAGMENT_TESTS,
+    EXEC_MODE_ORIGIN_UPPER_LEFT, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GLCOMPUTE, EXEC_MODEL_VERTEX,
+    OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_EXTRACT, OP_COMPOSITE_INSERT, OP_FUNCTION,
+    OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_LOOP_MERGE, OP_RETURN, OP_RETURN_VALUE, OP_SELECT,
+    OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_UNREACHABLE, OP_VECTOR_EXTRACT_DYNAMIC,
+    OP_VECTOR_INSERT_DYNAMIC, OP_VECTOR_SHUFFLE, SC_PRIVATE, SC_WORKGROUP,
 };
+use crate::textures::{declare_textures_and_samplers, DeclaredSampler, DeclaredTexture};
 
 /// Tracked pointer value in `air2-spirv`.
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +72,14 @@ pub(crate) enum SpvPtrVal {
         offset: Id,
         candidates_idx: u32,
     },
+    Texture {
+        var_id: Id,
+        tex_idx: u32,
+    },
+    Sampler {
+        var_id: Id,
+        samp_idx: u32,
+    },
     Null,
 }
 
@@ -101,7 +114,7 @@ pub(crate) enum PhiSlot {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LoopTargets {
+pub(crate) struct LoopTargets {
     cont_lbl: Id,
     merge_lbl: Id,
 }
@@ -127,6 +140,8 @@ pub(crate) struct StructOffsetEntry {
 
 pub(crate) struct FuncEmitCtx<'a> {
     pub(crate) b: &'a mut SpvBuilder,
+    pub(crate) program: &'a LirProgram,
+    pub(crate) stage: ShaderStageKind,
     pub(crate) caps: &'a TargetCaps,
     pub(crate) options: &'a AirLowerOptions,
     pub(crate) root_push: RootPushBlock,
@@ -143,22 +158,29 @@ pub(crate) struct FuncEmitCtx<'a> {
     pub(crate) val_map: HashMap<LirValId, Id>,
     pub(crate) val_types: HashMap<LirValId, LirType>,
     pub(crate) ptr_map: HashMap<LirValId, SpvPtrVal>,
+    pub(crate) agg_ptr_map: HashMap<(LirValId, Vec<u32>), SpvPtrVal>,
     pub(crate) tagged_ptr_sets: Vec<Vec<SpvPtrVal>>,
     pub(crate) escaped_val_vars: HashMap<LirValId, (Id, Id)>,
     pub(crate) val_def_scope: HashMap<LirValId, u32>,
     pub(crate) scope_stack: Vec<u32>,
-    next_scope_id: u32,
+    pub(crate) next_scope_id: u32,
     pub(crate) phi_slots: HashMap<LirValId, PhiSlot>,
     pub(crate) local_vars: HashMap<LocalId, (Id, u32)>,
     pub(crate) global_ptrs: HashMap<RootId, SpvPtrVal>,
+    pub(crate) module_global_val_ptrs: HashMap<LirValId, SpvPtrVal>,
+    pub(crate) root_resource_ptrs: HashMap<RootId, SpvPtrVal>,
+    pub(crate) textures: Vec<DeclaredTexture>,
+    pub(crate) samplers: Vec<DeclaredSampler>,
     pub(crate) builtin_vars: HashMap<AirBuiltin, Id>,
     pub(crate) fc_spec_ids: HashMap<u32, Id>,
+    pub(crate) emitted_helpers: HashMap<HelperSpecKey, Id>,
+    pub(crate) stage_outputs: StageOutputPlan,
     // Pointer-identity caches for Arc-shared composites; strong Arc handles are stored in values
     // so cached addresses remain valid for the entire FuncEmitCtx lifetime.
     pub(crate) spv_type_cache: HashMap<FastSpvTypePtr, (LirType, Id)>,
     pub(crate) struct_field_offsets: HashMap<StructOffsetKey, StructOffsetEntry>,
-    loop_stack: Vec<LoopTargets>,
-    block_terminated: bool,
+    pub(crate) loop_stack: Vec<LoopTargets>,
+    pub(crate) block_terminated: bool,
 }
 
 /// Emit a complete Vulkan 1.3 `PhysicalStorageBuffer64` SPIR-V binary from a canonical [`LirProgram`].
@@ -167,12 +189,6 @@ pub fn emit_spirv_bda_module(
     caps: &TargetCaps,
     options: &AirLowerOptions,
 ) -> Result<Vec<u32>, AirError> {
-    if program.stage != ShaderStageKind::Compute {
-        return Err(AirError::Unsupported(format!(
-            "direct SPIR-V BDA emitter currently supports compute shaders only (got {:?})",
-            program.stage
-        )));
-    }
     let entry_func = program
         .funcs
         .iter()
@@ -180,11 +196,15 @@ pub fn emit_spirv_bda_module(
         .ok_or_else(|| AirError::Lower("LIR program has no entry function".to_string()))?;
 
     let mut b = SpvBuilder::new(&program.entry_point);
+    b.set_exec_model(match program.stage {
+        ShaderStageKind::Compute => EXEC_MODEL_GLCOMPUTE,
+        ShaderStageKind::Vertex => EXEC_MODEL_VERTEX,
+        ShaderStageKind::Fragment => EXEC_MODEL_FRAGMENT,
+    });
     let ty_void = b.ty_void();
     let ty_u32 = b.ty_u32();
 
-    // Specialization constants for LocalSizeId (base, base+1, base+2) + optional TG pool (base+3).
-    // Automatically shift base above any colliding Metal function_constant SpecIds.
+    // Specialization constants for Compute LocalSizeId (base, base+1, base+2) + optional TG pool (base+3).
     let mut ls_base = caps.effective_local_size_spec_id_base();
     if program
         .function_constants
@@ -199,20 +219,28 @@ pub fn emit_spirv_bda_module(
             .unwrap_or(ls_base);
         ls_base = max_fc.saturating_add(1);
     }
-    let wg_def = [
-        program.workgroup_size[0].max(1),
-        program.workgroup_size[1].max(1),
-        program.workgroup_size[2].max(1),
-    ];
-    let spec_lx = b.spec_const_u32(ls_base, wg_def[0]);
-    let spec_ly = b.spec_const_u32(ls_base + 1, wg_def[1]);
-    let spec_lz = b.spec_const_u32(ls_base + 2, wg_def[2]);
-    let ty_uv3 = b.ty_vec(ty_u32, 3);
-    let workgroup_size_const = b.spec_const_composite(ty_uv3, &[spec_lx, spec_ly, spec_lz]);
-    b.decorate(workgroup_size_const, DEC_BUILTIN, &[BI_WORKGROUP_SIZE]);
+    let (compute_local_ids, workgroup_size_const) = if program.stage == ShaderStageKind::Compute {
+        let wg_def = [
+            program.workgroup_size[0].max(1),
+            program.workgroup_size[1].max(1),
+            program.workgroup_size[2].max(1),
+        ];
+        let spec_lx = b.spec_const_u32(ls_base, wg_def[0]);
+        let spec_ly = b.spec_const_u32(ls_base + 1, wg_def[1]);
+        let spec_lz = b.spec_const_u32(ls_base + 2, wg_def[2]);
+        let ty_uv3 = b.ty_vec(ty_u32, 3);
+        let wg_const = b.spec_const_composite(ty_uv3, &[spec_lx, spec_ly, spec_lz]);
+        b.decorate(wg_const, DEC_BUILTIN, &[BI_WORKGROUP_SIZE]);
+        (Some((spec_lx, spec_ly, spec_lz)), wg_const)
+    } else {
+        (None, 0)
+    };
 
-    // PushConstant Root Block descriptor.
-    let root_push = RootPushBlock::declare(&mut b);
+    // PushConstant Root Block descriptor (offset 0 Compute/Vertex, offset 16 Fragment).
+    let root_push = RootPushBlock::declare_for_stage(&mut b, program.stage);
+
+    // Declare Set 2 textures and samplers.
+    let (textures, samplers, root_resource_ptrs) = declare_textures_and_samplers(&mut b, program, caps);
 
     // Dynamic threadgroup shared memory pool (single workgroup u32 array sized by power-of-two SpecId).
     let (dyn_tg_var, dyn_tg_total_words, dyn_tg_default_bytes) = if !program.tg_slots.is_empty() {
@@ -279,7 +307,15 @@ pub fn emit_spirv_bda_module(
     let fn_ty = b.ty_func(ty_void, &[]);
     let entry_fn_id = b.alloc_id();
     b.set_entry_func(entry_fn_id);
-    b.set_local_size_id(entry_fn_id, spec_lx, spec_ly, spec_lz);
+    if let Some((spec_lx, spec_ly, spec_lz)) = compute_local_ids {
+        b.set_local_size_id(entry_fn_id, spec_lx, spec_ly, spec_lz);
+    }
+    if program.stage == ShaderStageKind::Fragment {
+        b.add_exec_mode(entry_fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT, &[]);
+        if program.graphics.early_fragment_tests {
+            b.add_exec_mode(entry_fn_id, EXEC_MODE_EARLY_FRAGMENT_TESTS, &[]);
+        }
+    }
     b.name(entry_fn_id, &program.entry_point);
 
     let mut vars = Vec::new();
@@ -305,8 +341,11 @@ pub fn emit_spirv_bda_module(
         tg_fallback_cursor = tg_fallback_cursor.saturating_add(s.alloc_bytes);
     }
 
+    let module_global_val_ptrs = global_val_ptrs.clone();
     let mut ctx = FuncEmitCtx {
         b: &mut b,
+        program,
+        stage: program.stage,
         caps,
         options,
         root_push,
@@ -321,6 +360,7 @@ pub fn emit_spirv_bda_module(
         val_map: HashMap::new(),
         val_types: HashMap::new(),
         ptr_map: global_val_ptrs,
+        agg_ptr_map: HashMap::new(),
         tagged_ptr_sets: vec![Vec::new()],
         escaped_val_vars: HashMap::new(),
         val_def_scope: HashMap::new(),
@@ -329,15 +369,23 @@ pub fn emit_spirv_bda_module(
         phi_slots: HashMap::new(),
         local_vars: HashMap::new(),
         global_ptrs,
+        module_global_val_ptrs,
+        root_resource_ptrs,
+        textures,
+        samplers,
         builtin_vars: HashMap::new(),
         fc_spec_ids: HashMap::new(),
+        emitted_helpers: HashMap::new(),
+        stage_outputs: StageOutputPlan::default(),
         spv_type_cache: HashMap::new(),
         struct_field_offsets: HashMap::new(),
         loop_stack: Vec::new(),
         block_terminated: false,
     };
 
-    // Seed entry parameters (builtins, buffer BDA descriptors, dynamic TG slots).
+    ctx.stage_outputs = ctx.setup_stage_outputs(program, entry_func, entry_fn_id)?;
+
+    // Seed entry parameters (builtins, stage I/O, textures/samplers, buffers, dynamic TG slots).
     for param in &entry_func.params {
         ctx.val_types.insert(param.value, param.ty.clone());
         match &param.kind {
@@ -345,8 +393,47 @@ pub fn emit_spirv_bda_module(
                 let v = ctx.emit_read_builtin(*bi, &param.ty)?;
                 ctx.val_map.insert(param.value, v);
             }
+            LirParamKind::VertexInput {
+                location,
+                is_bool,
+                is_signed,
+            } => {
+                let v = ctx.seed_vertex_input(*location, &param.ty, *is_bool, *is_signed)?;
+                ctx.val_map.insert(param.value, v);
+            }
+            LirParamKind::FragmentInput {
+                location,
+                interpolation,
+                sampling,
+                is_bool,
+                is_int,
+                unused,
+                ..
+            } => {
+                let v = ctx.seed_fragment_input(
+                    *location,
+                    *interpolation,
+                    *sampling,
+                    &param.ty,
+                    *is_bool,
+                    *is_int,
+                    *unused,
+                )?;
+                ctx.val_map.insert(param.value, v);
+            }
+            LirParamKind::RenderTargetInput {
+                index,
+                is_signed,
+                is_int,
+                ..
+            } => {
+                let v = ctx.seed_render_target_input(*index, &param.ty, *is_signed, *is_int)?;
+                ctx.val_map.insert(param.value, v);
+            }
             LirParamKind::Binding(root) => {
-                if let Some(bind) = root_to_binding.get(root).copied() {
+                if let Some(&rp) = ctx.root_resource_ptrs.get(root) {
+                    ctx.ptr_map.insert(param.value, rp);
+                } else if let Some(bind) = root_to_binding.get(root).copied() {
                     if bind.push_ssbo_eligible && ctx.caps.has_robust_buffer_access2 {
                         let set0_binding = if program.stage == ShaderStageKind::Fragment {
                             BDA_GFX_FRAG_SSBO_BASE + bind.binding
@@ -415,7 +502,13 @@ pub fn emit_spirv_bda_module(
                 );
             }
             LirParamKind::DisabledFc => {
-                ctx.ptr_map.insert(param.value, SpvPtrVal::Null);
+                if matches!(param.ty, LirType::Ptr { .. }) {
+                    ctx.ptr_map.insert(param.value, SpvPtrVal::Null);
+                } else {
+                    let spv_ty = ctx.lower_type(&param.ty)?;
+                    let z = ctx.b.const_null(spv_ty);
+                    ctx.val_map.insert(param.value, z);
+                }
             }
             _ => {
                 let spv_ty = ctx.lower_type(&param.ty)?;
@@ -434,7 +527,7 @@ pub fn emit_spirv_bda_module(
     // Emit structured function body.
     ctx.emit_blocks(&entry_func.blocks)?;
     if !ctx.block_terminated {
-        push_inst(&mut ctx.body, OP_RETURN, &[]);
+        ctx.emit_stage_return(None)?;
     }
 
     // Assemble function words: OpFunction + entry label + OpVariables + body + OpFunctionEnd.
@@ -532,170 +625,11 @@ impl<'a> FuncEmitCtx<'a> {
         }
     }
 
-    fn preallocate_allocas_and_phis(
-        &mut self,
-        blocks: &[LirBlock],
-        push_ssbo_phis: &HashMap<LirValId, (Id, bool, StorageElemKind)>,
-    ) -> Result<(), AirError> {
-        for bb in blocks {
-            for inst in &bb.insts {
-                match inst {
-                    LirInst::Alloca {
-                        result,
-                        local,
-                        elem_ty,
-                        count,
-                    } => {
-                        let (es, _) = lir_type_layout(elem_ty);
-                        let n = self.const_u32_val(*count).unwrap_or(1).max(1);
-                        let byte_size = es.saturating_mul(n).max(4);
-                        let words = byte_size.div_ceil(4).max(1);
-                        let ty_u32 = self.b.ty_u32();
-                        let c_len = self.b.const_u32(words);
-                        let arr_ty = self.b.ty_array(ty_u32, c_len);
-                        let ptr_fn = self.b.ty_ptr(SC_FUNCTION, arr_ty);
-                        let var_id = self.b.alloc_id();
-                        push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn, var_id, SC_FUNCTION]);
-                        self.local_vars.insert(*local, (var_id, byte_size));
-                        let c0 = self.b.const_u32(0);
-                        self.ptr_map.insert(
-                            *result,
-                            SpvPtrVal::Local {
-                                var_id,
-                                byte_size,
-                                offset: c0,
-                            },
-                        );
-                    }
-                    LirInst::Phi { result, ty, .. } => {
-                        self.val_types.insert(*result, ty.clone());
-                        if let LirType::Ptr { space } = ty {
-                            let use_buf_ptr = match space {
-                                PtrSpace::Device => true,
-                                PtrSpace::Constant => !self.phi_uses_private_const(*result),
-                                _ => false,
-                            };
-                            let slot = if let Some(&(var_id, read_only, elem_kind)) =
-                                push_ssbo_phis.get(result)
-                            {
-                                let ty_u64 = self.b.ty_u64();
-                                let p64 = self.b.ty_ptr(SC_FUNCTION, ty_u64);
-                                let v_off = self.b.alloc_id();
-                                let z64 = self.b.const_u64(0);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p64, v_off, SC_FUNCTION]);
-                                push_inst(&mut self.body, OP_STORE, &[v_off, z64]);
-                                PhiSlot::PushSsboPtr {
-                                    var_id,
-                                    read_only,
-                                    elem_kind,
-                                    v_off,
-                                }
-                            } else if use_buf_ptr {
-                                let ty_u64 = self.b.ty_u64();
-                                let ty_u32 = self.b.ty_u32();
-                                let p64 = self.b.ty_ptr(SC_FUNCTION, ty_u64);
-                                let p32 = self.b.ty_ptr(SC_FUNCTION, ty_u32);
-                                let v_va = self.b.alloc_id();
-                                let v_len = self.b.alloc_id();
-                                let v_acc = self.b.alloc_id();
-                                let v_off = self.b.alloc_id();
-                                let z64 = self.b.const_u64(0);
-                                let z32 = self.b.const_u32(0);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p64, v_va, SC_FUNCTION]);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p64, v_len, SC_FUNCTION]);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p32, v_acc, SC_FUNCTION]);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p64, v_off, SC_FUNCTION]);
-                                push_inst(&mut self.body, OP_STORE, &[v_va, z64]);
-                                push_inst(&mut self.body, OP_STORE, &[v_len, z64]);
-                                push_inst(&mut self.body, OP_STORE, &[v_acc, z32]);
-                                push_inst(&mut self.body, OP_STORE, &[v_off, z64]);
-                                PhiSlot::BufferPtr {
-                                    v_va,
-                                    v_len,
-                                    v_acc,
-                                    v_off,
-                                }
-                            } else if *space == PtrSpace::Workgroup
-                                && self.dyn_tg_var.is_some()
-                                && !self.global_ptrs.values().any(|gp| {
-                                    matches!(gp, SpvPtrVal::StaticWg { .. })
-                                })
-                            {
-                                let ty_u32 = self.b.ty_u32();
-                                let p32 = self.b.ty_ptr(SC_FUNCTION, ty_u32);
-                                let v_base = self.b.alloc_id();
-                                let v_len = self.b.alloc_id();
-                                let v_off = self.b.alloc_id();
-                                let z32 = self.b.const_u32(0);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p32, v_base, SC_FUNCTION]);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p32, v_len, SC_FUNCTION]);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p32, v_off, SC_FUNCTION]);
-                                push_inst(&mut self.body, OP_STORE, &[v_base, z32]);
-                                push_inst(&mut self.body, OP_STORE, &[v_len, z32]);
-                                push_inst(&mut self.body, OP_STORE, &[v_off, z32]);
-                                PhiSlot::DynTgPtr {
-                                    v_base,
-                                    v_len,
-                                    v_off,
-                                }
-                            } else {
-                                let ty_u32 = self.b.ty_u32();
-                                let p32 = self.b.ty_ptr(SC_FUNCTION, ty_u32);
-                                let v_tag = self.b.alloc_id();
-                                let v_off = self.b.alloc_id();
-                                let c_none = self.b.const_u32(u32::MAX);
-                                let z32 = self.b.const_u32(0);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p32, v_tag, SC_FUNCTION]);
-                                push_inst(&mut self.vars, OP_VARIABLE, &[p32, v_off, SC_FUNCTION]);
-                                push_inst(&mut self.body, OP_STORE, &[v_tag, c_none]);
-                                push_inst(&mut self.body, OP_STORE, &[v_off, z32]);
-                                PhiSlot::TaggedPtr {
-                                    v_tag,
-                                    v_off,
-                                    candidates_idx: 0,
-                                }
-                            };
-                            self.phi_slots.insert(*result, slot);
-                        } else {
-                            let spv_ty = self.lower_type(ty)?;
-                            let ptr_fn = self.b.ty_ptr(SC_FUNCTION, spv_ty);
-                            let var_id = self.b.alloc_id();
-                            push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn, var_id, SC_FUNCTION]);
-                            let c0 = self.b.const_null(spv_ty);
-                            push_inst(&mut self.body, OP_STORE, &[var_id, c0]);
-                            self.phi_slots
-                                .insert(*result, PhiSlot::Value { var_id, spv_ty });
-                        }
-                    }
-                    LirInst::If {
-                        then_blocks,
-                        else_blocks,
-                        ..
-                    } => {
-                        self.preallocate_allocas_and_phis(then_blocks, push_ssbo_phis)?;
-                        self.preallocate_allocas_and_phis(else_blocks, push_ssbo_phis)?;
-                    }
-                    LirInst::Switch {
-                        cases,
-                        default_blocks,
-                        ..
-                    } => {
-                        for (_, cb) in cases {
-                            self.preallocate_allocas_and_phis(cb, push_ssbo_phis)?;
-                        }
-                        self.preallocate_allocas_and_phis(default_blocks, push_ssbo_phis)?;
-                    }
-                    LirInst::Loop { body, .. } => {
-                        self.preallocate_allocas_and_phis(body, push_ssbo_phis)?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
+    pub(crate) fn is_terminated(&self) -> bool {
+        self.block_terminated
     }
 
-    fn emit_blocks(&mut self, blocks: &[LirBlock]) -> Result<(), AirError> {
+    pub(crate) fn emit_blocks(&mut self, blocks: &[LirBlock]) -> Result<(), AirError> {
         for bb in blocks {
             if self.block_terminated {
                 break;
@@ -726,113 +660,27 @@ impl<'a> FuncEmitCtx<'a> {
         Ok(())
     }
 
-    fn emit_phi_copies(&mut self, insts: &[LirInst]) -> Result<(), AirError> {
-        enum Pending {
-            Val(Id, Id),
-            Buf(Id, Id, Id, Id, Id, Id, Id, Id),
-            Tg(Id, Id, Id, Id, Id, Id),
-            Tagged(Id, Id, Id, Id),
-        }
-        let mut pending = Vec::with_capacity(insts.len());
-        for inst in insts {
-            let LirInst::PhiCopy { dst, src } = *inst else {
-                continue;
-            };
-            let Some(&slot) = self.phi_slots.get(&dst) else {
-                continue;
-            };
-            match slot {
-                PhiSlot::Value { var_id, .. } => {
-                    let sv = self.eval_val(src)?;
-                    pending.push(Pending::Val(var_id, sv));
-                }
-                PhiSlot::PushSsboPtr { v_off, .. } => {
-                    let p = self.resolve_ptr_val(src)?;
-                    let off = if let SpvPtrVal::PushSsbo { offset, .. } = p {
-                        offset
-                    } else {
-                        self.b.const_u64(0)
-                    };
-                    pending.push(Pending::Val(v_off, off));
-                }
-                PhiSlot::BufferPtr {
-                    v_va,
-                    v_len,
-                    v_acc,
-                    v_off,
-                } => {
-                    let p = self.resolve_ptr_val(src)?;
-                    if let SpvPtrVal::Buffer {
-                        base_va,
-                        byte_len,
-                        access,
-                        offset,
-                    } = p
-                    {
-                        pending.push(Pending::Buf(
-                            v_va, v_len, v_acc, v_off, base_va, byte_len, access, offset,
-                        ));
-                    } else {
-                        let z64 = self.b.const_u64(0);
-                        let z32 = self.b.const_u32(0);
-                        pending.push(Pending::Buf(v_va, v_len, v_acc, v_off, z64, z64, z32, z64));
-                    }
-                }
-                PhiSlot::DynTgPtr {
-                    v_base,
-                    v_len,
-                    v_off,
-                } => {
-                    let p = self.resolve_ptr_val(src)?;
-                    if let SpvPtrVal::DynTg {
-                        tg_base,
-                        tg_len,
-                        offset,
-                    } = p
-                    {
-                        pending.push(Pending::Tg(v_base, v_len, v_off, tg_base, tg_len, offset));
-                    } else {
-                        let z32 = self.b.const_u32(0);
-                        pending.push(Pending::Tg(v_base, v_len, v_off, z32, z32, z32));
-                    }
-                }
-                PhiSlot::TaggedPtr { v_tag, v_off, .. } => {
-                    let p = self.resolve_ptr_val(src)?;
-                    let (tag_id, off_id) = self.encode_tagged_pair(p);
-                    pending.push(Pending::Tagged(v_tag, v_off, tag_id, off_id));
-                }
-            }
-        }
-        for p in pending {
-            match p {
-                Pending::Val(var, val) => {
-                    push_inst(&mut self.body, OP_STORE, &[var, val]);
-                }
-                Pending::Tagged(v_tag, v_off, tag, off) => {
-                    push_inst(&mut self.body, OP_STORE, &[v_tag, tag]);
-                    push_inst(&mut self.body, OP_STORE, &[v_off, off]);
-                }
-                Pending::Buf(v_va, v_len, v_acc, v_off, va, len, acc, off) => {
-                    push_inst(&mut self.body, OP_STORE, &[v_va, va]);
-                    push_inst(&mut self.body, OP_STORE, &[v_len, len]);
-                    push_inst(&mut self.body, OP_STORE, &[v_acc, acc]);
-                    push_inst(&mut self.body, OP_STORE, &[v_off, off]);
-                }
-                Pending::Tg(v_b, v_l, v_o, b_id, l_id, o_id) => {
-                    push_inst(&mut self.body, OP_STORE, &[v_b, b_id]);
-                    push_inst(&mut self.body, OP_STORE, &[v_l, l_id]);
-                    push_inst(&mut self.body, OP_STORE, &[v_o, o_id]);
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn emit_inst(&mut self, inst: &LirInst) -> Result<(), AirError> {
         match inst {
             LirInst::Nop | LirInst::Alloca { .. } => Ok(()),
             LirInst::Const { result, ty, value } => {
                 self.val_types.insert(*result, ty.clone());
+                if matches!(ty, LirType::Ptr { .. }) {
+                    let p = match value {
+                        air2_lower::LirConst::GlobalAddr { root, byte_offset } => {
+                            if let Some(&gp) = self.global_ptrs.get(root) {
+                                self.offset_ptr_const(&gp, *byte_offset)
+                            } else if let Some(&rp) = self.root_resource_ptrs.get(root) {
+                                rp
+                            } else {
+                                SpvPtrVal::Null
+                            }
+                        }
+                        _ => SpvPtrVal::Null,
+                    };
+                    self.ptr_map.insert(*result, p);
+                    return Ok(());
+                }
                 let v = self.lower_const(ty, value)?;
                 self.val_map.insert(*result, v);
                 Ok(())
@@ -880,6 +728,20 @@ impl<'a> FuncEmitCtx<'a> {
                 let src_ty = self.type_of_val(*operand);
                 let o = self.eval_val(*operand)?;
                 let v = self.emit_cast(ty, &src_ty, *op, o)?;
+                self.val_map.insert(*result, v);
+                Ok(())
+            }
+            LirInst::SaturatingCast {
+                result,
+                ty,
+                src_signed,
+                dst_signed,
+                operand,
+            } => {
+                self.val_types.insert(*result, ty.clone());
+                let src_ty = self.type_of_val(*operand);
+                let o = self.eval_val(*operand)?;
+                let v = self.emit_saturating_cast(ty, &src_ty, *src_signed, *dst_signed, o)?;
                 self.val_map.insert(*result, v);
                 Ok(())
             }
@@ -1128,6 +990,9 @@ impl<'a> FuncEmitCtx<'a> {
                 indices,
             } => {
                 self.val_types.insert(*result, ty.clone());
+                if self.propagate_extract_value_ptrs(*result, *agg, indices, ty) {
+                    return Ok(());
+                }
                 let spv_ty = self.lower_type(ty)?;
                 let av = self.eval_val(*agg)?;
                 let res = self.b.alloc_id();
@@ -1145,9 +1010,14 @@ impl<'a> FuncEmitCtx<'a> {
                 indices,
             } => {
                 self.val_types.insert(*result, ty.clone());
+                self.propagate_insert_value_ptrs(*result, *agg, *elem, indices);
                 let spv_ty = self.lower_type(ty)?;
                 let av = self.eval_val(*agg)?;
-                let ev = self.eval_val(*elem)?;
+                let ev = if self.ptr_map.contains_key(elem) && !self.val_map.contains_key(elem) {
+                    self.b.const_u64(0)
+                } else {
+                    self.eval_val(*elem)?
+                };
                 let res = self.b.alloc_id();
                 let mut ops = vec![spv_ty, res, ev, av];
                 ops.extend_from_slice(indices);
@@ -1436,8 +1306,21 @@ impl<'a> FuncEmitCtx<'a> {
                 }
                 Ok(())
             }
-            LirInst::Return { .. } => {
-                push_inst(&mut self.body, OP_RETURN, &[]);
+            LirInst::Return { val } => {
+                if self.func.is_entry {
+                    self.emit_stage_return(*val)?;
+                } else if matches!(self.func.ret_ty, LirType::Void) {
+                    push_inst(&mut self.body, OP_RETURN, &[]);
+                } else {
+                    let rv = match val {
+                        Some(v) => self.eval_val(*v)?,
+                        None => {
+                            let rty = self.lower_type(&self.func.ret_ty.clone())?;
+                            self.b.const_null(rty)
+                        }
+                    };
+                    push_inst(&mut self.body, OP_RETURN_VALUE, &[rv]);
+                }
                 self.block_terminated = true;
                 Ok(())
             }
@@ -1446,12 +1329,94 @@ impl<'a> FuncEmitCtx<'a> {
                 self.block_terminated = true;
                 Ok(())
             }
-            LirInst::Discard => Err(AirError::Unsupported(
-                "fragment discard is unsupported in compute SPIR-V BDA".to_string(),
-            )),
-            LirInst::Call { .. } => Err(AirError::Unsupported(
-                "non-inlined helper calls are not yet lowered in direct SPIR-V BDA".to_string(),
-            )),
+            LirInst::Discard => {
+                self.emit_discard()?;
+                self.block_terminated = true;
+                Ok(())
+            }
+            LirInst::Derivative {
+                result,
+                ty,
+                axis,
+                ctrl,
+                val,
+            } => {
+                self.val_types.insert(*result, ty.clone());
+                let v = self.emit_derivative(ty, *axis, *ctrl, *val)?;
+                self.val_map.insert(*result, v);
+                Ok(())
+            }
+            LirInst::TexSample {
+                result,
+                ty,
+                tex,
+                sampler,
+                coord,
+                array_index,
+                depth_ref,
+                const_offset,
+                lod,
+                gather_comp,
+                ..
+            } => {
+                let v = self.emit_tex_sample(
+                    ty,
+                    tex,
+                    sampler,
+                    *coord,
+                    *array_index,
+                    *depth_ref,
+                    const_offset.as_deref(),
+                    *lod,
+                    *gather_comp,
+                )?;
+                if let Some(r) = result {
+                    self.val_types.insert(*r, ty.clone());
+                    self.val_map.insert(*r, v);
+                }
+                Ok(())
+            }
+            LirInst::TexRead {
+                result,
+                ty,
+                tex,
+                coord,
+                array_index,
+                lod,
+                sample,
+                ..
+            } => {
+                let v = self.emit_tex_read(ty, tex, *coord, *array_index, *lod, *sample)?;
+                if let Some(r) = result {
+                    self.val_types.insert(*r, ty.clone());
+                    self.val_map.insert(*r, v);
+                }
+                Ok(())
+            }
+            LirInst::TexWrite {
+                tex,
+                coord,
+                array_index,
+                val,
+            } => self.emit_tex_write(tex, *coord, *array_index, *val),
+            LirInst::TexQuery {
+                result,
+                ty,
+                tex,
+                kind,
+                lod,
+            } => {
+                self.val_types.insert(*result, ty.clone());
+                let v = self.emit_tex_query(ty, tex, *kind, *lod)?;
+                self.val_map.insert(*result, v);
+                Ok(())
+            }
+            LirInst::Call {
+                result,
+                ty,
+                callee_idx,
+                args,
+            } => self.emit_helper_call(*callee_idx, *result, ty, args),
         }
     }
 }

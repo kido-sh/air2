@@ -10,6 +10,7 @@ use air2_core::error::AirError;
 use air2_lower::{func_const_to_lir_const, lir_type_layout, LirConst, LirType, LirValId, PtrRoot};
 
 use crate::emit::{FuncEmitCtx, SpvPtrVal, StructOffsetEntry, StructOffsetKey};
+use crate::ops_ext::f16_bits_to_f32;
 use crate::spv::{
     push_inst, Id, BI_GLOBAL_INVOCATION_ID, BI_LOCAL_INVOCATION_ID, BI_LOCAL_INVOCATION_INDEX,
     BI_NUM_SUBGROUPS, BI_NUM_WORKGROUPS, BI_SUBGROUP_ID, BI_SUBGROUP_LOCAL_INVOCATION_ID,
@@ -165,32 +166,6 @@ impl<'a> FuncEmitCtx<'a> {
                     offset: off,
                 })
             }
-            (
-                SpvPtrVal::StaticWg { .. }
-                | SpvPtrVal::PrivateConst { .. }
-                | SpvPtrVal::Local { .. }
-                | SpvPtrVal::DynTg { .. }
-                | SpvPtrVal::Tagged { .. }
-                | SpvPtrVal::Null,
-                SpvPtrVal::StaticWg { .. }
-                | SpvPtrVal::PrivateConst { .. }
-                | SpvPtrVal::Local { .. }
-                | SpvPtrVal::DynTg { .. }
-                | SpvPtrVal::Tagged { .. }
-                | SpvPtrVal::Null,
-            ) => {
-                let (tag_t, off_t) = self.encode_tagged_pair(pt);
-                let (tag_f, off_f) = self.encode_tagged_pair(pf);
-                let tag = self.b.alloc_id();
-                let off = self.b.alloc_id();
-                push_inst(&mut self.body, OP_SELECT, &[ty_u32, tag, cond, tag_t, tag_f]);
-                push_inst(&mut self.body, OP_SELECT, &[ty_u32, off, cond, off_t, off_f]);
-                Ok(SpvPtrVal::Tagged {
-                    tag,
-                    offset: off,
-                    candidates_idx: 0,
-                })
-            }
             (b @ SpvPtrVal::Buffer { .. }, SpvPtrVal::Null) => {
                 let z64 = self.b.const_u64(0);
                 let z32 = self.b.const_u32(0);
@@ -219,13 +194,47 @@ impl<'a> FuncEmitCtx<'a> {
                     b,
                 )
             }
-            _ => Err(AirError::Unsupported(
-                "incompatible pointer select across disjoint address spaces".to_string(),
-            )),
+            (
+                SpvPtrVal::StaticWg { .. }
+                | SpvPtrVal::PrivateConst { .. }
+                | SpvPtrVal::Local { .. }
+                | SpvPtrVal::DynTg { .. }
+                | SpvPtrVal::Buffer { .. }
+                | SpvPtrVal::PushSsbo { .. }
+                | SpvPtrVal::Texture { .. }
+                | SpvPtrVal::Sampler { .. }
+                | SpvPtrVal::Tagged { .. }
+                | SpvPtrVal::Null,
+                SpvPtrVal::StaticWg { .. }
+                | SpvPtrVal::PrivateConst { .. }
+                | SpvPtrVal::Local { .. }
+                | SpvPtrVal::DynTg { .. }
+                | SpvPtrVal::Buffer { .. }
+                | SpvPtrVal::PushSsbo { .. }
+                | SpvPtrVal::Texture { .. }
+                | SpvPtrVal::Sampler { .. }
+                | SpvPtrVal::Tagged { .. }
+                | SpvPtrVal::Null,
+            ) => {
+                let (tag_t, off_t) = self.encode_tagged_pair(pt);
+                let (tag_f, off_f) = self.encode_tagged_pair(pf);
+                let tag = self.b.alloc_id();
+                let off = self.b.alloc_id();
+                push_inst(&mut self.body, OP_SELECT, &[ty_u32, tag, cond, tag_t, tag_f]);
+                push_inst(&mut self.body, OP_SELECT, &[ty_u32, off, cond, off_t, off_f]);
+                Ok(SpvPtrVal::Tagged {
+                    tag,
+                    offset: off,
+                    candidates_idx: 0,
+                })
+            }
         }
     }
 
     pub(crate) fn emit_read_builtin(&mut self, bi: AirBuiltin, target_ty: &LirType) -> Result<Id, AirError> {
+        if let Some(v) = self.try_emit_graphics_builtin(bi, target_ty)? {
+            return Ok(v);
+        }
         let ty_u32 = self.b.ty_u32();
         let ty_uv3 = self.b.ty_vec(ty_u32, 3);
         let raw_val = if bi == AirBuiltin::GridSize {
@@ -555,7 +564,7 @@ impl<'a> FuncEmitCtx<'a> {
                 offset: self.emit_sat_add_u32_u64(offset, delta_u64),
                 candidates_idx,
             },
-            SpvPtrVal::Null => SpvPtrVal::Null,
+            SpvPtrVal::Null | SpvPtrVal::Texture { .. } | SpvPtrVal::Sampler { .. } => *ptr,
         }
     }
 
@@ -564,6 +573,11 @@ impl<'a> FuncEmitCtx<'a> {
             return Ok(p);
         }
         match lp.root {
+            PtrRoot::Arg(r) => {
+                if let Some(&rp) = self.root_resource_ptrs.get(&r) {
+                    return Ok(rp);
+                }
+            }
             PtrRoot::Global(r) => {
                 if let Some(&gp) = self.global_ptrs.get(&r) {
                     let off = lp.const_offset.unwrap_or(0);
@@ -601,6 +615,9 @@ impl<'a> FuncEmitCtx<'a> {
                 LirConst::GlobalAddr { root, byte_offset } => {
                     if let Some(&gp) = self.global_ptrs.get(root) {
                         return Ok(self.offset_ptr_const(&gp, *byte_offset));
+                    }
+                    if let Some(&rp) = self.root_resource_ptrs.get(root) {
+                        return Ok(rp);
                     }
                 }
                 _ => {}
@@ -704,6 +721,22 @@ impl<'a> FuncEmitCtx<'a> {
 
     pub(crate) fn lower_const(&mut self, ty: &LirType, c: &LirConst) -> Result<Id, AirError> {
         let spv_ty = self.lower_type(ty)?;
+        // Handle LLVM scalar splat constants typed as vectors (e.g. `<4 x float> splat(1.0)`).
+        if let LirType::Vec { elem, len } = ty {
+            if matches!(
+                c,
+                LirConst::Bool(_)
+                    | LirConst::Int { .. }
+                    | LirConst::F16(_)
+                    | LirConst::BF16(_)
+                    | LirConst::F32(_)
+                    | LirConst::F64(_)
+            ) {
+                let sc = self.lower_const(elem, c)?;
+                let elems = vec![sc; usize::from(*len)];
+                return Ok(self.b.const_composite(spv_ty, &elems));
+            }
+        }
         match c {
             LirConst::Null | LirConst::Undef => Ok(self.b.const_null(spv_ty)),
             LirConst::Bool(v) => Ok(self.b.const_bool(*v)),
@@ -769,123 +802,6 @@ impl<'a> FuncEmitCtx<'a> {
     }
 }
 
-pub(crate) fn serialize_lir_const_words(ty: &LirType, init: Option<&LirConst>, num_words: usize) -> Vec<u32> {
-    let mut bytes = vec![0u8; num_words * 4];
-    if let Some(c) = init {
-        write_const_bytes(ty, c, &mut bytes, 0);
-    }
-    let mut words = Vec::with_capacity(num_words);
-    for chunk in bytes.chunks_exact(4) {
-        words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    words
-}
-
-fn write_const_bytes(ty: &LirType, c: &LirConst, out: &mut [u8], off: usize) {
-    match c {
-        LirConst::Bool(v) => {
-            if off < out.len() {
-                out[off] = u8::from(*v);
-            }
-        }
-        LirConst::Int { bits, value } => {
-            let n = usize::from(*bits).div_ceil(8).min(8);
-            let le = value.to_le_bytes();
-            for i in 0..n {
-                if off + i < out.len() {
-                    out[off + i] = le[i];
-                }
-            }
-        }
-        LirConst::F16(bits) | LirConst::BF16(bits) => {
-            let le = bits.to_le_bytes();
-            for i in 0..2 {
-                if off + i < out.len() {
-                    out[off + i] = le[i];
-                }
-            }
-        }
-        LirConst::F32(f) => {
-            let le = f.to_le_bytes();
-            for i in 0..4 {
-                if off + i < out.len() {
-                    out[off + i] = le[i];
-                }
-            }
-        }
-        LirConst::F64(f) => {
-            let le = f.to_le_bytes();
-            for i in 0..8 {
-                if off + i < out.len() {
-                    out[off + i] = le[i];
-                }
-            }
-        }
-        LirConst::Aggregate(elems) => match ty {
-            LirType::Array { elem, .. } | LirType::Vec { elem, .. } => {
-                let (es, _) = lir_type_layout(elem);
-                for (i, e) in elems.iter().enumerate() {
-                    write_const_bytes(elem, e, out, off + i * (es as usize));
-                }
-            }
-            LirType::Struct { fields, packed } => {
-                let mut rel = 0usize;
-                for (f, e) in fields.iter().zip(elems.iter()) {
-                    let (fs, fa) = lir_type_layout(f);
-                    if !*packed && fa > 1 {
-                        let rem = rel % (fa as usize);
-                        if rem != 0 {
-                            rel += (fa as usize) - rem;
-                        }
-                    }
-                    write_const_bytes(f, e, out, off + rel);
-                    rel += fs as usize;
-                }
-            }
-            _ => {}
-        },
-        LirConst::Data(words) => match ty {
-            LirType::Array { elem, .. } | LirType::Vec { elem, .. } => {
-                let (es, _) = lir_type_layout(elem);
-                for (i, &w) in words.iter().enumerate() {
-                    let le = w.to_le_bytes();
-                    for (b, &byte) in le.iter().enumerate().take((es as usize).min(8)) {
-                        let idx = off + i * (es as usize) + b;
-                        if idx < out.len() {
-                            out[idx] = byte;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        },
-        LirConst::Null | LirConst::Undef | LirConst::GlobalAddr { .. } => {}
-    }
-}
-
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1F);
-    let mant = u32::from(bits & 0x03FF);
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut m = mant;
-        let mut e = 127 - 14;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03FF;
-        return f32::from_bits(sign | (e << 23) | (m << 13));
-    }
-    if exp == 0x1F {
-        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
-    }
-    f32::from_bits(sign | ((exp + (127 - 15)) << 23) | (mant << 13))
-}
-
 impl<'a> FuncEmitCtx<'a> {
     pub(crate) fn register_tagged_candidate(&mut self, p: SpvPtrVal) -> u32 {
         if self.tagged_ptr_sets.is_empty() {
@@ -909,6 +825,28 @@ impl<'a> FuncEmitCtx<'a> {
             | SpvPtrVal::DynTg { offset, .. } => {
                 let idx = self.register_tagged_candidate(p);
                 (self.b.const_u32(idx), offset)
+            }
+            SpvPtrVal::Buffer { offset, .. } | SpvPtrVal::PushSsbo { offset, .. } => {
+                let idx = self.register_tagged_candidate(p);
+                let ty_u32 = self.b.ty_u32();
+                let ty_bool = self.b.ty_bool();
+                let c_max = self.b.const_u64(u32::MAX as u64);
+                let fits = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    crate::spv::OP_U_LESS_THAN,
+                    &[ty_bool, fits, offset, c_max],
+                );
+                let off32 = self.b.alloc_id();
+                push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, off32, offset]);
+                let c_sat = self.b.const_u32(u32::MAX);
+                let sat = self.b.alloc_id();
+                push_inst(&mut self.body, OP_SELECT, &[ty_u32, sat, fits, off32, c_sat]);
+                (self.b.const_u32(idx), sat)
+            }
+            SpvPtrVal::Texture { .. } | SpvPtrVal::Sampler { .. } => {
+                let idx = self.register_tagged_candidate(p);
+                (self.b.const_u32(idx), self.b.const_u32(0))
             }
             SpvPtrVal::Tagged { tag, offset, .. } => (tag, offset),
             _ => (self.b.const_u32(u32::MAX), self.b.const_u32(0)),
@@ -940,13 +878,26 @@ impl<'a> FuncEmitCtx<'a> {
             .ptr_map
             .iter()
             .filter_map(|(vid, p)| match *p {
-                SpvPtrVal::DynTg { .. } => Some((vid.0, *p)),
+                SpvPtrVal::DynTg { .. }
+                | SpvPtrVal::Buffer { .. }
+                | SpvPtrVal::PushSsbo { .. } => Some((vid.0, *p)),
                 _ => None,
             })
             .collect();
         dyntgs.sort_by_key(|(vid, _)| *vid);
         for (_, dp) in dyntgs {
             self.register_tagged_candidate(dp);
+        }
+        let mut rsrc: Vec<_> = self
+            .root_resource_ptrs
+            .iter()
+            .map(|(r, p)| (r.0, *p))
+            .collect();
+        rsrc.sort_by_key(|(r, _)| *r);
+        for (_, rp) in rsrc {
+            if matches!(rp, SpvPtrVal::Texture { .. } | SpvPtrVal::Sampler { .. }) {
+                self.register_tagged_candidate(rp);
+            }
         }
     }
 
@@ -1346,11 +1297,18 @@ pub(crate) fn same_ptr_backing(a: &SpvPtrVal, b: &SpvPtrVal) -> bool {
     match (a, b) {
         (SpvPtrVal::StaticWg { var_id: x, .. }, SpvPtrVal::StaticWg { var_id: y, .. })
         | (SpvPtrVal::PrivateConst { var_id: x, .. }, SpvPtrVal::PrivateConst { var_id: y, .. })
-        | (SpvPtrVal::Local { var_id: x, .. }, SpvPtrVal::Local { var_id: y, .. }) => x == y,
+        | (SpvPtrVal::Local { var_id: x, .. }, SpvPtrVal::Local { var_id: y, .. })
+        | (SpvPtrVal::PushSsbo { var_id: x, .. }, SpvPtrVal::PushSsbo { var_id: y, .. })
+        | (SpvPtrVal::Texture { var_id: x, .. }, SpvPtrVal::Texture { var_id: y, .. })
+        | (SpvPtrVal::Sampler { var_id: x, .. }, SpvPtrVal::Sampler { var_id: y, .. }) => x == y,
         (
             SpvPtrVal::DynTg { tg_base: b1, tg_len: l1, .. },
             SpvPtrVal::DynTg { tg_base: b2, tg_len: l2, .. },
         ) => b1 == b2 && l1 == l2,
+        (
+            SpvPtrVal::Buffer { base_va: a1, byte_len: l1, access: c1, .. },
+            SpvPtrVal::Buffer { base_va: a2, byte_len: l2, access: c2, .. },
+        ) => a1 == a2 && l1 == l2 && c1 == c2,
         _ => false,
     }
 }
@@ -1365,12 +1323,15 @@ pub(crate) fn spv_inst_def_val(
         | LirInst::BinOp { result, ty, .. }
         | LirInst::UnOp { result, ty, .. }
         | LirInst::Cast { result, ty, .. }
+        | LirInst::SaturatingCast { result, ty, .. }
         | LirInst::Select { result, ty, .. }
         | LirInst::Load { result, ty, .. }
         | LirInst::AtomicRmw { result, ty, .. }
         | LirInst::MathOp { result, ty, .. }
         | LirInst::ReadBuiltin { result, ty, .. }
         | LirInst::ReadFuncConst { result, ty, .. }
+        | LirInst::Derivative { result, ty, .. }
+        | LirInst::TexQuery { result, ty, .. }
         | LirInst::ExtractElement { result, ty, .. }
         | LirInst::InsertElement { result, ty, .. }
         | LirInst::ShuffleVector { result, ty, .. }
@@ -1388,7 +1349,10 @@ pub(crate) fn spv_inst_def_val(
             };
             Some((*result, ty))
         }
-        LirInst::SubgroupOp { result: Some(r), ty, .. } => Some((*r, ty.clone())),
+        LirInst::SubgroupOp { result: Some(r), ty, .. }
+        | LirInst::TexSample { result: Some(r), ty, .. }
+        | LirInst::TexRead { result: Some(r), ty, .. }
+        | LirInst::Call { result: Some(r), ty, .. } => Some((*r, ty.clone())),
         _ => None,
     }
 }
@@ -1400,12 +1364,15 @@ pub(crate) fn spv_inst_def_id(inst: &air2_lower::LirInst) -> Option<LirValId> {
         | LirInst::BinOp { result, .. }
         | LirInst::UnOp { result, .. }
         | LirInst::Cast { result, .. }
+        | LirInst::SaturatingCast { result, .. }
         | LirInst::Select { result, .. }
         | LirInst::Load { result, .. }
         | LirInst::AtomicRmw { result, .. }
         | LirInst::MathOp { result, .. }
         | LirInst::ReadBuiltin { result, .. }
         | LirInst::ReadFuncConst { result, .. }
+        | LirInst::Derivative { result, .. }
+        | LirInst::TexQuery { result, .. }
         | LirInst::ExtractElement { result, .. }
         | LirInst::InsertElement { result, .. }
         | LirInst::ShuffleVector { result, .. }
@@ -1414,7 +1381,10 @@ pub(crate) fn spv_inst_def_id(inst: &air2_lower::LirInst) -> Option<LirValId> {
         | LirInst::Freeze { result, .. }
         | LirInst::AtomicCas { result, .. }
         | LirInst::Cmp { result, .. } => Some(*result),
-        LirInst::SubgroupOp { result: Some(r), .. } => Some(*r),
+        LirInst::SubgroupOp { result: Some(r), .. }
+        | LirInst::TexSample { result: Some(r), .. }
+        | LirInst::TexRead { result: Some(r), .. }
+        | LirInst::Call { result: Some(r), .. } => Some(*r),
         _ => None,
     }
 }
@@ -1423,7 +1393,33 @@ fn spv_collect_uses(inst: &air2_lower::LirInst, out: &mut Vec<LirValId>) {
     use air2_lower::LirInst;
     match inst {
         LirInst::BinOp { lhs, rhs, .. } | LirInst::Cmp { lhs, rhs, .. } => { out.push(*lhs); out.push(*rhs); }
-        LirInst::UnOp { operand, .. } | LirInst::Cast { operand, .. } => out.push(*operand),
+        LirInst::UnOp { operand, .. }
+        | LirInst::Cast { operand, .. }
+        | LirInst::SaturatingCast { operand, .. }
+        | LirInst::Derivative { val: operand, .. } => out.push(*operand),
+        LirInst::TexSample { coord, array_index, depth_ref, lod, .. } => {
+            out.push(*coord);
+            if let Some(a) = array_index { out.push(*a); }
+            if let Some(d) = depth_ref { out.push(*d); }
+            match lod {
+                air2_lower::LirSampleLod::Explicit(v) | air2_lower::LirSampleLod::Bias(v) => out.push(*v),
+                air2_lower::LirSampleLod::Grad { ddx, ddy } => { out.push(*ddx); out.push(*ddy); }
+                _ => {}
+            }
+        }
+        LirInst::TexRead { coord, array_index, lod, sample, .. } => {
+            out.push(*coord);
+            if let Some(a) = array_index { out.push(*a); }
+            if let Some(l) = lod { out.push(*l); }
+            if let Some(s) = sample { out.push(*s); }
+        }
+        LirInst::TexWrite { coord, array_index, val, .. } => {
+            out.push(*coord);
+            if let Some(a) = array_index { out.push(*a); }
+            out.push(*val);
+        }
+        LirInst::TexQuery { lod: Some(l), .. } => out.push(*l),
+        LirInst::Call { args, .. } => out.extend_from_slice(args),
         LirInst::Select { cond, true_val, false_val, .. } => { out.push(*cond); out.push(*true_val); out.push(*false_val); }
         LirInst::Store { val, .. } | LirInst::AtomicRmw { val, .. } => out.push(*val),
         LirInst::AtomicCas { desired, .. } => out.push(*desired),

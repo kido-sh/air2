@@ -13,9 +13,11 @@ pub mod graphics_prescan;
 pub mod i64_liveness;
 pub mod inline;
 pub mod lir;
+pub mod lir_graphics;
 pub(crate) mod lir_inst;
 pub(crate) mod lir_intrinsics;
 pub mod lir_lower;
+pub(crate) mod lir_types;
 pub mod prescan;
 pub mod ptr_prov;
 pub mod push_ssbo;
@@ -56,6 +58,11 @@ pub use lir::{
     LirMatrixElem, LirModule, LirParam, LirParamKind, LirProgram, LirPtr, LirStageOutput,
     LirSubgroupKind, LirSubgroupScope, LirTgSlot, LirType, LirUnOp, LirValId, LocalId,
     PointerModel, PtrAccess, PtrBase, PtrInfo, PtrRoot, PtrSpace, RootId, StorageElemKind,
+};
+pub use lir_graphics::{
+    assign_varying_locations, LirAccelStructMeta, LirColorInputMeta, LirColorOutputInfo,
+    LirDerivAxis, LirDerivControl, LirGraphicsMeta, LirSampleLod, LirSamplerMeta,
+    LirTexQueryKind, LirTextureMeta, LirVaryingInfo, LirVertexInputInfo,
 };
 pub use lir_lower::lower_air_to_lir;
 pub use prescan::{

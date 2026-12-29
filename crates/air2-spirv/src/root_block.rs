@@ -13,9 +13,11 @@
 //!   - `grid_size[3]` @ 1280..1292: `uint32_t` threads_per_grid
 //!   - `tg_total_bytes` @ 1292..1296: `uint32_t` total dynamic TG allocation
 
+use air2_core::graphics_ir::ShaderStageKind;
 use air2_core::{
     ROOT_BLOCK_BUF_STRIDE, ROOT_BLOCK_GRID_SIZE_OFF, ROOT_BLOCK_TG_BASE_OFF,
     ROOT_BLOCK_TG_LEN_OFF, ROOT_BLOCK_TG_TOTAL_OFF, ROOT_PUSH_FLAG_HAS_TG_BASES,
+    ROOT_PUSH_FRAGMENT_OFF, ROOT_PUSH_VERTEX_OFF,
 };
 
 use crate::spv::{
@@ -62,13 +64,21 @@ pub struct LoadedTgDesc {
 
 impl RootPushBlock {
     pub fn declare(b: &mut SpvBuilder) -> Self {
+        Self::declare_for_stage(b, ShaderStageKind::Compute)
+    }
+
+    pub fn declare_for_stage(b: &mut SpvBuilder, stage: ShaderStageKind) -> Self {
+        let base_off = match stage {
+            ShaderStageKind::Compute | ShaderStageKind::Vertex => ROOT_PUSH_VERTEX_OFF,
+            ShaderStageKind::Fragment => ROOT_PUSH_FRAGMENT_OFF,
+        };
         let ty_u64 = b.ty_u64();
         let ty_u32 = b.ty_u32();
         let st_ty = b.ty_struct_unique(&[ty_u64, ty_u32, ty_u32]);
         b.decorate(st_ty, DEC_BLOCK, &[]);
-        b.member_decorate(st_ty, 0, DEC_OFFSET, &[0]);
-        b.member_decorate(st_ty, 1, DEC_OFFSET, &[8]);
-        b.member_decorate(st_ty, 2, DEC_OFFSET, &[12]);
+        b.member_decorate(st_ty, 0, DEC_OFFSET, &[base_off]);
+        b.member_decorate(st_ty, 1, DEC_OFFSET, &[base_off + 8]);
+        b.member_decorate(st_ty, 2, DEC_OFFSET, &[base_off + 12]);
         b.name(st_ty, "RootPushBlock");
         b.member_name(st_ty, 0, "root_va");
         b.member_name(st_ty, 1, "num_buffers");

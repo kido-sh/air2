@@ -135,6 +135,7 @@ fn subword_store_uses_cas_fallback_when_no_8bit_storage() {
         }],
         tg_slots: Vec::new(),
         stage_outputs: Vec::new(),
+        graphics: Default::default(),
         globals: Vec::new(),
         select_roots: Vec::new(),
         immediate_slot: None,
@@ -294,6 +295,7 @@ fn ptr_select_dyn_tg_barrier_subgroup_and_atomics_validate() {
             atomic: false,
         }],
         stage_outputs: Vec::new(),
+        graphics: Default::default(),
         globals: Vec::new(),
         select_roots: vec![vec![RootId(0), RootId(1)]],
         immediate_slot: None,
@@ -481,6 +483,7 @@ fn spirv_bda_handles_64bit_switch_bitops_workgroup_size_struct_select_quad_and_f
         }],
         tg_slots: Vec::new(),
         stage_outputs: Vec::new(),
+        graphics: Default::default(),
         globals: Vec::new(),
         select_roots: Vec::new(),
         immediate_slot: None,
@@ -711,6 +714,7 @@ fn spirv_bda_handles_bool_fc_pingpong_phi_i33_const_and_bf16_bitcast() {
         }],
         tg_slots: Vec::new(),
         stage_outputs: Vec::new(),
+        graphics: Default::default(),
         globals: vec![
             LirGlobal {
                 root: RootId(1),
@@ -1015,4 +1019,132 @@ fn validator_handles_12500_blocks_in_linear_memory_and_catches_dominance_bug() {
         err.contains("dominance violation"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn real_graphics_and_compositor_fixtures_validate_with_spirv_val() {
+    let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps.has_robust_buffer_access2 = true;
+    caps.has_stencil_export = true;
+    caps.has_clip_distance = true;
+    caps.has_vertex_stores_and_atomics = true;
+
+    let gfx_mlib: &[u8] =
+        include_bytes!("../../air2-naga/tests/fixtures/real_graphics_shaders.metallib");
+    let comp_mlib: &[u8] =
+        include_bytes!("../../air2-naga/tests/fixtures/real_compositor_shaders.metallib");
+
+    for (label, mlib) in [
+        ("real_graphics_shaders", gfx_mlib),
+        ("real_compositor_shaders", comp_mlib),
+    ] {
+        let archive = air2_core::MetallibArchive::parse(mlib).expect("parse fixture metallib");
+        for mf in &archive.functions {
+            let out = crate::compile_metallib_to_spirv_bda(mlib, mf.name, &caps)
+                .unwrap_or_else(|e| panic!("compile {label}::{} failed: {e}", mf.name));
+            if let Err(e) = crate::validator::try_run_spirv_val(&out.words) {
+                panic!("spirv-val failed for {label}::{}: {e}", mf.name);
+            }
+        }
+    }
+
+    // Verify ANV explicit storage format (no StorageImageReadWithoutFormat capability when false).
+    let mut anv_caps = caps;
+    anv_caps.has_storage_image_read_without_format = false;
+    let inv_out =
+        crate::compile_metallib_to_spirv_bda(gfx_mlib, "texture_invert_compute", &anv_caps)
+            .expect("texture_invert_compute must compile under ANV caps");
+    if let Err(e) = crate::validator::try_run_spirv_val(&inv_out.words) {
+        panic!("spirv-val failed for ANV texture_invert_compute: {e}");
+    }
+    let mut pos = 5usize;
+    while pos < inv_out.words.len() {
+        let wc = (inv_out.words[pos] >> 16) as usize;
+        let op = (inv_out.words[pos] & 0xFFFF) as u16;
+        if op == crate::spv::OP_CAPABILITY && wc >= 2 {
+            assert_ne!(
+                inv_out.words[pos + 1],
+                crate::spv::CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
+                "ANV mode must not emit StorageImageReadWithoutFormat"
+            );
+        }
+        pos += wc;
+    }
+
+    // Verify PanVK capability gates reject ClipDistance and FragStencil fail-closed.
+    let panvk_caps = TargetCaps::from_profile(TargetProfile::MaliPanvk);
+    assert!(!panvk_caps.has_clip_distance);
+    assert!(!panvk_caps.has_vertex_stores_and_atomics);
+    assert!(
+        crate::compile_metallib_to_spirv_bda(comp_mlib, "clip_halfplane_vs", &panvk_caps).is_err(),
+        "PanVK without shaderClipDistance must reject clip_halfplane_vs"
+    );
+    assert!(
+        crate::compile_metallib_to_spirv_bda(comp_mlib, "stencil_export_fs", &panvk_caps).is_err(),
+        "PanVK without stencil export must reject stencil_export_fs"
+    );
+
+    // Verify fbfetch shader sets SHADER_FLAG_USES_FBFETCH and SubpassData input attachment.
+    let fbf = crate::compile_metallib_to_spirv_bda(comp_mlib, "fbfetch_dual_fs", &caps)
+        .expect("fbfetch_dual_fs compile");
+    assert_ne!(fbf.shader_flags & air2_core::SHADER_FLAG_USES_FBFETCH, 0);
+    assert_eq!(fbf.graphics.color_input_mask(), 0b11);
+}
+
+#[test]
+fn quartzcore_system_metallib_compiles_and_validates_under_spirv_bda() {
+    let p = std::path::Path::new(
+        "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib",
+    );
+    if !p.exists() {
+        return;
+    }
+    let data = std::fs::read(p).expect("read QuartzCore default.metallib");
+    let archive = air2_core::MetallibArchive::parse(&data).expect("parse QuartzCore metallib");
+    let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps.has_robust_buffer_access2 = true;
+    caps.has_stencil_export = true;
+
+    let mut passed = 0usize;
+    let mut compile_errs: Vec<(String, String)> = Vec::new();
+    let mut val_errs: Vec<(String, String)> = Vec::new();
+    for mf in &archive.functions {
+        match crate::compile_metallib_to_spirv_bda(&data, mf.name, &caps) {
+            Ok(out) => match crate::validator::try_run_spirv_val(&out.words) {
+                Ok(_) => passed += 1,
+                Err(e) => val_errs.push((mf.name.to_string(), e)),
+            },
+            Err(e) => compile_errs.push((mf.name.to_string(), e.to_string())),
+        }
+    }
+    let non_imgblk_errs: Vec<_> = compile_errs
+        .iter()
+        .filter(|(_, e)| !e.contains("air.imageblock"))
+        .collect();
+    let imgblk_cnt = compile_errs.len() - non_imgblk_errs.len();
+    eprintln!(
+        "[quartzcore-spirv-bda] total={} passed={} non_imgblk_errs={} imgblk_skipped={} val_errs={}",
+        archive.functions.len(),
+        passed,
+        non_imgblk_errs.len(),
+        imgblk_cnt,
+        val_errs.len()
+    );
+    for (n, e) in &non_imgblk_errs {
+        eprintln!("  NON_IMGBLK_ERR {n}: {e}");
+    }
+    for (n, e) in val_errs.iter().take(20) {
+        eprintln!("  VAL_ERR {n}: {e}");
+    }
+    assert!(
+        val_errs.is_empty(),
+        "spirv-val errors on QuartzCore shaders: {}",
+        val_errs.len()
+    );
+    assert!(
+        non_imgblk_errs.is_empty(),
+        "unexpected non-imageblock compile errors on QuartzCore shaders: {}",
+        non_imgblk_errs.len()
+    );
+    assert!(passed >= 190, "expected >= 190 QuartzCore shaders to pass, got {passed}");
 }

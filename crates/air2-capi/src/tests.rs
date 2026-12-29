@@ -1719,26 +1719,52 @@ kernel void dup_tg(device uint *out [[buffer(0)]],
             Air2Status::ErrUnsupported
         );
 
-        // Non-compute graphics shader routed to AIRN/SPIRV_BDA must fail cleanly without panic.
+        // Non-compute graphics shader routed to AIRN must fail cleanly (compute-only experimental).
         let vs_name = CString::new("cube_vertex").unwrap();
-        for target in [TARGET_AIRN, TARGET_SPIRV_BDA] {
-            let mut gfx_res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
-            let st = unsafe {
-                air2_context_compile(
-                    ctx,
-                    GFX_MLIB.as_ptr(),
-                    GFX_MLIB.len(),
-                    INPUT_METALLIB,
-                    target,
-                    vs_name.as_ptr(),
-                    &vk_caps,
-                    gfx_res.as_mut_ptr(),
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            };
-            assert_ne!(st, Air2Status::Ok);
-        }
+        let mut airn_gfx_res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        let st_airn = unsafe {
+            air2_context_compile(
+                ctx,
+                GFX_MLIB.as_ptr(),
+                GFX_MLIB.len(),
+                INPUT_METALLIB,
+                TARGET_AIRN,
+                vs_name.as_ptr(),
+                &vk_caps,
+                airn_gfx_res.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_ne!(st_airn, Air2Status::Ok);
+
+        // TARGET_SPIRV_BDA now compiles vertex/fragment graphics shaders directly.
+        let mut bda_gfx_res = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
+        let st_bda = unsafe {
+            air2_context_compile(
+                ctx,
+                GFX_MLIB.as_ptr(),
+                GFX_MLIB.len(),
+                INPUT_METALLIB,
+                TARGET_SPIRV_BDA,
+                vs_name.as_ptr(),
+                &vk_caps,
+                bda_gfx_res.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(st_bda, Air2Status::Ok);
+        let bda_gfx = unsafe { bda_gfx_res.assume_init() };
+        assert!(bda_gfx.data_len >= 20 && bda_gfx.data_len % 4 == 0);
+        let mut ginfo = std::mem::MaybeUninit::<Air2GraphicsInfo>::zeroed();
+        assert_eq!(
+            unsafe { air2_result_get_graphics_info(&bda_gfx, ginfo.as_mut_ptr()) },
+            Air2Status::Ok
+        );
+        let ginfo = unsafe { ginfo.assume_init() };
+        assert_eq!(ginfo.fn_type, air2_core::METALLIB_FN_VERTEX);
+        unsafe { air2_result_free(&mut { bda_gfx }) };
 
         unsafe { air2_context_destroy(ctx) };
     }

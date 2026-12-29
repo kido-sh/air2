@@ -248,6 +248,7 @@ fn emit_airn_rejects_flat_pointer_and_preserves_global_offset() {
         bindings: Vec::new(),
         tg_slots: Vec::new(),
         stage_outputs: Vec::new(),
+        graphics: Default::default(),
         globals: Vec::new(),
         select_roots: Vec::new(),
         immediate_slot: None,

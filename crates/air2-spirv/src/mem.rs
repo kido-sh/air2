@@ -1106,7 +1106,11 @@ impl<'a> FuncEmitCtx<'a> {
             } => {
                 self.emit_array_word_load(var_id, SC_FUNCTION, sz, offset, check_width, res_var);
             }
-            SpvPtrVal::Tagged { .. } | SpvPtrVal::PushSsbo { .. } | SpvPtrVal::Null => {}
+            SpvPtrVal::Tagged { .. }
+            | SpvPtrVal::PushSsbo { .. }
+            | SpvPtrVal::Texture { .. }
+            | SpvPtrVal::Sampler { .. }
+            | SpvPtrVal::Null => {}
         }
 
         let out = self.b.alloc_id();
@@ -1202,6 +1206,8 @@ impl<'a> FuncEmitCtx<'a> {
             SpvPtrVal::PrivateConst { .. }
             | SpvPtrVal::Tagged { .. }
             | SpvPtrVal::PushSsbo { .. }
+            | SpvPtrVal::Texture { .. }
+            | SpvPtrVal::Sampler { .. }
             | SpvPtrVal::Null => {}
         }
         Ok(())
@@ -1370,7 +1376,9 @@ impl<'a> FuncEmitCtx<'a> {
             | SpvPtrVal::PrivateConst { offset, .. }
             | SpvPtrVal::Local { offset, .. }
             | SpvPtrVal::Tagged { offset, .. } => offset,
-            SpvPtrVal::Null => self.b.const_u32(0),
+            SpvPtrVal::Null | SpvPtrVal::Texture { .. } | SpvPtrVal::Sampler { .. } => {
+                self.b.const_u32(0)
+            }
         }
     }
 

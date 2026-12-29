@@ -14,7 +14,7 @@ use air2_core::caps::{TargetCaps, TargetProfile};
 use air2_core::error::AirError;
 use air2_core::graphics_ir::{parse_air_entry, ShaderStageKind};
 
-use crate::lir_inst::{lower_air_type, lower_air_type_cached, LirTypeCache};
+use crate::lir_types::{lower_air_type, lower_air_type_cached, LirTypeCache};
 use crate::{
     build_val_def_inst, collect_agg_ptr_field_offsets, collect_agg_ptr_paths,
     compute_i64_needs_hi, compute_ptr_align4, compute_ptr_align_mod, inspect_air_dynamic_tg_slots,

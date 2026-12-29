@@ -353,6 +353,34 @@ pub(crate) fn graphics_info_from_reflection(
     }
 }
 
+pub(crate) fn graphics_info_from_spirv_bda(out: &air2_spirv::SpirvBdaOutput) -> Air2GraphicsInfo {
+    let g = &out.graphics;
+    Air2GraphicsInfo {
+        struct_size: std::mem::size_of::<Air2GraphicsInfo>() as u32,
+        abi_version: AIR2_ABI_VERSION,
+        fn_type: out.stage.to_fn_type(),
+        _pad: [0; 3],
+        bind_group: out.stage.default_bind_group(),
+        texture_mask: g.texture_mask(),
+        sampler_mask: g.sampler_mask(),
+        vertex_input_mask: g.vertex_input_mask(),
+        color_output_mask: g.color_output_mask(),
+        varying_count: g.varyings.len() as u32,
+        writes_depth: g.writes_depth,
+        early_fragment_tests: g.early_fragment_tests,
+        writes_stencil: g.writes_stencil,
+        uses_layer: g.uses_layer,
+        immediate_slot: 0,
+        immediate_size: 0,
+        accel_struct_mask: g.accel_struct_mask(),
+        color_input_mask: g.color_input_mask(),
+        num_tg_slots: out.tg_slots.len() as u32,
+        tg_slot_mask: tg_slot_mask_from_lir(&out.tg_slots),
+        push_ssbo_mask: out.push_ssbo_mask,
+        shader_flags: out.shader_flags,
+    }
+}
+
 pub(crate) fn default_compute_graphics_info(tg_slots: &[LirTgSlot]) -> Air2GraphicsInfo {
     Air2GraphicsInfo {
         struct_size: std::mem::size_of::<Air2GraphicsInfo>() as u32,

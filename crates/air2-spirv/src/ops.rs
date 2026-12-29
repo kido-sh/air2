@@ -738,9 +738,7 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[spv_ty, hi, ext, 1]);
                 Ok(hi)
             }
-            _ => Err(AirError::Unsupported(format!(
-                "unsupported math op {op:?} in direct SPIR-V BDA"
-            ))),
+            _ => self.emit_math_op_ext(ty, op, arg_ids),
         }
     }
 

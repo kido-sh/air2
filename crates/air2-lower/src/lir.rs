@@ -10,11 +10,14 @@ use std::sync::Arc;
 use air2_core::air_ir::{AirBuiltin, AtomicRmwOp, BlockId, FunctionConstantValue};
 use air2_core::caps::{SubgroupMatrixTier, TargetCaps};
 use air2_core::error::AirError;
-use air2_core::graphics_ir::{InterpolationMode, ShaderStageKind, StageOutputKind};
+use air2_core::graphics_ir::{InterpolationMode, SamplingMode, ShaderStageKind, StageOutputKind};
 
 use crate::air_util::{
     DEFAULT_MAX_WORKGROUP_BYTES, DEF_DYN_TG_BYTES, DEF_WG_SIZE, HARD_MAX_WORKGROUP_BYTES,
     MAX_IMMEDIATE_BYTES,
+};
+use crate::lir_graphics::{
+    LirDerivAxis, LirDerivControl, LirGraphicsMeta, LirSampleLod, LirTexQueryKind,
 };
 
 /// Opaque identifier for a root binding or module-level resource in canonical LIR.
@@ -324,15 +327,28 @@ pub enum LirParamKind {
     /// Dynamic Metal `[[threadgroup(slot)]]` shared-memory pointer parameter and its root ID.
     TgSlot { slot: u32, root: RootId },
     /// Vertex stage-in attribute (`[[attribute(location)]]`).
-    VertexInput { location: u32 },
+    VertexInput {
+        location: u32,
+        is_bool: bool,
+        is_signed: bool,
+    },
     /// Fragment stage-in varying (`[[user(...)]]`).
     FragmentInput {
-        location: Option<u32>,
+        location: u32,
         user_tag: String,
         interpolation: InterpolationMode,
+        sampling: SamplingMode,
+        is_bool: bool,
+        is_int: bool,
+        unused: bool,
     },
-    /// Fragment render-target color input (`[[color(index)]]`).
-    RenderTargetInput { index: u32 },
+    /// Fragment render-target color input (`[[color(index)]]`, framebuffer fetch).
+    RenderTargetInput {
+        index: u32,
+        root: RootId,
+        is_signed: bool,
+        is_int: bool,
+    },
     /// Buffer/resource argument statically disabled by a false function-constant predicate or unused.
     DisabledFc,
 }
@@ -342,6 +358,14 @@ pub enum LirParamKind {
 pub struct LirStageOutput {
     pub field_index: usize,
     pub kind: StageOutputKind,
+    /// Assigned Vulkan `@location(N)` for vertex varyings or render targets.
+    pub location: Option<u32>,
+    /// True when the AIR field is `i1` or `<N x i1>` and must be lowered to `u32` at stage I/O.
+    pub is_bool: bool,
+    /// True when the AIR field carries a signed Metal integer type name (e.g. `int4`).
+    pub is_signed: bool,
+    /// True when a scalar `[[clip_distance]]` field must be wrapped into `[f32; 1]`.
+    pub wrap_scalar_array: bool,
 }
 
 /// Canonical function parameter descriptor.
@@ -553,6 +577,34 @@ pub enum LirMathOp {
     Mul24,
     MulHiS,
     MulHiU,
+    FMin3,
+    FMax3,
+    FMedian3,
+    SMin3,
+    SMax3,
+    SMedian3,
+    UMin3,
+    UMax3,
+    UMedian3,
+    PackUnorm4x8,
+    PackSnorm4x8,
+    PackUnorm2x16,
+    PackSnorm2x16,
+    PackHalf2x16,
+    PackUnormRgb565,
+    UnpackUnorm4x8,
+    UnpackUnorm4x8Srgb,
+    UnpackSnorm4x8,
+    UnpackUnorm2x16,
+    UnpackSnorm2x16,
+    UnpackHalf2x16,
+    Any,
+    All,
+    FMod,
+    Log10,
+    Ldexp,
+    Fshl,
+    Fshr,
 }
 
 /// Canonical instruction in a structured [`LirBlock`] (zero backend or intrinsic string names).
@@ -586,6 +638,13 @@ pub enum LirInst {
         result: LirValId,
         ty: LirType,
         op: LirCastOp,
+        operand: LirValId,
+    },
+    SaturatingCast {
+        result: LirValId,
+        ty: LirType,
+        src_signed: bool,
+        dst_signed: bool,
         operand: LirValId,
     },
     Cmp {
@@ -749,6 +808,49 @@ pub enum LirInst {
     Break,
     Continue,
     Discard,
+    Derivative {
+        result: LirValId,
+        ty: LirType,
+        axis: LirDerivAxis,
+        ctrl: LirDerivControl,
+        val: LirValId,
+    },
+    TexSample {
+        result: Option<LirValId>,
+        ty: LirType,
+        tex: LirPtr,
+        sampler: LirPtr,
+        coord: LirValId,
+        array_index: Option<LirValId>,
+        depth_ref: Option<LirValId>,
+        const_offset: Option<Vec<i32>>,
+        lod: LirSampleLod,
+        gather_comp: Option<u32>,
+        is_depth: bool,
+    },
+    TexRead {
+        result: Option<LirValId>,
+        ty: LirType,
+        tex: LirPtr,
+        coord: LirValId,
+        array_index: Option<LirValId>,
+        lod: Option<LirValId>,
+        sample: Option<LirValId>,
+        is_depth: bool,
+    },
+    TexWrite {
+        tex: LirPtr,
+        coord: LirValId,
+        array_index: Option<LirValId>,
+        val: LirValId,
+    },
+    TexQuery {
+        result: LirValId,
+        ty: LirType,
+        tex: LirPtr,
+        kind: LirTexQueryKind,
+        lod: Option<LirValId>,
+    },
     Nop,
 }
 
@@ -784,6 +886,7 @@ pub struct LirModule {
     pub bindings: Vec<LirBinding>,
     pub tg_slots: Vec<LirTgSlot>,
     pub stage_outputs: Vec<LirStageOutput>,
+    pub graphics: LirGraphicsMeta,
     pub globals: Vec<LirGlobal>,
     /// Candidate root sets referenced by [`PtrRoot::Select`].
     pub select_roots: Vec<Vec<RootId>>,
@@ -941,6 +1044,7 @@ pub fn lir_type_layout(ty: &LirType) -> (u32, u32) {
 pub struct AirLowerOptions {
     pub workgroup_size: [u32; 3],
     pub function_constants: BTreeMap<u32, FunctionConstantValue>,
+    pub varying_locations: BTreeMap<String, u32>,
     pub emit_overrides_for_unspecified: bool,
     pub dynamic_threadgroup_bytes: u32,
     pub max_workgroup_memory: u32,
@@ -970,6 +1074,7 @@ impl Default for AirLowerOptions {
         Self {
             workgroup_size: DEF_WG_SIZE,
             function_constants: BTreeMap::new(),
+            varying_locations: BTreeMap::new(),
             emit_overrides_for_unspecified: false,
             dynamic_threadgroup_bytes: DEF_DYN_TG_BYTES,
             max_workgroup_memory: 0,

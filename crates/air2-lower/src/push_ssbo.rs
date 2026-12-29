@@ -39,7 +39,7 @@ pub fn classify_push_ssbo_and_flags(module: &mut LirModule, options: &AirLowerOp
             uses_ray_query = true;
         }
         if module.stage == ShaderStageKind::Vertex
-            && matches!(b.space, PtrSpace::Device | PtrSpace::Constant)
+            && matches!(b.space, PtrSpace::Device | PtrSpace::Constant | PtrSpace::Image)
             && !b.read_only
         {
             uses_vertex_stores = true;
@@ -242,6 +242,11 @@ fn scan_blocks_flags(
                     if stage == ShaderStageKind::Vertex
                         && matches!(ptr.space, PtrSpace::Device | PtrSpace::Constant)
                     {
+                        *uses_vertex_stores = true;
+                    }
+                }
+                LirInst::TexWrite { .. } => {
+                    if stage == ShaderStageKind::Vertex {
                         *uses_vertex_stores = true;
                     }
                 }
@@ -637,12 +642,15 @@ fn collect_val_types_in_blocks(blocks: &[LirBlock], val_types: &mut HashMap<LirV
                 | LirInst::BinOp { result, ty, .. }
                 | LirInst::UnOp { result, ty, .. }
                 | LirInst::Cast { result, ty, .. }
+                | LirInst::SaturatingCast { result, ty, .. }
                 | LirInst::Select { result, ty, .. }
                 | LirInst::Load { result, ty, .. }
                 | LirInst::AtomicRmw { result, ty, .. }
                 | LirInst::MathOp { result, ty, .. }
                 | LirInst::ReadBuiltin { result, ty, .. }
                 | LirInst::ReadFuncConst { result, ty, .. }
+                | LirInst::Derivative { result, ty, .. }
+                | LirInst::TexQuery { result, ty, .. }
                 | LirInst::ExtractElement { result, ty, .. }
                 | LirInst::InsertElement { result, ty, .. }
                 | LirInst::ShuffleVector { result, ty, .. }
@@ -665,6 +673,16 @@ fn collect_val_types_in_blocks(blocks: &[LirBlock], val_types: &mut HashMap<LirV
                     val_types.insert(*result, LirType::Bool);
                 }
                 LirInst::SubgroupOp {
+                    result: Some(r),
+                    ty,
+                    ..
+                }
+                | LirInst::TexSample {
+                    result: Some(r),
+                    ty,
+                    ..
+                }
+                | LirInst::TexRead {
                     result: Some(r),
                     ty,
                     ..
@@ -832,9 +850,70 @@ fn audit_uses_in_blocks(
                     op: LirCastOp::BitCast | LirCastOp::AddrSpaceCast,
                     ..
                 } => {}
-                LirInst::Cast { operand, .. } => {
+                LirInst::Cast { operand, .. }
+                | LirInst::SaturatingCast { operand, .. }
+                | LirInst::Derivative { val: operand, .. } => {
                     // PtrToInt or any non-bitcast/addrspacecast disqualifies the pointer root.
                     disqualify_if_derived(*operand, val_root, disqualified);
+                }
+                LirInst::TexSample {
+                    coord,
+                    array_index,
+                    depth_ref,
+                    lod,
+                    ..
+                } => {
+                    disqualify_if_derived(*coord, val_root, disqualified);
+                    if let Some(a) = array_index {
+                        disqualify_if_derived(*a, val_root, disqualified);
+                    }
+                    if let Some(d) = depth_ref {
+                        disqualify_if_derived(*d, val_root, disqualified);
+                    }
+                    match lod {
+                        crate::lir_graphics::LirSampleLod::Explicit(v)
+                        | crate::lir_graphics::LirSampleLod::Bias(v) => {
+                            disqualify_if_derived(*v, val_root, disqualified);
+                        }
+                        crate::lir_graphics::LirSampleLod::Grad { ddx, ddy } => {
+                            disqualify_if_derived(*ddx, val_root, disqualified);
+                            disqualify_if_derived(*ddy, val_root, disqualified);
+                        }
+                        _ => {}
+                    }
+                }
+                LirInst::TexRead {
+                    coord,
+                    array_index,
+                    lod,
+                    sample,
+                    ..
+                } => {
+                    disqualify_if_derived(*coord, val_root, disqualified);
+                    if let Some(a) = array_index {
+                        disqualify_if_derived(*a, val_root, disqualified);
+                    }
+                    if let Some(l) = lod {
+                        disqualify_if_derived(*l, val_root, disqualified);
+                    }
+                    if let Some(s) = sample {
+                        disqualify_if_derived(*s, val_root, disqualified);
+                    }
+                }
+                LirInst::TexWrite {
+                    coord,
+                    array_index,
+                    val,
+                    ..
+                } => {
+                    disqualify_if_derived(*coord, val_root, disqualified);
+                    if let Some(a) = array_index {
+                        disqualify_if_derived(*a, val_root, disqualified);
+                    }
+                    disqualify_if_derived(*val, val_root, disqualified);
+                }
+                LirInst::TexQuery { lod: Some(l), .. } => {
+                    disqualify_if_derived(*l, val_root, disqualified);
                 }
                 LirInst::BinOp { lhs, rhs, .. } | LirInst::Cmp { lhs, rhs, .. } => {
                     disqualify_if_derived(*lhs, val_root, disqualified);

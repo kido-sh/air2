@@ -18,7 +18,19 @@ pub const CAP_FLOAT64: u32 = 10;
 pub const CAP_INT64: u32 = 11;
 pub const CAP_INT64_ATOMICS: u32 = 12;
 pub const CAP_INT16: u32 = 22;
+pub const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
+pub const CAP_CLIP_DISTANCE: u32 = 32;
+pub const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
+pub const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 pub const CAP_INT8: u32 = 39;
+pub const CAP_INPUT_ATTACHMENT: u32 = 40;
+pub const CAP_IMAGE_1D: u32 = 43;
+pub const CAP_SAMPLED_1D: u32 = 44;
+pub const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
+pub const CAP_IMAGE_QUERY: u32 = 50;
+pub const CAP_DERIVATIVE_CONTROL: u32 = 51;
+pub const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
+pub const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 pub const CAP_GROUP_NON_UNIFORM: u32 = 61;
 pub const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 pub const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
@@ -26,20 +38,31 @@ pub const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 pub const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 pub const CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE: u32 = 66;
 pub const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+pub const CAP_SHADER_LAYER: u32 = 69;
+pub const CAP_DRAW_PARAMETERS: u32 = 4427;
 pub const CAP_STORAGE_BUFFER_16BIT: u32 = 4433;
 pub const CAP_STORAGE_BUFFER_8BIT: u32 = 4448;
+pub const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
 // Addressing / Memory models
 pub const ADDR_MODEL_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
 pub const MEM_MODEL_GLSL450: u32 = 1;
 
-// Execution model & modes
+// Execution models & modes
+pub const EXEC_MODEL_VERTEX: u32 = 0;
+pub const EXEC_MODEL_FRAGMENT: u32 = 4;
 pub const EXEC_MODEL_GLCOMPUTE: u32 = 5;
+pub const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+pub const EXEC_MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
+pub const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
 pub const EXEC_MODE_LOCAL_SIZE_ID: u32 = 38;
+pub const EXEC_MODE_STENCIL_REF_REPLACING_EXT: u32 = 5027;
 
 // Storage classes
+pub const SC_UNIFORM_CONSTANT: u32 = 0;
 pub const SC_INPUT: u32 = 1;
+pub const SC_OUTPUT: u32 = 3;
 pub const SC_WORKGROUP: u32 = 4;
 pub const SC_PRIVATE: u32 = 6;
 pub const SC_FUNCTION: u32 = 7;
@@ -52,12 +75,30 @@ pub const DEC_SPEC_ID: u32 = 1;
 pub const DEC_BLOCK: u32 = 2;
 pub const DEC_ARRAY_STRIDE: u32 = 6;
 pub const DEC_BUILTIN: u32 = 11;
+pub const DEC_NO_PERSPECTIVE: u32 = 13;
+pub const DEC_FLAT: u32 = 14;
+pub const DEC_CENTROID: u32 = 16;
+pub const DEC_SAMPLE: u32 = 17;
 pub const DEC_NON_WRITABLE: u32 = 24;
+pub const DEC_NON_READABLE: u32 = 25;
+pub const DEC_LOCATION: u32 = 30;
+pub const DEC_INDEX: u32 = 32;
 pub const DEC_BINDING: u32 = 33;
 pub const DEC_DESCRIPTOR_SET: u32 = 34;
 pub const DEC_OFFSET: u32 = 35;
+pub const DEC_INPUT_ATTACHMENT_INDEX: u32 = 43;
 
 // BuiltIns
+pub const BI_POSITION: u32 = 0;
+pub const BI_POINT_SIZE: u32 = 1;
+pub const BI_CLIP_DISTANCE: u32 = 3;
+pub const BI_LAYER: u32 = 9;
+pub const BI_FRAG_COORD: u32 = 15;
+pub const BI_POINT_COORD: u32 = 16;
+pub const BI_FRONT_FACING: u32 = 17;
+pub const BI_SAMPLE_ID: u32 = 18;
+pub const BI_SAMPLE_MASK: u32 = 20;
+pub const BI_FRAG_DEPTH: u32 = 22;
 pub const BI_NUM_WORKGROUPS: u32 = 24;
 pub const BI_WORKGROUP_SIZE: u32 = 25;
 pub const BI_WORKGROUP_ID: u32 = 26;
@@ -68,6 +109,30 @@ pub const BI_SUBGROUP_SIZE: u32 = 36;
 pub const BI_NUM_SUBGROUPS: u32 = 38;
 pub const BI_SUBGROUP_ID: u32 = 40;
 pub const BI_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+pub const BI_VERTEX_INDEX: u32 = 42;
+pub const BI_INSTANCE_INDEX: u32 = 43;
+pub const BI_BASE_VERTEX: u32 = 4424;
+pub const BI_BASE_INSTANCE: u32 = 4425;
+pub const BI_FRAG_STENCIL_REF_EXT: u32 = 5014;
+
+// Image dimensions, formats, and operands
+pub const DIM_1D: u32 = 0;
+pub const DIM_2D: u32 = 1;
+pub const DIM_3D: u32 = 2;
+pub const DIM_CUBE: u32 = 3;
+pub const DIM_SUBPASS_DATA: u32 = 6;
+
+pub const IMG_FMT_UNKNOWN: u32 = 0;
+pub const IMG_FMT_RGBA32F: u32 = 1;
+pub const IMG_FMT_RGBA16F: u32 = 2;
+pub const IMG_FMT_RGBA32UI: u32 = 14;
+pub const IMG_FMT_RGBA32I: u32 = 21;
+
+pub const IMG_OP_BIAS: u32 = 0x01;
+pub const IMG_OP_LOD: u32 = 0x02;
+pub const IMG_OP_GRAD: u32 = 0x04;
+pub const IMG_OP_CONST_OFFSET: u32 = 0x08;
+pub const IMG_OP_SAMPLE: u32 = 0x40;
 
 // Scopes
 pub const SCOPE_DEVICE: u32 = 1;
@@ -99,12 +164,16 @@ pub const OP_EXT_INST_IMPORT: u16 = 11;
 pub const OP_EXT_INST: u16 = 12;
 pub const OP_MEMORY_MODEL: u16 = 14;
 pub const OP_ENTRY_POINT: u16 = 15;
+pub const OP_EXECUTION_MODE: u16 = 16;
 pub const OP_CAPABILITY: u16 = 17;
 pub const OP_TYPE_VOID: u16 = 19;
 pub const OP_TYPE_BOOL: u16 = 20;
 pub const OP_TYPE_INT: u16 = 21;
 pub const OP_TYPE_FLOAT: u16 = 22;
 pub const OP_TYPE_VECTOR: u16 = 23;
+pub const OP_TYPE_IMAGE: u16 = 25;
+pub const OP_TYPE_SAMPLER: u16 = 26;
+pub const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 pub const OP_TYPE_ARRAY: u16 = 28;
 pub const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 pub const OP_TYPE_STRUCT: u16 = 30;
@@ -135,6 +204,19 @@ pub const OP_VECTOR_SHUFFLE: u16 = 79;
 pub const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 pub const OP_COMPOSITE_EXTRACT: u16 = 81;
 pub const OP_COMPOSITE_INSERT: u16 = 82;
+pub const OP_SAMPLED_IMAGE: u16 = 86;
+pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+pub const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
+pub const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+pub const OP_IMAGE_FETCH: u16 = 95;
+pub const OP_IMAGE_GATHER: u16 = 96;
+pub const OP_IMAGE_READ: u16 = 98;
+pub const OP_IMAGE_WRITE: u16 = 99;
+pub const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+pub const OP_IMAGE_QUERY_SIZE: u16 = 104;
+pub const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+pub const OP_IMAGE_QUERY_SAMPLES: u16 = 107;
 pub const OP_CONVERT_F_TO_U: u16 = 109;
 pub const OP_CONVERT_F_TO_S: u16 = 110;
 pub const OP_CONVERT_S_TO_F: u16 = 111;
@@ -162,6 +244,8 @@ pub const OP_F_REM: u16 = 140;
 pub const OP_DOT: u16 = 148;
 pub const OP_U_MUL_EXTENDED: u16 = 151;
 pub const OP_S_MUL_EXTENDED: u16 = 152;
+pub const OP_ANY: u16 = 154;
+pub const OP_ALL: u16 = 155;
 pub const OP_IS_NAN: u16 = 156;
 pub const OP_IS_INF: u16 = 157;
 pub const OP_LOGICAL_EQUAL: u16 = 164;
@@ -201,6 +285,15 @@ pub const OP_BITWISE_AND: u16 = 199;
 pub const OP_NOT: u16 = 200;
 pub const OP_BIT_REVERSE: u16 = 204;
 pub const OP_BIT_COUNT: u16 = 205;
+pub const OP_DPDX: u16 = 207;
+pub const OP_DPDY: u16 = 208;
+pub const OP_FWIDTH: u16 = 209;
+pub const OP_DPDX_FINE: u16 = 210;
+pub const OP_DPDY_FINE: u16 = 211;
+pub const OP_FWIDTH_FINE: u16 = 212;
+pub const OP_DPDX_COARSE: u16 = 213;
+pub const OP_DPDY_COARSE: u16 = 214;
+pub const OP_FWIDTH_COARSE: u16 = 215;
 pub const OP_CONTROL_BARRIER: u16 = 224;
 pub const OP_MEMORY_BARRIER: u16 = 225;
 pub const OP_ATOMIC_LOAD: u16 = 227;
@@ -222,6 +315,7 @@ pub const OP_LABEL: u16 = 248;
 pub const OP_BRANCH: u16 = 249;
 pub const OP_BRANCH_CONDITIONAL: u16 = 250;
 pub const OP_SWITCH: u16 = 251;
+pub const OP_KILL: u16 = 252;
 pub const OP_RETURN: u16 = 253;
 pub const OP_RETURN_VALUE: u16 = 254;
 pub const OP_UNREACHABLE: u16 = 255;
@@ -295,6 +389,16 @@ pub const GLSL_FMIX: u32 = 46;
 pub const GLSL_STEP: u32 = 48;
 pub const GLSL_SMOOTHSTEP: u32 = 49;
 pub const GLSL_FMA: u32 = 50;
+pub const GLSL_PACK_SNORM_4X8: u32 = 54;
+pub const GLSL_PACK_UNORM_4X8: u32 = 55;
+pub const GLSL_PACK_SNORM_2X16: u32 = 56;
+pub const GLSL_PACK_UNORM_2X16: u32 = 57;
+pub const GLSL_PACK_HALF_2X16: u32 = 58;
+pub const GLSL_UNPACK_SNORM_2X16: u32 = 60;
+pub const GLSL_UNPACK_UNORM_2X16: u32 = 61;
+pub const GLSL_UNPACK_HALF_2X16: u32 = 62;
+pub const GLSL_UNPACK_SNORM_4X8: u32 = 63;
+pub const GLSL_UNPACK_UNORM_4X8: u32 = 64;
 pub const GLSL_LENGTH: u32 = 66;
 pub const GLSL_DISTANCE: u32 = 67;
 pub const GLSL_CROSS: u32 = 68;
@@ -303,6 +407,7 @@ pub const GLSL_REFLECT: u32 = 71;
 pub const GLSL_REFRACT: u32 = 72;
 pub const GLSL_FIND_ILSB: u32 = 73;
 pub const GLSL_FIND_UMSB: u32 = 75;
+pub const GLSL_LDEXP: u32 = 77;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TypeKey {
@@ -311,6 +416,9 @@ enum TypeKey {
     Int(u32, u32),
     Float(u32),
     Vec(Id, u32),
+    Image(Id, u32, u32, u32, u32, u32, u32),
+    Sampler,
+    SampledImage(Id),
     Array(Id, Id),
     RuntimeArray(Id, u32),
     Struct(Vec<Id>, u32),
@@ -351,6 +459,7 @@ pub struct SpvBuilder {
     capabilities: BTreeSet<u32>,
     extensions: BTreeSet<String>,
     pub glsl_ext_id: Id,
+    exec_model: u32,
     entry_point_name: String,
     entry_func_id: Id,
     interface_vars: BTreeSet<Id>,
@@ -372,6 +481,7 @@ impl SpvBuilder {
             capabilities: BTreeSet::new(),
             extensions: BTreeSet::new(),
             glsl_ext_id: 0,
+            exec_model: EXEC_MODEL_GLCOMPUTE,
             entry_point_name: entry_point_name.to_string(),
             entry_func_id: 0,
             interface_vars: BTreeSet::new(),
@@ -406,12 +516,24 @@ impl SpvBuilder {
         self.extensions.insert(ext.to_string());
     }
 
+    pub fn set_exec_model(&mut self, exec_model: u32) {
+        self.exec_model = exec_model;
+    }
+
     pub fn set_entry_func(&mut self, func_id: Id) {
         self.entry_func_id = func_id;
     }
 
     pub fn add_interface_var(&mut self, var_id: Id) {
         self.interface_vars.insert(var_id);
+    }
+
+    pub fn add_exec_mode(&mut self, func_id: Id, mode: u32, args: &[u32]) {
+        let mut ops = Vec::with_capacity(2 + args.len());
+        ops.push(func_id);
+        ops.push(mode);
+        ops.extend_from_slice(args);
+        push_inst(&mut self.execution_modes, OP_EXECUTION_MODE, &ops);
     }
 
     pub fn set_local_size_id(&mut self, func_id: Id, sx: Id, sy: Id, sz: Id) {
@@ -547,6 +669,56 @@ impl SpvBuilder {
             &mut self.types_consts_globals,
             OP_TYPE_VECTOR,
             &[id, elem_ty, len],
+        );
+        self.type_cache.insert(key, id);
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ty_image(
+        &mut self,
+        sampled_ty: Id,
+        dim: u32,
+        depth: u32,
+        arrayed: u32,
+        ms: u32,
+        sampled: u32,
+        format: u32,
+    ) -> Id {
+        let key = TypeKey::Image(sampled_ty, dim, depth, arrayed, ms, sampled, format);
+        if let Some(&id) = self.type_cache.get(&key) {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_IMAGE,
+            &[id, sampled_ty, dim, depth, arrayed, ms, sampled, format],
+        );
+        self.type_cache.insert(key, id);
+        id
+    }
+
+    pub fn ty_sampler(&mut self) -> Id {
+        if let Some(&id) = self.type_cache.get(&TypeKey::Sampler) {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_inst(&mut self.types_consts_globals, OP_TYPE_SAMPLER, &[id]);
+        self.type_cache.insert(TypeKey::Sampler, id);
+        id
+    }
+
+    pub fn ty_sampled_image(&mut self, image_ty: Id) -> Id {
+        let key = TypeKey::SampledImage(image_ty);
+        if let Some(&id) = self.type_cache.get(&key) {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_SAMPLED_IMAGE,
+            &[id, image_ty],
         );
         self.type_cache.insert(key, id);
         id
@@ -861,7 +1033,7 @@ impl SpvBuilder {
 
         // 5. EntryPoint
         {
-            let mut ops = vec![EXEC_MODEL_GLCOMPUTE, self.entry_func_id];
+            let mut ops = vec![self.exec_model, self.entry_func_id];
             ops.extend(encode_string_words(&self.entry_point_name));
             for &vid in &self.interface_vars {
                 ops.push(vid);

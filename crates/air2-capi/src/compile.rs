@@ -21,9 +21,9 @@ use air2_naga::CompileOptions;
 
 use crate::abi::{
     c_buf_to_string, default_compute_graphics_info, graphics_info_from_reflection,
-    tg_slot_info_from_lir, Air2FreeAirFn, Air2LowerToAirFn, Air2Status, ResultReflectionMeta,
-    ERR_BUF_CAP, TARGET_BIT_AIRN, TARGET_BIT_GLSL, TARGET_BIT_SPIRV, TARGET_BIT_SPIRV_BDA,
-    TARGET_BIT_WGSL,
+    graphics_info_from_spirv_bda, tg_slot_info_from_lir, Air2FreeAirFn, Air2LowerToAirFn,
+    Air2Status, ResultReflectionMeta, ERR_BUF_CAP, TARGET_BIT_AIRN, TARGET_BIT_GLSL,
+    TARGET_BIT_SPIRV, TARGET_BIT_SPIRV_BDA, TARGET_BIT_WGSL,
 };
 use crate::msl;
 
@@ -683,9 +683,7 @@ pub(crate) fn compile_spirv_bda_impl(
     } else {
         air2_spirv::compile_bitcode_to_spirv_bda_with_options(input, kernel_name, caps, &opts)?
     };
-    let mut ginfo = default_compute_graphics_info(&compiled.tg_slots);
-    ginfo.push_ssbo_mask = compiled.push_ssbo_mask;
-    ginfo.shader_flags = compiled.shader_flags;
+    let ginfo = graphics_info_from_spirv_bda(&compiled);
     let tg_slots = compiled.tg_slots.iter().map(tg_slot_info_from_lir).collect();
     Ok((
         CompiledOutput {

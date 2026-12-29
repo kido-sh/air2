@@ -329,9 +329,28 @@ pub(crate) fn try_lower_intrinsic_call(
                 }));
             }
             if is_sat {
-                return Err(AirError::Unsupported(format!(
-                    "saturating conversion intrinsic '{cname}' is unsupported in canonical LIR"
-                )));
+                return Ok(Some(LirInst::SaturatingCast {
+                    result: LirValId(r as u32),
+                    ty: dst_ty,
+                    src_signed: src_k == "s",
+                    dst_signed: dst_k == "s",
+                    operand: LirValId(args[0] as u32),
+                }));
+            }
+            // Bool target from float/int uses explicit != 0 comparison (NOT bit-0 truncation).
+            if is_bool_lir_ty(&dst_ty) && !is_bool_lir_ty(&src_ty) {
+                let zero_id = alloc_zero_const(&src_ty, fn_consts);
+                let pred = if is_float_lir_ty(&src_ty) {
+                    LirCmpPred::FOne
+                } else {
+                    LirCmpPred::INe
+                };
+                return Ok(Some(LirInst::Cmp {
+                    result: LirValId(r as u32),
+                    pred,
+                    lhs: LirValId(args[0] as u32),
+                    rhs: zero_id,
+                }));
             }
             let cast_op = match (dst_k, src_k) {
                 ("f", "u") => LirCastOp::UiToFp,
@@ -370,21 +389,6 @@ pub(crate) fn try_lower_intrinsic_call(
                     }
                 }
             };
-            // Bool target from float/int uses explicit != 0 comparison (NOT bit-0 truncation).
-            if is_bool_lir_ty(&dst_ty) && !is_bool_lir_ty(&src_ty) {
-                let zero_id = alloc_zero_const(&src_ty, fn_consts);
-                let pred = if is_float_lir_ty(&src_ty) {
-                    LirCmpPred::FOne
-                } else {
-                    LirCmpPred::INe
-                };
-                return Ok(Some(LirInst::Cmp {
-                    result: LirValId(r as u32),
-                    pred,
-                    lhs: LirValId(args[0] as u32),
-                    rhs: zero_id,
-                }));
-            }
             return Ok(Some(LirInst::Cast {
                 result: LirValId(r as u32),
                 ty: dst_ty,
@@ -438,6 +442,8 @@ fn parse_math_intrinsic(
 ) -> Result<Option<(LirMathOp, usize)>, AirError> {
     let stem = if let Some(s) = cname.strip_prefix("air.fast_") {
         s
+    } else if let Some(s) = cname.strip_prefix("air.precise_") {
+        s
     } else if let Some(s) = cname.strip_prefix("air.") {
         s
     } else if let Some(s) = cname.strip_prefix("llvm.") {
@@ -455,6 +461,28 @@ fn parse_math_intrinsic(
         _ => false,
     };
     let is_signed = stem.contains(".s.") || cname.starts_with("llvm.abs.");
+
+    if base == "pack" || base == "unpack" {
+        let kind = stem.split('.').nth(1).unwrap_or("");
+        let op = match (base, kind) {
+            ("pack", "unorm4x8") => Some(LirMathOp::PackUnorm4x8),
+            ("pack", "snorm4x8") => Some(LirMathOp::PackSnorm4x8),
+            ("pack", "unorm2x16") => Some(LirMathOp::PackUnorm2x16),
+            ("pack", "snorm2x16") => Some(LirMathOp::PackSnorm2x16),
+            ("pack", "float2x16" | "half2x16") => Some(LirMathOp::PackHalf2x16),
+            ("pack", "unorm") if stem.split('.').nth(2) == Some("rgb565") => {
+                Some(LirMathOp::PackUnormRgb565)
+            }
+            ("unpack", "unorm4x8") => Some(LirMathOp::UnpackUnorm4x8),
+            ("unpack", "unorm4x8_srgb") => Some(LirMathOp::UnpackUnorm4x8Srgb),
+            ("unpack", "snorm4x8") => Some(LirMathOp::UnpackSnorm4x8),
+            ("unpack", "unorm2x16") => Some(LirMathOp::UnpackUnorm2x16),
+            ("unpack", "snorm2x16") => Some(LirMathOp::UnpackSnorm2x16),
+            ("unpack", "float2x16" | "half2x16") => Some(LirMathOp::UnpackHalf2x16),
+            _ => None,
+        };
+        return Ok(op.map(|o| (o, 1)));
+    }
 
     let mapped = match base {
         "fabs" => Some((LirMathOp::FAbs, 1)),
@@ -497,6 +525,9 @@ fn parse_math_intrinsic(
         "exp2" => Some((LirMathOp::Exp2, 1)),
         "log" => Some((LirMathOp::Log, 1)),
         "log2" => Some((LirMathOp::Log2, 1)),
+        "log10" => Some((LirMathOp::Log10, 1)),
+        "ldexp" => Some((LirMathOp::Ldexp, 2)),
+        "fmod" => Some((LirMathOp::FMod, 2)),
         "pow" | "powr" => Some((LirMathOp::Pow, 2)),
         "fma" | "fmuladd" => Some((LirMathOp::Fma, 3)),
         "fmin" | "minnum" | "minimum" => Some((LirMathOp::FMin, 2)),
@@ -523,6 +554,37 @@ fn parse_math_intrinsic(
                 Some((LirMathOp::UMax, 2))
             }
         }
+        "fmin3" => Some((LirMathOp::FMin3, 3)),
+        "fmax3" => Some((LirMathOp::FMax3, 3)),
+        "fmedian3" => Some((LirMathOp::FMedian3, 3)),
+        "min3" => {
+            if is_fp {
+                Some((LirMathOp::FMin3, 3))
+            } else if is_signed {
+                Some((LirMathOp::SMin3, 3))
+            } else {
+                Some((LirMathOp::UMin3, 3))
+            }
+        }
+        "max3" => {
+            if is_fp {
+                Some((LirMathOp::FMax3, 3))
+            } else if is_signed {
+                Some((LirMathOp::SMax3, 3))
+            } else {
+                Some((LirMathOp::UMax3, 3))
+            }
+        }
+        "median3" => {
+            if is_fp {
+                Some((LirMathOp::FMedian3, 3))
+            } else if is_signed {
+                Some((LirMathOp::SMedian3, 3))
+            } else {
+                Some((LirMathOp::UMedian3, 3))
+            }
+        }
+        "fclamp" => Some((LirMathOp::FClamp, 3)),
         "clamp" => {
             if is_fp {
                 Some((LirMathOp::FClamp, 3))
@@ -536,10 +598,14 @@ fn parse_math_intrinsic(
         "step" => Some((LirMathOp::Step, 2)),
         "smoothstep" => Some((LirMathOp::SmoothStep, 3)),
         "saturate" => Some((LirMathOp::Saturate, 1)),
-        "isnan" => Some((LirMathOp::IsNan, 1)),
-        "isinf" => Some((LirMathOp::IsInf, 1)),
-        "isfinite" => Some((LirMathOp::IsFinite, 1)),
+        "any" => Some((LirMathOp::Any, 1)),
+        "all" => Some((LirMathOp::All, 1)),
+        "isnan" | "is_nan" => Some((LirMathOp::IsNan, 1)),
+        "isinf" | "is_inf" => Some((LirMathOp::IsInf, 1)),
+        "isfinite" | "is_finite" => Some((LirMathOp::IsFinite, 1)),
         "copysign" => Some((LirMathOp::Copysign, 2)),
+        "fshl" => Some((LirMathOp::Fshl, 3)),
+        "fshr" => Some((LirMathOp::Fshr, 3)),
         "clz" | "ctlz" => Some((LirMathOp::Clz, 1)),
         "ctz" | "cttz" => Some((LirMathOp::Ctz, 1)),
         "popcount" | "ctpop" => Some((LirMathOp::PopCount, 1)),
