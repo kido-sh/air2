@@ -1,56 +1,67 @@
 diff --git a/src/compiler/spirv/meson.build b/src/compiler/spirv/meson.build
-index 80531bf..642b317 100644
+index 4b48f5a..79e61f1 100644
 --- a/src/compiler/spirv/meson.build
 +++ b/src/compiler/spirv/meson.build
-@@ -44,4 +44,7 @@ files_libvtn = files(
+@@ -43,6 +43,9 @@ files_libvtn = files(
+   'vtn_structured_cfg.c',
    'vtn_subgroup.c',
    'vtn_variables.c',
 +  'airn_format.h',
 +  'airn_nir_emit.h',
 +  'airn_to_nir.c',
  )
-
-@@ -54,5 +57,5 @@ libvtn = static_library(
+ 
+ libvtn = static_library(
+@@ -53,7 +56,7 @@ libvtn = static_library(
+    vtn_generator_ids_h,
    ],
-   include_directories : [inc_include, inc_src, inc_mapi, inc_mesa],
--  c_args : [c_msvc_compat_args, no_override_init_args],
-+  c_args : [c_msvc_compat_args, no_override_init_args, '-DAIRN_MESA_BUILD=1'],
+   include_directories : [inc_include, inc_src],
+-  c_args : [c_msvc_compat_args, soong_compat_c_args, no_override_init_args],
++  c_args : [c_msvc_compat_args, soong_compat_c_args, no_override_init_args, '-DAIRN_MESA_BUILD=1', '-DAIRN_USE_MESA_SHADER_STAGE=1', '-DAIRN_MESA_26_SPEC=1'],
    gnu_symbol_visibility : 'hidden',
    dependencies : [dep_spirv_tools, idep_nir, dep_valgrind],
+   build_by_default : false,
 diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
-index e185167..afba632 100644
+index c1a5d10..09d75f1 100644
 --- a/src/compiler/spirv/spirv_to_nir.c
 +++ b/src/compiler/spirv/spirv_to_nir.c
-@@ -33,4 +33,5 @@
+@@ -11,6 +11,7 @@
+ #include "nir/nir_constant_expressions.h"
  #include "nir/nir_deref.h"
  #include "spirv_info.h"
 +#include "airn_format.h"
-
+ #include "NonSemanticShaderDebugInfo100.h"
+ 
  #include "util/format/u_format.h"
-@@ -6904,4 +6905,9 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
+@@ -7766,6 +7767,11 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
+ {
     mesa_spirv_debug_init();
-
+ 
 +   if (words && word_count >= (AIRN_HEADER_BYTES / 4u) && words[0] == AIRN_MAGIC) {
-+      return airn_to_nir(words, word_count, spec, num_spec, stage,
++      return airn_to_nir(words, word_count, spec, stage,
 +                         entry_point_name, options, nir_options);
 +   }
 +
     if (MESA_SPIRV_DEBUG(ASM))
        spirv_print_asm(stderr, words, word_count);
+ 
 diff --git a/src/vulkan/util/vk_physical_device_properties_gen.py b/src/vulkan/util/vk_physical_device_properties_gen.py
-index 683d4cb..5b727e6 100644
+index 6908d07..12a0f22 100644
 --- a/src/vulkan/util/vk_physical_device_properties_gen.py
 +++ b/src/vulkan/util/vk_physical_device_properties_gen.py
-@@ -195,4 +195,6 @@ TEMPLATE_C = Template(COPYRIGHT + """
+@@ -178,6 +178,8 @@ TEMPLATE_C = Template(COPYRIGHT + """
+ #include "vk_physical_device.h"
  #include "vk_physical_device_properties.h"
  #include "vk_util.h"
 +#include <stdio.h>
 +#include <string.h>
-
+ 
  VKAPI_ATTR void VKAPI_CALL
-@@ -217,4 +219,11 @@ vk_common_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
+ vk_common_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
+@@ -200,6 +202,13 @@ vk_common_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
+          ${property_struct.c_type} *properties = (void *)ext;
  % for prop in property_struct.properties:
-          ${copy_property("properties->", prop.name, "pdevice->properties.", prop.actual_name, prop.decl, "pdevice->properties." + prop.length)}
+          ${copy_property("properties->", prop.name, "pdevice->properties.", prop.actual_name, prop.decl)}
 +% if prop.name == "driverInfo":
 +         if (strstr(properties->driverInfo, "airn/1") == NULL) {
 +            size_t n = strnlen(properties->driverInfo, sizeof(properties->driverInfo));
@@ -60,3 +71,4 @@ index 683d4cb..5b727e6 100644
 +% endif
  % endfor
           break;
+       }

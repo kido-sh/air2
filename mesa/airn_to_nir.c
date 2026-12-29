@@ -265,6 +265,7 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
                                           const struct nir_spirv_specialization *spec,
                                           unsigned num_spec,
                                           const char *req_entry_name,
+                                          const struct spirv_to_nir_options *options,
                                           const nir_shader_compiler_options *nir_options,
                                           nir_shader **out_nir,
 #else
@@ -439,19 +440,16 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
    * placing static shared globals so dynamic TG and static shared memory never overlap. */
   uint32_t dyn_tg_budget_bytes = tg_total_default;
 #ifdef AIRN_MESA_BUILD
-  if (num_tg_slots > 0u && hdr.local_size_spec_id_base != 0u && spec != NULL && num_spec > 0u) {
-    uint32_t tg_sid = hdr.local_size_spec_id_base + 3u;
-    for (unsigned si = 0; si < num_spec; ++si) {
-      if (spec[si].id == tg_sid) {
-        uint32_t tg_words = spec[si].value.u32;
-        if (tg_words == 0u || (uint64_t)tg_words * 4u > AIRN_MAX_BLOB_BYTES) {
-          set_err(err_buf, err_cap, "AIRN specialized dynamic TG bucket out of range");
-          st = AIRN_ERR_BOUNDS;
-          goto cleanup;
-        }
-        dyn_tg_budget_bytes = tg_words * 4u;
-        break;
+  if (num_tg_slots > 0u && hdr.local_size_spec_id_base != 0u && spec != NULL) {
+    uint64_t tg_val = 0;
+    if (airn_lookup_spec_u64_raw(spec, num_spec, hdr.local_size_spec_id_base + 3u, &tg_val)) {
+      uint32_t tg_words = (uint32_t)tg_val;
+      if (tg_words == 0u || (uint64_t)tg_words * 4u > AIRN_MAX_BLOB_BYTES) {
+        set_err(err_buf, err_cap, "AIRN specialized dynamic TG bucket out of range");
+        st = AIRN_ERR_BOUNDS;
+        goto cleanup;
       }
+      dyn_tg_budget_bytes = tg_words * 4u;
     }
   }
 #endif
@@ -515,17 +513,29 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
   nir_builder nb =
       nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, nir_options, "%s", entry_name);
   (void)nir_options;
+  (void)options;
   nir = nb.shader;
+  nir->num_uniforms = AIRN_ROOT_PUSH_CONST_BYTES;
+#ifndef AIRN_TEST_STUB_NIR
+  nir->info.internal = false;
+  if (options) {
+    nir->info.float_controls_execution_mode = options->float_controls_execution_mode;
+    if ((hdr.flags & AIRN_FLAG_HAS_SUBGROUPS) != 0u && options->group_non_uniform_subgroup_size) {
+      nir->info.api_subgroup_size = options->group_non_uniform_subgroup_size;
+      nir->info.max_subgroup_size = options->group_non_uniform_subgroup_size;
+    }
+  }
+#endif
   nir->info.workgroup_size[0] = hdr.workgroup_size[0];
   nir->info.workgroup_size[1] = hdr.workgroup_size[1];
   nir->info.workgroup_size[2] = hdr.workgroup_size[2];
   if (hdr.local_size_spec_id_base != 0u) {
     for (unsigned axis = 0; axis < 3u; ++axis) {
-      uint32_t sid = hdr.local_size_spec_id_base + axis;
-      for (unsigned si = 0; si < num_spec; ++si) {
-        if (spec[si].id == sid && spec[si].value.u32 > 0u &&
-            spec[si].value.u32 <= AIRN_MAX_WORKGROUP_DIM) {
-          nir->info.workgroup_size[axis] = spec[si].value.u32;
+      uint64_t sv = 0;
+      if (airn_lookup_spec_u64_raw(spec, num_spec, hdr.local_size_spec_id_base + axis, &sv)) {
+        uint32_t dim = (uint32_t)sv;
+        if (dim > 0u && dim <= AIRN_MAX_WORKGROUP_DIM) {
+          nir->info.workgroup_size[axis] = dim;
         }
       }
     }
@@ -578,7 +588,8 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
   mc.global_shared_off = global_shared_off;
   mc.global_byte_len = global_byte_len;
   mc.num_globals = hdr.num_globals;
-  mc.pc_root_va = nir_load_push_constant(&nb, 1, 64, nir_imm_int(&nb, 0), .base = 0, .range = 16);
+  mc.pc_root_va = nir_pack_64_2x32(
+      &nb, nir_load_push_constant(&nb, 2, 32, nir_imm_int(&nb, 0), .base = 0, .range = 16));
   mc.pc_num_bufs = nir_load_push_constant(&nb, 1, 32, nir_imm_int(&nb, 8), .base = 0, .range = 16);
   mc.pc_flags = nir_load_push_constant(&nb, 1, 32, nir_imm_int(&nb, 12), .base = 0, .range = 16);
   mc.dyn_tg_total_bytes =
@@ -1206,7 +1217,14 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
 #ifndef AIRN_MESA_BUILD
         if (!mock_emit(out, MOCK_NIR_LOOP_PUSH, 0, AIRN_NO_SSA, 0, 0, 0, 0)) { st = AIRN_ERR_OOM; goto cleanup; }
 #else
-        nir_push_loop(&nb);
+        {
+#ifndef AIRN_TEST_STUB_NIR
+          nir_loop *airn_lp = nir_push_loop(&nb);
+          nir_loop_add_continue_construct(airn_lp);
+#else
+          nir_push_loop(&nb);
+#endif
+        }
 #endif
         break;
       case AIRN_OP_LOOP_END:
@@ -1334,6 +1352,10 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
   }
 
 #ifdef AIRN_MESA_BUILD
+#ifndef AIRN_TEST_STUB_NIR
+  nir_lower_continue_constructs(nir);
+  nir_opt_dce(nir);
+#endif
   *out_nir = nir;
   nir = NULL;
 #endif
@@ -1353,6 +1375,25 @@ cleanup:
 }
 
 #ifdef AIRN_MESA_BUILD
+#if defined(AIRN_MESA_26_SPEC)
+nir_shader *airn_to_nir(const uint32_t *words,
+                        size_t word_count,
+                        const struct nir_spirv_specialization *spec,
+                        airn_mesa_stage_t stage,
+                        const char *entry_point_name,
+                        const struct spirv_to_nir_options *options,
+                        const nir_shader_compiler_options *nir_options) {
+  if (!words || word_count < (AIRN_HEADER_BYTES / 4u) || stage != MESA_SHADER_COMPUTE) {
+    return NULL;
+  }
+  nir_shader *nir = NULL;
+  char err[256] = {0};
+  airn_status_t st = decode_airn_internal((const uint8_t *)words, word_count * 4u, spec, 0u,
+                                          entry_point_name, options, nir_options, &nir, err,
+                                          sizeof(err));
+  return st == AIRN_OK ? nir : NULL;
+}
+#else
 nir_shader *airn_to_nir(const uint32_t *words,
                         size_t word_count,
                         const struct nir_spirv_specialization *spec,
@@ -1361,16 +1402,17 @@ nir_shader *airn_to_nir(const uint32_t *words,
                         const char *entry_point_name,
                         const struct spirv_to_nir_options *options,
                         const nir_shader_compiler_options *nir_options) {
-  (void)options;
   if (!words || word_count < (AIRN_HEADER_BYTES / 4u) || stage != MESA_SHADER_COMPUTE) {
     return NULL;
   }
   nir_shader *nir = NULL;
   char err[256] = {0};
   airn_status_t st = decode_airn_internal((const uint8_t *)words, word_count * 4u, spec, num_spec,
-                                          entry_point_name, nir_options, &nir, err, sizeof(err));
+                                          entry_point_name, options, nir_options, &nir, err,
+                                          sizeof(err));
   return st == AIRN_OK ? nir : NULL;
 }
+#endif
 #else
 airn_status_t airn_decode_to_mock_nir(const uint8_t *blob,
                                       size_t blob_len,

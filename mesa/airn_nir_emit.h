@@ -14,6 +14,7 @@
 
 #ifndef AIRN_TEST_STUB_NIR
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_control_flow.h"
 #endif
 
 typedef struct airn_mesa_ptr {
@@ -155,15 +156,39 @@ static uint32_t airn_type_align(const airn_type_desc_t *types,
   }
 }
 
-/* Match Vulkan vk_spec_info_to_nir_spirv: defined_on_module is an output flag, NOT an input filter. */
-static bool airn_lookup_spec_u64(const airn_mesa_ctx_t *mc, uint32_t spec_id, uint64_t *out) {
-  for (unsigned i = 0; i < mc->num_spec; ++i) {
-    if (mc->spec[i].id == spec_id) {
-      *out = mc->spec[i].value.u64;
+static bool airn_lookup_spec_u64_raw(const struct nir_spirv_specialization *spec,
+                                     unsigned num_spec,
+                                     uint32_t spec_id,
+                                     uint64_t *out) {
+#ifdef AIRN_MESA_26_SPEC
+  (void)num_spec;
+  if (!spec || !spec->entries) return false;
+  for (uint32_t i = 0; i < spec->num_entries; ++i) {
+    if (spec->entries[i].id == spec_id && spec->entries[i].data) {
+      uint64_t val = 0;
+      uint32_t sz = spec->entries[i].size;
+      if (sz > sizeof(val)) sz = sizeof(val);
+      memcpy(&val, spec->entries[i].data, sz);
+      *out = val;
       return true;
     }
   }
   return false;
+#else
+  if (!spec) return false;
+  for (unsigned i = 0; i < num_spec; ++i) {
+    if (spec[i].id == spec_id) {
+      *out = spec[i].value.u64;
+      return true;
+    }
+  }
+  return false;
+#endif
+}
+
+/* Match Vulkan vk_spec_info_to_nir_spirv: defined_on_module is an output flag, NOT an input filter. */
+static bool airn_lookup_spec_u64(const airn_mesa_ctx_t *mc, uint32_t spec_id, uint64_t *out) {
+  return airn_lookup_spec_u64_raw(mc->spec, mc->num_spec, spec_id, out);
 }
 
 static airn_mesa_ptr_t airn_mesa_null_ptr(nir_builder *b, uint32_t space) {
@@ -263,9 +288,9 @@ static void airn_mesa_load_root_buf(airn_mesa_ctx_t *mc, uint32_t ssa, uint32_t 
   nir_push_if(b, ok);
   {
     uint64_t off = (uint64_t)slot * AIRN_ROOT_BLOCK_BUF_STRIDE;
-    b_va = nir_build_load_global(b, 1, 64, nir_iadd_imm(b, mc->pc_root_va, off), .align_mul = 8);
-    b_len = nir_build_load_global(b, 1, 64, nir_iadd_imm(b, mc->pc_root_va, off + 8u), .align_mul = 8);
-    b_acc = nir_build_load_global(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off + 16u), .align_mul = 4);
+    b_va = nir_load_global(b, 1, 64, nir_iadd_imm(b, mc->pc_root_va, off), .align_mul = 8);
+    b_len = nir_load_global(b, 1, 64, nir_iadd_imm(b, mc->pc_root_va, off + 8u), .align_mul = 8);
+    b_acc = nir_load_global(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off + 16u), .align_mul = 4);
   }
   nir_pop_if(b, NULL);
   mc->ssa_ptrs[ssa].base_va = nir_if_phi(b, b_va, z64);
@@ -293,8 +318,8 @@ static void airn_mesa_load_root_tg(airn_mesa_ctx_t *mc,
   {
     uint64_t off_b = (uint64_t)AIRN_ROOT_BLOCK_TG_BASE_OFF + (uint64_t)slot * 4u;
     uint64_t off_l = (uint64_t)AIRN_ROOT_BLOCK_TG_LEN_OFF + (uint64_t)slot * 4u;
-    t_base = nir_u2uN(b, nir_build_load_global(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off_b), .align_mul = 4), 64);
-    t_len = nir_u2uN(b, nir_build_load_global(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off_l), .align_mul = 4), 64);
+    t_base = nir_u2uN(b, nir_load_global(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off_b), .align_mul = 4), 64);
+    t_len = nir_u2uN(b, nir_load_global(b, 1, 32, nir_iadd_imm(b, mc->pc_root_va, off_l), .align_mul = 4), 64);
   }
   nir_pop_if(b, NULL);
   mc->ssa_ptrs[ssa].base_va = nir_if_phi(b, t_base, def_base);
@@ -317,7 +342,7 @@ static nir_def *airn_mesa_load_dyn_tg_total(nir_builder *b,
   nir_def *ld64 = NULL;
   nir_push_if(b, ok);
   {
-    nir_def *ld32 = nir_build_load_global(
+    nir_def *ld32 = nir_load_global(
         b, 1, 32, nir_iadd_imm(b, pc_root_va, AIRN_ROOT_BLOCK_TG_TOTAL_OFF), .align_mul = 4);
     ld64 = nir_umin(b, nir_u2uN(b, ld32, 64), cap64);
   }
@@ -342,7 +367,7 @@ static nir_def *airn_mesa_emit_builtin(airn_mesa_ctx_t *mc,
     nir_def *ld = NULL;
     nir_push_if(b, ok);
     {
-      ld = nir_build_load_global(
+      ld = nir_load_global(
           b, 3, 32, nir_iadd_imm(b, mc->pc_root_va, AIRN_ROOT_BLOCK_GRID_SIZE_OFF), .align_mul = 4);
     }
     nir_pop_if(b, NULL);
@@ -539,7 +564,12 @@ static nir_def *airn_mesa_emit_math(nir_builder *b, uint16_t subop, uint32_t arg
   case 27: return nir_fmul_imm(b, nir_flog2(b, a0), 0.6931471805599453);
   case 28: return nir_flog2(b, a0);
   case 29: return airn_mesa_emit_pow(b, a0, a1);
-  case 30: return nir_ffma(b, a0, a1, a2);
+  case 30:
+#ifdef AIRN_MESA_26_SPEC
+    return nir_ffma_weak(b, a0, a1, a2);
+#else
+    return nir_ffma(b, a0, a1, a2);
+#endif
   case 31: return nir_fmin(b, a0, a1);
   case 32: return nir_fmax(b, a0, a1);
   case 33: return nir_imin(b, a0, a1);
@@ -752,8 +782,8 @@ static nir_def *airn_mesa_guarded_load(airn_mesa_ctx_t *mc,
         nir_push_if(b, in_b);
         {
           nir_def *addr = nir_iadd(b, p->base_va, p->offset);
-          ld = nir_build_load_global(b, 1, 32, addr, .align_mul = 4,
-                                     .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+          ld = nir_load_global(b, 1, 32, addr, .align_mul = 4,
+                               .access = ACCESS_COHERENT | ACCESS_VOLATILE);
           nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
                       .memory_semantics = NIR_MEMORY_ACQUIRE, .memory_modes = nir_var_mem_global);
         }
@@ -798,8 +828,8 @@ static nir_def *airn_mesa_guarded_load(airn_mesa_ctx_t *mc,
     nir_push_if(b, in_bounds);
     {
       nir_def *addr = nir_iadd(b, p->base_va, p->offset);
-      loaded = nir_build_load_global(b, comps, bs, addr, .align_mul = align_mul,
-                                     .align_offset = align_off);
+      loaded = nir_load_global(b, comps, bs, addr, .align_mul = align_mul,
+                               .align_offset = align_off);
     }
     nir_pop_if(b, NULL);
     return nir_if_phi(b, loaded, zero);
@@ -866,8 +896,8 @@ static bool airn_mesa_guarded_store(airn_mesa_ctx_t *mc,
   if (p->space == AIRN_SPACE_DEVICE || p->space == AIRN_SPACE_CONSTANT) {
     nir_def *in_bounds = airn_mesa_buf_bounds_check(b, p, width, AIRN_ROOT_BUF_ACCESS_WRITE);
     nir_push_if(b, in_bounds);
-    nir_build_store_global(b, val, nir_iadd(b, p->base_va, p->offset), .align_mul = align_mul,
-                           .align_offset = align_off);
+    nir_store_global(b, val, nir_iadd(b, p->base_va, p->offset), .align_mul = align_mul,
+                     .align_offset = align_off);
     nir_pop_if(b, NULL);
   } else if (p->space == AIRN_SPACE_WORKGROUP) {
     nir_def *abs_off = NULL;

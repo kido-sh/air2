@@ -145,6 +145,7 @@ typedef struct nir_function_impl {
 
 typedef struct nir_shader {
   nir_shader_info info;
+  uint32_t num_uniforms;
   nir_function_impl impl;
   nir_def **allocs;
   size_t num_allocs;
@@ -437,6 +438,7 @@ static inline nir_def *nir_ieq_imm(nir_builder *b, nir_def *x, uint64_t imm) { (
 static inline nir_def *nir_ine_imm(nir_builder *b, nir_def *x, uint64_t imm) { (void)imm; return stub_new_def(b, x->num_components, 1); }
 static inline nir_def *nir_fmul_imm(nir_builder *b, nir_def *x, double imm) { (void)imm; return stub_new_def(b, x->num_components, x->bit_size); }
 static inline nir_def *nir_ffma(nir_builder *b, nir_def *a, nir_def *x, nir_def *y) { (void)x; (void)y; return stub_new_def(b, a->num_components, a->bit_size); }
+static inline nir_def *nir_ffma_weak(nir_builder *b, nir_def *a, nir_def *x, nir_def *y) { (void)x; (void)y; return stub_new_def(b, a->num_components, a->bit_size); }
 static inline nir_def *nir_fclamp(nir_builder *b, nir_def *a, nir_def *x, nir_def *y) { (void)x; (void)y; return stub_new_def(b, a->num_components, a->bit_size); }
 static inline nir_def *nir_flrp(nir_builder *b, nir_def *a, nir_def *x, nir_def *y) { (void)x; (void)y; return stub_new_def(b, a->num_components, a->bit_size); }
 static inline nir_def *nir_bcsel(nir_builder *b, nir_def *c, nir_def *t, nir_def *f) {
@@ -474,9 +476,13 @@ static inline nir_def *nir_quad_swap_diagonal(nir_builder *b, nir_def *v) { retu
 #define nir_reduce(b, v, ...) stub_new_def((b), (v)->num_components, (v)->bit_size)
 #define nir_inclusive_scan(b, v, ...) stub_new_def((b), (v)->num_components, (v)->bit_size)
 #define nir_exclusive_scan(b, v, ...) stub_new_def((b), (v)->num_components, (v)->bit_size)
+static inline nir_def *nir_pack_64_2x32(nir_builder *b, nir_def *v) {
+  assert(v->num_components == 2u && v->bit_size == 32u);
+  return stub_new_def(b, 1, 64);
+}
 #define nir_load_push_constant(b, comps, bs, off, ...) ((void)(off), stub_new_def((b), (comps), (bs)))
-#define nir_build_load_global(b, comps, bs, addr, ...) ((void)(addr), stub_new_def((b), (comps), (bs)))
-#define nir_build_store_global(b, val, addr, ...) do { (void)(val); (void)(addr); (b)->shader->op_count++; } while (0)
+#define nir_load_global(b, comps, bs, addr, ...) ((void)(addr), stub_new_def((b), (comps), (bs)))
+#define nir_store_global(b, val, addr, ...) do { (void)(val); (void)(addr); (b)->shader->op_count++; } while (0)
 #define nir_load_shared(b, comps, bs, off, ...) ((void)(off), stub_new_def((b), (comps), (bs)))
 #define nir_store_shared(b, val, off, ...) do { (void)(val); (void)(off); (b)->shader->op_count++; } while (0)
 #define nir_global_atomic(b, bs, addr, val, ...) ((void)(addr), (void)(val), stub_new_def((b), 1, (bs)))

@@ -234,6 +234,15 @@ typedef mesa_shader_stage airn_mesa_stage_t;
 typedef gl_shader_stage airn_mesa_stage_t;
 #endif
 
+#if defined(AIRN_MESA_26_SPEC)
+nir_shader *airn_to_nir(const uint32_t *words,
+                        size_t word_count,
+                        const struct nir_spirv_specialization *spec,
+                        airn_mesa_stage_t stage,
+                        const char *entry_point_name,
+                        const struct spirv_to_nir_options *options,
+                        const nir_shader_compiler_options *nir_options);
+#else
 nir_shader *airn_to_nir(const uint32_t *words,
                         size_t word_count,
                         const struct nir_spirv_specialization *spec,
@@ -242,6 +251,7 @@ nir_shader *airn_to_nir(const uint32_t *words,
                         const char *entry_point_name,
                         const struct spirv_to_nir_options *options,
                         const nir_shader_compiler_options *nir_options);
+#endif
 #else
 /* Host standalone mock NIR builder output for ASan+UBSan verification & fuzzing. */
 typedef enum airn_mock_nir_op_kind {
