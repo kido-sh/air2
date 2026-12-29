@@ -6,8 +6,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use air2_core::{
-    CompilerContext, TargetCaps, TargetProfile, INPUT_METALLIB, SUBGROUP_ALL, SUBGROUP_CLUSTERED,
-    TARGET_SPIRV,
+    AirError, CompilerContext, TargetCaps, TargetProfile, INPUT_METALLIB, SUBGROUP_ALL,
+    SUBGROUP_CLUSTERED, TARGET_SPIRV,
 };
 use air2_llvm::{compile_bitcode_to_spirv, compile_metallib_to_spirv, SpirvBackend};
 
@@ -1450,4 +1450,32 @@ entry:
         Some("tg_dyn_slot_0"),
         "second dynamic threadgroup var must be named tg_dyn_slot_0: {names:?}"
     );
+}
+
+#[test]
+fn compile_metallib_rejects_invalid_archive_and_non_compute_entries() {
+    const GFX_MLIB: &[u8] =
+        include_bytes!("../../air2-naga/tests/fixtures/real_graphics_shaders.metallib");
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+
+    assert!(matches!(
+        compile_metallib_to_spirv(&[], "vec_add", &caps),
+        Err(AirError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        compile_metallib_to_spirv(REAL_METALLIB, "vec\0add", &caps),
+        Err(AirError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        compile_metallib_to_spirv(&REAL_METALLIB[..16], "vec_add", &caps),
+        Err(AirError::Metallib(_))
+    ));
+    assert!(matches!(
+        compile_metallib_to_spirv(REAL_METALLIB, "missing_kernel", &caps),
+        Err(AirError::Metallib(_))
+    ));
+    assert!(matches!(
+        compile_metallib_to_spirv(GFX_MLIB, "cube_vertex", &caps),
+        Err(AirError::Metallib(_))
+    ));
 }

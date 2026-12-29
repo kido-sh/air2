@@ -79,8 +79,6 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/air2spv_matrix.cpp");
     println!("cargo:rerun-if-changed=cpp/air2spv_intrinsics.cpp");
     println!("cargo:rerun-if-changed=cpp/air2spv_lower.cpp");
-    println!("cargo:rerun-if-changed=cpp/metallib.cpp");
-    println!("cargo:rerun-if-changed=cpp/metallib.h");
     println!("cargo:rerun-if-changed=../../include/air2.h");
     println!("cargo:rerun-if-changed=cpp/include/spirv/unified1/spirv.hpp");
     println!("cargo:rerun-if-changed=cpp/include/spirv/unified1/GLSL.std.450.h");
@@ -98,7 +96,6 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .cpp(true)
-        .file("cpp/metallib.cpp")
         .file("cpp/air2spv_core.cpp")
         .file("cpp/air2spv_setup.cpp")
         .file("cpp/air2spv_memory.cpp")

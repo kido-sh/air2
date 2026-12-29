@@ -11,7 +11,8 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 
 use air2_core::{
-    AirError, Backend, CompiledOutput, TargetCaps, INPUT_AIR_BITCODE, INPUT_METALLIB, TARGET_SPIRV,
+    AirError, Backend, CompiledOutput, MetallibArchive, TargetCaps, INPUT_AIR_BITCODE,
+    INPUT_METALLIB, TARGET_SPIRV,
 };
 
 const SPV_HDR_BYTES: usize = 20;
@@ -86,16 +87,6 @@ extern "C" {
     fn air2spv_compile_bitcode(
         bc: *const u8,
         bc_len: usize,
-        kernel_name: *const c_char,
-        caps: *const Air2SpvCaps,
-        out: *mut Air2SpvResult,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> bool;
-
-    fn air2spv_compile_metallib(
-        mlib: *const u8,
-        mlib_len: usize,
         kernel_name: *const c_char,
         caps: *const Air2SpvCaps,
         out: *mut Air2SpvResult,
@@ -235,41 +226,22 @@ pub fn compile_metallib_to_spirv(
 ) -> Result<CompiledSpirv, AirError> {
     caps.validate()?;
     if metallib.is_empty() {
-        return Err(AirError::InvalidInput("metallib buffer is empty".to_string()));
+        return Err(AirError::InvalidInput(
+            "metallib buffer is empty".to_string(),
+        ));
     }
-    let c_name = CString::new(kernel_name)
-        .map_err(|_| AirError::InvalidInput("kernel name contains NUL byte".to_string()))?;
-    let c_caps = Air2SpvCaps::from(caps);
-    let mut out = Air2SpvResult {
-        spirv: std::ptr::null_mut(),
-        spirv_bytes: 0,
-        binding_mask: 0,
-        readonly_mask: 0,
-        num_tg_slots: 0,
-        tg_slots: [Air2SpvTgSlot::default(); AIR2SPV_MAX_TG_SLOTS],
-    };
-    let mut err_buf = [0 as c_char; ERR_BUF_CAP];
-
-    // SAFETY: all pointers and lengths are valid for the duration of the FFI call.
-    let ok = unsafe {
-        air2spv_compile_metallib(
-            metallib.as_ptr(),
-            metallib.len(),
-            c_name.as_ptr(),
-            &c_caps,
-            &mut out,
-            err_buf.as_mut_ptr(),
-            err_buf.len(),
-        )
-    };
-    if !ok {
-        if !out.spirv.is_null() {
-            // SAFETY: defensive free if C++ side populated output before failing.
-            unsafe { air2spv_free(out.spirv.cast::<c_void>()) };
-        }
-        return Err(AirError::Backend(c_err_string(&err_buf)));
+    if kernel_name.contains('\0') {
+        return Err(AirError::InvalidInput(
+            "kernel name contains NUL byte".to_string(),
+        ));
     }
-    take_result(out)
+    let archive = MetallibArchive::parse(metallib)?;
+    let func = archive.find_compute(kernel_name).ok_or_else(|| {
+        AirError::Metallib(format!(
+            "compute kernel '{kernel_name}' not found in metallib"
+        ))
+    })?;
+    compile_bitcode_to_spirv(func.bitcode, func.name, caps)
 }
 
 /// Hub-and-spoke [`Backend`] implementation compiling Apple AIR to Vulkan 1.3 SPIR-V.

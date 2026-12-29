@@ -71,19 +71,7 @@ bool air2spv_compile_bitcode(const uint8_t *bc,
                              char *err_buf,
                              size_t err_cap);
 
-/*
- * Parse a Metal library archive (.metallib) and compile the named compute
- * kernel directly to Vulkan 1.3 SPIR-V in memory.
- */
-bool air2spv_compile_metallib(const uint8_t *mlib,
-                              size_t mlib_len,
-                              const char *kernel_name,
-                              const air2spv_caps_t *caps,
-                              air2spv_result_t *out,
-                              char *err_buf,
-                              size_t err_cap);
-
-/* Free SPIR-V buffer allocated by air2spv_compile_*. */
+/* Free SPIR-V buffer allocated by air2spv_compile_bitcode. */
 void air2spv_free(void *ptr);
 
 #ifdef __cplusplus

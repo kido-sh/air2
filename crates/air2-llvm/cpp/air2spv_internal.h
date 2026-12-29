@@ -5,7 +5,6 @@
 #pragma once
 
 #include "air2spv.h"
-#include "metallib.h"
 #include "air2.h"
 
 #include <llvm/ADT/DenseMap.h>
@@ -91,6 +90,7 @@ constexpr uint32_t kDefSubgroupSize = 32u;
 constexpr uint32_t kSpvMaxWordArgs = 0xFFFFu;
 constexpr uint32_t kSpvUndefLane = 0xFFFFFFFFu;
 constexpr uint32_t kMaxBufferSlots = 31u;
+constexpr size_t kMaxBitcodeBytes = 16u * 1024u * 1024u;
 constexpr size_t kMaxBlocks = 4096u;
 constexpr size_t kMaxInsts = 65536u;
 constexpr size_t kMaxSpirvWords = 2u * 1024u * 1024u;

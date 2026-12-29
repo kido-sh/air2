@@ -1370,7 +1370,7 @@ extern "C" bool air2spv_compile_bitcode(const uint8_t *bc,
                                         size_t err_cap) {
   if (!out) return false;
   std::memset(out, 0, sizeof(*out));
-  if (!bc || bc_len < 4 || bc_len > METALLIB_MAX_BITCODE_BYTES) {
+  if (!bc || bc_len < 4 || bc_len > kMaxBitcodeBytes) {
     set_err(err_buf, err_cap, "AIR bitcode buffer invalid or oversized");
     return false;
   }
@@ -1454,32 +1454,6 @@ extern "C" bool air2spv_compile_bitcode(const uint8_t *bc,
     return false;
   }
   return true;
-}
-
-extern "C" bool air2spv_compile_metallib(const uint8_t *mlib,
-                                         size_t mlib_len,
-                                         const char *kernel_name,
-                                         const air2spv_caps_t *caps,
-                                         air2spv_result_t *out,
-                                         char *err_buf,
-                                         size_t err_cap) {
-  if (!out) return false;
-  std::memset(out, 0, sizeof(*out));
-  metallib_index_t idx{};
-  if (!metallib_parse(mlib, mlib_len, &idx, err_buf, err_cap)) {
-    return false;
-  }
-  const metallib_func_t *fn = metallib_find_compute(&idx, kernel_name);
-  if (!fn) {
-    metallib_index_free(&idx);
-    set_err(err_buf, err_cap, std::string("compute kernel '") + (kernel_name ? kernel_name : "") +
-                                  "' not found in metallib");
-    return false;
-  }
-  bool ok = air2spv_compile_bitcode(fn->bitcode, fn->bitcode_len, fn->name, caps, out, err_buf,
-                                    err_cap);
-  metallib_index_free(&idx);
-  return ok;
 }
 
 extern "C" void air2spv_free(void *ptr) {
