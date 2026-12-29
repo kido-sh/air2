@@ -1151,46 +1151,6 @@ static bool find_functions(const char *s,
   return true;
 }
 
-AIR2_MSL_HIDDEN size_t air2_msl_extract_function_names(const char *src,
-                                                       size_t src_len,
-                                                       bool include_graphics,
-                                                       char *out_buf,
-                                                       size_t out_cap) {
-  if (!src || src_len == 0) return 0;
-  if (out_buf && out_cap == 0) return 0;
-  strbuf_t clean;
-  if (!strip_comments(src, src_len, &clean)) {
-    sb_free(&clean);
-    return 0;
-  }
-  fn_span_t *spans = NULL;
-  size_t n = 0;
-  if (!find_functions(clean.data, clean.len, &spans, &n, NULL, 0)) {
-    sb_free(&clean);
-    return 0;
-  }
-  size_t pos = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (!include_graphics && spans[i].stage != MSL_STAGE_COMPUTE) continue;
-    size_t nl = strlen(spans[i].name);
-    if (out_buf) {
-      if (nl + 1 > out_cap - pos) break;
-      memcpy(out_buf + pos, spans[i].name, nl + 1);
-    }
-    pos += nl + 1;
-  }
-  free(spans);
-  sb_free(&clean);
-  return pos;
-}
-
-AIR2_MSL_HIDDEN size_t air2_msl_extract_kernel_names(const char *src,
-                                                     size_t src_len,
-                                                     char *out_buf,
-                                                     size_t out_cap) {
-  return air2_msl_extract_function_names(src, src_len, false, out_buf, out_cap);
-}
-
 AIR2_MSL_HIDDEN bool air2_msl_list_functions(const char *src,
                                              size_t src_len,
                                              bool include_graphics,
@@ -3000,44 +2960,4 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
     memcpy(out->tg_slots, out_tg_slots, out_num_tg_slots * sizeof(msl_tg_slot_t));
   }
   return true;
-}
-
-AIR2_MSL_HIDDEN bool air2_msl_translate_function_ex(const char *src,
-                                                    size_t src_len,
-                                                    const msl_macro_t *macros,
-                                                    size_t num_macros,
-                                                    const char *fn_name,
-                                                    bool allow_graphics,
-                                                    uint32_t max_tg_mem_bytes,
-                                                    msl_translate_result_t *out,
-                                                    char *err_buf,
-                                                    size_t err_cap) {
-  return air2_msl_translate_function_opts(src, src_len, macros, num_macros, fn_name, allow_graphics,
-                                          max_tg_mem_bytes, MSL_LOCAL_SIZE_ID_X, out, err_buf,
-                                          err_cap);
-}
-
-AIR2_MSL_HIDDEN bool air2_msl_translate_function(const char *src,
-                                                 size_t src_len,
-                                                 const msl_macro_t *macros,
-                                                 size_t num_macros,
-                                                 const char *fn_name,
-                                                 bool allow_graphics,
-                                                 msl_translate_result_t *out,
-                                                 char *err_buf,
-                                                 size_t err_cap) {
-  return air2_msl_translate_function_ex(src, src_len, macros, num_macros, fn_name, allow_graphics,
-                                        MSL_DEF_TG_MEM_BYTES, out, err_buf, err_cap);
-}
-
-AIR2_MSL_HIDDEN bool air2_msl_translate_kernel(const char *src,
-                                               size_t src_len,
-                                               const msl_macro_t *macros,
-                                               size_t num_macros,
-                                               const char *kernel_name,
-                                               msl_translate_result_t *out,
-                                               char *err_buf,
-                                               size_t err_cap) {
-  return air2_msl_translate_function_ex(src, src_len, macros, num_macros, kernel_name, false,
-                                        MSL_DEF_TG_MEM_BYTES, out, err_buf, err_cap);
 }
