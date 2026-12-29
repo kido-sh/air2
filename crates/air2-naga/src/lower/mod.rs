@@ -438,7 +438,7 @@ pub(crate) enum PtrBase {
     },
     RayQuery {
         local: naga::Handle<naga::LocalVariable>,
-        flip_front_face: bool,
+        flip_var: naga::Handle<naga::LocalVariable>,
     },
     FuncConst(u32),
     /// Buffer argument disabled by a `[[function_constant(P)]]` predicate evaluating to false.

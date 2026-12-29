@@ -191,10 +191,9 @@ impl<'a> LowerCtx<'a> {
                 global,
                 is_instance,
             } => (11, global.index(), 0, u8::from(is_instance)),
-            PtrBase::RayQuery {
-                local,
-                flip_front_face,
-            } => (12, local.index(), 0, u8::from(flip_front_face)),
+            PtrBase::RayQuery { local, flip_var } => {
+                (12, local.index(), flip_var.index() as u32, 0)
+            }
             PtrBase::Multi(id) => (13, 0, id, 0),
         }
     }

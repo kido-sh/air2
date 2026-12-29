@@ -297,7 +297,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn expr_scalar_shape(
+    pub(crate) fn expr_scalar_shape(
         &self,
         h: naga::Handle<naga::Expression>,
         depth: u32,
@@ -587,7 +587,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn eval_bool(
+    pub(crate) fn eval_bool(
         &mut self,
         val_id: ValueId,
         out: &mut naga::Block,
