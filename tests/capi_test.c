@@ -308,6 +308,386 @@ static void test_tier0_archive_extraction(void) {
   CHECK(st == AIR2_ERR_PARSE);
 }
 
+static char *alloc_non_nul_slice(const char *src, size_t len) {
+  char *buf = (char *)malloc(len);
+  CHECK(buf != NULL);
+  memcpy(buf, src, len);
+  return buf;
+}
+
+static void test_msl_bounded_slice_matching(const air2_target_caps_t *caps) {
+  const char base_msl[] =
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "constant float FC_VAL [[function_constant(0)]];\n"
+      "kernel void slice_k(device float *out [[buffer(0)]],\n"
+      "                    texture2d<float, access::read_write> img [[texture(0)]],\n"
+      "                    uint tid [[thread_position_in_grid]]) {\n"
+      "  float4 v = img.read(uint2(tid, 0));\n"
+      "  out[tid] = v.x * SCALE_VAL + FC_VAL;\n"
+      "}\n";
+  const size_t base_len = sizeof(base_msl) - 1u;
+  char err[512] = {0};
+
+  /* 1. Exact-size non-NUL-terminated source and macro buffers must not OOB-read. */
+  {
+    char *src_exact = alloc_non_nul_slice(base_msl, base_len);
+    const char k1_lit[] = "SCALE_VAL";
+    const char v1_lit[] = "2.5f";
+    const char k2_lit[] = "LONG_BENIGN_MACRO_NAME";
+    const char v2_lit[] = "float4(1.0f, 2.0f, 3.0f, 4.0f)";
+    char *k1 = alloc_non_nul_slice(k1_lit, sizeof(k1_lit) - 1u);
+    char *v1 = alloc_non_nul_slice(v1_lit, sizeof(v1_lit) - 1u);
+    char *k2 = alloc_non_nul_slice(k2_lit, sizeof(k2_lit) - 1u);
+    char *v2 = alloc_non_nul_slice(v2_lit, sizeof(v2_lit) - 1u);
+
+    air2_metallib_index_t idx = {NULL, 0u};
+    CHECK(air2_msl_inspect(src_exact, base_len, false, &idx, err, sizeof(err)) == AIR2_OK);
+    CHECK(idx.count == 1u && strcmp(idx.funcs[0].name, "slice_k") == 0);
+    air2_index_free(&idx);
+
+    air2_msl_macro_t macros[2];
+    macros[0].key = k1;
+    macros[0].key_len = sizeof(k1_lit) - 1u;
+    macros[0].val = v1;
+    macros[0].val_len = sizeof(v1_lit) - 1u;
+    macros[1].key = k2;
+    macros[1].key_len = sizeof(k2_lit) - 1u;
+    macros[1].val = v2;
+    macros[1].val_len = sizeof(v2_lit) - 1u;
+
+    air2_compile_result_t res;
+    CHECK(air2_compile_msl(src_exact, base_len, macros, 2u, "slice_k", AIR2_TARGET_GLSL, caps,
+                           &res, err, sizeof(err)) == AIR2_OK);
+    CHECK(bytes_contain(res.data, res.data_len, "#define SCALE_VAL 2.5f"));
+    CHECK(bytes_contain(res.data, res.data_len,
+                        "#define LONG_BENIGN_MACRO_NAME float4(1.0f, 2.0f, 3.0f, 4.0f)"));
+    CHECK(bytes_contain(res.data, res.data_len, "imageLoad(_kmtl_tex0"));
+    air2_result_free(&res);
+
+    free(src_exact);
+    free(k1);
+    free(v1);
+    free(k2);
+    free(v2);
+  }
+
+  /* 2. Forbidden extension strings placed immediately after slice len must not match. */
+  {
+    const char suffix_google[] = "GL_GOOGLE_include_directive";
+    const size_t suffix_len = sizeof(suffix_google) - 1u;
+    char *src_adj = (char *)malloc(base_len + suffix_len);
+    CHECK(src_adj != NULL);
+    memcpy(src_adj, base_msl, base_len);
+    memcpy(src_adj + base_len, suffix_google, suffix_len);
+
+    const char adj_k1[] = "SCALE_VALGL_GOOGLE_include_directive";
+    const char adj_v1[] = "4.0fGL_ARB_shading_language_include";
+    /* 1 byte short of matching forbidden tokens at the exact slice boundary. */
+    const char adj_k2[] = "GL_GOOGLE_include_directive";
+    const char adj_v2[] = "GL_ARB_shading_language_include";
+
+    air2_msl_macro_t macros[2];
+    macros[0].key = adj_k1;
+    macros[0].key_len = 9u; /* "SCALE_VAL" */
+    macros[0].val = adj_v1;
+    macros[0].val_len = 4u; /* "4.0f" */
+    macros[1].key = adj_k2;
+    macros[1].key_len = 9u; /* "GL_GOOGLE" (missing trailing '_') */
+    macros[1].val = adj_v2;
+    macros[1].val_len = 30u; /* "GL_ARB_shading_language_includ" (missing trailing 'e') */
+
+    air2_compile_result_t res;
+    CHECK(air2_compile_msl(src_adj, base_len, macros, 2u, "slice_k", AIR2_TARGET_GLSL, caps, &res,
+                           err, sizeof(err)) == AIR2_OK);
+    CHECK(bytes_contain(res.data, res.data_len, "#define SCALE_VAL 4.0f"));
+    CHECK(!bytes_contain(res.data, res.data_len, "GL_GOOGLE_"));
+    CHECK(!bytes_contain(res.data, res.data_len, "GL_ARB_shading_language_include"));
+    air2_result_free(&res);
+    free(src_adj);
+  }
+
+  /* 3. Forbidden include extensions inside exact-size non-NUL slices must be rejected. */
+  {
+    const char bad_key_g[] = "GL_GOOGLE_macro";
+    const char bad_key_arb[] = "GL_ARB_shading_language_include";
+    const char ok_key[] = "SCALE_VAL";
+    const char bad_val_g[] = "GL_GOOGLE_include_directive";
+    const char bad_val_arb[] = "GL_ARB_shading_language_include";
+
+    char *bk_g = alloc_non_nul_slice(bad_key_g, sizeof(bad_key_g) - 1u);
+    char *bk_arb = alloc_non_nul_slice(bad_key_arb, sizeof(bad_key_arb) - 1u);
+    char *ok_k = alloc_non_nul_slice(ok_key, sizeof(ok_key) - 1u);
+    char *bv_g = alloc_non_nul_slice(bad_val_g, sizeof(bad_val_g) - 1u);
+    char *bv_arb = alloc_non_nul_slice(bad_val_arb, sizeof(bad_val_arb) - 1u);
+
+    air2_msl_macro_t bad_cases[4];
+    bad_cases[0].key = bk_g;
+    bad_cases[0].key_len = sizeof(bad_key_g) - 1u;
+    bad_cases[0].val = NULL;
+    bad_cases[0].val_len = 0u;
+
+    bad_cases[1].key = bk_arb;
+    bad_cases[1].key_len = sizeof(bad_key_arb) - 1u;
+    bad_cases[1].val = NULL;
+    bad_cases[1].val_len = 0u;
+
+    bad_cases[2].key = ok_k;
+    bad_cases[2].key_len = sizeof(ok_key) - 1u;
+    bad_cases[2].val = bv_g;
+    bad_cases[2].val_len = sizeof(bad_val_g) - 1u;
+
+    bad_cases[3].key = ok_k;
+    bad_cases[3].key_len = sizeof(ok_key) - 1u;
+    bad_cases[3].val = bv_arb;
+    bad_cases[3].val_len = sizeof(bad_val_arb) - 1u;
+
+    for (size_t i = 0; i < 4u; i++) {
+      air2_compile_result_t res;
+      memset(err, 0, sizeof(err));
+      CHECK(air2_compile_msl(base_msl, base_len, &bad_cases[i], 1u, "slice_k", AIR2_TARGET_GLSL,
+                             caps, &res, err, sizeof(err)) != AIR2_OK);
+      CHECK(res.data == NULL && res.data_len == 0u);
+      CHECK(err[0] != '\0');
+    }
+
+    const char bad_src_g[] =
+        "kernel void k(uint i [[thread_position_in_grid]]) { /* */ int GL_GOOGLE_x = 0; }";
+    const char bad_src_arb[] =
+        "kernel void k(uint i [[thread_position_in_grid]]) { int GL_ARB_shading_language_include = 0; }";
+    char *bs_g = alloc_non_nul_slice(bad_src_g, sizeof(bad_src_g) - 1u);
+    char *bs_arb = alloc_non_nul_slice(bad_src_arb, sizeof(bad_src_arb) - 1u);
+    air2_compile_result_t res;
+    CHECK(air2_compile_msl(bs_g, sizeof(bad_src_g) - 1u, NULL, 0u, "k", AIR2_TARGET_GLSL, caps,
+                           &res, err, sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(air2_compile_msl(bs_arb, sizeof(bad_src_arb) - 1u, NULL, 0u, "k", AIR2_TARGET_GLSL, caps,
+                           &res, err, sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+
+    free(bk_g);
+    free(bk_arb);
+    free(ok_k);
+    free(bv_g);
+    free(bv_arb);
+    free(bs_g);
+    free(bs_arb);
+  }
+}
+
+static char *build_repeated_wrap(const char *prefix,
+                                 const char *open_tok,
+                                 const char *core,
+                                 const char *close_tok,
+                                 const char *suffix,
+                                 size_t depth,
+                                 size_t *out_len) {
+  size_t plen = strlen(prefix);
+  size_t olen = strlen(open_tok);
+  size_t clen = strlen(core);
+  size_t rlen = strlen(close_tok);
+  size_t slen = strlen(suffix);
+  size_t total = plen + depth * olen + clen + depth * rlen + slen;
+  char *buf = (char *)malloc(total + 1u);
+  CHECK(buf != NULL);
+  size_t pos = 0;
+  memcpy(buf + pos, prefix, plen);
+  pos += plen;
+  for (size_t i = 0; i < depth; i++) {
+    memcpy(buf + pos, open_tok, olen);
+    pos += olen;
+  }
+  memcpy(buf + pos, core, clen);
+  pos += clen;
+  for (size_t i = 0; i < depth; i++) {
+    memcpy(buf + pos, close_tok, rlen);
+    pos += rlen;
+  }
+  memcpy(buf + pos, suffix, slen);
+  pos += slen;
+  buf[pos] = '\0';
+  *out_len = total;
+  return buf;
+}
+
+static void test_msl_recursion_and_nesting_limits(const air2_target_caps_t *caps) {
+  char err[512] = {0};
+  air2_compile_result_t res;
+
+  /* 1. Nested saturate() exceeding direct token-rewrite recursion depth (70 > 64, <= 128 parens). */
+  {
+    size_t len = 0;
+    char *src = build_repeated_wrap(
+        "kernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = ",
+        "saturate(", "out[i]", ")", "; }", 70u, &len);
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(src, len, NULL, 0u, "k", AIR2_TARGET_GLSL, caps, &res, err,
+                           sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(strstr(err, "recursion depth") != NULL);
+    free(src);
+  }
+
+  /* 2. Extreme nested saturate() depth (2000) must fail closed without stack overflow. */
+  {
+    size_t len = 0;
+    char *src = build_repeated_wrap(
+        "kernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = ",
+        "saturate(", "out[i]", ")", "; }", 2000u, &len);
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(src, len, NULL, 0u, "k", AIR2_TARGET_GLSL, caps, &res, err,
+                           sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(err[0] != '\0');
+    free(src);
+  }
+
+  /* 3. Nested atomic_fetch_add_explicit() exceeding direct recursion depth (70 > 64). */
+  {
+    size_t len = 0;
+    char *src = build_repeated_wrap(
+        "kernel void k(device atomic_uint *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { uint v = ",
+        "atomic_fetch_add_explicit(&a[0], ", "1u", ", memory_order_relaxed)", "; }", 70u, &len);
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(src, len, NULL, 0u, "k", AIR2_TARGET_GLSL, caps, &res, err,
+                           sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(strstr(err, "recursion depth") != NULL);
+    free(src);
+  }
+
+  /* 4. Nested texture read() exceeding direct recursion depth (70 > 64, <= 128 parens). */
+  {
+    size_t len = 0;
+    char *src = build_repeated_wrap(
+        "kernel void k(device uint *out [[buffer(0)]], texture1d<uint> t [[texture(0)]], uint i [[thread_position_in_grid]]) { out[i] = ",
+        "t.read(", "i", ")", ".x; }", 70u, &len);
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(src, len, NULL, 0u, "k", AIR2_TARGET_GLSL, caps, &res, err,
+                           sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(strstr(err, "recursion depth") != NULL);
+    free(src);
+  }
+
+  /* 5. Deeply nested top-level expression exceeding direct recursion depth (70 > 64). */
+  {
+    size_t len = 0;
+    char *src = build_repeated_wrap(
+        "const float G = ", "saturate(", "0.5f", ")",
+        ";\nkernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = G; }\n",
+        70u, &len);
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(src, len, NULL, 0u, "k", AIR2_TARGET_GLSL, caps, &res, err,
+                           sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(strstr(err, "recursion depth") != NULL);
+    free(src);
+  }
+
+  /* 6. Deeply nested blocks (200 braces) must fail closed on both compile and inspect. */
+  {
+    size_t len = 0;
+    char *src = build_repeated_wrap(
+        "kernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) ",
+        "{", "out[i] = 1.0f;", "}", "", 200u, &len);
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(src, len, NULL, 0u, "k", AIR2_TARGET_GLSL, caps, &res, err,
+                           sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(err[0] != '\0');
+
+    air2_metallib_index_t idx = {NULL, 0u};
+    CHECK(air2_msl_inspect(src, len, false, &idx, err, sizeof(err)) != AIR2_OK);
+    CHECK(idx.funcs == NULL && idx.count == 0u);
+    free(src);
+  }
+
+  /* 7. Deeply nested #if preprocessor conditionals (200 levels) must fail closed. */
+  {
+    size_t len = 0;
+    char *src = build_repeated_wrap(
+        "", "#if 1\n",
+        "kernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = 1.0f; }\n",
+        "#endif\n", "", 200u, &len);
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(src, len, NULL, 0u, "k", AIR2_TARGET_GLSL, caps, &res, err,
+                           sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(err[0] != '\0');
+    free(src);
+  }
+
+  /* 8. Deeply nested macro value delimiters (200 parens, non-NUL slice) must fail closed. */
+  {
+    size_t mlen = 0;
+    char *mval_nul = build_repeated_wrap("", "(", "1.0f", ")", "", 200u, &mlen);
+    char *mval = alloc_non_nul_slice(mval_nul, mlen);
+    free(mval_nul);
+    const char simple_msl[] =
+        "kernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = DEEP_M; }";
+    air2_msl_macro_t macro = {"DEEP_M", 6u, mval, mlen};
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(simple_msl, sizeof(simple_msl) - 1u, &macro, 1u, "k", AIR2_TARGET_GLSL,
+                           caps, &res, err, sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(err[0] != '\0');
+    free(mval);
+  }
+
+  /* 9. Nested simd_vote::vote_t() exceeding direct recursion depth (70 > 64) must fail closed. */
+  {
+    size_t len = 0;
+    char *src = build_repeated_wrap(
+        "kernel void k(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = ",
+        "simd_vote::vote_t(", "simd_ballot(true)", ")", "; }", 70u, &len);
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(src, len, NULL, 0u, "k", AIR2_TARGET_GLSL, caps, &res, err,
+                           sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(strstr(err, "recursion depth") != NULL);
+    free(src);
+  }
+
+  /* 10. Cyclic struct in threadgroup layout and overflowing function_constant index must fail closed. */
+  {
+    const char cyclic_msl[] =
+        "struct LoopNode { LoopNode next; };\n"
+        "kernel void k(device float *out [[buffer(0)]],\n"
+        "              threadgroup LoopNode *tg [[threadgroup(0)]],\n"
+        "              uint i [[thread_position_in_grid]]) {\n"
+        "  out[i] = float(i);\n"
+        "}\n";
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(cyclic_msl, sizeof(cyclic_msl) - 1u, NULL, 0u, "k", AIR2_TARGET_GLSL,
+                           caps, &res, err, sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(err[0] != '\0');
+
+    const char ovf_fc_msl[] =
+        "constant float FC [[function_constant(99999999999999999999999999999)]];\n"
+        "kernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = FC; }\n";
+    memset(err, 0, sizeof(err));
+    CHECK(air2_compile_msl(ovf_fc_msl, sizeof(ovf_fc_msl) - 1u, NULL, 0u, "k", AIR2_TARGET_GLSL,
+                           caps, &res, err, sizeof(err)) != AIR2_OK);
+    CHECK(res.data == NULL && res.data_len == 0u);
+    CHECK(err[0] != '\0');
+  }
+
+  /* 11. Moderate nesting within limits must continue to translate cleanly. */
+  {
+    size_t len = 0;
+    char *src = build_repeated_wrap(
+        "#if 1\n#if 1\nkernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { { out[i] = ",
+        "saturate(", "out[i]", ")", "; } }\n#endif\n#endif\n", 16u, &len);
+    CHECK(air2_compile_msl(src, len, NULL, 0u, "k", AIR2_TARGET_GLSL, caps, &res, err,
+                           sizeof(err)) == AIR2_OK);
+    CHECK(bytes_contain(res.data, res.data_len, "clamp(("));
+    air2_result_free(&res);
+    free(src);
+  }
+}
+
 /* Verify libair2.a exports zero unprefixed msl_* symbols by defining colliding externs here. */
 void msl_free(void *ptr);
 size_t msl_extract_kernel_names(const char *src, size_t src_len, char *out_buf, size_t out_cap);
@@ -445,6 +825,10 @@ int main(int argc, char **argv) {
 
   /* 6. Tier-0 MTLBinaryArchive Mach-O extraction tests */
   test_tier0_archive_extraction();
+
+  /* 6b. Bounded MSL slice matching and recursion/nesting limit regression tests */
+  test_msl_bounded_slice_matching(&vk_caps);
+  test_msl_recursion_and_nesting_limits(&vk_caps);
 
   /* 7. Hub-and-spoke air2_context_t + target probe + built-in MSL + pluggable air2_frontend_t */
   {

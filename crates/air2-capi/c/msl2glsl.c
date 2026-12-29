@@ -6,10 +6,17 @@
 #include "air2.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Bounded recursion and structural nesting limits for untrusted MSL input. */
+#define MSL_MAX_RECURSION_DEPTH 64u
+#define MSL_MAX_NESTING_DEPTH   128u
+#define MSL_MAX_TYPE_DEPTH      16u
+#define MSL_MAX_TYPE_VISITS     256u
 
 _Static_assert(MSL_LOCAL_SIZE_ID_X == AIR2_LOCAL_SIZE_ID_BASE, "LocalSizeId base parity");
 _Static_assert(MSL_TEX_BIND_BASE == AIR2_TEX_BIND_BASE, "texture binding base parity");
@@ -57,8 +64,19 @@ static bool sb_reserve(strbuf_t *sb, size_t extra) {
   return true;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static void set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
+  if (!err_buf || err_cap == 0) return;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(err_buf, err_cap, fmt, ap);
+  va_end(ap);
+}
+
 static void sb_append_n(strbuf_t *sb, const char *s, size_t n) {
-  if (n == 0 || !sb_reserve(sb, n)) return;
+  if (!s || n == 0 || !sb_reserve(sb, n)) return;
   memcpy(sb->data + sb->len, s, n);
   sb->len += n;
   sb->data[sb->len] = '\0';
@@ -125,18 +143,23 @@ static void skip_ws_and_comments(const char *s, size_t len, size_t *pos) {
  */
 static bool strip_comments(const char *src, size_t len, strbuf_t *out) {
   sb_init(out);
-  if (!sb_reserve(out, len + 1)) return false;
+  if (!src && len > 0) return false;
+  if (!sb_reserve(out, len)) return false;
   out->data[0] = '\0';
 
   /* Pass 1: reject control bytes, normalize all CR/CRLF to LF, iteratively splice \\\n. */
   strbuf_t spliced;
   sb_init(&spliced);
-  if (!sb_reserve(&spliced, len + 1)) return false;
+  if (!sb_reserve(&spliced, len)) {
+    sb_free(out);
+    return false;
+  }
   spliced.data[0] = '\0';
   for (size_t i = 0; i < len;) {
     unsigned char uc = (unsigned char)src[i];
     if ((uc < 0x20u && uc != '\t' && uc != '\n' && uc != '\r') || uc == 0x7fu) {
       sb_free(&spliced);
+      sb_free(out);
       return false;
     }
     char c;
@@ -156,6 +179,7 @@ static bool strip_comments(const char *src, size_t len, strbuf_t *out) {
   }
   if (spliced.oom) {
     sb_free(&spliced);
+    sb_free(out);
     return false;
   }
 
@@ -192,12 +216,34 @@ static bool strip_comments(const char *src, size_t len, strbuf_t *out) {
     }
   }
   sb_free(&spliced);
-  return !out->oom;
+  if (out->oom) {
+    sb_free(out);
+    return false;
+  }
+  return true;
+}
+
+/* Length-bounded byte substring search that never reads past hay + hay_len. */
+static const char *find_substr_n(const char *hay, size_t hay_len, const char *needle) {
+  if (!hay || !needle) return NULL;
+  size_t nlen = strlen(needle);
+  if (nlen == 0) return hay;
+  if (hay_len < nlen) return NULL;
+  const char *p = hay;
+  const char *end = hay + (hay_len - nlen) + 1;
+  while (p < end) {
+    const char *hit = memchr(p, (unsigned char)needle[0], (size_t)(end - p));
+    if (!hit) return NULL;
+    if (nlen == 1 || memcmp(hit + 1, needle + 1, nlen - 1) == 0) return hit;
+    p = hit + 1;
+  }
+  return NULL;
 }
 
 static bool match_word_at(const char *s, size_t len, size_t pos, const char *word) {
+  if (!s || !word || pos > len) return false;
   size_t wl = strlen(word);
-  if (pos + wl > len) return false;
+  if (wl > len - pos) return false;
   if (pos > 0 && is_ident_char(s[pos - 1])) return false;
   if (pos + wl < len && is_ident_char(s[pos + wl])) return false;
   return memcmp(s + pos, word, wl) == 0;
@@ -205,7 +251,65 @@ static bool match_word_at(const char *s, size_t len, size_t pos, const char *wor
 
 static bool has_forbidden_include_ext(const char *s, size_t len) {
   if (!s || len == 0) return false;
-  return strstr(s, "GL_GOOGLE_") != NULL || strstr(s, "GL_ARB_shading_language_include") != NULL;
+  return find_substr_n(s, len, "GL_GOOGLE_") != NULL ||
+         find_substr_n(s, len, "GL_ARB_shading_language_include") != NULL;
+}
+
+/* Enforce bounded delimiter nesting depth across braces, parens, and brackets. */
+static bool check_delimiter_nesting(const char *s,
+                                    size_t len,
+                                    size_t max_depth,
+                                    char *err_buf,
+                                    size_t err_cap) {
+  if (!s || len == 0) return true;
+  size_t brace = 0;
+  size_t paren = 0;
+  size_t bracket = 0;
+  for (size_t i = 0; i < len; i++) {
+    char c = s[i];
+    if (c == '"' || c == '\'') {
+      char q = c;
+      i++;
+      while (i < len) {
+        if (s[i] == '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (s[i] == q) break;
+        i++;
+      }
+      continue;
+    }
+    if (c == '/' && i + 1 < len && s[i + 1] == '/') {
+      i += 2;
+      while (i < len && s[i] != '\n') i++;
+      continue;
+    }
+    if (c == '/' && i + 1 < len && s[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < len && !(s[i] == '*' && s[i + 1] == '/')) i++;
+      if (i + 1 < len) i++;
+      continue;
+    }
+    if (c == '{') {
+      brace++;
+    } else if (c == '}') {
+      if (brace > 0) brace--;
+    } else if (c == '(') {
+      paren++;
+    } else if (c == ')') {
+      if (paren > 0) paren--;
+    } else if (c == '[') {
+      bracket++;
+    } else if (c == ']') {
+      if (bracket > 0) bracket--;
+    }
+    if (brace + paren + bracket > max_depth) {
+      set_err(err_buf, err_cap, "delimiter nesting depth exceeds limit (%zu)", max_depth);
+      return false;
+    }
+  }
+  return true;
 }
 
 static bool is_allowed_user_directive(const char *s, size_t le, size_t d) {
@@ -222,18 +326,19 @@ static bool is_allowed_user_directive(const char *s, size_t le, size_t d) {
  */
 static bool sanitize_directives(const char *s, size_t len, strbuf_t *out, char *err_buf, size_t err_cap) {
   sb_init(out);
-  if (!sb_reserve(out, len + 1)) {
-    snprintf(err_buf, err_cap, "out of memory sanitizing MSL directives");
+  if (!sb_reserve(out, len)) {
+    set_err(err_buf, err_cap, "out of memory sanitizing MSL directives");
     return false;
   }
   out->data[0] = '\0';
 
   if (has_forbidden_include_ext(s, len)) {
-    snprintf(err_buf, err_cap, "forbidden GLSL extension token in MSL source");
+    set_err(err_buf, err_cap, "forbidden GLSL extension token in MSL source");
     sb_free(out);
     return false;
   }
 
+  size_t pp_depth = 0;
   size_t i = 0;
   while (i < len) {
     size_t ls = i;
@@ -254,7 +359,7 @@ static bool sanitize_directives(const char *s, size_t len, strbuf_t *out, char *
           sb_append_c(out, '\n');
           continue;
         }
-        snprintf(err_buf, err_cap, "arbitrary #include directives are not permitted");
+        set_err(err_buf, err_cap, "arbitrary #include directives are not permitted");
         sb_free(out);
         return false;
       }
@@ -263,17 +368,33 @@ static bool sanitize_directives(const char *s, size_t len, strbuf_t *out, char *
         continue;
       }
       if (is_allowed_user_directive(s, le, d)) {
+        if (match_word_at(s, le, d, "if") ||
+            match_word_at(s, le, d, "ifdef") ||
+            match_word_at(s, le, d, "ifndef")) {
+          if (++pp_depth > MSL_MAX_NESTING_DEPTH) {
+            set_err(err_buf, err_cap, "preprocessor conditional nesting depth exceeds limit (%u)",
+                    (unsigned)MSL_MAX_NESTING_DEPTH);
+            sb_free(out);
+            return false;
+          }
+        } else if (match_word_at(s, le, d, "endif")) {
+          if (pp_depth > 0) pp_depth--;
+        }
         sb_append_n(out, s + ls, i - ls);
         continue;
       }
-      snprintf(err_buf, err_cap, "unsupported preprocessor directive in MSL source");
+      set_err(err_buf, err_cap, "unsupported preprocessor directive in MSL source");
       sb_free(out);
       return false;
     }
     sb_append_n(out, s + ls, i - ls);
   }
   if (out->oom) {
-    snprintf(err_buf, err_cap, "out of memory sanitizing MSL directives");
+    set_err(err_buf, err_cap, "out of memory sanitizing MSL directives");
+    sb_free(out);
+    return false;
+  }
+  if (!check_delimiter_nesting(out->data, out->len, MSL_MAX_NESTING_DEPTH, err_buf, err_cap)) {
     sb_free(out);
     return false;
   }
@@ -283,17 +404,17 @@ static bool sanitize_directives(const char *s, size_t len, strbuf_t *out, char *
 /* Defense-in-depth verification on user-derived GLSL output after the fixed preamble. */
 static bool verify_emitted_user_glsl(const char *s, size_t len, char *err_buf, size_t err_cap) {
   if (has_forbidden_include_ext(s, len)) {
-    snprintf(err_buf, err_cap, "forbidden GLSL extension token in translated output");
+    set_err(err_buf, err_cap, "forbidden GLSL extension token in translated output");
     return false;
   }
   for (size_t i = 0; i < len; i++) {
     unsigned char uc = (unsigned char)s[i];
     if ((uc < 0x20u && uc != '\t' && uc != '\n') || uc == 0x7fu) {
-      snprintf(err_buf, err_cap, "forbidden control character in translated output");
+      set_err(err_buf, err_cap, "forbidden control character in translated output");
       return false;
     }
     if (uc == '\\' && i + 1 < len && s[i + 1] == '\n') {
-      snprintf(err_buf, err_cap, "forbidden line continuation in translated output");
+      set_err(err_buf, err_cap, "forbidden line continuation in translated output");
       return false;
     }
   }
@@ -309,7 +430,7 @@ static bool verify_emitted_user_glsl(const char *s, size_t len, char *err_buf, s
       size_t d = p + 1;
       while (d < le && isspace((unsigned char)s[d])) d++;
       if (!is_allowed_user_directive(s, le, d)) {
-        snprintf(err_buf, err_cap, "forbidden preprocessor directive in translated output");
+        set_err(err_buf, err_cap, "forbidden preprocessor directive in translated output");
         return false;
       }
     }
@@ -318,36 +439,47 @@ static bool verify_emitted_user_glsl(const char *s, size_t len, char *err_buf, s
 }
 
 static bool validate_macros(const msl_macro_t *macros, size_t num_macros, char *err_buf, size_t err_cap) {
+  if (num_macros > 0 && !macros) {
+    set_err(err_buf, err_cap, "invalid preprocessor macro list");
+    return false;
+  }
   for (size_t i = 0; i < num_macros; i++) {
     const msl_macro_t *m = &macros[i];
     if (!m->key || m->key_len == 0 || m->key_len > 128 || !is_ident_start(m->key[0])) {
-      snprintf(err_buf, err_cap, "invalid preprocessor macro key");
+      set_err(err_buf, err_cap, "invalid preprocessor macro key");
       return false;
     }
     for (size_t k = 0; k < m->key_len; k++) {
       if (!is_ident_char(m->key[k])) {
-        snprintf(err_buf, err_cap, "invalid character in preprocessor macro key");
+        set_err(err_buf, err_cap, "invalid character in preprocessor macro key");
         return false;
       }
     }
     if (has_forbidden_include_ext(m->key, m->key_len)) {
-      snprintf(err_buf, err_cap, "forbidden macro key");
+      set_err(err_buf, err_cap, "forbidden macro key");
+      return false;
+    }
+    if (m->val_len > 0 && !m->val) {
+      set_err(err_buf, err_cap, "invalid preprocessor macro value");
       return false;
     }
     if (m->val && m->val_len > 0) {
       for (size_t k = 0; k < m->val_len; k++) {
         unsigned char uc = (unsigned char)m->val[k];
         if ((uc < 0x20u && uc != '\t') || uc == 0x7fu) {
-          snprintf(err_buf, err_cap, "invalid control byte in macro value");
+          set_err(err_buf, err_cap, "invalid control byte in macro value");
           return false;
         }
       }
       if (m->val[m->val_len - 1] == '\\') {
-        snprintf(err_buf, err_cap, "trailing backslash in macro value");
+        set_err(err_buf, err_cap, "trailing backslash in macro value");
         return false;
       }
       if (has_forbidden_include_ext(m->val, m->val_len)) {
-        snprintf(err_buf, err_cap, "forbidden macro value");
+        set_err(err_buf, err_cap, "forbidden macro value");
+        return false;
+      }
+      if (!check_delimiter_nesting(m->val, m->val_len, MSL_MAX_NESTING_DEPTH, err_buf, err_cap)) {
         return false;
       }
     }
@@ -355,9 +487,16 @@ static bool validate_macros(const msl_macro_t *macros, size_t num_macros, char *
   return true;
 }
 
-static bool find_matching_delim(const char *s, size_t len, size_t open_pos, char open_c, char close_c, size_t *out_close) {
-  if (open_pos >= len || s[open_pos] != open_c) return false;
-  int depth = 0;
+static bool find_matching_delim(const char *s,
+                                size_t len,
+                                size_t open_pos,
+                                char open_c,
+                                char close_c,
+                                size_t *out_close,
+                                bool *out_depth_exceeded) {
+  if (out_depth_exceeded) *out_depth_exceeded = false;
+  if (!s || open_pos >= len || s[open_pos] != open_c) return false;
+  size_t depth = 0;
   for (size_t i = open_pos; i < len; i++) {
     if (s[i] == '"' || s[i] == '\'') {
       char q = s[i++];
@@ -371,8 +510,12 @@ static bool find_matching_delim(const char *s, size_t len, size_t open_pos, char
       }
       continue;
     }
-    if (s[i] == open_c) depth++;
-    else if (s[i] == close_c) {
+    if (s[i] == open_c) {
+      if (++depth > MSL_MAX_NESTING_DEPTH) {
+        if (out_depth_exceeded) *out_depth_exceeded = true;
+        return false;
+      }
+    } else if (s[i] == close_c) {
       depth--;
       if (depth == 0) {
         *out_close = i;
@@ -383,25 +526,40 @@ static bool find_matching_delim(const char *s, size_t len, size_t open_pos, char
   return false;
 }
 
-static bool parse_uint_in_parens(const char *s, unsigned long *out_val) {
-  while (*s == ' ' || *s == '\t') s++;
-  if (!isdigit((unsigned char)*s)) return false;
-  char *endp = NULL;
-  unsigned long v = strtoul(s, &endp, 10);
-  if (endp == s) return false;
-  while (*endp == ' ' || *endp == '\t') endp++;
-  if (*endp != ')') return false;
+static bool parse_uint_in_parens_n(const char *s, size_t len, unsigned long *out_val) {
+  if (!s || !out_val) return false;
+  size_t i = 0;
+  while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+  if (i >= len || !isdigit((unsigned char)s[i])) return false;
+  unsigned long v = 0;
+  while (i < len && isdigit((unsigned char)s[i])) {
+    unsigned long digit = (unsigned long)(s[i] - '0');
+    if (v > (ULONG_MAX - digit) / 10ul) return false;
+    v = v * 10ul + digit;
+    i++;
+  }
+  while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+  if (i >= len || s[i] != ')') return false;
   *out_val = v;
   return true;
 }
 
+static bool parse_uint_in_parens(const char *s, unsigned long *out_val) {
+  if (!s) return false;
+  return parse_uint_in_parens_n(s, strlen(s), out_val);
+}
+
 /* Trim leading/trailing whitespace into dst (NUL-terminated). */
 static void trim_copy(const char *s, size_t len, char *dst, size_t dst_cap) {
+  if (dst_cap == 0) return;
+  if (!s || len == 0) {
+    dst[0] = '\0';
+    return;
+  }
   while (len > 0 && isspace((unsigned char)*s)) { s++; len--; }
   while (len > 0 && isspace((unsigned char)s[len - 1])) len--;
-  if (dst_cap == 0) return;
   if (len >= dst_cap) len = dst_cap - 1;
-  memcpy(dst, s, len);
+  if (len > 0) memcpy(dst, s, len);
   dst[len] = '\0';
 }
 
@@ -659,12 +817,26 @@ static void parse_struct_field_attr(const char *attr_raw, size_t attr_len, msl_s
   }
 }
 
-static size_t parse_structs(const char *s, size_t len, msl_struct_t *out_structs, size_t max_structs) {
+static bool parse_structs(const char *s,
+                          size_t len,
+                          msl_struct_t *out_structs,
+                          size_t max_structs,
+                          size_t *out_count,
+                          char *err_buf,
+                          size_t err_cap) {
   size_t count = 0;
   size_t i = 0;
-  int brace_depth = 0;
+  size_t brace_depth = 0;
   while (i < len && count < max_structs) {
-    if (s[i] == '{') { brace_depth++; i++; continue; }
+    if (s[i] == '{') {
+      if (++brace_depth > MSL_MAX_NESTING_DEPTH) {
+        set_err(err_buf, err_cap, "block nesting depth exceeds limit (%u)",
+                (unsigned)MSL_MAX_NESTING_DEPTH);
+        return false;
+      }
+      i++;
+      continue;
+    }
     if (s[i] == '}') { if (brace_depth > 0) brace_depth--; i++; continue; }
     if (brace_depth == 0 && match_word_at(s, len, i, "struct")) {
       size_t p = i + 6;
@@ -676,7 +848,16 @@ static size_t parse_structs(const char *s, size_t len, msl_struct_t *out_structs
       skip_ws_and_comments(s, len, &p);
       if (p >= len || s[p] != '{') { i = p; continue; }
       size_t bclose = 0;
-      if (!find_matching_delim(s, len, p, '{', '}', &bclose)) { i = p + 1; continue; }
+      bool depth_exceeded = false;
+      if (!find_matching_delim(s, len, p, '{', '}', &bclose, &depth_exceeded)) {
+        if (depth_exceeded) {
+          set_err(err_buf, err_cap, "struct nesting depth exceeds limit (%u)",
+                  (unsigned)MSL_MAX_NESTING_DEPTH);
+          return false;
+        }
+        i = p + 1;
+        continue;
+      }
 
       if (nlen > 0 && nlen < sizeof(out_structs[0].name)) {
         msl_struct_t *st = &out_structs[count];
@@ -773,7 +954,8 @@ static size_t parse_structs(const char *s, size_t len, msl_struct_t *out_structs
     }
     i++;
   }
-  return count;
+  *out_count = count;
+  return true;
 }
 
 static const msl_struct_t *find_struct(const msl_struct_t *structs, size_t n_structs, const char *name) {
@@ -783,7 +965,12 @@ static const msl_struct_t *find_struct(const msl_struct_t *structs, size_t n_str
   return NULL;
 }
 
-static bool find_functions(const char *s, size_t len, fn_span_t **out_spans, size_t *out_count) {
+static bool find_functions(const char *s,
+                           size_t len,
+                           fn_span_t **out_spans,
+                           size_t *out_count,
+                           char *err_buf,
+                           size_t err_cap) {
   *out_spans = NULL;
   *out_count = 0;
   size_t cap = 0;
@@ -791,10 +978,15 @@ static bool find_functions(const char *s, size_t len, fn_span_t **out_spans, siz
   fn_span_t *arr = NULL;
 
   size_t i = 0;
-  int brace_depth = 0;
+  size_t brace_depth = 0;
   while (i < len) {
     if (s[i] == '{') {
-      brace_depth++;
+      if (++brace_depth > MSL_MAX_NESTING_DEPTH) {
+        set_err(err_buf, err_cap, "block nesting depth exceeds limit (%u)",
+                (unsigned)MSL_MAX_NESTING_DEPTH);
+        free(arr);
+        return false;
+      }
       i++;
       continue;
     }
@@ -826,11 +1018,17 @@ static bool find_functions(const char *s, size_t len, fn_span_t **out_spans, siz
       size_t ret_start = p;
       /* Find the opening '(' of the parameter list before any '{' or ';'. */
       size_t popen = p;
-      int angle = 0;
+      size_t angle = 0;
       bool found_paren = false;
       while (popen < len) {
-        if (s[popen] == '<') angle++;
-        else if (s[popen] == '>' && angle > 0) angle--;
+        if (s[popen] == '<') {
+          if (++angle > MSL_MAX_NESTING_DEPTH) {
+            set_err(err_buf, err_cap, "template nesting depth exceeds limit (%u)",
+                    (unsigned)MSL_MAX_NESTING_DEPTH);
+            free(arr);
+            return false;
+          }
+        } else if (s[popen] == '>' && angle > 0) angle--;
         else if (angle == 0 && (s[popen] == '{' || s[popen] == ';')) break;
         else if (angle == 0 && s[popen] == '(') {
           /* Skip attributes like [[color(0)]] that contain parentheses. */
@@ -871,7 +1069,14 @@ static bool find_functions(const char *s, size_t len, fn_span_t **out_spans, siz
       }
 
       size_t pclose = 0;
-      if (!find_matching_delim(s, len, popen, '(', ')', &pclose)) {
+      bool depth_exceeded = false;
+      if (!find_matching_delim(s, len, popen, '(', ')', &pclose, &depth_exceeded)) {
+        if (depth_exceeded) {
+          set_err(err_buf, err_cap, "parameter list nesting depth exceeds limit (%u)",
+                  (unsigned)MSL_MAX_NESTING_DEPTH);
+          free(arr);
+          return false;
+        }
         i = popen + 1;
         continue;
       }
@@ -896,7 +1101,13 @@ static bool find_functions(const char *s, size_t len, fn_span_t **out_spans, siz
         continue;
       }
       size_t bclose = 0;
-      if (!find_matching_delim(s, len, bopen, '{', '}', &bclose)) {
+      if (!find_matching_delim(s, len, bopen, '{', '}', &bclose, &depth_exceeded)) {
+        if (depth_exceeded) {
+          set_err(err_buf, err_cap, "function body nesting depth exceeds limit (%u)",
+                  (unsigned)MSL_MAX_NESTING_DEPTH);
+          free(arr);
+          return false;
+        }
         i = bopen + 1;
         continue;
       }
@@ -904,11 +1115,13 @@ static bool find_functions(const char *s, size_t len, fn_span_t **out_spans, siz
         if (count == cap) {
           size_t ncap = cap ? cap * 2 : 16;
           if (ncap > 4096) {
+            set_err(err_buf, err_cap, "too many MSL shader functions");
             free(arr);
             return false;
           }
           fn_span_t *narr = realloc(arr, ncap * sizeof(*narr));
           if (!narr) {
+            set_err(err_buf, err_cap, "out of memory scanning MSL functions");
             free(arr);
             return false;
           }
@@ -952,7 +1165,7 @@ AIR2_MSL_HIDDEN size_t air2_msl_extract_function_names(const char *src,
   }
   fn_span_t *spans = NULL;
   size_t n = 0;
-  if (!find_functions(clean.data, clean.len, &spans, &n)) {
+  if (!find_functions(clean.data, clean.len, &spans, &n, NULL, 0)) {
     sb_free(&clean);
     return 0;
   }
@@ -994,7 +1207,7 @@ AIR2_MSL_HIDDEN bool air2_msl_list_functions(const char *src,
   }
   fn_span_t *spans = NULL;
   size_t n = 0;
-  if (!find_functions(clean.data, clean.len, &spans, &n)) {
+  if (!find_functions(clean.data, clean.len, &spans, &n, NULL, 0)) {
     sb_free(&clean);
     return false;
   }
@@ -1033,7 +1246,7 @@ AIR2_MSL_HIDDEN void air2_msl_free(void *ptr) {
 static size_t split_call_args(const char *s, size_t start, size_t end, size_t *arg_s, size_t *arg_e, size_t max_args) {
   size_t count = 0;
   size_t cur = start;
-  int depth = 0;
+  size_t depth = 0;
   for (size_t q = start; q <= end; q++) {
     if (q < end) {
       if (s[q] == '(' || s[q] == '[' || s[q] == '{' || s[q] == '<') depth++;
@@ -1066,17 +1279,36 @@ static const tex_binding_t *find_tex_binding(const tex_binding_t *texs, size_t n
   return NULL;
 }
 
-static void rewrite_code_tokens(const char *s,
+typedef struct {
+  const ident_remap_t *remaps;
+  size_t num_remaps;
+  const tex_binding_t *texs;
+  size_t num_texs;
+  ext_flags_t *ext;
+  char *err_buf;
+  size_t err_cap;
+} rewrite_ctx_t;
+
+static bool rewrite_code_tokens(const char *s,
                                 size_t len,
-                                const ident_remap_t *remaps,
-                                size_t num_remaps,
-                                const tex_binding_t *texs,
-                                size_t num_texs,
-                                ext_flags_t *ext,
+                                const rewrite_ctx_t *ctx,
+                                size_t depth,
                                 strbuf_t *out) {
+  if (depth > MSL_MAX_RECURSION_DEPTH) {
+    set_err(ctx->err_buf, ctx->err_cap, "MSL expression recursion depth exceeds limit (%u)",
+            (unsigned)MSL_MAX_RECURSION_DEPTH);
+    return false;
+  }
+  if (!s && len > 0) {
+    set_err(ctx->err_buf, ctx->err_cap, "null MSL token slice");
+    return false;
+  }
+  if (out->oom) return false;
+
   size_t i = 0;
   char prev_nonws = '\0';
   while (i < len) {
+    if (out->oom) return false;
     if (i + 7 <= len && memcmp(s + i, "metal::", 7) == 0 &&
         (i == 0 || !is_ident_char(s[i - 1]))) {
       i += 7;
@@ -1106,35 +1338,59 @@ static void rewrite_code_tokens(const char *s,
       size_t p = i + 16;
       skip_ws_and_comments(s, len, &p);
       size_t close_p = 0;
-      if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
-        sb_append(out, "discard");
-        i = close_p + 1;
-        prev_nonws = 'x';
-        continue;
+      bool depth_exceeded = false;
+      if (p < len && s[p] == '(') {
+        if (find_matching_delim(s, len, p, '(', ')', &close_p, &depth_exceeded)) {
+          sb_append(out, "discard");
+          i = close_p + 1;
+          prev_nonws = 'x';
+          continue;
+        }
+        if (depth_exceeded) {
+          set_err(ctx->err_buf, ctx->err_cap, "expression nesting depth exceeds limit (%u)",
+                  (unsigned)MSL_MAX_NESTING_DEPTH);
+          return false;
+        }
       }
     }
     if (match_word_at(s, len, i, "saturate")) {
       size_t p = i + 8;
       skip_ws_and_comments(s, len, &p);
       size_t close_p = 0;
-      if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
-        sb_append(out, "clamp((");
-        rewrite_code_tokens(s + p + 1, close_p - p - 1, remaps, num_remaps, texs, num_texs, ext, out);
-        sb_append(out, "), 0.0, 1.0)");
-        i = close_p + 1;
-        prev_nonws = ')';
-        continue;
+      bool depth_exceeded = false;
+      if (p < len && s[p] == '(') {
+        if (find_matching_delim(s, len, p, '(', ')', &close_p, &depth_exceeded)) {
+          sb_append(out, "clamp((");
+          if (!rewrite_code_tokens(s + p + 1, close_p - p - 1, ctx, depth + 1, out)) return false;
+          sb_append(out, "), 0.0, 1.0)");
+          i = close_p + 1;
+          prev_nonws = ')';
+          continue;
+        }
+        if (depth_exceeded) {
+          set_err(ctx->err_buf, ctx->err_cap, "expression nesting depth exceeds limit (%u)",
+                  (unsigned)MSL_MAX_NESTING_DEPTH);
+          return false;
+        }
       }
     }
     if (match_word_at(s, len, i, "threadgroup_barrier")) {
       size_t p = i + 19;
       skip_ws_and_comments(s, len, &p);
       size_t close_p = 0;
-      if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
-        sb_append(out, "barrier()");
-        i = close_p + 1;
-        prev_nonws = ')';
-        continue;
+      bool depth_exceeded = false;
+      if (p < len && s[p] == '(') {
+        if (find_matching_delim(s, len, p, '(', ')', &close_p, &depth_exceeded)) {
+          sb_append(out, "barrier()");
+          i = close_p + 1;
+          prev_nonws = ')';
+          continue;
+        }
+        if (depth_exceeded) {
+          set_err(ctx->err_buf, ctx->err_cap, "expression nesting depth exceeds limit (%u)",
+                  (unsigned)MSL_MAX_NESTING_DEPTH);
+          return false;
+        }
       }
     }
     if (match_word_at(s, len, i, "simd_vote") && i + 9 + 8 <= len &&
@@ -1142,14 +1398,22 @@ static void rewrite_code_tokens(const char *s,
       size_t p = i + 17;
       skip_ws_and_comments(s, len, &p);
       size_t close_p = 0;
-      if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
-        ext->uses_subgroup = true;
-        sb_append(out, "((");
-        rewrite_code_tokens(s + p + 1, close_p - p - 1, remaps, num_remaps, texs, num_texs, ext, out);
-        sb_append(out, ").x)");
-        i = close_p + 1;
-        prev_nonws = ')';
-        continue;
+      bool depth_exceeded = false;
+      if (p < len && s[p] == '(') {
+        if (find_matching_delim(s, len, p, '(', ')', &close_p, &depth_exceeded)) {
+          if (ctx->ext) ctx->ext->uses_subgroup = true;
+          sb_append(out, "((");
+          if (!rewrite_code_tokens(s + p + 1, close_p - p - 1, ctx, depth + 1, out)) return false;
+          sb_append(out, ").x)");
+          i = close_p + 1;
+          prev_nonws = ')';
+          continue;
+        }
+        if (depth_exceeded) {
+          set_err(ctx->err_buf, ctx->err_cap, "expression nesting depth exceeds limit (%u)",
+                  (unsigned)MSL_MAX_NESTING_DEPTH);
+          return false;
+        }
       }
     }
     {
@@ -1173,13 +1437,23 @@ static void rewrite_code_tokens(const char *s,
           size_t p = i + atom_ops[ao].mlen;
           skip_ws_and_comments(s, len, &p);
           size_t close_p = 0;
-          if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
+          bool depth_exceeded = false;
+          if (p < len && s[p] == '(') {
+            if (!find_matching_delim(s, len, p, '(', ')', &close_p, &depth_exceeded)) {
+              if (depth_exceeded) {
+                set_err(ctx->err_buf, ctx->err_cap, "expression nesting depth exceeds limit (%u)",
+                        (unsigned)MSL_MAX_NESTING_DEPTH);
+                return false;
+              }
+              continue;
+            }
             size_t c1 = 0, c2 = 0;
-            int depth = 0;
+            size_t arg_depth = 0;
             for (size_t q = p + 1; q < close_p; q++) {
-              if (s[q] == '(' || s[q] == '[' || s[q] == '{') depth++;
-              else if (s[q] == ')' || s[q] == ']' || s[q] == '}') depth--;
-              else if (s[q] == ',' && depth == 0) {
+              if (s[q] == '(' || s[q] == '[' || s[q] == '{') arg_depth++;
+              else if (s[q] == ')' || s[q] == ']' || s[q] == '}') {
+                if (arg_depth > 0) arg_depth--;
+              } else if (s[q] == ',' && arg_depth == 0) {
                 if (!c1) c1 = q;
                 else if (!c2) {
                   c2 = q;
@@ -1202,11 +1476,11 @@ static void rewrite_code_tokens(const char *s,
               while (a1_e > a1_s && isspace((unsigned char)s[a1_e - 1])) a1_e--;
               sb_append(out, atom_ops[ao].glsl);
               sb_append_c(out, '(');
-              rewrite_code_tokens(s + a0_s, a0_e - a0_s, remaps, num_remaps, texs, num_texs, ext, out);
+              if (!rewrite_code_tokens(s + a0_s, a0_e - a0_s, ctx, depth + 1, out)) return false;
               if (!had_amp && memchr(s + a0_s, '[', a0_e - a0_s) == NULL) sb_append(out, "[0]");
               sb_append(out, ", ");
               if (ao == 1) sb_append(out, "-(");
-              rewrite_code_tokens(s + a1_s, a1_e - a1_s, remaps, num_remaps, texs, num_texs, ext, out);
+              if (!rewrite_code_tokens(s + a1_s, a1_e - a1_s, ctx, depth + 1, out)) return false;
               if (ao == 1) sb_append_c(out, ')');
               sb_append_c(out, ')');
               i = close_p + 1;
@@ -1223,13 +1497,21 @@ static void rewrite_code_tokens(const char *s,
       size_t p = i + 11;
       skip_ws_and_comments(s, len, &p);
       size_t close_a = 0;
-      if (p < len && s[p] == '<' && find_matching_delim(s, len, p, '<', '>', &close_a)) {
-        char tbuf[128];
-        translate_type_str(s + p + 1, close_a - p - 1, tbuf, sizeof(tbuf), ext);
-        sb_append(out, tbuf);
-        i = close_a + 1;
-        prev_nonws = 'x';
-        continue;
+      bool depth_exceeded = false;
+      if (p < len && s[p] == '<') {
+        if (find_matching_delim(s, len, p, '<', '>', &close_a, &depth_exceeded)) {
+          char tbuf[128];
+          translate_type_str(s + p + 1, close_a - p - 1, tbuf, sizeof(tbuf), ctx->ext);
+          sb_append(out, tbuf);
+          i = close_a + 1;
+          prev_nonws = 'x';
+          continue;
+        }
+        if (depth_exceeded) {
+          set_err(ctx->err_buf, ctx->err_cap, "template nesting depth exceeds limit (%u)",
+                  (unsigned)MSL_MAX_NESTING_DEPTH);
+          return false;
+        }
       }
     }
     if (match_word_at(s, len, i, "thread") && prev_nonws != '.') {
@@ -1256,7 +1538,7 @@ static void rewrite_code_tokens(const char *s,
       }
       if (has_dot_or_exp && i < len && (s[i] == 'h' || s[i] == 'H') &&
           (i + 1 >= len || !is_ident_char(s[i + 1]))) {
-        ext->uses_fp16 = true;
+        if (ctx->ext) ctx->ext->uses_fp16 = true;
         sb_append(out, "float16_t(");
         sb_append_n(out, s + st, i - st);
         sb_append_c(out, ')');
@@ -1275,8 +1557,8 @@ static void rewrite_code_tokens(const char *s,
       size_t tl = i - st;
 
       /* Intercept MSL texture method calls: tex.sample(...), tex.read(...), tex.write(...), tex.get_width(). */
-      if (prev_nonws != '.' && num_texs > 0) {
-        const tex_binding_t *tb = find_tex_binding(texs, num_texs, s + st, tl);
+      if (prev_nonws != '.' && ctx->num_texs > 0) {
+        const tex_binding_t *tb = find_tex_binding(ctx->texs, ctx->num_texs, s + st, tl);
         if (tb) {
           size_t p = i;
           skip_ws_and_comments(s, len, &p);
@@ -1288,124 +1570,147 @@ static void rewrite_code_tokens(const char *s,
             size_t mlen = p - mstart;
             skip_ws_and_comments(s, len, &p);
             size_t close_p = 0;
-            if (p < len && s[p] == '(' && find_matching_delim(s, len, p, '(', ')', &close_p)) {
-              size_t as[6], ae[6];
-              size_t nargs = split_call_args(s, p + 1, close_p, as, ae, 6);
-              if (mlen == 6 && memcmp(s + mstart, "sample", 6) == 0 && nargs >= 2) {
-                /* tex.sample(samp, uv) or tex.sample(samp, uv, level(lod)) / bias(b) */
-                bool is_lod = false;
-                bool is_bias = false;
-                size_t extra_s = 0, extra_e = 0;
-                if (nargs >= 3) {
-                  if (match_word_at(s, ae[2], as[2], "level")) {
-                    size_t lp = as[2] + 5;
-                    skip_ws_and_comments(s, ae[2], &lp);
-                    size_t lc = 0;
-                    if (lp < ae[2] && s[lp] == '(' && find_matching_delim(s, ae[2], lp, '(', ')', &lc)) {
-                      is_lod = true;
-                      extra_s = lp + 1;
-                      extra_e = lc;
-                    }
-                  } else if (match_word_at(s, ae[2], as[2], "bias")) {
-                    size_t bp = as[2] + 4;
-                    skip_ws_and_comments(s, ae[2], &bp);
-                    size_t bc = 0;
-                    if (bp < ae[2] && s[bp] == '(' && find_matching_delim(s, ae[2], bp, '(', ')', &bc)) {
-                      is_bias = true;
-                      extra_s = bp + 1;
-                      extra_e = bc;
+            bool depth_exceeded = false;
+            if (p < len && s[p] == '(') {
+              if (!find_matching_delim(s, len, p, '(', ')', &close_p, &depth_exceeded)) {
+                if (depth_exceeded) {
+                  set_err(ctx->err_buf, ctx->err_cap, "expression nesting depth exceeds limit (%u)",
+                          (unsigned)MSL_MAX_NESTING_DEPTH);
+                  return false;
+                }
+              } else {
+                size_t as[6], ae[6];
+                size_t nargs = split_call_args(s, p + 1, close_p, as, ae, 6);
+                if (mlen == 6 && memcmp(s + mstart, "sample", 6) == 0 && nargs >= 2) {
+                  /* tex.sample(samp, uv) or tex.sample(samp, uv, level(lod)) / bias(b) */
+                  bool is_lod = false;
+                  bool is_bias = false;
+                  size_t extra_s = 0, extra_e = 0;
+                  if (nargs >= 3) {
+                    if (match_word_at(s, ae[2], as[2], "level")) {
+                      size_t lp = as[2] + 5;
+                      skip_ws_and_comments(s, ae[2], &lp);
+                      size_t lc = 0;
+                      bool sub_exceeded = false;
+                      if (lp < ae[2] && s[lp] == '(') {
+                        if (find_matching_delim(s, ae[2], lp, '(', ')', &lc, &sub_exceeded)) {
+                          is_lod = true;
+                          extra_s = lp + 1;
+                          extra_e = lc;
+                        } else if (sub_exceeded) {
+                          set_err(ctx->err_buf, ctx->err_cap, "expression nesting depth exceeds limit (%u)",
+                                  (unsigned)MSL_MAX_NESTING_DEPTH);
+                          return false;
+                        }
+                      }
+                    } else if (match_word_at(s, ae[2], as[2], "bias")) {
+                      size_t bp = as[2] + 4;
+                      skip_ws_and_comments(s, ae[2], &bp);
+                      size_t bc = 0;
+                      bool sub_exceeded = false;
+                      if (bp < ae[2] && s[bp] == '(') {
+                        if (find_matching_delim(s, ae[2], bp, '(', ')', &bc, &sub_exceeded)) {
+                          is_bias = true;
+                          extra_s = bp + 1;
+                          extra_e = bc;
+                        } else if (sub_exceeded) {
+                          set_err(ctx->err_buf, ctx->err_cap, "expression nesting depth exceeds limit (%u)",
+                                  (unsigned)MSL_MAX_NESTING_DEPTH);
+                          return false;
+                        }
+                      }
                     }
                   }
-                }
-                if (tb->is_depth) sb_append_c(out, '(');
-                sb_append(out, is_lod ? "textureLod(" : "texture(");
-                sb_append(out, tb->sampler_ctor);
-                sb_append_c(out, '(');
-                sb_append(out, tb->glsl_name);
-                sb_append(out, ", ");
-                rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
-                sb_append(out, "), ");
-                rewrite_code_tokens(s + as[1], ae[1] - as[1], remaps, num_remaps, texs, num_texs, ext, out);
-                if (is_lod || is_bias) {
-                  sb_append(out, ", ");
-                  rewrite_code_tokens(s + extra_s, extra_e - extra_s, remaps, num_remaps, texs, num_texs, ext, out);
-                }
-                sb_append_c(out, ')');
-                if (tb->is_depth) sb_append(out, ".x)");
-                i = close_p + 1;
-                prev_nonws = ')';
-                continue;
-              } else if (mlen == 14 && memcmp(s + mstart, "sample_compare", 14) == 0 && nargs >= 3) {
-                sb_append(out, "texture(");
-                sb_append(out, tb->shadow_ctor);
-                sb_append_c(out, '(');
-                sb_append(out, tb->glsl_name);
-                sb_append(out, ", ");
-                rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
-                sb_append(out, "), vec3(");
-                rewrite_code_tokens(s + as[1], ae[1] - as[1], remaps, num_remaps, texs, num_texs, ext, out);
-                sb_append(out, ", ");
-                rewrite_code_tokens(s + as[2], ae[2] - as[2], remaps, num_remaps, texs, num_texs, ext, out);
-                sb_append(out, "))");
-                i = close_p + 1;
-                prev_nonws = ')';
-                continue;
-              } else if (mlen == 4 && memcmp(s + mstart, "read", 4) == 0 && nargs >= 1) {
-                if (tb->is_storage) {
-                  sb_printf(out, "imageLoad(%s, %s(", tb->glsl_name, tb->coord_ivec);
-                  rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
-                  sb_append(out, "))");
-                } else {
-                  if (ext) ext->uses_samplerless_tex = true;
                   if (tb->is_depth) sb_append_c(out, '(');
-                  sb_printf(out, "texelFetch(%s, %s(", tb->glsl_name, tb->coord_ivec);
-                  rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
+                  sb_append(out, is_lod ? "textureLod(" : "texture(");
+                  sb_append(out, tb->sampler_ctor);
+                  sb_append_c(out, '(');
+                  sb_append(out, tb->glsl_name);
+                  sb_append(out, ", ");
+                  if (!rewrite_code_tokens(s + as[0], ae[0] - as[0], ctx, depth + 1, out)) return false;
                   sb_append(out, "), ");
-                  if (nargs >= 2) {
-                    sb_append(out, "int(");
-                    rewrite_code_tokens(s + as[1], ae[1] - as[1], remaps, num_remaps, texs, num_texs, ext, out);
-                    sb_append_c(out, ')');
-                  } else {
-                    sb_append_c(out, '0');
+                  if (!rewrite_code_tokens(s + as[1], ae[1] - as[1], ctx, depth + 1, out)) return false;
+                  if (is_lod || is_bias) {
+                    sb_append(out, ", ");
+                    if (!rewrite_code_tokens(s + extra_s, extra_e - extra_s, ctx, depth + 1, out)) return false;
                   }
                   sb_append_c(out, ')');
                   if (tb->is_depth) sb_append(out, ".x)");
-                }
-                i = close_p + 1;
-                prev_nonws = ')';
-                continue;
-              } else if (mlen == 5 && memcmp(s + mstart, "write", 5) == 0 && nargs >= 2) {
-                sb_printf(out, "imageStore(%s, %s(", tb->glsl_name, tb->coord_ivec);
-                rewrite_code_tokens(s + as[1], ae[1] - as[1], remaps, num_remaps, texs, num_texs, ext, out);
-                sb_append(out, "), ");
-                rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
-                sb_append_c(out, ')');
-                i = close_p + 1;
-                prev_nonws = ')';
-                continue;
-              } else if ((mlen == 9 && memcmp(s + mstart, "get_width", 9) == 0) ||
-                         (mlen == 10 && memcmp(s + mstart, "get_height", 10) == 0) ||
-                         (mlen == 9 && memcmp(s + mstart, "get_depth", 9) == 0)) {
-                const char *comp = (mlen == 9 && s[mstart + 4] == 'w') ? ".x"
-                                   : (mlen == 10)                      ? ".y"
-                                                                       : ".z";
-                if (tb->is_storage) {
-                  sb_printf(out, "uint(imageSize(%s)%s)", tb->glsl_name, comp);
-                } else {
-                  if (ext) ext->uses_samplerless_tex = true;
-                  sb_printf(out, "uint(textureSize(%s, ", tb->glsl_name);
-                  if (nargs >= 1) {
-                    sb_append(out, "int(");
-                    rewrite_code_tokens(s + as[0], ae[0] - as[0], remaps, num_remaps, texs, num_texs, ext, out);
-                    sb_append_c(out, ')');
+                  i = close_p + 1;
+                  prev_nonws = ')';
+                  continue;
+                } else if (mlen == 14 && memcmp(s + mstart, "sample_compare", 14) == 0 && nargs >= 3) {
+                  sb_append(out, "texture(");
+                  sb_append(out, tb->shadow_ctor);
+                  sb_append_c(out, '(');
+                  sb_append(out, tb->glsl_name);
+                  sb_append(out, ", ");
+                  if (!rewrite_code_tokens(s + as[0], ae[0] - as[0], ctx, depth + 1, out)) return false;
+                  sb_append(out, "), vec3(");
+                  if (!rewrite_code_tokens(s + as[1], ae[1] - as[1], ctx, depth + 1, out)) return false;
+                  sb_append(out, ", ");
+                  if (!rewrite_code_tokens(s + as[2], ae[2] - as[2], ctx, depth + 1, out)) return false;
+                  sb_append(out, "))");
+                  i = close_p + 1;
+                  prev_nonws = ')';
+                  continue;
+                } else if (mlen == 4 && memcmp(s + mstart, "read", 4) == 0 && nargs >= 1) {
+                  if (tb->is_storage) {
+                    sb_printf(out, "imageLoad(%s, %s(", tb->glsl_name, tb->coord_ivec);
+                    if (!rewrite_code_tokens(s + as[0], ae[0] - as[0], ctx, depth + 1, out)) return false;
+                    sb_append(out, "))");
                   } else {
-                    sb_append_c(out, '0');
+                    if (ctx->ext) ctx->ext->uses_samplerless_tex = true;
+                    if (tb->is_depth) sb_append_c(out, '(');
+                    sb_printf(out, "texelFetch(%s, %s(", tb->glsl_name, tb->coord_ivec);
+                    if (!rewrite_code_tokens(s + as[0], ae[0] - as[0], ctx, depth + 1, out)) return false;
+                    sb_append(out, "), ");
+                    if (nargs >= 2) {
+                      sb_append(out, "int(");
+                      if (!rewrite_code_tokens(s + as[1], ae[1] - as[1], ctx, depth + 1, out)) return false;
+                      sb_append_c(out, ')');
+                    } else {
+                      sb_append_c(out, '0');
+                    }
+                    sb_append_c(out, ')');
+                    if (tb->is_depth) sb_append(out, ".x)");
                   }
-                  sb_printf(out, ")%s)", comp);
+                  i = close_p + 1;
+                  prev_nonws = ')';
+                  continue;
+                } else if (mlen == 5 && memcmp(s + mstart, "write", 5) == 0 && nargs >= 2) {
+                  sb_printf(out, "imageStore(%s, %s(", tb->glsl_name, tb->coord_ivec);
+                  if (!rewrite_code_tokens(s + as[1], ae[1] - as[1], ctx, depth + 1, out)) return false;
+                  sb_append(out, "), ");
+                  if (!rewrite_code_tokens(s + as[0], ae[0] - as[0], ctx, depth + 1, out)) return false;
+                  sb_append_c(out, ')');
+                  i = close_p + 1;
+                  prev_nonws = ')';
+                  continue;
+                } else if ((mlen == 9 && memcmp(s + mstart, "get_width", 9) == 0) ||
+                           (mlen == 10 && memcmp(s + mstart, "get_height", 10) == 0) ||
+                           (mlen == 9 && memcmp(s + mstart, "get_depth", 9) == 0)) {
+                  const char *comp = (mlen == 9 && s[mstart + 4] == 'w') ? ".x"
+                                     : (mlen == 10)                      ? ".y"
+                                                                         : ".z";
+                  if (tb->is_storage) {
+                    sb_printf(out, "uint(imageSize(%s)%s)", tb->glsl_name, comp);
+                  } else {
+                    if (ctx->ext) ctx->ext->uses_samplerless_tex = true;
+                    sb_printf(out, "uint(textureSize(%s, ", tb->glsl_name);
+                    if (nargs >= 1) {
+                      sb_append(out, "int(");
+                      if (!rewrite_code_tokens(s + as[0], ae[0] - as[0], ctx, depth + 1, out)) return false;
+                      sb_append_c(out, ')');
+                    } else {
+                      sb_append_c(out, '0');
+                    }
+                    sb_printf(out, ")%s)", comp);
+                  }
+                  i = close_p + 1;
+                  prev_nonws = ')';
+                  continue;
                 }
-                i = close_p + 1;
-                prev_nonws = ')';
-                continue;
               }
             }
           }
@@ -1414,15 +1719,15 @@ static void rewrite_code_tokens(const char *s,
 
       if (prev_nonws != '.') {
         bool replaced = false;
-        for (size_t r = 0; r < num_remaps; r++) {
-          if (strlen(remaps[r].from) == tl && memcmp(s + st, remaps[r].from, tl) == 0) {
-            sb_append(out, remaps[r].to);
+        for (size_t r = 0; r < ctx->num_remaps; r++) {
+          if (strlen(ctx->remaps[r].from) == tl && memcmp(s + st, ctx->remaps[r].from, tl) == 0) {
+            sb_append(out, ctx->remaps[r].to);
             replaced = true;
             break;
           }
         }
         if (!replaced) {
-          const char *mapped = map_msl_ident(s + st, tl, ext);
+          const char *mapped = map_msl_ident(s + st, tl, ctx->ext);
           if (mapped) sb_append(out, mapped);
           else sb_append_n(out, s + st, tl);
         }
@@ -1436,6 +1741,7 @@ static void rewrite_code_tokens(const char *s,
     sb_append_c(out, c);
     if (!isspace((unsigned char)c)) prev_nonws = c;
   }
+  return !out->oom;
 }
 
 static const char *default_zero_for_type(const char *t) {
@@ -1447,13 +1753,19 @@ static const char *default_zero_for_type(const char *t) {
 }
 
 /* Strip [[...]] attributes from a top-level struct body line before token rewriting. */
-static void rewrite_top_level_line(const char *s, size_t len, ext_flags_t *ext, strbuf_t *out) {
+static bool rewrite_top_level_line(const char *s,
+                                   size_t len,
+                                   ext_flags_t *ext,
+                                   strbuf_t *out,
+                                   char *err_buf,
+                                   size_t err_cap) {
+  rewrite_ctx_t ctx = {NULL, 0, NULL, 0, ext, err_buf, err_cap};
   size_t i = 0;
   size_t seg = 0;
   while (i + 1 < len) {
     if (s[i] == '[' && s[i + 1] == '[') {
       if (i > seg) {
-        rewrite_code_tokens(s + seg, i - seg, NULL, 0, NULL, 0, ext, out);
+        if (!rewrite_code_tokens(s + seg, i - seg, &ctx, 0, out)) return false;
       }
       size_t m = i + 2;
       while (m + 1 < len && !(s[m] == ']' && s[m + 1] == ']')) m++;
@@ -1464,8 +1776,9 @@ static void rewrite_top_level_line(const char *s, size_t len, ext_flags_t *ext, 
     i++;
   }
   if (len > seg) {
-    rewrite_code_tokens(s + seg, len - seg, NULL, 0, NULL, 0, ext, out);
+    if (!rewrite_code_tokens(s + seg, len - seg, &ctx, 0, out)) return false;
   }
+  return !out->oom;
 }
 
 static bool translate_top_level(const char *s,
@@ -1495,22 +1808,23 @@ static bool translate_top_level(const char *s,
       size_t semi = i;
       while (semi < len && s[semi] != ';' && s[semi] != '{') semi++;
       if (semi < len && s[semi] == ';') {
-        const char *fc = strstr(s + i, "function_constant");
-        if (fc && fc < s + semi) {
-          const char *lpar = strchr(fc, '(');
+        const char *fc = find_substr_n(s + i, semi - i, "function_constant");
+        if (fc) {
+          const char *lpar = memchr(fc, '(', (size_t)((s + semi) - fc));
           unsigned long cid = 0;
-          if (!lpar || lpar >= s + semi || !parse_uint_in_parens(lpar + 1, &cid)) {
-            snprintf(err_buf, err_cap, "malformed [[function_constant(...)]] index");
+          if (!lpar ||
+              !parse_uint_in_parens_n(lpar + 1, (size_t)((s + semi) - (lpar + 1)), &cid)) {
+            set_err(err_buf, err_cap, "malformed [[function_constant(...)]] index");
             return false;
           }
           if (cid > AIR2_MAX_FC_SPEC_ID ||
               (cid >= (unsigned long)ls_base && cid <= (unsigned long)ls_base + 2ul)) {
-            snprintf(err_buf, err_cap, "function_constant index %lu out of allowed range", cid);
+            set_err(err_buf, err_cap, "function_constant index %lu out of allowed range", cid);
             return false;
           }
-          const char *br = strstr(s + i, "[[");
-          if (!br || br >= s + semi) {
-            snprintf(err_buf, err_cap, "malformed function_constant declaration");
+          const char *br = find_substr_n(s + i, semi - i, "[[");
+          if (!br || br < s + i + 8) {
+            set_err(err_buf, err_cap, "malformed function_constant declaration");
             return false;
           }
           const char *p = s + i + 8;
@@ -1522,13 +1836,17 @@ static bool translate_top_level(const char *s,
           char name[64] = {0};
           size_t nl = (size_t)(end - name_s);
           if (nl == 0 || nl >= sizeof(name)) {
-            snprintf(err_buf, err_cap, "invalid function_constant name");
+            set_err(err_buf, err_cap, "invalid function_constant name");
             return false;
           }
           memcpy(name, name_s, nl);
           const char *esc_name = map_msl_ident(name, nl, NULL);
           char tbuf[64] = {0};
           translate_type_str(p, (size_t)(name_s - p), tbuf, sizeof(tbuf), ext);
+          if (tbuf[0] == '\0') {
+            set_err(err_buf, err_cap, "invalid function_constant type");
+            return false;
+          }
           sb_printf(out, "layout(constant_id = %lu) const %s %s = %s;\n",
                     cid, tbuf, esc_name ? esc_name : name, default_zero_for_type(tbuf));
           i = semi + 1;
@@ -1542,17 +1860,20 @@ static bool translate_top_level(const char *s,
     size_t st = i;
     while (i < len && s[i] != '\n') i++;
     if (i < len) i++;
-    rewrite_top_level_line(s + st, i - st, ext, out);
+    if (!rewrite_top_level_line(s + st, i - st, ext, out, err_buf, err_cap)) {
+      return false;
+    }
   }
-  return true;
+  return !out->oom;
 }
 
-static bool glsl_type_layout(const char *t,
-                             const msl_struct_t *structs,
-                             size_t n_structs,
-                             int depth,
-                             size_t *out_size,
-                             size_t *out_align) {
+static bool glsl_type_layout_impl(const char *t,
+                                  const msl_struct_t *structs,
+                                  size_t n_structs,
+                                  size_t depth,
+                                  size_t *visits_left,
+                                  size_t *out_size,
+                                  size_t *out_align) {
   if (!t || !t[0]) { *out_size = 16; *out_align = 16; return true; }
   if (strcmp(t, "int8_t") == 0 || strcmp(t, "uint8_t") == 0) {
     *out_size = 1; *out_align = 1; return true;
@@ -1622,16 +1943,21 @@ static bool glsl_type_layout(const char *t,
   if (strcmp(t, "mat4x3") == 0 || strcmp(t, "mat4") == 0 || strcmp(t, "mat4x4") == 0) {
     *out_size = 64; *out_align = 16; return true;
   }
-  if (depth < 4 && structs && n_structs > 0) {
+  if (structs && n_structs > 0) {
     for (size_t i = 0; i < n_structs; i++) {
       if (strcmp(structs[i].name, t) == 0 && structs[i].num_fields > 0) {
+        if (depth >= MSL_MAX_TYPE_DEPTH || !visits_left || *visits_left == 0) {
+          return false;
+        }
+        (*visits_left)--;
         size_t offset = 0;
         size_t max_align = 1;
         for (size_t f = 0; f < structs[i].num_fields; f++) {
           size_t arr_len = structs[i].fields[f].array_len;
           if (arr_len == 0) return false;
           size_t fsz = 0, fal = 1;
-          if (!glsl_type_layout(structs[i].fields[f].glsl_type, structs, n_structs, depth + 1, &fsz, &fal)) {
+          if (!glsl_type_layout_impl(structs[i].fields[f].glsl_type, structs, n_structs,
+                                     depth + 1, visits_left, &fsz, &fal)) {
             return false;
           }
           if (fal == 0) fal = 1;
@@ -1664,30 +1990,35 @@ static bool glsl_type_layout(const char *t,
   return true;
 }
 
-static size_t glsl_type_byte_size(const char *t,
-                                  const msl_struct_t *structs,
-                                  size_t n_structs,
-                                  int depth) {
-  size_t sz = 16, al = 16;
-  if (!glsl_type_layout(t, structs, n_structs, depth, &sz, &al)) return 16;
-  return sz;
+static bool glsl_type_layout(const char *t,
+                             const msl_struct_t *structs,
+                             size_t n_structs,
+                             size_t *out_size,
+                             size_t *out_align) {
+  size_t visits_left = MSL_MAX_TYPE_VISITS;
+  return glsl_type_layout_impl(t, structs, n_structs, 0, &visits_left, out_size, out_align);
 }
 
 /* Estimate byte size of a hoisted GLSL shared declaration like `float partial[256]`. */
-static size_t estimate_shared_decl_bytes(const char *decl,
-                                         size_t len,
-                                         const msl_struct_t *structs,
-                                         size_t n_structs) {
+static bool estimate_shared_decl_bytes(const char *decl,
+                                       size_t len,
+                                       const msl_struct_t *structs,
+                                       size_t n_structs,
+                                       size_t *out_bytes) {
+  *out_bytes = 0;
   size_t i = 0;
   while (i < len && isspace((unsigned char)decl[i])) i++;
-  if (i >= len || !is_ident_start(decl[i])) return 0;
+  if (i >= len || !is_ident_start(decl[i])) return true;
   size_t ts = i;
   while (i < len && is_ident_char(decl[i])) i++;
   char tname[128] = {0};
   size_t tlen = i - ts;
   if (tlen >= sizeof(tname)) tlen = sizeof(tname) - 1;
   memcpy(tname, decl + ts, tlen);
-  size_t elem_bytes = glsl_type_byte_size(tname, structs, n_structs, 0);
+  size_t elem_bytes = 16, elem_align = 16;
+  if (!glsl_type_layout(tname, structs, n_structs, &elem_bytes, &elem_align)) {
+    return false;
+  }
 
   size_t total_elems = 1;
   while (i < len) {
@@ -1702,27 +2033,30 @@ static size_t estimate_shared_decl_bytes(const char *decl,
         i++;
       }
       if (has_digit && dim > 0) {
-        if (total_elems > SIZE_MAX / dim) return SIZE_MAX;
+        if (total_elems > SIZE_MAX / dim) {
+          *out_bytes = SIZE_MAX;
+          return true;
+        }
         total_elems *= (size_t)dim;
       }
       while (i < len && decl[i] != ']') i++;
     }
     if (i < len) i++;
   }
-  if (elem_bytes > SIZE_MAX / total_elems) return SIZE_MAX;
-  return elem_bytes * total_elems;
+  if (elem_bytes > SIZE_MAX / total_elems) {
+    *out_bytes = SIZE_MAX;
+    return true;
+  }
+  *out_bytes = elem_bytes * total_elems;
+  return true;
 }
 
 /* Linear-time hoisting of `threadgroup <T> <decl>;` statements out of kernel body. */
-static void hoist_threadgroup_vars(const char *body,
+static bool hoist_threadgroup_vars(const char *body,
                                    size_t len,
                                    const msl_struct_t *structs,
                                    size_t n_structs,
-                                   const ident_remap_t *remaps,
-                                   size_t num_remaps,
-                                   const tex_binding_t *texs,
-                                   size_t num_texs,
-                                   ext_flags_t *ext,
+                                   const rewrite_ctx_t *ctx,
                                    strbuf_t *shared_out,
                                    size_t *hoisted_bytes_out,
                                    strbuf_t *body_out) {
@@ -1734,16 +2068,21 @@ static void hoist_threadgroup_vars(const char *body,
       while (semi < len && body[semi] != ';') semi++;
       if (semi >= len) break;
       if (i > seg_start) {
-        rewrite_code_tokens(body + seg_start, i - seg_start, remaps, num_remaps, texs, num_texs, ext, body_out);
+        if (!rewrite_code_tokens(body + seg_start, i - seg_start, ctx, 0, body_out)) return false;
       }
       sb_append(shared_out, "shared ");
       size_t decl_start = shared_out->len;
-      rewrite_code_tokens(body + i + 11, semi - (i + 11), remaps, num_remaps, texs, num_texs, ext, shared_out);
+      if (!rewrite_code_tokens(body + i + 11, semi - (i + 11), ctx, 0, shared_out)) return false;
       if (hoisted_bytes_out && shared_out->data && shared_out->len > decl_start) {
-        size_t est = estimate_shared_decl_bytes(shared_out->data + decl_start,
-                                                shared_out->len - decl_start,
-                                                structs,
-                                                n_structs);
+        size_t est = 0;
+        if (!estimate_shared_decl_bytes(shared_out->data + decl_start,
+                                        shared_out->len - decl_start,
+                                        structs,
+                                        n_structs,
+                                        &est)) {
+          set_err(ctx->err_buf, ctx->err_cap, "cannot compute layout for threadgroup variable");
+          return false;
+        }
         if (est > SIZE_MAX - *hoisted_bytes_out) *hoisted_bytes_out = SIZE_MAX;
         else *hoisted_bytes_out += est;
       }
@@ -1755,8 +2094,9 @@ static void hoist_threadgroup_vars(const char *body,
     i++;
   }
   if (len > seg_start) {
-    rewrite_code_tokens(body + seg_start, len - seg_start, remaps, num_remaps, texs, num_texs, ext, body_out);
+    if (!rewrite_code_tokens(body + seg_start, len - seg_start, ctx, 0, body_out)) return false;
   }
+  return !shared_out->oom && !body_out->oom;
 }
 
 /* Parse MSL texture type prefix (e.g. texture2d<float, access::sample>, depth2d<float>). */
@@ -1814,10 +2154,10 @@ static bool parse_texture_type_decl(const char *decl,
   if (lt && gt && gt > lt + 1) {
     size_t tlen = (size_t)(gt - (lt + 1));
     const char *ts = lt + 1;
-    if (strstr(ts, "access::write") && strstr(ts, "access::write") < gt) {
+    if (find_substr_n(ts, tlen, "access::write") != NULL) {
       *out_is_storage = true;
       *out_is_writeonly = true;
-    } else if (strstr(ts, "access::read_write") && strstr(ts, "access::read_write") < gt) {
+    } else if (find_substr_n(ts, tlen, "access::read_write") != NULL) {
       *out_is_storage = true;
     }
     /* First template param: float / half / uint / int / ushort / short. */
@@ -1896,10 +2236,15 @@ static bool parse_fn_params(msl_stage_t stage,
   size_t i = 0;
   while (i < len) {
     size_t st = i;
-    int depth = 0;
+    size_t depth = 0;
     while (i < len) {
-      if (params[i] == '(' || params[i] == '[' || params[i] == '<') depth++;
-      else if (params[i] == ')' || params[i] == ']' || params[i] == '>') {
+      if (params[i] == '(' || params[i] == '[' || params[i] == '<') {
+        if (++depth > MSL_MAX_NESTING_DEPTH) {
+          set_err(err_buf, err_cap, "parameter nesting depth exceeds limit (%u)",
+                  (unsigned)MSL_MAX_NESTING_DEPTH);
+          return false;
+        }
+      } else if (params[i] == ')' || params[i] == ']' || params[i] == '>') {
         if (depth > 0) depth--;
       } else if (params[i] == ',' && depth == 0) break;
       i++;
@@ -2297,9 +2642,14 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
                                                       msl_translate_result_t *out,
                                                       char *err_buf,
                                                       size_t err_cap) {
+  if (!err_buf) err_cap = 0;
+  if (!out) {
+    set_err(err_buf, err_cap, "null translation output pointer");
+    return false;
+  }
   memset(out, 0, sizeof(*out));
   if (!src || src_len == 0 || !fn_name || !fn_name[0]) {
-    snprintf(err_buf, err_cap, "empty MSL source or function name");
+    set_err(err_buf, err_cap, "empty MSL source or function name");
     return false;
   }
   if (!validate_macros(macros, num_macros, err_buf, err_cap)) {
@@ -2307,14 +2657,14 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
   }
   uint32_t ls_base = local_size_spec_id_base ? local_size_spec_id_base : MSL_LOCAL_SIZE_ID_X;
   if (ls_base > UINT32_MAX - 2u) {
-    snprintf(err_buf, err_cap, "local_size_spec_id_base overflow");
+    set_err(err_buf, err_cap, "local_size_spec_id_base overflow");
     return false;
   }
 
   strbuf_t stripped;
   if (!strip_comments(src, src_len, &stripped)) {
     sb_free(&stripped);
-    snprintf(err_buf, err_cap, "out of memory stripping comments");
+    set_err(err_buf, err_cap, "invalid control byte or out of memory stripping comments");
     return false;
   }
   strbuf_t clean;
@@ -2326,9 +2676,8 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
 
   fn_span_t *spans = NULL;
   size_t n_fns = 0;
-  if (!find_functions(clean.data, clean.len, &spans, &n_fns)) {
+  if (!find_functions(clean.data, clean.len, &spans, &n_fns, err_buf, err_cap)) {
     sb_free(&clean);
-    snprintf(err_buf, err_cap, "failed scanning MSL functions");
     return false;
   }
   size_t target_idx = n_fns;
@@ -2341,13 +2690,13 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
   if (target_idx == n_fns) {
     free(spans);
     sb_free(&clean);
-    snprintf(err_buf, err_cap, "function '%s' not found in MSL library", fn_name);
+    set_err(err_buf, err_cap, "function '%s' not found in MSL library", fn_name);
     return false;
   }
   if (!allow_graphics && spans[target_idx].stage != MSL_STAGE_COMPUTE) {
     free(spans);
     sb_free(&clean);
-    snprintf(err_buf, err_cap, "graphics function '%s' rejected in compute-only mode", fn_name);
+    set_err(err_buf, err_cap, "graphics function '%s' rejected in compute-only mode", fn_name);
     return false;
   }
 
@@ -2355,10 +2704,16 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
   if (!structs) {
     free(spans);
     sb_free(&clean);
-    snprintf(err_buf, err_cap, "out of memory allocating struct table");
+    set_err(err_buf, err_cap, "out of memory allocating struct table");
     return false;
   }
-  size_t n_structs = parse_structs(clean.data, clean.len, structs, MSL_MAX_STRUCTS);
+  size_t n_structs = 0;
+  if (!parse_structs(clean.data, clean.len, structs, MSL_MAX_STRUCTS, &n_structs, err_buf, err_cap)) {
+    free(structs);
+    free(spans);
+    sb_free(&clean);
+    return false;
+  }
 
   ext_flags_t ext;
   memset(&ext, 0, sizeof(ext));
@@ -2442,28 +2797,22 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
 
   size_t hoisted_tg_bytes = 0;
   if (ok) {
+    rewrite_ctx_t rctx = {remaps, num_remaps, texs, num_texs, &ext, err_buf, err_cap};
     if (fn->stage == MSL_STAGE_COMPUTE) {
-      hoist_threadgroup_vars(clean.data + fn->body_open + 1,
-                             fn->body_close - fn->body_open - 1,
-                             structs,
-                             n_structs,
-                             remaps,
-                             num_remaps,
-                             texs,
-                             num_texs,
-                             &ext,
-                             &shared_decls,
-                             &hoisted_tg_bytes,
-                             &body_glsl);
+      ok = hoist_threadgroup_vars(clean.data + fn->body_open + 1,
+                                  fn->body_close - fn->body_open - 1,
+                                  structs,
+                                  n_structs,
+                                  &rctx,
+                                  &shared_decls,
+                                  &hoisted_tg_bytes,
+                                  &body_glsl);
     } else {
-      rewrite_code_tokens(clean.data + fn->body_open + 1,
-                          fn->body_close - fn->body_open - 1,
-                          remaps,
-                          num_remaps,
-                          texs,
-                          num_texs,
-                          &ext,
-                          &body_glsl);
+      ok = rewrite_code_tokens(clean.data + fn->body_open + 1,
+                               fn->body_close - fn->body_open - 1,
+                               &rctx,
+                               0,
+                               &body_glsl);
     }
   }
 
@@ -2478,9 +2827,9 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
     size_t per_param_bytes = avail_bytes / num_tg_params;
     for (size_t k = 0; k < num_tg_params; k++) {
       size_t elem_bytes = 16, elem_align = 16;
-      if (!glsl_type_layout(tg_params[k].glsl_type, structs, n_structs, 0, &elem_bytes, &elem_align)) {
-        snprintf(err_buf, err_cap, "cannot compute layout for threadgroup element type '%s'",
-                 tg_params[k].glsl_type);
+      if (!glsl_type_layout(tg_params[k].glsl_type, structs, n_structs, &elem_bytes, &elem_align)) {
+        set_err(err_buf, err_cap, "cannot compute layout for threadgroup element type '%s'",
+                tg_params[k].glsl_type);
         ok = false;
         break;
       }
@@ -2490,32 +2839,33 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
       sb_printf(&shared_decls, "shared %s _kmtl_tg%lu[%zu];\n",
                 tg_params[k].glsl_type, tg_params[k].idx, elem_count);
       bool slot_atomic = tg_params[k].is_atomic;
-      if (!slot_atomic && body_glsl.data) {
+      if (!slot_atomic && body_glsl.data && body_glsl.len > 0) {
         char tg_sym[32];
         snprintf(tg_sym, sizeof(tg_sym), "_kmtl_tg%lu", tg_params[k].idx);
         size_t tg_sym_len = strlen(tg_sym);
+        const char *body_end = body_glsl.data + body_glsl.len;
         const char *scan = body_glsl.data;
-        while ((scan = strstr(scan, "atomic")) != NULL) {
+        while ((scan = find_substr_n(scan, (size_t)(body_end - scan), "atomic")) != NULL) {
           if (scan > body_glsl.data && is_ident_char(scan[-1])) {
             scan += 6;
             continue;
           }
           const char *p = scan + 6;
-          while (*p && is_ident_char(*p)) p++;
-          while (*p && isspace((unsigned char)*p)) p++;
-          if (*p != '(') {
+          while (p < body_end && is_ident_char(*p)) p++;
+          while (p < body_end && isspace((unsigned char)*p)) p++;
+          if (p >= body_end || *p != '(') {
             scan = p;
             continue;
           }
           const char *arg0_start = p + 1;
           const char *arg0_end = arg0_start;
-          int depth = 0;
-          while (*arg0_end) {
-            if (*arg0_end == '(' || *arg0_end == '[') depth++;
+          size_t arg_depth = 0;
+          while (arg0_end < body_end) {
+            if (*arg0_end == '(' || *arg0_end == '[') arg_depth++;
             else if (*arg0_end == ')' || *arg0_end == ']') {
-              if (depth == 0) break;
-              depth--;
-            } else if (*arg0_end == ',' && depth == 0) {
+              if (arg_depth == 0) break;
+              arg_depth--;
+            } else if (*arg0_end == ',' && arg_depth == 0) {
               break;
             }
             arg0_end++;
@@ -2609,9 +2959,11 @@ AIR2_MSL_HIDDEN bool air2_msl_translate_function_opts(const char *src,
     }
   }
 
-  if (ok && (top_level.oom || bindings.oom || io_decls.oom || shared_decls.oom ||
-             prologue.oom || body_glsl.oom || main_wrapper.oom || final_src.oom)) {
-    snprintf(err_buf, err_cap, "out of memory translating MSL shader");
+  if (top_level.oom || bindings.oom || io_decls.oom || shared_decls.oom ||
+      prologue.oom || body_glsl.oom || main_wrapper.oom || final_src.oom) {
+    if (ok || (err_buf && err_cap > 0 && err_buf[0] == '\0')) {
+      set_err(err_buf, err_cap, "out of memory translating MSL shader");
+    }
     ok = false;
   }
 

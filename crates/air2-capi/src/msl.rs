@@ -853,4 +853,57 @@ kernel void cs_noop(device float *buf [[buffer(0)]], uint id [[thread_position_i
             assert_eq!(magic, SPV_MAGIC);
         }
     }
+
+    #[test]
+    fn msl_bounded_slice_matching_and_recursion_limits() {
+        let vk = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+        let base = b"kernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = SCALE_K; }";
+
+        // Slice immediately followed by forbidden extension bytes must not false-positive beyond len.
+        let key_backing = b"SCALE_KGL_GOOGLE_include_directive";
+        let val_backing = b"2.0fGL_ARB_shading_language_include";
+        let ok_macros = [MslMacro {
+            key: &key_backing[..7],
+            val: &val_backing[..4],
+        }];
+        let (ok_out, _, _) = compile_msl_to_glsl(base, &ok_macros, "k", &vk).unwrap();
+        let ok_glsl = String::from_utf8(ok_out.bytes).unwrap();
+        assert!(ok_glsl.contains("#define SCALE_K 2.0f"));
+
+        // Forbidden extension inside slice must be rejected.
+        let bad_macros = [MslMacro {
+            key: b"SCALE_K",
+            val: b"GL_GOOGLE_include_directive",
+        }];
+        assert!(compile_msl_to_glsl(base, &bad_macros, "k", &vk).is_err());
+
+        // Deeply nested saturate() exceeding recursion depth must fail closed.
+        let mut deep_expr = String::from(
+            "kernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = ",
+        );
+        for _ in 0..70 {
+            deep_expr.push_str("saturate(");
+        }
+        deep_expr.push_str("out[i]");
+        for _ in 0..70 {
+            deep_expr.push(')');
+        }
+        deep_expr.push_str("; }");
+        let err = compile_msl_to_glsl(deep_expr.as_bytes(), &[], "k", &vk).unwrap_err();
+        assert!(err.to_string().contains("recursion depth"));
+
+        // Deeply nested blocks must fail closed on both compile and inspect.
+        let mut deep_blocks = String::from(
+            "kernel void k(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) ",
+        );
+        for _ in 0..200 {
+            deep_blocks.push('{');
+        }
+        deep_blocks.push_str("out[i] = 1.0f;");
+        for _ in 0..200 {
+            deep_blocks.push('}');
+        }
+        assert!(compile_msl_to_glsl(deep_blocks.as_bytes(), &[], "k", &vk).is_err());
+        assert!(inspect_msl(deep_blocks.as_bytes(), false).is_err());
+    }
 }
