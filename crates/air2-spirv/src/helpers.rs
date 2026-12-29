@@ -1124,9 +1124,18 @@ pub(crate) fn spv_collect_uses(inst: &LirInst, out: &mut Vec<LirValId>) {
             tmax,
             origin,
             dir,
+            flip_front_face,
             ..
         } => {
-            out.extend_from_slice(&[*flags, *cull_mask, *tmin, *tmax, *origin, *dir]);
+            out.extend_from_slice(&[
+                *flags,
+                *cull_mask,
+                *tmin,
+                *tmax,
+                *origin,
+                *dir,
+                *flip_front_face,
+            ]);
         }
         LirInst::Select {
             cond,

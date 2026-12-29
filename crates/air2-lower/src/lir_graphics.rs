@@ -56,6 +56,7 @@ pub enum LirTexQueryKind {
     NumMipLevels,
     ArraySize,
     NumSamples,
+    IsNull,
 }
 
 /// Canonical texture resource reflection descriptor in [`LirGraphicsMeta`].
@@ -430,16 +431,45 @@ pub(crate) fn try_lower_graphics_call(
         return Ok(Some(LirInst::Nop));
     }
 
-    // Null-texture check (`air.is_null_texture_*`, `air.is_null_depth_*`).
-    if cname.starts_with("air.is_null_texture_") || cname.starts_with("air.is_null_depth_") {
+    // Null-texture / null-sampler check (`air.is_null_texture_*`, `air.is_null_depth_*`, `air.is_null_sampler`).
+    if cname.starts_with("air.is_null_texture_")
+        || cname.starts_with("air.is_null_depth_")
+        || cname == "air.is_null_sampler"
+        || cname.starts_with("air.is_null_sampler.")
+    {
         if let Some(r) = result {
-            let is_null = args
-                .first()
-                .is_some_and(|&a0| is_null_or_disabled_ptr(ptr_meta, state.air, func, a0));
+            let lty = state.lower_type(ret_ty)?;
+            if let Some(&a0) = args.first() {
+                if is_null_or_disabled_ptr(ptr_meta, state.air, func, a0) {
+                    return Ok(Some(LirInst::Const {
+                        result: LirValId(r as u32),
+                        ty: lty,
+                        value: LirConst::Bool(true),
+                    }));
+                }
+                if ptr_meta
+                    .get(&a0)
+                    .is_some_and(|m| matches!(m.root, PtrRoot::Arg(_) | PtrRoot::Global(_)))
+                {
+                    return Ok(Some(LirInst::Const {
+                        result: LirValId(r as u32),
+                        ty: lty,
+                        value: LirConst::Bool(false),
+                    }));
+                }
+                let tex = build_lir_ptr(state, func, a0, ptr_align4, ptr_meta, false)?;
+                return Ok(Some(LirInst::TexQuery {
+                    result: LirValId(r as u32),
+                    ty: lty,
+                    tex,
+                    kind: LirTexQueryKind::IsNull,
+                    lod: None,
+                }));
+            }
             return Ok(Some(LirInst::Const {
                 result: LirValId(r as u32),
-                ty: state.lower_type(ret_ty)?,
-                value: LirConst::Bool(is_null),
+                ty: lty,
+                value: LirConst::Bool(true),
             }));
         }
         return Ok(Some(LirInst::Nop));

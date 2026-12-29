@@ -26,6 +26,7 @@ pub mod ptr_prov;
 pub mod push_ssbo;
 pub mod tg_slots;
 pub mod vft_inline;
+pub(crate) mod vft_remap;
 
 #[cfg(test)]
 mod tests;

@@ -1678,4 +1678,186 @@ fn all_47_real_apple_fixture_shaders_compile_and_validate_under_spirv_bda() {
     assert_eq!(total_shaders, 47, "expected all 47 real Apple fixture shaders");
     assert_eq!(validated_push, 47);
     assert_eq!(validated_bda, 47);
+
+    // 16-lane Mali subgroup profile must fail closed on 32-lane simdgroup_matrix_8x8.
+    let m40: &[u8] = include_bytes!("../../air2-naga/tests/fixtures/real_metal40_shaders.metallib");
+    let mali_caps = TargetCaps::from_profile(TargetProfile::MaliPanvk);
+    assert_eq!(mali_caps.subgroup_size, 16);
+    assert!(
+        crate::compile_metallib_to_spirv_bda(m40, "simdgroup_matmul_f16_f32acc", &mali_caps)
+            .is_err(),
+        "16-lane Mali profile must reject 32-lane simdgroup_matrix_8x8"
+    );
+}
+
+#[test]
+fn vft_early_return_in_loop_and_push_ssbo_64bit_span_guard_validate() {
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let u64_ty = LirType::Int {
+        bits: 64,
+        signed: false,
+    };
+    let dev_ptr = LirType::Ptr {
+        space: PtrSpace::Device,
+    };
+
+    // VFT target with an early return inside a loop, plus a 64-bit Push-SSBO store in entry.
+    let mut t_consts = BTreeMap::new();
+    t_consts.insert(LirValId(50), (u32_ty.clone(), LirConst::Int { bits: 32, value: 7 }));
+    t_consts.insert(LirValId(51), (u32_ty.clone(), LirConst::Int { bits: 32, value: 99 }));
+    let target = LirFunc {
+        name: "early_ret_loop".to_string(),
+        stage: None,
+        is_entry: false,
+        params: vec![LirParam {
+            value: LirValId(1),
+            ty: u32_ty.clone(),
+            kind: LirParamKind::Plain,
+        }],
+        ret_ty: u32_ty.clone(),
+        consts: t_consts,
+        blocks: vec![LirBlock {
+            id: 0,
+            insts: vec![
+                LirInst::Loop {
+                    header: 1,
+                    body: vec![LirBlock {
+                        id: 1,
+                        insts: vec![
+                            LirInst::Cmp {
+                                result: LirValId(2),
+                                pred: LirCmpPred::IEq,
+                                lhs: LirValId(1),
+                                rhs: LirValId(50),
+                            },
+                            LirInst::If {
+                                cond: LirValId(2),
+                                then_blocks: vec![LirBlock {
+                                    id: 2,
+                                    insts: vec![LirInst::Return {
+                                        val: Some(LirValId(51)),
+                                    }],
+                                }],
+                                else_blocks: vec![LirBlock {
+                                    id: 3,
+                                    insts: vec![LirInst::Break],
+                                }],
+                            },
+                        ],
+                    }],
+                },
+                LirInst::Return {
+                    val: Some(LirValId(1)),
+                },
+            ],
+        }],
+        workgroup_size: [0, 0, 0],
+    };
+
+    let mut prog = LirProgram {
+        entry_point: "vft_early_ret_and_u64_ssbo".to_string(),
+        stage: ShaderStageKind::Compute,
+        pointer_model: PointerModel::Physical64,
+        workgroup_size: [64, 1, 1],
+        bindings: vec![LirBinding {
+            root: RootId(0),
+            group: 0,
+            binding: 0,
+            space: PtrSpace::Device,
+            read_only: false,
+            atomic: false,
+            elem_kind: StorageElemKind::U32,
+            immediate_bytes: None,
+            push_ssbo_eligible: true,
+        }],
+        tg_slots: Vec::new(),
+        stage_outputs: Vec::new(),
+        graphics: Default::default(),
+        globals: Vec::new(),
+        select_roots: Vec::new(),
+        immediate_slot: None,
+        function_constants: Vec::new(),
+        push_ssbo_mask: 1,
+        shader_flags: 0,
+        uses_subgroups: false,
+        funcs: vec![
+            target,
+            LirFunc {
+                name: "vft_early_ret_and_u64_ssbo".to_string(),
+                stage: Some(ShaderStageKind::Compute),
+                is_entry: true,
+                params: vec![
+                    LirParam {
+                        value: LirValId(1),
+                        ty: dev_ptr,
+                        kind: LirParamKind::Binding(RootId(0)),
+                    },
+                    LirParam {
+                        value: LirValId(2),
+                        ty: u32_ty.clone(),
+                        kind: LirParamKind::Builtin(AirBuiltin::LocalInvocationIndex),
+                    },
+                ],
+                ret_ty: LirType::Void,
+                consts: BTreeMap::new(),
+                blocks: vec![LirBlock {
+                    id: 0,
+                    insts: vec![
+                        LirInst::VftCall {
+                            result: Some(LirValId(10)),
+                            ty: u32_ty,
+                            selector: LirValId(2),
+                            target_funcs: vec![0],
+                            args: vec![LirValId(2)],
+                        },
+                        LirInst::Cast {
+                            result: LirValId(11),
+                            ty: u64_ty,
+                            op: air2_lower::LirCastOp::ZExt,
+                            operand: LirValId(10),
+                        },
+                        LirInst::Store {
+                            ptr: LirPtr {
+                                val: LirValId(1),
+                                space: PtrSpace::Device,
+                                root: PtrRoot::Arg(RootId(0)),
+                                const_offset: Some(0),
+                                align_mul: 8,
+                                align_off: 0,
+                                access: PtrAccess::ReadWrite,
+                            },
+                            val: LirValId(11),
+                            align: 8,
+                            atomic: false,
+                        },
+                        LirInst::Return { val: None },
+                    ],
+                }],
+                workgroup_size: [64, 1, 1],
+            },
+        ],
+    };
+
+    let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps.has_robust_buffer_access2 = true;
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    assert!(air2_lower::expand_closed_vft_dispatches(&mut prog).expect("expand VFT early-ret"));
+    let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit VFT early-ret + u64 Push-SSBO");
+    check_spv_valid(&out.words, "vft_early_ret_and_u64_ssbo");
+
+    // Verify 64-bit Push-SSBO store emitted OpArrayLength span check (no partial commit).
+    let mut has_arr_len = false;
+    let mut i = 5;
+    while i < out.words.len() {
+        let wc = (out.words[i] >> 16) as usize;
+        let op = (out.words[i] & 0xFFFF) as u16;
+        if op == crate::spv::OP_ARRAY_LENGTH {
+            has_arr_len = true;
+        }
+        i += wc;
+    }
+    assert!(has_arr_len, "multi-word Push-SSBO store must guard full span with OpArrayLength");
 }

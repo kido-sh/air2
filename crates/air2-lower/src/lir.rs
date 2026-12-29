@@ -873,7 +873,7 @@ pub enum LirInst {
         tmax: LirValId,
         origin: LirValId,
         dir: LirValId,
-        flip_front_face: bool,
+        flip_front_face: LirValId,
     },
     RayQueryProceed {
         result: LirValId,
@@ -891,7 +891,6 @@ pub enum LirInst {
         query: LocalId,
         committed: bool,
         field: LirRayQueryField,
-        flip_front_face: bool,
     },
     MatrixFill {
         result: LirValId,

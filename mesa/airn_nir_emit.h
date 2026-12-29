@@ -744,17 +744,32 @@ static nir_def *airn_mesa_guarded_load(airn_mesa_ctx_t *mc,
   if (atomic) {
     if (comps != 1u || (bs != 32u && bs != 64u)) return NULL;
     if (p->space == AIRN_SPACE_DEVICE || p->space == AIRN_SPACE_CONSTANT) {
-      /* Perform a genuine read-only coherent load + acquire fence so READ-only
-       * device/constant buffers are never subjected to write-side atomic RMW ops. */
-      nir_def *in_b = airn_mesa_buf_bounds_check(b, p, width, AIRN_ROOT_BUF_ACCESS_READ);
+      if (bs == 32u) {
+        /* 32-bit aligned coherent load + acquire fence is single-copy atomic and
+         * permits READ-only device/constant buffers without write-side atomic RMW. */
+        nir_def *in_b = airn_mesa_buf_bounds_check(b, p, width, AIRN_ROOT_BUF_ACCESS_READ);
+        nir_def *ld = NULL;
+        nir_push_if(b, in_b);
+        {
+          nir_def *addr = nir_iadd(b, p->base_va, p->offset);
+          ld = nir_build_load_global(b, 1, 32, addr, .align_mul = 4,
+                                     .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+          nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
+                      .memory_semantics = NIR_MEMORY_ACQUIRE, .memory_modes = nir_var_mem_global);
+        }
+        nir_pop_if(b, NULL);
+        return nir_if_phi(b, ld, zero);
+      }
+      /* 64-bit atomic load uses a true indivisible 64-bit atomic op requiring RW access
+       * so backends never tear across two 32-bit loads. */
+      nir_def *in_b = airn_mesa_buf_bounds_check(
+          b, p, width, AIRN_ROOT_BUF_ACCESS_READ | AIRN_ROOT_BUF_ACCESS_WRITE);
       nir_def *ld = NULL;
       nir_push_if(b, in_b);
       {
         nir_def *addr = nir_iadd(b, p->base_va, p->offset);
-        ld = nir_build_load_global(b, 1, bs, addr, .align_mul = eb,
-                                   .access = ACCESS_COHERENT | ACCESS_VOLATILE);
-        nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
-                    .memory_semantics = NIR_MEMORY_ACQUIRE, .memory_modes = nir_var_mem_global);
+        ld = nir_global_atomic(b, 64, addr, nir_imm_int64(b, 0),
+                               .atomic_op = nir_atomic_op_iadd);
       }
       nir_pop_if(b, NULL);
       return nir_if_phi(b, ld, zero);

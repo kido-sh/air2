@@ -51,7 +51,6 @@ struct RayIntersectMeta {
     query: LocalId,
     has_instancing: bool,
     has_triangle_data: bool,
-    flip_front_face: bool,
 }
 
 /// Per-function state for lowering Apple AIR raytracing intrinsics into canonical LIR.
@@ -60,7 +59,6 @@ pub(crate) struct RayLowerState {
     next_local: u32,
     ray_query_count: u32,
     next_synth_val: u32,
-    query_flip: HashMap<LocalId, bool>,
     intersect_results: HashMap<ValueId, RayIntersectMeta>,
 }
 
@@ -86,7 +84,6 @@ impl RayLowerState {
             next_local,
             ray_query_count: initial_query_count,
             next_synth_val,
-            query_flip: HashMap::new(),
             intersect_results: HashMap::new(),
         })
     }
@@ -128,6 +125,81 @@ fn const_int_arg(state: &LirLowerState<'_>, func: &AirFunction, val_id: ValueId)
     }
 }
 
+fn emit_eq_const_int(
+    state: &mut LirLowerState<'_>,
+    func: &AirFunction,
+    ray: &mut RayLowerState,
+    val_id: ValueId,
+    target: u64,
+    fn_consts: &mut BTreeMap<LirValId, (LirType, LirConst)>,
+    out: &mut Vec<LirInst>,
+) -> Result<LirValId, AirError> {
+    state.record_operand_const(func, val_id, fn_consts)?;
+    let vty = state.air.resolve_value(func, val_id)?.ty;
+    let lty = state.lower_type(vty)?;
+    let (const_ty, const_val) = match lty {
+        LirType::Bool => (LirType::Bool, LirConst::Bool(target != 0)),
+        LirType::Int { bits, signed } => (
+            LirType::Int { bits, signed },
+            LirConst::Int {
+                bits,
+                value: target,
+            },
+        ),
+        _ => (
+            LirType::Int {
+                bits: 32,
+                signed: false,
+            },
+            LirConst::Int {
+                bits: 32,
+                value: target,
+            },
+        ),
+    };
+    let cid = ray.alloc_val();
+    fn_consts.insert(cid, (const_ty, const_val));
+    let cmp = ray.alloc_val();
+    out.push(LirInst::Cmp {
+        result: cmp,
+        pred: LirCmpPred::IEq,
+        lhs: LirValId(val_id as u32),
+        rhs: cid,
+    });
+    Ok(cmp)
+}
+
+fn emit_or_flag_if(
+    ray: &mut RayLowerState,
+    cur_flags: LirValId,
+    cond: LirValId,
+    bit_val: LirValId,
+    zero_u32: LirValId,
+    out: &mut Vec<LirInst>,
+) -> LirValId {
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let sel = ray.alloc_val();
+    out.push(LirInst::Select {
+        result: sel,
+        ty: u32_ty.clone(),
+        cond,
+        true_val: bit_val,
+        false_val: zero_u32,
+    });
+    let next = ray.alloc_val();
+    out.push(LirInst::BinOp {
+        result: next,
+        ty: u32_ty,
+        op: LirBinOp::Or,
+        lhs: cur_flags,
+        rhs: sel,
+    });
+    next
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_ray_flags(
     state: &mut LirLowerState<'_>,
@@ -141,127 +213,222 @@ fn build_ray_flags(
     accept_any_val: Option<ValueId>,
     fn_consts: &mut BTreeMap<LirValId, (LirType, LirConst)>,
     out: &mut Vec<LirInst>,
-) -> Result<(LirValId, bool, bool), AirError> {
-    let winding = winding_val
-        .and_then(|v| const_int_arg(state, func, v))
-        .unwrap_or(0);
-    let flip_front_face = winding == 1;
-    let cull_mode = cull_mode_val
-        .and_then(|v| const_int_arg(state, func, v))
-        .unwrap_or(0);
-    let opacity_cull = opacity_cull_val
-        .and_then(|v| const_int_arg(state, func, v))
-        .unwrap_or(0);
-    let force_opacity = force_opacity_val
-        .and_then(|v| const_int_arg(state, func, v))
-        .unwrap_or(0);
-    let geom_type = geom_type_val
-        .and_then(|v| const_int_arg(state, func, v))
-        .unwrap_or(3);
-    let accept_any_const = accept_any_val.and_then(|v| const_int_arg(state, func, v));
-
-    let mut static_flags = 0u32;
-    match (cull_mode, flip_front_face) {
-        (1, false) | (2, true) => static_flags |= RF_CULL_FRONT_FACING,
-        (2, false) | (1, true) => static_flags |= RF_CULL_BACK_FACING,
-        _ => {}
-    }
-    match opacity_cull {
-        1 => static_flags |= RF_CULL_OPAQUE,
-        2 => static_flags |= RF_CULL_NO_OPAQUE,
-        _ => {}
-    }
-    match force_opacity {
-        1 => static_flags |= RF_FORCE_OPAQUE,
-        2 => static_flags |= RF_FORCE_NO_OPAQUE,
-        _ => {}
-    }
-    match geom_type {
-        1 => static_flags |= RF_SKIP_AABBS,
-        2 => static_flags |= RF_SKIP_TRIANGLES,
-        _ => {}
-    }
-    let is_forced_opaque = force_opacity == 1;
+) -> Result<(LirValId, LirValId, bool), AirError> {
     let u32_ty = LirType::Int {
         bits: 32,
         signed: false,
     };
-
-    if let Some(v) = accept_any_const {
-        let final_flags = if v != 0 {
-            static_flags | RF_TERMINATE_ON_FIRST_HIT
-        } else {
-            static_flags
-        };
-        let fid = ray.alloc_val();
+    let const_u32_id = |ray: &mut RayLowerState,
+                        fn_consts: &mut BTreeMap<LirValId, (LirType, LirConst)>,
+                        v: u32|
+     -> LirValId {
+        let id = ray.alloc_val();
         fn_consts.insert(
-            fid,
+            id,
             (
-                u32_ty,
+                LirType::Int {
+                    bits: 32,
+                    signed: false,
+                },
                 LirConst::Int {
                     bits: 32,
-                    value: u64::from(final_flags),
+                    value: u64::from(v),
                 },
             ),
         );
-        return Ok((fid, flip_front_face, is_forced_opaque));
+        id
+    };
+
+    let winding_c = match winding_val {
+        Some(v) => const_int_arg(state, func, v),
+        None => Some(0),
+    };
+    let cull_c = match cull_mode_val {
+        Some(v) => const_int_arg(state, func, v),
+        None => Some(0),
+    };
+    let opac_c = match opacity_cull_val {
+        Some(v) => const_int_arg(state, func, v),
+        None => Some(0),
+    };
+    let force_c = match force_opacity_val {
+        Some(v) => const_int_arg(state, func, v),
+        None => Some(0),
+    };
+    let geom_c = match geom_type_val {
+        Some(v) => const_int_arg(state, func, v),
+        None => Some(3),
+    };
+    let accept_c = match accept_any_val {
+        Some(v) => const_int_arg(state, func, v),
+        None => Some(0),
+    };
+
+    let flip_id = match winding_c {
+        Some(w) => {
+            let id = ray.alloc_val();
+            fn_consts.insert(id, (LirType::Bool, LirConst::Bool(w == 1)));
+            id
+        }
+        None => emit_eq_const_int(
+            state,
+            func,
+            ray,
+            winding_val.expect("winding"),
+            1,
+            fn_consts,
+            out,
+        )?,
+    };
+
+    let mut static_flags = 0u32;
+    if let (Some(cm), Some(w)) = (cull_c, winding_c) {
+        let flip = w == 1;
+        match (cm, flip) {
+            (1, false) | (2, true) => static_flags |= RF_CULL_FRONT_FACING,
+            (2, false) | (1, true) => static_flags |= RF_CULL_BACK_FACING,
+            _ => {}
+        }
+    }
+    if let Some(oc) = opac_c {
+        match oc {
+            1 => static_flags |= RF_CULL_OPAQUE,
+            2 => static_flags |= RF_CULL_NO_OPAQUE,
+            _ => {}
+        }
+    }
+    if let Some(fo) = force_c {
+        match fo {
+            1 => static_flags |= RF_FORCE_OPAQUE,
+            2 => static_flags |= RF_FORCE_NO_OPAQUE,
+            _ => {}
+        }
+    }
+    if let Some(gt) = geom_c {
+        match gt {
+            1 => static_flags |= RF_SKIP_AABBS,
+            2 => static_flags |= RF_SKIP_TRIANGLES,
+            _ => {}
+        }
+    }
+    if let Some(aa) = accept_c {
+        if aa != 0 {
+            static_flags |= RF_TERMINATE_ON_FIRST_HIT;
+        }
     }
 
-    let base_id = ray.alloc_val();
-    fn_consts.insert(
-        base_id,
-        (
-            u32_ty.clone(),
-            LirConst::Int {
-                bits: 32,
-                value: u64::from(static_flags),
-            },
-        ),
-    );
-    if let Some(vid) = accept_any_val {
-        state.record_operand_const(func, vid, fn_consts)?;
-        let bit_id = ray.alloc_val();
-        fn_consts.insert(
-            bit_id,
-            (
-                u32_ty.clone(),
-                LirConst::Int {
-                    bits: 32,
-                    value: u64::from(RF_TERMINATE_ON_FIRST_HIT),
-                },
-            ),
-        );
-        let zero_id = ray.alloc_val();
-        fn_consts.insert(
-            zero_id,
-            (
-                u32_ty.clone(),
-                LirConst::Int {
-                    bits: 32,
-                    value: 0,
-                },
-            ),
-        );
-        let dyn_bit = ray.alloc_val();
+    let is_forced_opaque = force_c == Some(1);
+    let mut flags_id = const_u32_id(ray, fn_consts, static_flags);
+    let zero_u32 = const_u32_id(ray, fn_consts, 0);
+
+    // Dynamic cull_mode and/or winding.
+    if cull_c.is_none() || winding_c.is_none() {
+        let c_front = const_u32_id(ray, fn_consts, RF_CULL_FRONT_FACING);
+        let c_back = const_u32_id(ray, fn_consts, RF_CULL_BACK_FACING);
+        let bit_for_1 = ray.alloc_val();
         out.push(LirInst::Select {
-            result: dyn_bit,
+            result: bit_for_1,
             ty: u32_ty.clone(),
-            cond: LirValId(vid as u32),
-            true_val: bit_id,
-            false_val: zero_id,
+            cond: flip_id,
+            true_val: c_back,
+            false_val: c_front,
         });
-        let combined = ray.alloc_val();
-        out.push(LirInst::BinOp {
-            result: combined,
-            ty: u32_ty,
-            op: LirBinOp::Or,
-            lhs: base_id,
-            rhs: dyn_bit,
+        let bit_for_2 = ray.alloc_val();
+        out.push(LirInst::Select {
+            result: bit_for_2,
+            ty: u32_ty.clone(),
+            cond: flip_id,
+            true_val: c_front,
+            false_val: c_back,
         });
-        return Ok((combined, flip_front_face, is_forced_opaque));
+        match cull_c {
+            Some(1) => {
+                let next = ray.alloc_val();
+                out.push(LirInst::BinOp {
+                    result: next,
+                    ty: u32_ty.clone(),
+                    op: LirBinOp::Or,
+                    lhs: flags_id,
+                    rhs: bit_for_1,
+                });
+                flags_id = next;
+            }
+            Some(2) => {
+                let next = ray.alloc_val();
+                out.push(LirInst::BinOp {
+                    result: next,
+                    ty: u32_ty.clone(),
+                    op: LirBinOp::Or,
+                    lhs: flags_id,
+                    rhs: bit_for_2,
+                });
+                flags_id = next;
+            }
+            Some(_) => {}
+            None => {
+                let cv = cull_mode_val.expect("cull_mode");
+                let is1 = emit_eq_const_int(state, func, ray, cv, 1, fn_consts, out)?;
+                flags_id = emit_or_flag_if(ray, flags_id, is1, bit_for_1, zero_u32, out);
+                let is2 = emit_eq_const_int(state, func, ray, cv, 2, fn_consts, out)?;
+                flags_id = emit_or_flag_if(ray, flags_id, is2, bit_for_2, zero_u32, out);
+            }
+        }
     }
 
-    Ok((base_id, flip_front_face, is_forced_opaque))
+    if opac_c.is_none() {
+        let ov = opacity_cull_val.expect("opacity_cull");
+        let is1 = emit_eq_const_int(state, func, ray, ov, 1, fn_consts, out)?;
+        let b1 = const_u32_id(ray, fn_consts, RF_CULL_OPAQUE);
+        flags_id = emit_or_flag_if(ray, flags_id, is1, b1, zero_u32, out);
+        let is2 = emit_eq_const_int(state, func, ray, ov, 2, fn_consts, out)?;
+        let b2 = const_u32_id(ray, fn_consts, RF_CULL_NO_OPAQUE);
+        flags_id = emit_or_flag_if(ray, flags_id, is2, b2, zero_u32, out);
+    }
+
+    if force_c.is_none() {
+        let fv = force_opacity_val.expect("force_opacity");
+        let is1 = emit_eq_const_int(state, func, ray, fv, 1, fn_consts, out)?;
+        let b1 = const_u32_id(ray, fn_consts, RF_FORCE_OPAQUE);
+        flags_id = emit_or_flag_if(ray, flags_id, is1, b1, zero_u32, out);
+        let is2 = emit_eq_const_int(state, func, ray, fv, 2, fn_consts, out)?;
+        let b2 = const_u32_id(ray, fn_consts, RF_FORCE_NO_OPAQUE);
+        flags_id = emit_or_flag_if(ray, flags_id, is2, b2, zero_u32, out);
+    }
+
+    if geom_c.is_none() {
+        let gv = geom_type_val.expect("geom_type");
+        let is1 = emit_eq_const_int(state, func, ray, gv, 1, fn_consts, out)?;
+        let b1 = const_u32_id(ray, fn_consts, RF_SKIP_AABBS);
+        flags_id = emit_or_flag_if(ray, flags_id, is1, b1, zero_u32, out);
+        let is2 = emit_eq_const_int(state, func, ray, gv, 2, fn_consts, out)?;
+        let b2 = const_u32_id(ray, fn_consts, RF_SKIP_TRIANGLES);
+        flags_id = emit_or_flag_if(ray, flags_id, is2, b2, zero_u32, out);
+    }
+
+    if accept_c.is_none() {
+        let av = accept_any_val.expect("accept_any");
+        state.record_operand_const(func, av, fn_consts)?;
+        let b_term = const_u32_id(ray, fn_consts, RF_TERMINATE_ON_FIRST_HIT);
+        let cond = match state.lower_type(state.air.resolve_value(func, av)?.ty)? {
+            LirType::Bool => LirValId(av as u32),
+            _ => {
+                let is_zero = emit_eq_const_int(state, func, ray, av, 0, fn_consts, out)?;
+                let b_zero = ray.alloc_val();
+                fn_consts.insert(b_zero, (LirType::Bool, LirConst::Bool(false)));
+                let nz = ray.alloc_val();
+                out.push(LirInst::Cmp {
+                    result: nz,
+                    pred: LirCmpPred::IEq,
+                    lhs: is_zero,
+                    rhs: b_zero,
+                });
+                nz
+            }
+        };
+        flags_id = emit_or_flag_if(ray, flags_id, cond, b_term, zero_u32, out);
+    }
+
+    Ok((flags_id, flip_id, is_forced_opaque))
 }
 
 fn resolve_query_local(ptr_meta: &PtrMetaMap, arg_val: ValueId) -> Result<LocalId, AirError> {
@@ -306,17 +473,15 @@ pub(crate) fn try_lower_ray_extract(
         return Ok(true);
     }
 
-    let (field, flip) = match field_idx {
-        0 => (LirRayQueryField::Kind, false),
-        1 => (LirRayQueryField::Distance, false),
-        2 => (LirRayQueryField::PrimitiveId, false),
-        3 => (LirRayQueryField::GeometryId, false),
-        5 if info.has_instancing => (LirRayQueryField::InstanceId, false),
-        6 if info.has_instancing => (LirRayQueryField::InstanceCustomData, false),
-        idx if info.has_triangle_data && idx == tri_base => (LirRayQueryField::Barycentrics, false),
-        idx if info.has_triangle_data && idx == tri_base + 1 => {
-            (LirRayQueryField::FrontFace, info.flip_front_face)
-        }
+    let field = match field_idx {
+        0 => LirRayQueryField::Kind,
+        1 => LirRayQueryField::Distance,
+        2 => LirRayQueryField::PrimitiveId,
+        3 => LirRayQueryField::GeometryId,
+        5 if info.has_instancing => LirRayQueryField::InstanceId,
+        6 if info.has_instancing => LirRayQueryField::InstanceCustomData,
+        idx if info.has_triangle_data && idx == tri_base => LirRayQueryField::Barycentrics,
+        idx if info.has_triangle_data && idx == tri_base + 1 => LirRayQueryField::FrontFace,
         other => {
             return Err(AirError::Lower(format!(
                 "unsupported air.intersect tuple field index {other}"
@@ -332,7 +497,6 @@ pub(crate) fn try_lower_ray_extract(
             query: info.query,
             committed: true,
             field,
-            flip_front_face: flip,
         });
     } else {
         // Nested extract (e.g. barycentrics sub-component).
@@ -350,7 +514,6 @@ pub(crate) fn try_lower_ray_extract(
             query: info.query,
             committed: true,
             field,
-            flip_front_face: flip,
         });
         if indices.len() > 1 {
             out.push(LirInst::ExtractValue {
@@ -505,7 +668,6 @@ pub(crate) fn try_lower_ray_call(
                 query,
                 committed: false,
                 field: LirRayQueryField::Kind,
-                flip_front_face: false,
             });
             then_insts.push(LirInst::Cmp {
                 result: is_tri,
@@ -549,7 +711,6 @@ pub(crate) fn try_lower_ray_call(
                     query,
                     has_instancing,
                     has_triangle_data,
-                    flip_front_face,
                 },
             );
         }
@@ -614,7 +775,6 @@ pub(crate) fn try_lower_ray_call(
             fn_consts,
             out,
         )?;
-        ray.query_flip.insert(query, flip_front_face);
         out.push(LirInst::RayQueryInit {
             query,
             accel,
@@ -707,14 +867,13 @@ pub(crate) fn try_lower_ray_call(
             None
         };
 
-    if let Some((committed, field, is_ff)) = getter {
+    if let Some((committed, field, _is_ff)) = getter {
         let query = resolve_query_local(
             ptr_meta,
             *args
                 .first()
                 .ok_or_else(|| AirError::Lower(format!("{name} missing query arg")))?,
         )?;
-        let flip = is_ff && ray.query_flip.get(&query).copied().unwrap_or(false);
         if let Some(res) = result {
             let lty = state.lower_type(ret_ty)?;
             out.push(LirInst::RayQueryGet {
@@ -723,7 +882,6 @@ pub(crate) fn try_lower_ray_call(
                 query,
                 committed,
                 field,
-                flip_front_face: flip,
             });
         }
         return Ok(true);

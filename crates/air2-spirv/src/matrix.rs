@@ -184,6 +184,14 @@ impl<'a> FuncEmitCtx<'a> {
     }
 
     pub(crate) fn emit_matrix_inst(&mut self, inst: &air2_lower::LirInst) -> Result<(), AirError> {
+        if self.caps.subgroup_size < 32
+            || (self.caps.subgroup_ops & air2_core::SUBGROUP_SHUFFLE) == 0
+        {
+            return Err(AirError::Unsupported(format!(
+                "simdgroup_matrix_8x8 requires subgroup_size >= 32 and SUBGROUP_SHUFFLE (got subgroup_size={})",
+                self.caps.subgroup_size
+            )));
+        }
         match inst {
             air2_lower::LirInst::MatrixFill { result, ty, scalar } => {
                 self.val_types.insert(*result, ty.clone());

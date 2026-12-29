@@ -13,11 +13,12 @@ use crate::emit::{FuncEmitCtx, SpvPtrVal};
 use crate::spv::{
     push_inst, Id, SpvBuilder, CAP_STORAGE_BUFFER_16BIT, DEC_BINDING, DEC_BLOCK,
     DEC_DESCRIPTOR_SET, DEC_NON_WRITABLE, DEC_OFFSET, MEM_SEM_ACQUIRE, MEM_SEM_ACQUIRE_RELEASE,
-    MEM_SEM_RELEASE, MEM_SEM_UNIFORM_MEM, OP_ACCESS_CHAIN, OP_ATOMIC_COMPARE_EXCHANGE,
-    OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_BITCAST, OP_BITWISE_OR, OP_COMPOSITE_CONSTRUCT,
-    OP_COMPOSITE_EXTRACT, OP_I_ADD, OP_I_EQUAL, OP_LOAD, OP_SELECT, OP_SHIFT_LEFT_LOGICAL,
-    OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_U_CONVERT, OP_U_LESS_THAN_EQUAL, SCOPE_DEVICE,
-    SC_STORAGE_BUFFER,
+    MEM_SEM_RELEASE, MEM_SEM_UNIFORM_MEM, OP_ACCESS_CHAIN, OP_ARRAY_LENGTH,
+    OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_BITCAST, OP_BITWISE_OR,
+    OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_I_ADD,
+    OP_I_EQUAL, OP_I_SUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_SELECT, OP_SELECTION_MERGE,
+    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_U_CONVERT, OP_U_LESS_THAN_EQUAL,
+    SCOPE_DEVICE, SC_STORAGE_BUFFER,
 };
 
 /// Upper bound on valid 64-bit byte offsets into a Push-SSBO (`<= 4 GiB - 16`).
@@ -276,7 +277,7 @@ impl<'a> FuncEmitCtx<'a> {
                 let elem_spv = self.lower_type(elem)?;
                 let mut elems = Vec::with_capacity(*len as usize);
                 for i in 0..*len {
-                    let off_i = self.emit_add_u64_const(offset_u64, u64::from(i * es));
+                    let off_i = self.emit_add_u64_const(offset_u64, u64::from(i) * u64::from(es));
                     elems.push(self.emit_push_ssbo_u32_load(var_id, off_i, elem, elem_spv)?);
                 }
                 let out = self.b.alloc_id();
@@ -343,10 +344,84 @@ impl<'a> FuncEmitCtx<'a> {
             return Ok(());
         }
 
+        // Guard multi-element stores (u64/f64/vectors/aggregates) upfront via OpArrayLength
+        // so straddling stores never partially commit across the descriptor boundary.
+        let (byte_size, _) = lir_type_layout(ty);
+        let elem_stride: u32 = if elem_kind == StorageElemKind::F16 { 2 } else { 4 };
+        let elem_count = byte_size.div_ceil(elem_stride);
+        if elem_count > 1 {
+            let in_bounds = self.emit_push_ssbo_span_check(
+                var_id,
+                elem_kind,
+                offset_u64,
+                u64::from(elem_count),
+            );
+            let lbl_then = self.b.alloc_id();
+            let lbl_merge = self.b.alloc_id();
+            push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+            push_inst(
+                &mut self.body,
+                OP_BRANCH_CONDITIONAL,
+                &[in_bounds, lbl_then, lbl_merge],
+            );
+            push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
+            match elem_kind {
+                StorageElemKind::F16 => {
+                    self.emit_push_ssbo_f16_store(var_id, offset_u64, ty, val)?
+                }
+                _ => self.emit_push_ssbo_u32_store(var_id, offset_u64, ty, val)?,
+            }
+            push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
+            push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
+            return Ok(());
+        }
+
         match elem_kind {
             StorageElemKind::F16 => self.emit_push_ssbo_f16_store(var_id, offset_u64, ty, val),
             _ => self.emit_push_ssbo_u32_store(var_id, offset_u64, ty, val),
         }
+    }
+
+    fn emit_push_ssbo_span_check(
+        &mut self,
+        var_id: Id,
+        elem_kind: StorageElemKind,
+        offset_u64: Id,
+        elem_count: u64,
+    ) -> Id {
+        let ty_u32 = self.b.ty_u32();
+        let ty_u64 = self.b.ty_u64();
+        let ty_bool = self.b.ty_bool();
+        let shift = if elem_kind == StorageElemKind::F16 { 1u64 } else { 2u64 };
+        let c_shift = self.b.const_u64(shift);
+        let elem_idx64 = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[ty_u64, elem_idx64, offset_u64, c_shift],
+        );
+        let arr_len32 = self.b.alloc_id();
+        push_inst(&mut self.body, OP_ARRAY_LENGTH, &[ty_u32, arr_len32, var_id, 0]);
+        let arr_len64 = self.b.alloc_id();
+        push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, arr_len64, arr_len32]);
+        let c_cnt = self.b.const_u64(elem_count);
+        let ok_len = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_U_LESS_THAN_EQUAL,
+            &[ty_bool, ok_len, c_cnt, arr_len64],
+        );
+        let max_idx = self.b.alloc_id();
+        push_inst(&mut self.body, OP_I_SUB, &[ty_u64, max_idx, arr_len64, c_cnt]);
+        let ok_idx = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_U_LESS_THAN_EQUAL,
+            &[ty_bool, ok_idx, elem_idx64, max_idx],
+        );
+        let both = self.b.alloc_id();
+        push_inst(&mut self.body, OP_LOGICAL_AND, &[ty_bool, both, ok_len, ok_idx]);
+        both
     }
 
     fn emit_push_ssbo_f16_store(
@@ -439,7 +514,7 @@ impl<'a> FuncEmitCtx<'a> {
                 for i in 0..*len {
                     let e = self.b.alloc_id();
                     push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[elem_spv, e, val, i]);
-                    let off_i = self.emit_add_u64_const(offset_u64, u64::from(i * es));
+                    let off_i = self.emit_add_u64_const(offset_u64, u64::from(i) * u64::from(es));
                     self.emit_push_ssbo_u32_store(var_id, off_i, elem, e)?;
                 }
                 Ok(())

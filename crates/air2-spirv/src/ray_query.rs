@@ -23,15 +23,16 @@ use crate::spv::{
     OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
     OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR, OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
     OP_RAY_QUERY_GET_INTERSECTION_T_KHR, OP_RAY_QUERY_INITIALIZE_KHR, OP_RAY_QUERY_PROCEED_KHR,
-    OP_RAY_QUERY_TERMINATE_KHR, OP_SELECTION_MERGE, OP_STORE, OP_VARIABLE, SC_FUNCTION,
+    OP_RAY_QUERY_TERMINATE_KHR, OP_SELECT, OP_SELECTION_MERGE, OP_STORE, OP_VARIABLE, SC_FUNCTION,
     SC_UNIFORM_CONSTANT,
 };
 
-/// Paired SPIR-V Function variables for a ray query: `(rq_var, init_bool_var)`.
+/// Paired SPIR-V Function variables for a ray query: `(rq_var, init_bool_var, flip_bool_var)`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RayQuerySlot {
     pub(crate) rq_var: Id,
     pub(crate) init_var: Id,
+    pub(crate) flip_var: Id,
 }
 
 /// Declare Set 3 `OpTypeAccelerationStructureKHR` globals for every acceleration structure in `program`.
@@ -121,11 +122,20 @@ impl<'a> FuncEmitCtx<'a> {
         for lid in ids {
             let rq_var = self.b.alloc_id();
             let init_var = self.b.alloc_id();
+            let flip_var = self.b.alloc_id();
             push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn_rq, rq_var, SC_FUNCTION]);
             push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn_bool, init_var, SC_FUNCTION]);
+            push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn_bool, flip_var, SC_FUNCTION]);
             push_inst(&mut self.body, OP_STORE, &[init_var, c_false]);
-            self.ray_query_vars
-                .insert(lid, RayQuerySlot { rq_var, init_var });
+            push_inst(&mut self.body, OP_STORE, &[flip_var, c_false]);
+            self.ray_query_vars.insert(
+                lid,
+                RayQuerySlot {
+                    rq_var,
+                    init_var,
+                    flip_var,
+                },
+            );
         }
         Ok(())
     }
@@ -141,6 +151,7 @@ impl<'a> FuncEmitCtx<'a> {
         tmax: LirValId,
         origin: LirValId,
         dir: LirValId,
+        flip_front_face: LirValId,
     ) -> Result<(), AirError> {
         let slot = *self.ray_query_vars.get(&query).ok_or_else(|| {
             AirError::Lower(format!("undeclared ray query local {:?}", query))
@@ -184,7 +195,9 @@ impl<'a> FuncEmitCtx<'a> {
             ],
         );
         let c_true = self.b.const_bool(true);
+        let flip_v = self.eval_val(flip_front_face)?;
         push_inst(&mut self.body, OP_STORE, &[slot.init_var, c_true]);
+        push_inst(&mut self.body, OP_STORE, &[slot.flip_var, flip_v]);
         Ok(())
     }
 
@@ -255,7 +268,6 @@ impl<'a> FuncEmitCtx<'a> {
         query: LocalId,
         committed: bool,
         field: LirRayQueryField,
-        flip_front_face: bool,
     ) -> Result<Id, AirError> {
         let slot = *self.ray_query_vars.get(&query).ok_or_else(|| {
             AirError::Lower(format!("undeclared ray query local {:?}", query))
@@ -398,13 +410,12 @@ impl<'a> FuncEmitCtx<'a> {
                     OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR,
                     &[ty_bool, ff, slot.rq_var, c_inter],
                 );
-                let eff = if flip_front_face {
-                    let inv = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_LOGICAL_NOT, &[ty_bool, inv, ff]);
-                    inv
-                } else {
-                    ff
-                };
+                let flip_val = self.b.alloc_id();
+                push_inst(&mut self.body, OP_LOAD, &[ty_bool, flip_val, slot.flip_var]);
+                let inv = self.b.alloc_id();
+                push_inst(&mut self.body, OP_LOGICAL_NOT, &[ty_bool, inv, ff]);
+                let eff = self.b.alloc_id();
+                push_inst(&mut self.body, OP_SELECT, &[ty_bool, eff, flip_val, inv, ff]);
                 (LirType::Bool, eff)
             }
         };
@@ -434,9 +445,17 @@ impl<'a> FuncEmitCtx<'a> {
                 tmax,
                 origin,
                 dir,
-                ..
+                flip_front_face,
             } => self.emit_ray_query_init(
-                *query, accel, *flags, *cull_mask, *tmin, *tmax, *origin, *dir,
+                *query,
+                accel,
+                *flags,
+                *cull_mask,
+                *tmin,
+                *tmax,
+                *origin,
+                *dir,
+                *flip_front_face,
             ),
             LirInst::RayQueryProceed { result, query } => {
                 self.val_types.insert(*result, LirType::Bool);
@@ -452,10 +471,9 @@ impl<'a> FuncEmitCtx<'a> {
                 query,
                 committed,
                 field,
-                flip_front_face,
             } => {
                 self.val_types.insert(*result, ty.clone());
-                let v = self.emit_ray_query_get(ty, *query, *committed, *field, *flip_front_face)?;
+                let v = self.emit_ray_query_get(ty, *query, *committed, *field)?;
                 self.val_map.insert(*result, v);
                 Ok(())
             }

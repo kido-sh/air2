@@ -8,9 +8,7 @@ use std::collections::HashMap;
 
 use air2_core::caps::TargetCaps;
 use air2_core::error::AirError;
-use air2_core::graphics_ir::{
-    ConstexprSamplerState, TextureAccess, TextureDim, TextureSampleKind,
-};
+use air2_core::graphics_ir::{TextureAccess, TextureDim, TextureSampleKind};
 use air2_core::BDA_SET_TEXTURES;
 use air2_lower::{
     LirProgram, LirPtr, LirSampleLod, LirSamplerMeta, LirTexQueryKind, LirTextureMeta, LirType,
@@ -22,17 +20,15 @@ use crate::spv::{
     push_inst, Id, SpvBuilder, CAP_IMAGE_1D, CAP_IMAGE_CUBE_ARRAY, CAP_IMAGE_QUERY, CAP_SAMPLED_1D,
     CAP_SAMPLED_CUBE_ARRAY, CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
     CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT, DEC_BINDING, DEC_DESCRIPTOR_SET, DEC_NON_READABLE,
-    DIM_1D, DIM_2D, DIM_3D, DIM_CUBE, GLSL_FCLAMP, GLSL_FLOOR, GLSL_SCLAMP, IMG_FMT_RGBA16F,
-    IMG_FMT_RGBA32F, IMG_FMT_RGBA32I, IMG_FMT_RGBA32UI, IMG_FMT_UNKNOWN, IMG_OP_BIAS,
-    IMG_OP_CONST_OFFSET, IMG_OP_GRAD, IMG_OP_LOD, IMG_OP_SAMPLE, OP_BITCAST,
-    OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_S_TO_F,
-    OP_CONVERT_U_TO_F, OP_EXT_INST, OP_F_ADD, OP_F_MUL, OP_IMAGE_FETCH, OP_IMAGE_GATHER,
+    DIM_1D, DIM_2D, DIM_3D, DIM_CUBE, IMG_FMT_RGBA16F, IMG_FMT_RGBA32F, IMG_FMT_RGBA32I,
+    IMG_FMT_RGBA32UI, IMG_FMT_UNKNOWN, IMG_OP_BIAS, IMG_OP_CONST_OFFSET, IMG_OP_GRAD, IMG_OP_LOD,
+    IMG_OP_SAMPLE, OP_BITCAST, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT,
+    OP_COMPOSITE_EXTRACT, OP_CONVERT_U_TO_F, OP_IMAGE_FETCH, OP_IMAGE_GATHER,
     OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_SAMPLES, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
     OP_IMAGE_READ, OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
-    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMAGE_WRITE, OP_I_ADD, OP_I_SUB,
-    OP_LOAD, OP_SAMPLED_IMAGE, OP_SELECTION_MERGE, OP_STORE, OP_S_CONVERT, OP_U_CONVERT,
-    OP_VARIABLE, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_I_EQUAL, OP_LABEL, SC_FUNCTION,
-    SC_UNIFORM_CONSTANT,
+    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMAGE_WRITE, OP_I_EQUAL,
+    OP_LABEL, OP_LOAD, OP_SAMPLED_IMAGE, OP_SELECTION_MERGE, OP_STORE, OP_S_CONVERT, OP_U_CONVERT,
+    OP_VARIABLE, SC_FUNCTION, SC_UNIFORM_CONSTANT,
 };
 
 #[derive(Debug, Clone)]
@@ -52,7 +48,6 @@ pub(crate) struct DeclaredTexture {
 pub(crate) struct DeclaredSampler {
     pub(crate) var_id: Id,
     pub(crate) samp_ty: Id,
-    pub(crate) state: Option<ConstexprSamplerState>,
 }
 
 /// Declare Set 2 `UniformConstant` texture and sampler globals for a `LirProgram`.
@@ -149,14 +144,19 @@ fn declare_one_texture(
     let sampled_word = if is_storage { 2 } else { 1 };
     let img_fmt = if !is_storage {
         IMG_FMT_UNKNOWN
+    } else if tm.access == TextureAccess::Write {
+        // Write-only storage images only require StorageImageWriteWithoutFormat (universally
+        // supported across RADV/Turnip/PanVK/ANV) and must stay Unknown to match any bound VkFormat.
+        b.add_capability(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
+        IMG_FMT_UNKNOWN
     } else if caps.has_storage_image_read_without_format {
         b.add_capability(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
-        if matches!(tm.access, TextureAccess::Read | TextureAccess::ReadWrite) {
-            b.add_capability(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
-        }
+        b.add_capability(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
         IMG_FMT_UNKNOWN
     } else {
-        // Explicit SPIR-V image format for targets without StorageImageReadWithoutFormat (e.g. ANV).
+        // Explicit SPIR-V image format for read/rw storage images on targets without
+        // StorageImageReadWithoutFormat (e.g. ANV); host vk_common_spv_storage_fmt patches
+        // this OpTypeImage format word to the exact bound VkImageView format at PSO creation.
         match tm.sample_kind {
             TextureSampleKind::Half => IMG_FMT_RGBA16F,
             TextureSampleKind::Sint => IMG_FMT_RGBA32I,
@@ -203,11 +203,7 @@ fn declare_one_sampler(b: &mut SpvBuilder, sm: &LirSamplerMeta) -> DeclaredSampl
     b.decorate(var_id, DEC_DESCRIPTOR_SET, &[BDA_SET_TEXTURES]);
     b.decorate(var_id, DEC_BINDING, &[sm.binding]);
     b.name(var_id, &format!("samp_{}", sm.metal_slot));
-    DeclaredSampler {
-        var_id,
-        samp_ty,
-        state: sm.state,
-    }
+    DeclaredSampler { var_id, samp_ty }
 }
 
 fn vec_len_of(ty: &LirType) -> u32 {
@@ -677,25 +673,6 @@ impl<'a> FuncEmitCtx<'a> {
         let img_val = self.b.alloc_id();
         push_inst(&mut self.body, OP_LOAD, &[tdecl.img_ty, img_val, tdecl.var_id]);
 
-        // Vulkan forbids linear sampling on integer images; lower non-gather integer sample
-        // to clamped nearest `OpImageFetch`.
-        if matches!(
-            tdecl.sample_kind,
-            TextureSampleKind::Sint | TextureSampleKind::Uint
-        ) && gather_comp.is_none()
-        {
-            return self.emit_int_tex_sample_via_fetch(
-                tdecl,
-                sdecl.state,
-                img_val,
-                coord,
-                array_index,
-                const_offset,
-                lod,
-                ty,
-            );
-        }
-
         let samp_val = self.b.alloc_id();
         push_inst(
             &mut self.body,
@@ -837,151 +814,6 @@ impl<'a> FuncEmitCtx<'a> {
         self.adapt_tex_result(res, false, tdecl, ty)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_int_tex_sample_via_fetch(
-        &mut self,
-        tdecl: &DeclaredTexture,
-        samp_state: Option<ConstexprSamplerState>,
-        img_val: Id,
-        coord: LirValId,
-        array_index: Option<LirValId>,
-        const_offset: Option<&[i32]>,
-        lod: LirSampleLod,
-        dst_ty: &LirType,
-    ) -> Result<Id, AirError> {
-        self.b.add_capability(CAP_IMAGE_QUERY);
-        let ty_i32 = self.b.ty_i32();
-        let ty_f32 = self.b.ty_f32();
-        let glsl = self.b.glsl_ext_id;
-
-        let lod_i32 = match lod {
-            LirSampleLod::Explicit(lv) => {
-                let lty = self.type_of_val(lv);
-                let lval = self.eval_val(lv)?;
-                let (lf, _) = self.ensure_f32_val(lval, &lty)?;
-                let c = self.b.alloc_id();
-                push_inst(&mut self.body, OP_CONVERT_F_TO_S, &[ty_i32, c, lf]);
-                c
-            }
-            _ => self.b.const_i32(0),
-        };
-
-        let base_n = match tdecl.spv_dim {
-            DIM_1D => 1u32,
-            DIM_2D => 2u32,
-            _ => 3u32,
-        };
-        let size_n = base_n + u32::from(tdecl.arrayed);
-        let size_ty = if size_n == 1 {
-            ty_i32
-        } else {
-            self.b.ty_vec(ty_i32, size_n)
-        };
-        let sz_val = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_IMAGE_QUERY_SIZE_LOD,
-            &[size_ty, sz_val, img_val, lod_i32],
-        );
-
-        let raw_ty = self.type_of_val(coord);
-        let raw_c = self.eval_val(coord)?;
-        let (f_c, _) = self.ensure_f32_val(raw_c, &raw_ty)?;
-        let src_n = vec_len_of(&raw_ty);
-        let pixel_coords = samp_state.is_some_and(|s| s.pixel_coords);
-        let c0_i = self.b.const_i32(0);
-        let c1_i = self.b.const_i32(1);
-        let c0_f = self.b.const_f32(0.0);
-
-        let mut int_lanes = Vec::with_capacity(size_n as usize);
-        for i in 0..base_n {
-            let dim_i = if size_n == 1 {
-                sz_val
-            } else {
-                let ex = self.b.alloc_id();
-                push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[ty_i32, ex, sz_val, i]);
-                ex
-            };
-            let cf = if src_n == 1 {
-                if i == 0 {
-                    f_c
-                } else {
-                    c0_f
-                }
-            } else if i < src_n {
-                let ex = self.b.alloc_id();
-                push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[ty_f32, ex, f_c, i]);
-                ex
-            } else {
-                c0_f
-            };
-            let px_f = if pixel_coords {
-                cf
-            } else {
-                let dim_f = self.b.alloc_id();
-                push_inst(&mut self.body, OP_CONVERT_S_TO_F, &[ty_f32, dim_f, dim_i]);
-                let p = self.b.alloc_id();
-                push_inst(&mut self.body, OP_F_MUL, &[ty_f32, p, cf, dim_f]);
-                p
-            };
-            let floored = self.b.alloc_id();
-            push_inst(
-                &mut self.body,
-                OP_EXT_INST,
-                &[ty_f32, floored, glsl, GLSL_FLOOR, px_f],
-            );
-            let mut idx_i = self.b.alloc_id();
-            push_inst(&mut self.body, OP_CONVERT_F_TO_S, &[ty_i32, idx_i, floored]);
-            if let Some(off) = const_offset {
-                let o = off.get(i as usize).copied().unwrap_or(0);
-                if o != 0 {
-                    let co = self.b.const_i32(o);
-                    let sum = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_I_ADD, &[ty_i32, sum, idx_i, co]);
-                    idx_i = sum;
-                }
-            }
-            let max_i = self.b.alloc_id();
-            push_inst(&mut self.body, OP_I_SUB, &[ty_i32, max_i, dim_i, c1_i]);
-            let clamped = self.b.alloc_id();
-            push_inst(
-                &mut self.body,
-                OP_EXT_INST,
-                &[ty_i32, clamped, glsl, GLSL_SCLAMP, idx_i, c0_i, max_i],
-            );
-            int_lanes.push(clamped);
-        }
-        if tdecl.arrayed {
-            if let Some(ai) = array_index {
-                let ai_ty = self.type_of_val(ai);
-                let ai_v = self.eval_val(ai)?;
-                int_lanes.push(self.coerce_scalar_to_i32(ai_v, &ai_ty)?);
-            } else {
-                int_lanes.push(c0_i);
-            }
-        }
-        let fetch_coord = if int_lanes.len() == 1 {
-            int_lanes[0]
-        } else {
-            let vty = self.b.ty_vec(ty_i32, int_lanes.len() as u32);
-            let out = self.b.alloc_id();
-            let mut ops = vec![vty, out];
-            ops.extend(int_lanes);
-            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &ops);
-            out
-        };
-        let vec4_ty = self.b.ty_vec(tdecl.sampled_scalar_ty, 4);
-        let res = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_IMAGE_FETCH,
-            &[vec4_ty, res, img_val, fetch_coord, IMG_OP_LOD, lod_i32],
-        );
-        // Suppress unused GLSL_FCLAMP/OP_F_ADD warning cleanly via reference if needed.
-        let _ = (GLSL_FCLAMP, OP_F_ADD);
-        self.adapt_tex_result(res, false, tdecl, dst_ty)
-    }
-
     /// Lower `LirInst::TexRead` (`OpImageRead` for storage images, `OpImageFetch` for sampled).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_tex_read(
@@ -1076,6 +908,12 @@ impl<'a> FuncEmitCtx<'a> {
                 &[vec4_ty, res, img_val, coord_id, IMG_OP_SAMPLE, samp_i],
             );
         } else {
+            if tdecl.spv_dim == DIM_CUBE {
+                return Err(AirError::Unsupported(
+                    "direct texel fetch (OpImageFetch) on Cube texture is invalid in Vulkan SPIR-V"
+                        .to_string(),
+                ));
+            }
             let lod_i = if let Some(lv) = lod {
                 let lty = self.type_of_val(lv);
                 let lval = self.eval_val(lv)?;
@@ -1259,6 +1097,9 @@ impl<'a> FuncEmitCtx<'a> {
         lod: Option<LirValId>,
     ) -> Result<Id, AirError> {
         let tp = self.resolve_lir_ptr(tex)?;
+        if kind == LirTexQueryKind::IsNull {
+            return self.emit_is_null_resource_query(&tp);
+        }
         if let SpvPtrVal::Tagged {
             tag,
             candidates_idx,
@@ -1386,6 +1227,7 @@ impl<'a> FuncEmitCtx<'a> {
                     self.b.const_u32(1)
                 }
             }
+            LirTexQueryKind::IsNull => self.b.const_u32(0),
         };
 
         if dst_spv == ty_u32 {
@@ -1394,6 +1236,40 @@ impl<'a> FuncEmitCtx<'a> {
             let conv = self.b.alloc_id();
             push_inst(&mut self.body, OP_U_CONVERT, &[dst_spv, conv, raw_u32]);
             Ok(conv)
+        }
+    }
+
+    fn emit_is_null_resource_query(&mut self, tp: &SpvPtrVal) -> Result<Id, AirError> {
+        let ty_bool = self.b.ty_bool();
+        match *tp {
+            SpvPtrVal::Null => Ok(self.b.const_bool(true)),
+            SpvPtrVal::Texture { .. } | SpvPtrVal::Sampler { .. } => Ok(self.b.const_bool(false)),
+            SpvPtrVal::Tagged {
+                tag,
+                candidates_idx,
+                ..
+            } => {
+                let c_none = self.b.const_u32(u32::MAX);
+                let mut is_null = self.b.alloc_id();
+                push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, is_null, tag, c_none]);
+                let cands = self.tagged_ptr_sets[candidates_idx as usize].clone();
+                for (idx, cand) in cands.into_iter().enumerate() {
+                    if matches!(cand, SpvPtrVal::Null) {
+                        let c_idx = self.b.const_u32(idx as u32);
+                        let eq = self.b.alloc_id();
+                        push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, eq, tag, c_idx]);
+                        let or_id = self.b.alloc_id();
+                        push_inst(
+                            &mut self.body,
+                            crate::spv::OP_LOGICAL_OR,
+                            &[ty_bool, or_id, is_null, eq],
+                        );
+                        is_null = or_id;
+                    }
+                }
+                Ok(is_null)
+            }
+            _ => Ok(self.b.const_bool(false)),
         }
     }
 }

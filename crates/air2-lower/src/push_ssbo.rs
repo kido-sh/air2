@@ -641,18 +641,16 @@ fn check_mem_access(
     match elem_kind {
         StorageElemKind::F16 => {
             let off_ok = ptr.const_offset.is_none_or(|o| o >= 0 && (o & 1) == 0);
-            if is_atomic
-                || !type_ok_for_f16_push_ssbo(ty)
-                || align.max(ptr.align_mul) < 2
-                || !off_ok
-            {
+            let proven_2b = (align.max(ptr.align_mul) >= 2 && (ptr.align_off & 1) == 0)
+                || ptr.const_offset.is_some_and(|o| o >= 0 && (o & 1) == 0);
+            if is_atomic || !type_ok_for_f16_push_ssbo(ty) || !proven_2b || !off_ok {
                 disqualified.insert(r);
             }
         }
         _ => {
-            // Require proven 4B alignment on the pointer (ptr.align_mul >= 4 or const_offset % 4 == 0)
-            // so `offset >> 2` is guaranteed lossless without low-bit truncation.
-            let proven_4b = ptr.align_mul >= 4
+            // Require proven 4B alignment on the pointer (ptr.align_mul >= 4 with align_off % 4 == 0
+            // or const_offset % 4 == 0) so `offset >> 2` is guaranteed lossless without low-bit truncation.
+            let proven_4b = (ptr.align_mul >= 4 && (ptr.align_off & 3) == 0)
                 || ptr.const_offset.is_some_and(|o| o >= 0 && (o & 3) == 0);
             let atomic_ok = !is_atomic || byte_size == 4;
             if !proven_4b
@@ -1036,9 +1034,10 @@ fn audit_uses_in_blocks(
                     tmax,
                     origin,
                     dir,
+                    flip_front_face,
                     ..
                 } => {
-                    for &v in &[*flags, *cull_mask, *tmin, *tmax, *origin, *dir] {
+                    for &v in &[*flags, *cull_mask, *tmin, *tmax, *origin, *dir, *flip_front_face] {
                         disqualify_if_derived(v, val_root, disqualified);
                     }
                 }
