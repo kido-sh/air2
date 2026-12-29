@@ -65,10 +65,47 @@ pub const ROOT_BLOCK_TG_LEN_OFF: u32 = 1152;
 pub const ROOT_BLOCK_GRID_SIZE_OFF: u32 = 1280;
 /// Byte offset of `tg_total_bytes` inside the Root Block.
 pub const ROOT_BLOCK_TG_TOTAL_OFF: u32 = 1292;
-/// Unpadded byte size of the read-only Root Block.
+/// Unpadded byte size of the read-only Root Block v1.
 pub const ROOT_BLOCK_BYTES: u32 = 1296;
 /// 64-byte aligned allocation size of the read-only Root Block.
 pub const ROOT_BLOCK_ALIGNED_BYTES: u32 = 1344;
+/// Total byte size of Root Block v2 including per-stage Guest-VA directory entries.
+pub const ROOT_BLOCK_V2_BYTES: u32 = 1344;
+/// Byte offset of the 16B compute Guest-VA table directory inside Root Block v2.
+pub const ROOT_VA_DIR_COMPUTE_OFF: u32 = 1296;
+/// Byte offset of the 16B vertex Guest-VA table directory inside Root Block v2.
+pub const ROOT_VA_DIR_VERTEX_OFF: u32 = 1312;
+/// Byte offset of the 16B fragment Guest-VA table directory inside Root Block v2.
+pub const ROOT_VA_DIR_FRAGMENT_OFF: u32 = 1328;
+/// Byte stride of one stage Guest-VA directory entry `{ table_device_base: u64, count: u32, zero: u32 }`.
+pub const ROOT_VA_DIR_STRIDE: u32 = 16;
+/// Byte stride of one sorted Guest-VA table entry `{ guest_base: u64, device_base: u64, byte_len: u64, access: u32, zero: u32 }`.
+pub const GUEST_VA_ENTRY_STRIDE: u32 = 32;
+/// Graphics push-constant root descriptor byte size (16B vertex + 16B fragment).
+pub const ROOT_PUSH_CONST_GFX_BYTES: u32 = 32;
+/// Byte offset of vertex Root Push block inside graphics PushConstants.
+pub const ROOT_PUSH_VERTEX_OFF: u32 = 0;
+/// Byte offset of fragment Root Push block inside graphics PushConstants.
+pub const ROOT_PUSH_FRAGMENT_OFF: u32 = 16;
+
+/// Universal 4-set Vulkan layout descriptor set indices for `TARGET_SPIRV_BDA`.
+pub const BDA_SET_PUSH_SSBO: u32 = 0;
+pub const BDA_SET_RING_INPUT: u32 = 1;
+pub const BDA_SET_TEXTURES: u32 = 2;
+pub const BDA_SET_ACCEL_STRUCT: u32 = 3;
+/// Fragment Push-SSBO binding base inside Set 0 (bindings 16..31).
+pub const BDA_GFX_FRAG_SSBO_BASE: u32 = 16;
+/// Maximum Push-SSBO slots per graphics stage (vertex 0..15, fragment 16..31).
+pub const BDA_GFX_MAX_STAGE_SSBOS: u32 = 16;
+
+/// Reflection flags reported in `air2_graphics_info_t.shader_flags`.
+pub const SHADER_FLAG_USES_SUBGROUPS: u32 = 1 << 0;
+pub const SHADER_FLAG_USES_GUEST_VA_TABLE: u32 = 1 << 1;
+pub const SHADER_FLAG_USES_VFT: u32 = 1 << 2;
+pub const SHADER_FLAG_USES_RAY_QUERY: u32 = 1 << 3;
+pub const SHADER_FLAG_USES_FBFETCH: u32 = 1 << 4;
+pub const SHADER_FLAG_USES_CLIP_DISTANCE: u32 = 1 << 5;
+pub const SHADER_FLAG_USES_VERTEX_STORES: u32 = 1 << 6;
 
 /// Intermediate Apple AIR payload returned by a [`Frontend`].
 #[derive(Debug, Clone, PartialEq, Eq)]

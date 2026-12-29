@@ -27,6 +27,9 @@ pub const MAX_FC_SPEC_ID: u32 = 65535;
 /// Maximum byte size eligible for opt-in `AddressSpace::Immediate` / PushConstant promotion.
 pub const MAX_IMMEDIATE_BYTES: u32 = 256;
 
+/// Default Vulkan guaranteed minimum `maxStorageBufferRange` (128 MiB).
+pub const DEFAULT_MAX_STORAGE_BUFFER_RANGE: u32 = 128 * 1024 * 1024;
+
 /// Synthetic `ptrtoint` hi32 namespace tags matching `include/air2.h` (`AIR2_PTR_TAG_*`).
 pub const PTR_TAG_BYTES: u32 = 0x8000_0000;
 pub const PTR_TAG_TG: u32 = 0x4000_0000;
@@ -218,6 +221,16 @@ pub struct TargetCaps {
     pub has_subgroup_extended_types: bool,
     /// Probe-gated `SPV_EXT_shader_stencil_export` (`VK_EXT_shader_stencil_export`) support.
     pub has_stencil_export: bool,
+    /// Probe-gated `VK_EXT_robustness2` `robustBufferAccess2` support for Push-SSBO fast path.
+    pub has_robust_buffer_access2: bool,
+    /// Probe-gated `shaderStorageImageReadWithoutFormat` support (false on Intel ANV).
+    pub has_storage_image_read_without_format: bool,
+    /// Probe-gated `shaderClipDistance` support (false on Mali PanVK).
+    pub has_clip_distance: bool,
+    /// Probe-gated `vertexPipelineStoresAndAtomics` support (false on Mali PanVK).
+    pub has_vertex_stores_and_atomics: bool,
+    /// Device `VkPhysicalDeviceLimits::maxStorageBufferRange` in bytes (`0` -> 128 MiB default).
+    pub max_storage_buffer_range: u32,
     /// Maximum threadgroup / workgroup shared memory in bytes.
     pub max_workgroup_memory: u32,
     /// Bitmask of supported subgroup operations (`SUBGROUP_*`).
@@ -262,6 +275,11 @@ impl TargetCaps {
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
                 has_stencil_export: false,
+                has_robust_buffer_access2: false,
+                has_storage_image_read_without_format: true,
+                has_clip_distance: true,
+                has_vertex_stores_and_atomics: true,
+                max_storage_buffer_range: DEFAULT_MAX_STORAGE_BUFFER_RANGE,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
@@ -283,6 +301,11 @@ impl TargetCaps {
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
                 has_stencil_export: false,
+                has_robust_buffer_access2: false,
+                has_storage_image_read_without_format: true,
+                has_clip_distance: true,
+                has_vertex_stores_and_atomics: true,
+                max_storage_buffer_range: DEFAULT_MAX_STORAGE_BUFFER_RANGE,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: DEF_SUBGROUP_SIZE,
@@ -304,6 +327,11 @@ impl TargetCaps {
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
                 has_stencil_export: false,
+                has_robust_buffer_access2: false,
+                has_storage_image_read_without_format: true,
+                has_clip_distance: false,
+                has_vertex_stores_and_atomics: false,
+                max_storage_buffer_range: DEFAULT_MAX_STORAGE_BUFFER_RANGE,
                 max_workgroup_memory: VK_DEF_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
@@ -325,6 +353,11 @@ impl TargetCaps {
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
                 has_stencil_export: false,
+                has_robust_buffer_access2: false,
+                has_storage_image_read_without_format: false,
+                has_clip_distance: false,
+                has_vertex_stores_and_atomics: false,
+                max_storage_buffer_range: DEFAULT_MAX_STORAGE_BUFFER_RANGE,
                 max_workgroup_memory: V3D_WG_MEM,
                 subgroup_ops: SUBGROUP_ALL,
                 subgroup_size: HALF_SUBGROUP_SIZE,
@@ -346,6 +379,11 @@ impl TargetCaps {
                 has_ray_query: false,
                 has_subgroup_extended_types: false,
                 has_stencil_export: false,
+                has_robust_buffer_access2: false,
+                has_storage_image_read_without_format: false,
+                has_clip_distance: false,
+                has_vertex_stores_and_atomics: false,
+                max_storage_buffer_range: DEFAULT_MAX_STORAGE_BUFFER_RANGE,
                 max_workgroup_memory: WEBGPU_MIN_WG_MEM,
                 subgroup_ops: 0,
                 subgroup_size: DEF_SUBGROUP_SIZE,
@@ -362,6 +400,15 @@ impl TargetCaps {
             DEFAULT_LOCAL_SIZE_SPEC_ID_BASE
         } else {
             self.local_size_spec_id_base
+        }
+    }
+
+    /// Resolve effective `maxStorageBufferRange` (mapping `0` to Vulkan minimum 128 MiB).
+    pub fn effective_max_storage_buffer_range(&self) -> u32 {
+        if self.max_storage_buffer_range == 0 {
+            DEFAULT_MAX_STORAGE_BUFFER_RANGE
+        } else {
+            self.max_storage_buffer_range
         }
     }
 

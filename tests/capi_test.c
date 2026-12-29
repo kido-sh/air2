@@ -59,12 +59,37 @@ typedef char chk_tg_slot_abi[(sizeof(air2_tg_slot_info_t) == 32u &&
                               offsetof(air2_tg_slot_info_t, atomic) == 24u &&
                               offsetof(air2_tg_slot_info_t, _pad) == 25u &&
                               offsetof(air2_tg_slot_info_t, reserved) == 28u &&
+                              sizeof(air2_target_caps_t) == 84u &&
+                              offsetof(air2_target_caps_t, has_robust_buffer_access2) == 56u &&
+                              offsetof(air2_target_caps_t, has_storage_image_read_without_format) == 57u &&
+                              offsetof(air2_target_caps_t, has_clip_distance) == 58u &&
+                              offsetof(air2_target_caps_t, has_vertex_stores_and_atomics) == 59u &&
+                              offsetof(air2_target_caps_t, max_storage_buffer_range) == 60u &&
+                              offsetof(air2_target_caps_t, reserved) == 64u &&
                               sizeof(air2_graphics_info_t) == 72u &&
                               offsetof(air2_graphics_info_t, num_tg_slots) == 56u &&
                               offsetof(air2_graphics_info_t, tg_slot_mask) == 60u &&
-                              offsetof(air2_graphics_info_t, reserved) == 64u)
+                              offsetof(air2_graphics_info_t, push_ssbo_mask) == 64u &&
+                              offsetof(air2_graphics_info_t, shader_flags) == 68u &&
+                              sizeof(air2_func_const_t) == 16u &&
+                              offsetof(air2_func_const_t, index) == 0u &&
+                              offsetof(air2_func_const_t, type) == 4u &&
+                              offsetof(air2_func_const_t, value_bits) == 8u)
                                  ? 1
                                  : -1];
+typedef char chk_root_v2[(AIR2_ROOT_BLOCK_V2_BYTES == 1344u &&
+                          AIR2_ROOT_VA_DIR_COMPUTE_OFF == 1296u &&
+                          AIR2_ROOT_VA_DIR_VERTEX_OFF == 1312u &&
+                          AIR2_ROOT_VA_DIR_FRAGMENT_OFF == 1328u &&
+                          AIR2_ROOT_VA_DIR_STRIDE == 16u &&
+                          AIR2_GUEST_VA_ENTRY_STRIDE == 32u &&
+                          AIR2_ROOT_PUSH_CONST_GFX_BYTES == 32u &&
+                          AIR2_BDA_SET_PUSH_SSBO == 0u &&
+                          AIR2_BDA_SET_RING_INPUT == 1u &&
+                          AIR2_BDA_SET_TEXTURES == 2u &&
+                          AIR2_BDA_SET_ACCEL_STRUCT == 3u)
+                             ? 1
+                             : -1];
 typedef char chk_ptr_tags[(AIR2_PTR_TAG_BYTES == 0x80000000u &&
                            AIR2_PTR_TAG_TG == 0x40000000u &&
                            AIR2_PTR_TAG_FN == 0x20000000u &&
@@ -682,6 +707,34 @@ int main(int argc, char **argv) {
   CHECK(ctx_res.target_format == AIR2_TARGET_WGSL && ctx_res.data_len > 32);
   air2_result_free(&ctx_res);
   CHECK(mctx.lower_calls == 6 && mctx.free_calls == 6);
+
+  /* Function constant specialization via air2_compile_with_fc (NULL ctx + live ctx). */
+  {
+    air2_func_const_t fcs[2];
+    fcs[0].index = 0u;
+    fcs[0].type = AIR2_FC_TYPE_BOOL;
+    fcs[0].value_bits = 1u;
+    fcs[1].index = 1u;
+    fcs[1].type = AIR2_FC_TYPE_F32;
+    uint32_t f32_bits = 0x40200000u; /* 2.5f */
+    fcs[1].value_bits = f32_bits;
+
+    air2_compile_result_t fc_res;
+    CHECK(air2_compile_with_fc(NULL, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                               "saxpy_fc", fcs, 2u, &vk_caps, &fc_res, err, sizeof(err)) ==
+          AIR2_OK);
+    CHECK(fc_res.target_format == AIR2_TARGET_SPIRV_BDA && fc_res.data_len >= 20u);
+    air2_result_free(&fc_res);
+
+    /* Reject null fc with non-zero count and invalid fc type. */
+    CHECK(air2_compile_with_fc(NULL, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                               "saxpy_fc", NULL, 1u, &vk_caps, &fc_res, err, sizeof(err)) ==
+          AIR2_ERR_INVALID_ARG);
+    air2_func_const_t bad_fc = {0u, 99u, 0u};
+    CHECK(air2_compile_with_fc(NULL, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
+                               "saxpy_fc", &bad_fc, 1u, &vk_caps, &fc_res, err, sizeof(err)) ==
+          AIR2_ERR_INVALID_ARG);
+  }
 
   air2_context_destroy(ctx);
   free(mlib);

@@ -334,7 +334,8 @@ pub fn compile_msl_to_glsl(
         color_input_mask: 0,
         num_tg_slots: tg_slots.len() as u32,
         tg_slot_mask,
-        reserved: [0; 2],
+        push_ssbo_mask: 0,
+        shader_flags: 0,
     };
 
     Ok((

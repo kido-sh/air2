@@ -63,10 +63,44 @@ extern "C" {
 #define AIR2_ROOT_BUF_ACCESS_WRITE     (1u << 1)
 #define AIR2_ROOT_BLOCK_TG_BASE_OFF    1024u
 #define AIR2_ROOT_BLOCK_TG_LEN_OFF     1152u
-#define AIR2_ROOT_BLOCK_GRID_SIZE_OFF  1280u
-#define AIR2_ROOT_BLOCK_TG_TOTAL_OFF   1292u
-#define AIR2_ROOT_BLOCK_BYTES          1296u
-#define AIR2_ROOT_BLOCK_ALIGNED_BYTES  1344u
+#define AIR2_ROOT_BLOCK_GRID_SIZE_OFF   1280u
+#define AIR2_ROOT_BLOCK_TG_TOTAL_OFF    1292u
+#define AIR2_ROOT_BLOCK_BYTES           1296u
+#define AIR2_ROOT_BLOCK_ALIGNED_BYTES   1344u
+#define AIR2_ROOT_BLOCK_V2_BYTES        1344u
+#define AIR2_ROOT_VA_DIR_COMPUTE_OFF    1296u
+#define AIR2_ROOT_VA_DIR_VERTEX_OFF     1312u
+#define AIR2_ROOT_VA_DIR_FRAGMENT_OFF   1328u
+#define AIR2_ROOT_VA_DIR_STRIDE         16u
+#define AIR2_GUEST_VA_ENTRY_STRIDE      32u
+#define AIR2_ROOT_PUSH_CONST_GFX_BYTES  32u
+#define AIR2_ROOT_PUSH_VERTEX_OFF       0u
+#define AIR2_ROOT_PUSH_FRAGMENT_OFF     16u
+
+/* Universal 4-set Vulkan descriptor layout for AIR2_TARGET_SPIRV_BDA (VUID-00293). */
+#define AIR2_BDA_SET_PUSH_SSBO          0u
+#define AIR2_BDA_SET_RING_INPUT         1u
+#define AIR2_BDA_SET_TEXTURES           2u
+#define AIR2_BDA_SET_ACCEL_STRUCT       3u
+#define AIR2_BDA_GFX_FRAG_SSBO_BASE     16u
+#define AIR2_BDA_GFX_MAX_STAGE_SSBOS    16u
+
+/* Shader feature reflection flags in air2_graphics_info_t.shader_flags. */
+#define AIR2_SHADER_FLAG_USES_SUBGROUPS      (1u << 0)
+#define AIR2_SHADER_FLAG_USES_GUEST_VA_TABLE (1u << 1)
+#define AIR2_SHADER_FLAG_USES_VFT            (1u << 2)
+#define AIR2_SHADER_FLAG_USES_RAY_QUERY      (1u << 3)
+#define AIR2_SHADER_FLAG_USES_FBFETCH        (1u << 4)
+#define AIR2_SHADER_FLAG_USES_CLIP_DISTANCE  (1u << 5)
+#define AIR2_SHADER_FLAG_USES_VERTEX_STORES  (1u << 6)
+
+/* Metal [[function_constant(index)]] scalar value types for air2_compile_with_fc(). */
+#define AIR2_FC_TYPE_BOOL 1u
+#define AIR2_FC_TYPE_U32  2u
+#define AIR2_FC_TYPE_I32  3u
+#define AIR2_FC_TYPE_F32  4u
+#define AIR2_FC_TYPE_U64  5u
+#define AIR2_FC_TYPE_I64  6u
 
 /* Metal library function types. */
 #define AIR2_FN_VERTEX   0u
@@ -150,7 +184,12 @@ typedef struct air2_target_caps {
   bool has_subgroup_extended_types;
   bool has_stencil_export;
   uint32_t max_immediate_bytes; /* Opt-in <= 256B small constant buffer PushConstant cap (0 = off). */
-  uint32_t reserved[7];
+  bool has_robust_buffer_access2; /* VK_EXT_robustness2 robustBufferAccess2 for Set 0 Push-SSBO. */
+  bool has_storage_image_read_without_format; /* False on ANV: emit explicit SPIR-V image format. */
+  bool has_clip_distance; /* VkPhysicalDeviceFeatures::shaderClipDistance (false on PanVK). */
+  bool has_vertex_stores_and_atomics; /* VkPhysicalDeviceFeatures::vertexPipelineStoresAndAtomics. */
+  uint32_t max_storage_buffer_range; /* VkPhysicalDeviceLimits::maxStorageBufferRange (0 = 128 MiB). */
+  uint32_t reserved[5];
 } air2_target_caps_t;
 
 typedef struct air2_metallib_func {
@@ -200,8 +239,19 @@ typedef struct air2_graphics_info {
   uint32_t color_input_mask;  /* bit i => fragment [[color(i)]] input at binding 64 + i */
   uint32_t num_tg_slots;      /* number of active dynamic [[threadgroup(slot)]] descriptors */
   uint32_t tg_slot_mask;      /* bit i => Metal [[threadgroup(i)]] dynamic slot used */
-  uint32_t reserved[2];
+  uint32_t push_ssbo_mask;    /* bit i => Metal [[buffer(i)]] eligible for Set 0 PUSH_SSBO */
+  uint32_t shader_flags;      /* AIR2_SHADER_FLAG_* bitmask */
 } air2_graphics_info_t;
+
+/*
+ * Fixed-size 16-byte Metal [[function_constant(index)]] specialization value
+ * passed to air2_compile_with_fc().
+ */
+typedef struct air2_func_const {
+  uint32_t index;      /* Metal [[function_constant(index)]] ID (0..AIR2_MAX_FC_SPEC_ID) */
+  uint32_t type;       /* AIR2_FC_TYPE_* */
+  uint64_t value_bits; /* Bool (0/1), u32/i32/f32 in low 32 bits, u64/i64 in all 64 bits */
+} air2_func_const_t;
 
 /*
  * Fixed-size 32-byte dynamic Metal [[threadgroup(slot)]] pointer parameter
@@ -419,6 +469,24 @@ air2_status_t air2_context_compile(air2_context_t *ctx,
                                    uint32_t input_format,
                                    uint32_t target_format,
                                    const char *kernel_name,
+                                   const air2_target_caps_t *caps,
+                                   air2_compile_result_t *out,
+                                   char *err_buf,
+                                   size_t err_cap);
+
+/*
+ * Compile with optional Metal [[function_constant(N)]] specialization values.
+ * Passing ctx == NULL compiles directly via built-in frontends and backends.
+ * Passing fc == NULL with num_fc == 0 behaves identically to air2_context_compile().
+ */
+air2_status_t air2_compile_with_fc(air2_context_t *ctx,
+                                   const uint8_t *input,
+                                   size_t input_len,
+                                   uint32_t input_format,
+                                   uint32_t target_format,
+                                   const char *kernel_name,
+                                   const air2_func_const_t *fc,
+                                   size_t num_fc,
                                    const air2_target_caps_t *caps,
                                    air2_compile_result_t *out,
                                    char *err_buf,
