@@ -10,23 +10,26 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+use air2_cache::{hash_input_bytes, CacheKeyInput, CompileCacheOptions, DiskCache, InputDigest};
 use air2_core::{
     detect_air_entry_stage, parse_air_entry, unwrap_bitcode_slice, Air2Refusal, AirError,
     AirPayload, Backend, CompiledOutput, Frontend, FunctionConstantValue, MetallibArchive,
     RefusalReason, ShaderArgKind, ShaderStageKind, TargetCaps, INPUT_AIR_BITCODE, INPUT_METALLIB,
     INPUT_MSL_SOURCE, TARGET_AIRN, TARGET_GLSL, TARGET_SPIRV, TARGET_SPIRV_BDA, TARGET_WGSL,
 };
-use air2_lower::{AirLowerOptions, PointerModel};
 #[cfg(feature = "llvm")]
 use air2_lower::LirTgSlot;
+use air2_lower::{AirLowerOptions, PointerModel};
+use air2_naga::opt::OptPasses;
 use air2_naga::CompileOptions;
 
 use crate::abi::{
     c_buf_to_string, default_compute_graphics_info, graphics_info_from_reflection,
     graphics_info_from_spirv_bda, tg_slot_info_from_lir, Air2FreeAirFn, Air2LowerToAirFn,
-    Air2Status, ResultReflectionMeta, ERR_BUF_CAP, TARGET_BIT_AIRN, TARGET_BIT_GLSL,
+    Air2Status, ResultReflectionMeta, DEF_WG_SIZE, ERR_BUF_CAP, TARGET_BIT_AIRN, TARGET_BIT_GLSL,
     TARGET_BIT_SPIRV, TARGET_BIT_SPIRV_BDA, TARGET_BIT_WGSL,
 };
+use crate::cache;
 use crate::msl;
 
 pub(crate) struct CFrontendAdapter {
@@ -342,10 +345,26 @@ pub(crate) fn choose_spirv_backend(
     }
 }
 
+/// Encode Naga optimizer pass flags into the canonical 4-bit cache key bitmask.
+pub fn opt_passes_to_bits(p: OptPasses) -> u32 {
+    u32::from(p.cfg)
+        | (u32::from(p.algebra) << 1)
+        | (u32::from(p.local_fwd) << 2)
+        | (u32::from(p.dce) << 3)
+}
+
+/// Resolve active Naga optimizer passes once (honoring `AIR2_OPT_PASSES`) and return
+/// both the concrete [`OptPasses`] struct and its canonical 4-bit mask.
+pub fn resolve_runtime_opt_passes() -> (OptPasses, u32) {
+    let p = OptPasses::resolve(None);
+    (p, opt_passes_to_bits(p))
+}
+
 pub(crate) fn spirv_compile_options_from_caps(
     stage: Option<ShaderStageKind>,
     caps: &TargetCaps,
     fc_map: &BTreeMap<u32, FunctionConstantValue>,
+    opt_passes: OptPasses,
 ) -> CompileOptions {
     let matrix_tier = if caps.subgroup_size == 32 && caps.subgroup_ops != 0 {
         air2_core::SubgroupMatrixTier::Subgroups
@@ -360,6 +379,7 @@ pub(crate) fn spirv_compile_options_from_caps(
         },
         matrix_tier,
         function_constants: fc_map.clone(),
+        opt_passes: Some(opt_passes),
         ..Default::default()
     };
     opts.apply_spirv_target_caps(caps);
@@ -372,6 +392,7 @@ pub(crate) fn compile_spirv_impl(
     kernel_name: &str,
     caps: &TargetCaps,
     fc_map: &BTreeMap<u32, FunctionConstantValue>,
+    opt_passes: OptPasses,
 ) -> Result<(CompiledOutput, ResultReflectionMeta), AirError> {
     let stage = detect_shader_stage(input, is_metallib, kernel_name);
     let hints = if stage == Some(ShaderStageKind::Compute) || stage.is_none() {
@@ -401,7 +422,7 @@ pub(crate) fn compile_spirv_impl(
             | SpirvBackendChoice::NagaImmediatePreferred
             | SpirvBackendChoice::NagaOnlyNoLlvm
     ) {
-        let opts = spirv_compile_options_from_caps(stage, caps, fc_map);
+        let opts = spirv_compile_options_from_caps(stage, caps, fc_map, opt_passes);
         let naga_res = if is_metallib {
             air2_naga::compile_metallib_shader_to_spirv(input, kernel_name, stage, &opts)
         } else {
@@ -591,7 +612,8 @@ impl Backend for HybridSpirvBackend {
             }
         };
         let empty = BTreeMap::new();
-        let (out, _) = compile_spirv_impl(air, is_metallib, kernel_name, caps, &empty)?;
+        let (opt_passes, _) = resolve_runtime_opt_passes();
+        let (out, _) = compile_spirv_impl(air, is_metallib, kernel_name, caps, &empty, opt_passes)?;
         Ok(out)
     }
 }
@@ -603,7 +625,9 @@ pub(crate) fn compile_wgsl_impl(
     caps: &TargetCaps,
     wg: [u32; 3],
     fc_map: &BTreeMap<u32, FunctionConstantValue>,
+    opt_passes: OptPasses,
 ) -> Result<(CompiledOutput, ResultReflectionMeta), AirError> {
+    let stage = detect_shader_stage(input, is_metallib, kernel_name);
     let mut opts = CompileOptions {
         workgroup_size: wg,
         max_immediate_bytes: caps.max_immediate_bytes,
@@ -611,6 +635,7 @@ pub(crate) fn compile_wgsl_impl(
         allow_stencil_export: false,
         allow_vertex_stores: false,
         function_constants: fc_map.clone(),
+        opt_passes: Some(opt_passes),
         ..Default::default()
     };
     if caps.max_workgroup_memory > 0 {
@@ -628,7 +653,7 @@ pub(crate) fn compile_wgsl_impl(
     opts.has_subgroup_extended_types = false;
     opts.allow_vertex_stores = false;
     let compiled = if is_metallib {
-        air2_naga::compile_metallib_kernel_to_wgsl(input, kernel_name, &opts)?
+        air2_naga::compile_metallib_shader_to_wgsl(input, kernel_name, stage, &opts)?
     } else {
         air2_naga::compile_bitcode_kernel_to_wgsl(input, kernel_name, &opts)?
     };
@@ -663,9 +688,11 @@ pub(crate) fn compile_airn_impl(
     is_metallib: bool,
     kernel_name: &str,
     caps: &TargetCaps,
+    wg: [u32; 3],
     fc_map: &BTreeMap<u32, FunctionConstantValue>,
 ) -> Result<(CompiledOutput, ResultReflectionMeta), AirError> {
     let mut opts = AirLowerOptions::from_caps(caps, PointerModel::Physical64);
+    opts.workgroup_size = wg;
     opts.function_constants = fc_map.clone();
     let compiled = if is_metallib {
         air2_nir::compile_metallib_to_airn_with_options(input, kernel_name, caps, &opts)?
@@ -695,9 +722,11 @@ pub(crate) fn compile_spirv_bda_impl(
     is_metallib: bool,
     kernel_name: &str,
     caps: &TargetCaps,
+    wg: [u32; 3],
     fc_map: &BTreeMap<u32, FunctionConstantValue>,
 ) -> Result<(CompiledOutput, ResultReflectionMeta), AirError> {
     let mut opts = AirLowerOptions::from_caps(caps, PointerModel::Physical64);
+    opts.workgroup_size = wg;
     opts.function_constants = fc_map.clone();
     let compiled = if is_metallib {
         air2_spirv::compile_metallib_to_spirv_bda_with_options(input, kernel_name, caps, &opts)?
@@ -720,6 +749,112 @@ pub(crate) fn compile_spirv_bda_impl(
             tg_slots,
         },
     ))
+}
+
+/// Output of the unified cached AIR compilation pipeline shared by `air2-capi` and `air2-cli`.
+#[derive(Debug, Clone)]
+pub struct CachedCompileOutcome {
+    pub output: CompiledOutput,
+    pub meta: ResultReflectionMeta,
+    pub cache_hit: bool,
+}
+
+/// Single source of truth for cached built-in AIR/metallib compilation across `air2-capi`
+/// and `air2-cli`. Resolves runtime `AIR2_OPT_PASSES` and capability defaults identically
+/// for both cache key derivation and live compilation, and stores complete reflection
+/// metadata for all targets (`SPIRV`, `WGSL`, `AIRN`, `SPIRV_BDA`).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_air_cached(
+    disk_cache: Option<&DiskCache>,
+    data: &[u8],
+    prehashed_input: Option<InputDigest>,
+    input_format: u32,
+    target_format: u32,
+    kernel_name: &str,
+    caps: &TargetCaps,
+    wg: [u32; 3],
+    fc_map: &BTreeMap<u32, FunctionConstantValue>,
+    extra_options: &[u8],
+) -> Result<CachedCompileOutcome, AirError> {
+    if input_format != INPUT_METALLIB && input_format != INPUT_AIR_BITCODE {
+        return Err(AirError::InvalidInput(format!(
+            "compile_air_cached requires INPUT_METALLIB or INPUT_AIR_BITCODE, got 0x{input_format:x}"
+        )));
+    }
+    if !matches!(
+        target_format,
+        TARGET_WGSL | TARGET_SPIRV | TARGET_AIRN | TARGET_SPIRV_BDA
+    ) {
+        return Err(AirError::NoBackend(target_format));
+    }
+    caps.validate()?;
+
+    let norm_wg = if wg[0] > 0 && wg[1] > 0 && wg[2] > 0 {
+        wg
+    } else {
+        DEF_WG_SIZE
+    };
+    let (opt_passes, opt_passes_bits) = resolve_runtime_opt_passes();
+
+    let cache_key = disk_cache.filter(|c| c.is_enabled()).map(|_| {
+        let ver = cache::capi_compiler_version();
+        let digest = prehashed_input.unwrap_or_else(|| hash_input_bytes(data));
+        CacheKeyInput {
+            input_digest: digest,
+            input_format,
+            entry_point: kernel_name,
+            target_backend: target_format,
+            target_caps: caps,
+            compiler_version: &ver,
+            options: CompileCacheOptions {
+                wgsl_workgroup_size: norm_wg,
+                function_constants: fc_map,
+                msl_macros: &[],
+                dynamic_tg_bytes: 0,
+                quirk_flags: 0,
+                opt_passes_bits,
+                extra_options,
+            },
+        }
+        .compute_key()
+    });
+
+    if let (Some(dc), Some(ref key)) = (disk_cache, &cache_key) {
+        if let Ok(Some(art)) = dc.get(key) {
+            if art.target_format == target_format && art.graphics_info.is_some() {
+                let (output, meta_opt) = cache::compiled_from_artifact(art);
+                if let Some(meta) = meta_opt {
+                    return Ok(CachedCompileOutcome {
+                        output,
+                        meta,
+                        cache_hit: true,
+                    });
+                }
+            }
+        }
+    }
+
+    let is_metallib = input_format == INPUT_METALLIB;
+    let (output, meta) = match target_format {
+        TARGET_WGSL => compile_wgsl_impl(data, is_metallib, kernel_name, caps, norm_wg, fc_map, opt_passes)?,
+        TARGET_SPIRV => compile_spirv_impl(data, is_metallib, kernel_name, caps, fc_map, opt_passes)?,
+        TARGET_AIRN => compile_airn_impl(data, is_metallib, kernel_name, caps, norm_wg, fc_map)?,
+        TARGET_SPIRV_BDA => {
+            compile_spirv_bda_impl(data, is_metallib, kernel_name, caps, norm_wg, fc_map)?
+        }
+        other => return Err(AirError::NoBackend(other)),
+    };
+
+    if let (Some(dc), Some(ref key)) = (disk_cache, &cache_key) {
+        let art = cache::artifact_from_compiled(&output, Some(&meta));
+        let _ = dc.put_best_effort(key, &art);
+    }
+
+    Ok(CachedCompileOutcome {
+        output,
+        meta,
+        cache_hit: false,
+    })
 }
 
 pub(crate) fn builtin_supported_targets(input_format: u32) -> u32 {

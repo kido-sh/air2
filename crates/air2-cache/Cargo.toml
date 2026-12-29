@@ -1,0 +1,19 @@
+[package]
+name = "air2-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Content-addressed persistent compilation cache for Apple AIR shaders and reflection metadata"
+
+[dependencies]
+air2-core = { path = "../air2-core" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+air2-lower = { path = "../air2-lower" }
+air2-naga = { path = "../air2-naga", features = ["spv"] }
+air2-spirv = { path = "../air2-spirv" }

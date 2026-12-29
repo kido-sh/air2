@@ -10,6 +10,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 /* Always-active assertion macro (never compiled out under -DNDEBUG). */
 #define CHECK(cond)                                                            \
@@ -34,6 +38,8 @@ static int bytes_contain(const uint8_t *hay, size_t hay_len, const char *needle)
 
 /* C99 compile-time checks for canonical shader ABI constants exported by air2.h. */
 typedef char chk_tex_bind[(AIR2_TEX_BIND_BASE == 32u &&
+                           AIR2_CACHE_SCHEMA_VERSION == 1u &&
+                           sizeof(air2_cache_stats_t) == 80u &&
                            AIR2_TEXTURE_BINDING_BASE == AIR2_TEX_BIND_BASE)
                               ? 1
                               : -1];
@@ -1219,6 +1225,244 @@ int main(int argc, char **argv) {
     memset(&rinfo, 0, sizeof(rinfo));
     CHECK(air2_last_refusal_info(&rinfo) == AIR2_OK);
     CHECK(rinfo.code == AIR2_REFUSAL_NONE);
+  }
+
+  /* Persistent compilation cache C99 ABI: Off / ReadWrite / ReadOnly / context integration. */
+  {
+    _Static_assert(sizeof(air2_cache_stats_t) == 80u, "air2_cache_stats_t size mismatch");
+#if defined(__LP64__) || defined(_WIN64)
+    _Static_assert(sizeof(air2_cache_config_t) == 56u, "air2_cache_config_t size mismatch");
+    _Static_assert(sizeof(air2_cache_key_desc_t) == 152u, "air2_cache_key_desc_t size mismatch");
+#endif
+
+    air2_cache_config_t off_cfg;
+    CHECK(air2_cache_config_init(&off_cfg, AIR2_CACHE_MODE_OFF,
+                                 "/tmp/air2-capi-off-must-not-exist-99999") == AIR2_OK);
+    CHECK(off_cfg.fsync_writes == false);
+    CHECK(off_cfg.touch_interval_secs == 3600u);
+    air2_cache_t *off_cache = NULL;
+    CHECK(air2_cache_open(&off_cfg, &off_cache, err, sizeof(err)) == AIR2_OK);
+    CHECK(off_cache != NULL);
+
+    air2_cache_key_desc_t kdesc;
+    memset(&kdesc, 0, sizeof(kdesc));
+    kdesc.struct_size = (uint32_t)sizeof(kdesc);
+    kdesc.abi_version = AIR2_ABI_VERSION;
+    kdesc.input_format = AIR2_INPUT_METALLIB;
+    kdesc.target_format = AIR2_TARGET_SPIRV;
+    kdesc.input = mlib;
+    kdesc.input_len = mlib_len;
+    kdesc.entry_point = "vec_add";
+    kdesc.caps = &vk_caps;
+
+    air2_compile_result_t cache_res;
+    CHECK(air2_cache_get(off_cache, &kdesc, &cache_res, err, sizeof(err)) == AIR2_ERR_NOT_FOUND);
+    air2_cache_stats_t cstats;
+    memset(&cstats, 0, sizeof(cstats));
+    CHECK(air2_cache_stats(off_cache, &cstats) == AIR2_OK);
+    CHECK(cstats.hits == 0 && cstats.misses == 0 && cstats.puts == 0);
+    air2_cache_close(off_cache);
+
+    /* Hash input once for pre-hashed key lookups. */
+    uint8_t digest[32];
+    memset(digest, 0, sizeof(digest));
+    CHECK(air2_cache_hash_input(mlib, mlib_len, digest) == AIR2_OK);
+    CHECK(air2_cache_hash_input(NULL, mlib_len, digest) == AIR2_ERR_INVALID_ARG);
+    CHECK(air2_cache_hash_input(mlib, mlib_len, NULL) == AIR2_ERR_INVALID_ARG);
+
+#if !defined(_WIN32)
+    char cache_dir[256];
+    snprintf(cache_dir, sizeof(cache_dir), "/tmp/air2-capi-cache-test-%ld", (long)getpid());
+    air2_cache_config_t rw_cfg;
+    CHECK(air2_cache_config_init(&rw_cfg, AIR2_CACHE_MODE_READ_WRITE, cache_dir) == AIR2_OK);
+    air2_cache_t *rw_cache = NULL;
+    CHECK(air2_cache_open(&rw_cfg, &rw_cache, err, sizeof(err)) == AIR2_OK);
+    CHECK(rw_cache != NULL);
+
+    uint64_t purged0 = 0;
+    CHECK(air2_cache_purge(rw_cache, &purged0, err, sizeof(err)) == AIR2_OK);
+
+    /* Context-attached cache: first compile misses & populates, second compile hits! */
+    air2_context_t *cctx = air2_context_create();
+    CHECK(cctx != NULL);
+    CHECK(air2_context_set_cache(cctx, rw_cache) == AIR2_OK);
+
+    air2_compile_result_t r_cold, r_warm;
+    CHECK(air2_context_compile(cctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV,
+                               "vec_add", &vk_caps, &r_cold, err, sizeof(err)) == AIR2_OK);
+    air2_graphics_info_t gi_cold;
+    memset(&gi_cold, 0, sizeof(gi_cold));
+    CHECK(air2_result_get_graphics_info(&r_cold, &gi_cold) == AIR2_OK);
+
+    CHECK(air2_context_compile(cctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV,
+                               "vec_add", &vk_caps, &r_warm, err, sizeof(err)) == AIR2_OK);
+    air2_graphics_info_t gi_warm;
+    memset(&gi_warm, 0, sizeof(gi_warm));
+    CHECK(air2_result_get_graphics_info(&r_warm, &gi_warm) == AIR2_OK);
+    CHECK(r_cold.data_len == r_warm.data_len);
+    CHECK(memcmp(r_cold.data, r_warm.data, r_cold.data_len) == 0);
+    CHECK(r_cold.binding_mask == r_warm.binding_mask);
+    CHECK(r_cold.readonly_mask == r_warm.readonly_mask);
+    CHECK(memcmp(r_cold.workgroup_size, r_warm.workgroup_size, sizeof(r_cold.workgroup_size)) == 0);
+    CHECK(r_cold.entry_point != NULL && r_warm.entry_point != NULL &&
+          strcmp(r_cold.entry_point, r_warm.entry_point) == 0);
+    CHECK(memcmp(&gi_cold, &gi_warm, sizeof(gi_cold)) == 0);
+
+    memset(&cstats, 0, sizeof(cstats));
+    CHECK(air2_cache_stats(rw_cache, &cstats) == AIR2_OK);
+    CHECK(cstats.misses == 1 && cstats.puts == 1 && cstats.hits == 1);
+
+    /* Pre-hashed input_digest lookup must hit the exact same entry without raw input bytes. */
+    air2_cache_key_desc_t kdesc_pre = kdesc;
+    kdesc_pre.input = NULL;
+    kdesc_pre.input_len = 0u;
+    memcpy(kdesc_pre.input_digest, digest, 32u);
+    kdesc_pre.has_input_digest = true;
+    air2_compile_result_t r_pre;
+    CHECK(air2_cache_get(rw_cache, &kdesc_pre, &r_pre, err, sizeof(err)) == AIR2_OK);
+    CHECK(r_pre.data_len == r_cold.data_len && memcmp(r_pre.data, r_cold.data, r_cold.data_len) == 0);
+    air2_result_free(&r_pre);
+
+    /* Explicit opt_passes_bits=0 (none) must NOT collide with default (all=0x0f). */
+    air2_cache_key_desc_t kdesc_noopt = kdesc_pre;
+    kdesc_noopt.opt_passes_bits = AIR2_CACHE_OPT_PASSES_EXPLICIT | 0u;
+    CHECK(air2_cache_get(rw_cache, &kdesc_noopt, &cache_res, err, sizeof(err)) ==
+          AIR2_ERR_NOT_FOUND);
+    /* Missing AIR2_CACHE_OPT_PASSES_EXPLICIT bit on non-zero opt_passes_bits must error. */
+    air2_cache_key_desc_t kdesc_bad_opt = kdesc_pre;
+    kdesc_bad_opt.opt_passes_bits = 0x0fu;
+    CHECK(air2_cache_get(rw_cache, &kdesc_bad_opt, &cache_res, err, sizeof(err)) ==
+          AIR2_ERR_INVALID_ARG);
+
+    /* Reject target_format mismatch, MSL input, reserved != 0, and tg_slots mismatches. */
+    air2_cache_key_desc_t kdesc_wgsl = kdesc_pre;
+    kdesc_wgsl.target_format = AIR2_TARGET_WGSL;
+    CHECK(air2_cache_put(rw_cache, &kdesc_wgsl, &r_cold, &gi_cold, NULL, 0u, err, sizeof(err)) ==
+          AIR2_ERR_INVALID_ARG);
+
+    air2_cache_key_desc_t kdesc_msl = kdesc_pre;
+    kdesc_msl.input_format = AIR2_INPUT_MSL_SOURCE;
+    CHECK(air2_cache_get(rw_cache, &kdesc_msl, &cache_res, err, sizeof(err)) ==
+          AIR2_ERR_UNSUPPORTED);
+
+    air2_cache_key_desc_t kdesc_res = kdesc_pre;
+    kdesc_res.reserved[0] = 1u;
+    CHECK(air2_cache_get(rw_cache, &kdesc_res, &cache_res, err, sizeof(err)) ==
+          AIR2_ERR_INVALID_ARG);
+
+    /* Round-trip explicit tg_slots through air2_cache_put + air2_cache_get + air2_result_get_tg_slots. */
+    air2_tg_slot_info_t slot0;
+    memset(&slot0, 0, sizeof(slot0));
+    slot0.struct_size = (uint32_t)sizeof(slot0);
+    slot0.abi_version = AIR2_ABI_VERSION;
+    slot0.slot = 0u;
+    slot0.elem_size = 4u;
+    slot0.elem_align = 4u;
+    slot0.alloc_bytes = 2048u;
+    slot0.atomic = false;
+
+    /* Reject gfx_info == NULL with non-zero num_tg_slots, and num_tg_slots mismatch. */
+    CHECK(air2_cache_put(rw_cache, &kdesc_pre, &r_cold, NULL, &slot0, 1u, err, sizeof(err)) ==
+          AIR2_ERR_INVALID_ARG);
+    air2_graphics_info_t gi_mismatch = gi_cold;
+    gi_mismatch.num_tg_slots = 1u;
+    gi_mismatch.tg_slot_mask = 1u;
+    CHECK(air2_cache_put(rw_cache, &kdesc_pre, &r_cold, &gi_mismatch, NULL, 0u, err, sizeof(err)) ==
+          AIR2_ERR_INVALID_ARG);
+
+    const uint8_t tg_tag[] = "TG-ROUNDTRIP-TEST";
+    air2_cache_key_desc_t kdesc_tg = kdesc_pre;
+    kdesc_tg.extra_opts = tg_tag;
+    kdesc_tg.extra_opts_len = sizeof(tg_tag) - 1u;
+    CHECK(air2_cache_put(rw_cache, &kdesc_tg, &r_cold, &gi_mismatch, &slot0, 1u, err,
+                         sizeof(err)) == AIR2_OK);
+    air2_compile_result_t r_tg;
+    CHECK(air2_cache_get(rw_cache, &kdesc_tg, &r_tg, err, sizeof(err)) == AIR2_OK);
+    air2_graphics_info_t gi_tg_out;
+    memset(&gi_tg_out, 0, sizeof(gi_tg_out));
+    CHECK(air2_result_get_graphics_info(&r_tg, &gi_tg_out) == AIR2_OK);
+    CHECK(memcmp(&gi_tg_out, &gi_mismatch, sizeof(gi_mismatch)) == 0);
+    air2_tg_slot_info_t out_slots[2];
+    size_t n_out_slots = 0u;
+    CHECK(air2_result_get_tg_slots(&r_tg, out_slots, 2u, &n_out_slots) == AIR2_OK);
+    CHECK(n_out_slots == 1u && out_slots[0].slot == 0u && out_slots[0].elem_size == 4u &&
+          out_slots[0].elem_align == 4u && out_slots[0].alloc_bytes == 2048u &&
+          !out_slots[0].atomic);
+    air2_result_free(&r_tg);
+
+    /* Explicit air2_cache_put + air2_cache_get in ReadOnly mode. */
+    air2_cache_config_t ro_cfg;
+    CHECK(air2_cache_config_init(&ro_cfg, AIR2_CACHE_MODE_READ_ONLY, cache_dir) == AIR2_OK);
+    air2_cache_t *ro_cache = NULL;
+    CHECK(air2_cache_open(&ro_cfg, &ro_cache, err, sizeof(err)) == AIR2_OK);
+    air2_compile_result_t r_ro;
+    CHECK(air2_cache_get(ro_cache, &kdesc, &r_ro, err, sizeof(err)) == AIR2_OK);
+    CHECK(r_ro.data_len == r_cold.data_len && memcmp(r_ro.data, r_cold.data, r_cold.data_len) == 0);
+    CHECK(air2_cache_put(ro_cache, &kdesc, &r_cold, &gi_cold, NULL, 0, err, sizeof(err)) ==
+          AIR2_OK);
+    air2_result_free(&r_ro);
+    air2_cache_close(ro_cache);
+
+    /* Caps quirk_flags must partition cache keys, and typed refusals must never be cached. */
+    {
+      air2_target_caps_t quirk_caps = vk_caps;
+      CHECK(air2_caps_apply_gpu_quirks(&quirk_caps, AIR2_QUIRK_AVOID_LOGICAL_NOT_EQUAL) == AIR2_OK);
+      air2_cache_key_desc_t kdesc_quirk = kdesc_pre;
+      kdesc_quirk.caps = &quirk_caps;
+      CHECK(air2_cache_get(rw_cache, &kdesc_quirk, &cache_res, err, sizeof(err)) ==
+            AIR2_ERR_NOT_FOUND);
+
+      air2_target_caps_t ref_caps;
+      CHECK(air2_caps_init_preset(&ref_caps, AIR2_PROFILE_WEBGPU) == AIR2_OK);
+      CHECK(air2_caps_apply_gpu_quirks(&ref_caps, AIR2_QUIRK_CAP_WORKGROUP_INVOCATIONS_256) ==
+            AIR2_OK);
+      ref_caps.wgsl_workgroup_size[0] = 512u;
+      ref_caps.wgsl_workgroup_size[1] = 1u;
+      ref_caps.wgsl_workgroup_size[2] = 1u;
+
+      air2_cache_stats_t before_ref;
+      memset(&before_ref, 0, sizeof(before_ref));
+      CHECK(air2_cache_stats(rw_cache, &before_ref) == AIR2_OK);
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        air2_compile_result_t r_ref;
+        CHECK(air2_context_compile(cctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_WGSL,
+                                   "vec_add", &ref_caps, &r_ref, err, sizeof(err)) ==
+              AIR2_ERR_UNSUPPORTED);
+        air2_refusal_info_t rinfo;
+        memset(&rinfo, 0, sizeof(rinfo));
+        CHECK(air2_last_refusal_info(&rinfo) == AIR2_OK);
+        CHECK(rinfo.code == AIR2_REFUSAL_WORKGROUP_LIMIT_EXCEEDED);
+      }
+      air2_cache_stats_t after_ref;
+      memset(&after_ref, 0, sizeof(after_ref));
+      CHECK(air2_cache_stats(rw_cache, &after_ref) == AIR2_OK);
+      CHECK(after_ref.puts == before_ref.puts);
+      CHECK(after_ref.hits == before_ref.hits);
+    }
+
+    /* Purge cleans entries and subsequent get misses cleanly. */
+    uint64_t purged1 = 0;
+    CHECK(air2_cache_purge(rw_cache, &purged1, err, sizeof(err)) == AIR2_OK);
+    CHECK(purged1 >= 2u);
+    CHECK(air2_cache_get(rw_cache, &kdesc, &cache_res, err, sizeof(err)) == AIR2_ERR_NOT_FOUND);
+
+    air2_result_free(&r_cold);
+    air2_result_free(&r_warm);
+    CHECK(air2_context_set_cache(cctx, NULL) == AIR2_OK);
+    air2_context_destroy(cctx);
+    air2_cache_close(rw_cache);
+    {
+      char v1_dir[300];
+      snprintf(v1_dir, sizeof(v1_dir), "%s/v1", cache_dir);
+      for (unsigned s = 0u; s < 256u; ++s) {
+        char sdir[320];
+        snprintf(sdir, sizeof(sdir), "%s/%02x", v1_dir, s);
+        (void)rmdir(sdir);
+      }
+      (void)rmdir(v1_dir);
+      (void)rmdir(cache_dir);
+    }
+#endif
   }
 
   air2_context_destroy(ctx);

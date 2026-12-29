@@ -964,19 +964,28 @@ entry:
 
         // Capability plumbing forwards hardware Int64/Float16/16-bit/subgroup-extended flags accurately.
         let empty_fc = BTreeMap::new();
+        let all_opt = air2_naga::opt::OptPasses::all();
         let vk_opts =
-            spirv_compile_options_from_caps(Some(ShaderStageKind::Compute), &vk, &empty_fc);
+            spirv_compile_options_from_caps(Some(ShaderStageKind::Compute), &vk, &empty_fc, all_opt);
         assert!(vk_opts.has_int64);
         assert!(vk_opts.has_float16);
         assert!(vk_opts.has_storage_16bit);
         assert!(!vk_opts.has_subgroup_extended_types);
         let mut vk_ext = vk;
         vk_ext.has_subgroup_extended_types = true;
-        let vk_ext_opts =
-            spirv_compile_options_from_caps(Some(ShaderStageKind::Compute), &vk_ext, &empty_fc);
+        let vk_ext_opts = spirv_compile_options_from_caps(
+            Some(ShaderStageKind::Compute),
+            &vk_ext,
+            &empty_fc,
+            all_opt,
+        );
         assert!(vk_ext_opts.has_subgroup_extended_types);
-        let v3d_opts =
-            spirv_compile_options_from_caps(Some(ShaderStageKind::Compute), &v3d, &empty_fc);
+        let v3d_opts = spirv_compile_options_from_caps(
+            Some(ShaderStageKind::Compute),
+            &v3d,
+            &empty_fc,
+            all_opt,
+        );
         assert!(!v3d_opts.has_int64);
         assert!(v3d_opts.has_float16);
         assert!(v3d_opts.has_storage_16bit);
@@ -988,7 +997,7 @@ entry:
             .join("../air2-naga/tests/fixtures/real_apple_kernels.metallib");
         let data = std::fs::read(&fixture).expect("read real_apple_kernels.metallib");
         let kernels = air2_naga::list_metallib_compute_kernels(&data).expect("list kernels");
-        let _ = compile_spirv_impl(&data, true, &kernels[0], &vk, &empty_fc)
+        let _ = compile_spirv_impl(&data, true, &kernels[0], &vk, &empty_fc, all_opt)
             .expect("compile spirv");
         let after = routing_telemetry_snapshot();
         let before_total = before.naga_required
@@ -2237,4 +2246,103 @@ kernel void dup_tg(device uint *out [[buffer(0)]],
         for (c_name, rust_val) in refusal_pairs {
             assert_eq!(find_enum(c_name), rust_val, "refusal mismatch for {c_name}");
         }
+    }
+
+    #[test]
+    fn cached_compile_hashes_quirk_flags_and_never_caches_refusals() {
+        const MLIB: &[u8] =
+            include_bytes!("../../air2-naga/tests/fixtures/real_apple_kernels.metallib");
+
+        let dir = std::env::temp_dir().join(format!(
+            "air2-capi-quirk-refusal-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = air2_cache::CacheConfig::read_write(dir.clone());
+        cfg.fsync_writes = false;
+        let cache = air2_cache::DiskCache::open(cfg).expect("open temp DiskCache");
+        let empty_fc = BTreeMap::new();
+
+        // 1. Typed refusal must never be cached and must remain AirError::Refused on repeat calls.
+        let mut ref_caps = TargetCaps::from_profile(TargetProfile::WebGpu);
+        air2_core::GpuQuirkFlags::CAP_WORKGROUP_INVOCATIONS_256.apply_to_caps(&mut ref_caps);
+        for _ in 0..2 {
+            let err = compile_air_cached(
+                Some(&cache),
+                MLIB,
+                None,
+                INPUT_METALLIB,
+                TARGET_WGSL,
+                "vec_add",
+                &ref_caps,
+                [512, 1, 1],
+                &empty_fc,
+                &[],
+            )
+            .expect_err("workgroup limit must fail closed with typed refusal");
+            let refusal = err.refusal().expect("expected AirError::Refused");
+            assert_eq!(refusal.reason, RefusalReason::WorkgroupLimitExceeded);
+        }
+        let st_after_refusal = cache.stats();
+        assert_eq!(st_after_refusal.puts, 0, "refused compile must never write to cache");
+        assert_eq!(st_after_refusal.hits, 0, "refused compile must never hit cache");
+
+        // 2. Distinct TargetCaps::quirk_flags must map to distinct cache entries.
+        let base_caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+        let mut quirk_caps = base_caps;
+        quirk_caps.quirk_flags = air2_core::GpuQuirkFlags::AVOID_LOGICAL_NOT_EQUAL;
+
+        let out_base_cold = compile_air_cached(
+            Some(&cache),
+            MLIB,
+            None,
+            INPUT_METALLIB,
+            TARGET_SPIRV,
+            "vec_add",
+            &base_caps,
+            [64, 1, 1],
+            &empty_fc,
+            &[],
+        )
+        .expect("base compile");
+        assert!(!out_base_cold.cache_hit);
+
+        let out_quirk_cold = compile_air_cached(
+            Some(&cache),
+            MLIB,
+            None,
+            INPUT_METALLIB,
+            TARGET_SPIRV,
+            "vec_add",
+            &quirk_caps,
+            [64, 1, 1],
+            &empty_fc,
+            &[],
+        )
+        .expect("quirk compile");
+        assert!(
+            !out_quirk_cold.cache_hit,
+            "changing TargetCaps::quirk_flags must not collide with base cache entry"
+        );
+
+        let out_quirk_warm = compile_air_cached(
+            Some(&cache),
+            MLIB,
+            None,
+            INPUT_METALLIB,
+            TARGET_SPIRV,
+            "vec_add",
+            &quirk_caps,
+            [64, 1, 1],
+            &empty_fc,
+            &[],
+        )
+        .expect("quirk warm compile");
+        assert!(out_quirk_warm.cache_hit);
+        assert_eq!(out_quirk_cold.output.bytes, out_quirk_warm.output.bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }

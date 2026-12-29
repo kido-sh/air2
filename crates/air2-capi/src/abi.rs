@@ -455,9 +455,9 @@ pub struct Air2Frontend {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ResultReflectionMeta {
-    pub(crate) info: Air2GraphicsInfo,
-    pub(crate) tg_slots: Vec<Air2TgSlotInfo>,
+pub struct ResultReflectionMeta {
+    pub info: Air2GraphicsInfo,
+    pub tg_slots: Vec<Air2TgSlotInfo>,
 }
 
 pub(crate) fn result_meta_table() -> &'static Mutex<HashMap<usize, ResultReflectionMeta>> {
@@ -771,6 +771,11 @@ pub(crate) fn slice_from_raw<'a>(
 ) -> Result<&'a [u8], AirError> {
     if data.is_null() || len == 0 {
         return Err(AirError::InvalidInput(format!("{label} buffer is empty")));
+    }
+    if len > isize::MAX as usize {
+        return Err(AirError::InvalidInput(format!(
+            "{label} buffer length {len} exceeds maximum addressable size"
+        )));
     }
     // SAFETY: caller guarantees `data` is valid for `len` readable bytes.
     Ok(unsafe { std::slice::from_raw_parts(data, len) })

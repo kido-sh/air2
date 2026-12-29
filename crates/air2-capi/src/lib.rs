@@ -14,15 +14,17 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 mod abi;
+mod cache;
 mod compile;
 mod msl;
 
 #[cfg(test)]
 mod tests;
 
+use air2_cache::DiskCache;
 use air2_core::{
     extract_native_binary, resolve_gpu_quirks, AirError, ArchiveError, CompilerContext,
     FunctionConstantValue, GpuArch, GpuDeviceDescriptor, GpuDriverId, GpuQuirkFlags,
@@ -38,12 +40,17 @@ pub use abi::{
     Air2CompileResult, Air2FreeAirFn, Air2Frontend, Air2FuncConst, Air2GpuDeviceDesc,
     Air2GpuQuirkResult, Air2GraphicsInfo, Air2LowerToAirFn, Air2MetallibFunc, Air2MetallibIndex,
     Air2MslMacro, Air2NativeBinary, Air2RefusalInfo, Air2Status, Air2TargetCaps, Air2TgSlotInfo,
-    AIR2_ABI_VERSION, AIR2_REFUSAL_CAP_MAX, AIR2_REFUSAL_DETAIL_MAX, AIR2_REFUSAL_SHADER_MAX,
-    FC_TYPE_BOOL, FC_TYPE_F32, FC_TYPE_I32, FC_TYPE_I64, FC_TYPE_U32, FC_TYPE_U64, TARGET_BIT_AIRN,
-    TARGET_BIT_GLSL, TARGET_BIT_SPIRV, TARGET_BIT_SPIRV_BDA, TARGET_BIT_WGSL,
+    ResultReflectionMeta, AIR2_ABI_VERSION, AIR2_REFUSAL_CAP_MAX, AIR2_REFUSAL_DETAIL_MAX,
+    AIR2_REFUSAL_SHADER_MAX, FC_TYPE_BOOL, FC_TYPE_F32, FC_TYPE_I32, FC_TYPE_I64, FC_TYPE_U32,
+    FC_TYPE_U64, TARGET_BIT_AIRN, TARGET_BIT_GLSL, TARGET_BIT_SPIRV, TARGET_BIT_SPIRV_BDA,
+    TARGET_BIT_WGSL,
+};
+pub use cache::{
+    Air2Cache, Air2CacheConfig, Air2CacheKeyDesc, Air2CacheStats, AIR2_CACHE_OPT_PASSES_EXPLICIT,
 };
 pub use compile::{
-    routing_telemetry_snapshot, RoutingFallbackReason, RoutingTelemetrySnapshot, SpirvBackendChoice,
+    compile_air_cached, opt_passes_to_bits, resolve_runtime_opt_passes, routing_telemetry_snapshot,
+    CachedCompileOutcome, RoutingFallbackReason, RoutingTelemetrySnapshot, SpirvBackendChoice,
 };
 
 use abi::{
@@ -51,7 +58,7 @@ use abi::{
     parse_caps, parse_driver_version_from_desc, parse_func_consts, parse_optional_utf8_slice,
     result_meta_table, slice_from_raw, tg_slot_info_from_lir, vec_to_raw_owned,
     write_compile_output, write_compile_output_with_meta, write_tg_slots_out, zero_result,
-    ResultReflectionMeta, DEF_WG_SIZE, MAX_DEVICE_NAME_LEN,
+    DEF_WG_SIZE, MAX_DEVICE_NAME_LEN,
 };
 use compile::{
     builtin_supported_targets, compile_airn_impl, compile_spirv_bda_impl, compile_spirv_impl,
@@ -60,7 +67,8 @@ use compile::{
 
 /// Opaque session handle backed by [`CompilerContext`].
 pub struct Air2Context {
-    inner: CompilerContext,
+    pub(crate) inner: CompilerContext,
+    pub(crate) cache: RwLock<Option<Arc<DiskCache>>>,
 }
 
 #[no_mangle]
@@ -548,7 +556,8 @@ pub unsafe extern "C" fn air2_compile_metallib_spirv(
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, _) = parse_caps(caps, TargetProfile::VulkanGeneric)?;
         let empty = BTreeMap::new();
-        let (res, meta) = compile_spirv_impl(data, true, name, &tc, &empty)?;
+        let (opt_passes, _) = resolve_runtime_opt_passes();
+        let (res, meta) = compile_spirv_impl(data, true, name, &tc, &empty, opt_passes)?;
         write_compile_output_with_meta(out, res, Some(meta))
     })
 }
@@ -571,7 +580,8 @@ pub unsafe extern "C" fn air2_compile_bitcode_spirv(
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, _) = parse_caps(caps, TargetProfile::VulkanGeneric)?;
         let empty = BTreeMap::new();
-        let (res, meta) = compile_spirv_impl(data, false, name, &tc, &empty)?;
+        let (opt_passes, _) = resolve_runtime_opt_passes();
+        let (res, meta) = compile_spirv_impl(data, false, name, &tc, &empty, opt_passes)?;
         write_compile_output_with_meta(out, res, Some(meta))
     })
 }
@@ -594,7 +604,8 @@ pub unsafe extern "C" fn air2_compile_metallib_wgsl(
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, wg) = parse_caps(caps, TargetProfile::WebGpu)?;
         let empty = BTreeMap::new();
-        let (res, meta) = compile_wgsl_impl(data, true, name, &tc, wg, &empty)?;
+        let (opt_passes, _) = resolve_runtime_opt_passes();
+        let (res, meta) = compile_wgsl_impl(data, true, name, &tc, wg, &empty, opt_passes)?;
         write_compile_output_with_meta(out, res, Some(meta))
     })
 }
@@ -617,7 +628,8 @@ pub unsafe extern "C" fn air2_compile_bitcode_wgsl(
         let name = parse_c_str(kernel_name, "kernel_name")?;
         let (tc, wg) = parse_caps(caps, TargetProfile::WebGpu)?;
         let empty = BTreeMap::new();
-        let (res, meta) = compile_wgsl_impl(data, false, name, &tc, wg, &empty)?;
+        let (opt_passes, _) = resolve_runtime_opt_passes();
+        let (res, meta) = compile_wgsl_impl(data, false, name, &tc, wg, &empty, opt_passes)?;
         write_compile_output_with_meta(out, res, Some(meta))
     })
 }
@@ -861,7 +873,10 @@ pub extern "C" fn air2_context_create() -> *mut Air2Context {
         let _ = ctx.register_backend(Arc::new(HybridSpirvBackend));
         let _ = ctx.register_backend(Arc::new(AirnBackend));
         let _ = ctx.register_backend(Arc::new(SpirvBdaBackend));
-        Box::into_raw(Box::new(Air2Context { inner: ctx }))
+        Box::into_raw(Box::new(Air2Context {
+            inner: ctx,
+            cache: RwLock::new(None),
+        }))
     }));
     res.unwrap_or(ptr::null_mut())
 }
@@ -930,6 +945,7 @@ pub unsafe extern "C" fn air2_context_register_frontend(
 #[allow(clippy::too_many_arguments)]
 fn compile_dispatch(
     ctx_ref: Option<&CompilerContext>,
+    disk_cache: Option<&DiskCache>,
     data: &[u8],
     input_format: u32,
     target_format: u32,
@@ -942,33 +958,34 @@ fn compile_dispatch(
     let has_custom_fe = ctx_ref.is_some_and(|c| c.has_frontend(input_format));
 
     if (input_format == INPUT_METALLIB || input_format == INPUT_AIR_BITCODE) && !has_custom_fe {
-        let is_metallib = input_format == INPUT_METALLIB;
-        return match target_format {
-            TARGET_WGSL => {
-                let (res, meta) = compile_wgsl_impl(data, is_metallib, name, tc, wg, fc_map)?;
-                write_compile_output_with_meta(out, res, Some(meta))
-            }
-            TARGET_SPIRV => {
-                let (res, meta) = compile_spirv_impl(data, is_metallib, name, tc, fc_map)?;
-                write_compile_output_with_meta(out, res, Some(meta))
-            }
-            TARGET_AIRN => {
-                let (res, meta) = compile_airn_impl(data, is_metallib, name, tc, fc_map)?;
-                write_compile_output_with_meta(out, res, Some(meta))
-            }
-            TARGET_SPIRV_BDA => {
-                let (res, meta) = compile_spirv_bda_impl(data, is_metallib, name, tc, fc_map)?;
-                write_compile_output_with_meta(out, res, Some(meta))
-            }
-            other => {
-                if let Some(c) = ctx_ref {
-                    let compiled = c.compile(data, input_format, other, name, tc)?;
-                    write_compile_output(out, compiled)
-                } else {
-                    Err(AirError::NoBackend(other))
-                }
-            }
-        };
+        if matches!(
+            target_format,
+            TARGET_WGSL | TARGET_SPIRV | TARGET_AIRN | TARGET_SPIRV_BDA
+        ) {
+            let eff_wg = if target_format == TARGET_WGSL {
+                wg
+            } else {
+                DEF_WG_SIZE
+            };
+            let outcome = compile_air_cached(
+                disk_cache,
+                data,
+                None,
+                input_format,
+                target_format,
+                name,
+                tc,
+                eff_wg,
+                fc_map,
+                &[],
+            )?;
+            return write_compile_output_with_meta(out, outcome.output, Some(outcome.meta));
+        }
+        if let Some(c) = ctx_ref {
+            let compiled = c.compile(data, input_format, target_format, name, tc)?;
+            return write_compile_output(out, compiled);
+        }
+        return Err(AirError::NoBackend(target_format));
     }
 
     if input_format == INPUT_MSL_SOURCE && !has_custom_fe {
@@ -1018,25 +1035,51 @@ fn compile_dispatch(
             tc.validate()?;
             if let Some(air) = c.lower_with_frontend(data, input_format, name)? {
                 let is_metallib = air.format == INPUT_METALLIB;
+                let (opt_passes, _) = resolve_runtime_opt_passes();
                 return match target_format {
                     TARGET_WGSL => {
-                        let (res, meta) =
-                            compile_wgsl_impl(&air.data, is_metallib, name, tc, wg, fc_map)?;
+                        let (res, meta) = compile_wgsl_impl(
+                            &air.data,
+                            is_metallib,
+                            name,
+                            tc,
+                            wg,
+                            fc_map,
+                            opt_passes,
+                        )?;
                         write_compile_output_with_meta(out, res, Some(meta))
                     }
                     TARGET_AIRN => {
-                        let (res, meta) =
-                            compile_airn_impl(&air.data, is_metallib, name, tc, fc_map)?;
+                        let (res, meta) = compile_airn_impl(
+                            &air.data,
+                            is_metallib,
+                            name,
+                            tc,
+                            DEF_WG_SIZE,
+                            fc_map,
+                        )?;
                         write_compile_output_with_meta(out, res, Some(meta))
                     }
                     TARGET_SPIRV_BDA => {
-                        let (res, meta) =
-                            compile_spirv_bda_impl(&air.data, is_metallib, name, tc, fc_map)?;
+                        let (res, meta) = compile_spirv_bda_impl(
+                            &air.data,
+                            is_metallib,
+                            name,
+                            tc,
+                            DEF_WG_SIZE,
+                            fc_map,
+                        )?;
                         write_compile_output_with_meta(out, res, Some(meta))
                     }
                     _ => {
-                        let (res, meta) =
-                            compile_spirv_impl(&air.data, is_metallib, name, tc, fc_map)?;
+                        let (res, meta) = compile_spirv_impl(
+                            &air.data,
+                            is_metallib,
+                            name,
+                            tc,
+                            fc_map,
+                            opt_passes,
+                        )?;
                         write_compile_output_with_meta(out, res, Some(meta))
                     }
                 };
@@ -1080,8 +1123,10 @@ pub unsafe extern "C" fn air2_context_compile(
         let empty = BTreeMap::new();
         // SAFETY: `ctx` is validated non-null and internally synchronized via RwLock.
         let ctx_ref = unsafe { &(*ctx).inner };
+        let ctx_cache = unsafe { (*ctx).cache.read().ok().and_then(|g| g.clone()) };
         compile_dispatch(
             Some(ctx_ref),
+            ctx_cache.as_deref(),
             data,
             input_format,
             target_format,
@@ -1122,14 +1167,19 @@ pub unsafe extern "C" fn air2_compile_with_fc(
         };
         let (tc, wg) = parse_caps(caps, default_prof)?;
         let fc_map = parse_func_consts(fc, num_fc)?;
-        let ctx_ref = if ctx.is_null() {
-            None
+        let (ctx_ref, ctx_cache) = if ctx.is_null() {
+            (None, None)
         } else {
             // SAFETY: caller passed valid live `Air2Context` pointer.
-            Some(unsafe { &(*ctx).inner })
+            let c = unsafe { &*ctx };
+            (
+                Some(&c.inner),
+                c.cache.read().ok().and_then(|g| g.clone()),
+            )
         };
         compile_dispatch(
             ctx_ref,
+            ctx_cache.as_deref(),
             data,
             input_format,
             target_format,

@@ -666,6 +666,131 @@ air2_status_t air2_compile_with_fc(air2_context_t *ctx,
                                    char *err_buf,
                                    size_t err_cap);
 
+/* --- Persistent content-addressed compilation cache C99 ABI --- */
+
+#define AIR2_CACHE_SCHEMA_VERSION 1u
+#define AIR2_CACHE_DEFAULT_MAX_BYTES (256ULL * 1024ULL * 1024ULL)
+#define AIR2_CACHE_DEFAULT_MAX_ENTRY_BYTES (32u * 1024u * 1024u)
+/* Set bit 31 in opt_passes_bits to pass an explicit 4-bit Naga opt pass mask
+ * (bit 0=cfg, bit 1=algebra, bit 2=local_fwd, bit 3=dce). Leaving opt_passes_bits == 0
+ * auto-resolves the active runtime AIR2_OPT_PASSES configuration (default 0x0f). */
+#define AIR2_CACHE_OPT_PASSES_EXPLICIT 0x80000000u
+
+typedef enum air2_cache_mode {
+  AIR2_CACHE_MODE_OFF = 0,
+  AIR2_CACHE_MODE_READ_ONLY = 1,
+  AIR2_CACHE_MODE_READ_WRITE = 2
+} air2_cache_mode_t;
+
+typedef struct air2_cache air2_cache_t;
+
+typedef struct air2_cache_config {
+  uint32_t struct_size;         /* sizeof(air2_cache_config_t) */
+  uint32_t abi_version;         /* AIR2_ABI_VERSION */
+  uint32_t mode;                /* AIR2_CACHE_MODE_* (default: AIR2_CACHE_MODE_OFF) */
+  uint32_t max_entry_bytes;     /* Per-entry hard cap (0 -> 32 MiB default) */
+  uint64_t max_bytes;           /* Bounded disk budget in bytes (0 -> 256 MiB default) */
+  const char *dir;              /* Absolute cache dir path (ignored when mode == OFF) */
+  bool fsync_writes;            /* True to fsync temp file and shard dir before rename (default: false) */
+  uint8_t _pad[3];
+  uint32_t touch_interval_secs; /* Min seconds between hit mtime refreshes (default: 3600; 0 = always) */
+  uint32_t reserved[4];         /* Must be zero */
+} air2_cache_config_t;
+
+typedef struct air2_cache_key_desc {
+  uint32_t struct_size;            /* sizeof(air2_cache_key_desc_t) */
+  uint32_t abi_version;            /* AIR2_ABI_VERSION */
+  uint32_t input_format;           /* AIR2_INPUT_METALLIB or AIR2_INPUT_AIR_BITCODE */
+  uint32_t target_format;          /* AIR2_TARGET_* */
+  const uint8_t *input;            /* AIR / metallib bytes (ignored when has_input_digest is true) */
+  size_t input_len;
+  const char *entry_point;         /* Shader entry point name */
+  const air2_target_caps_t *caps;  /* Target capabilities (NULL -> profile default) */
+  const air2_func_const_t *fc;     /* Optional Metal function constants */
+  size_t num_fc;
+  const uint8_t *extra_opts;       /* Optional canonical caller-specific option bytes */
+  size_t extra_opts_len;
+  const char *compiler_version;    /* Optional override; NULL -> built-in air2 fingerprint */
+  uint64_t quirk_flags;            /* Structured GPU quirk bitmask */
+  uint32_t dynamic_tg_bytes;       /* Optional dynamic threadgroup memory override */
+  uint32_t opt_passes_bits;        /* 0 -> runtime default; else AIR2_CACHE_OPT_PASSES_EXPLICIT | mask */
+  uint8_t input_digest[32];        /* Precomputed SHA-256 of input (used when has_input_digest is true) */
+  bool has_input_digest;           /* True to reuse input_digest instead of hashing input */
+  uint8_t _digest_pad[3];
+  uint32_t reserved[3];            /* Must be zero */
+} air2_cache_key_desc_t;
+
+typedef struct air2_cache_stats {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  uint64_t hits;
+  uint64_t misses;
+  uint64_t puts;
+  uint64_t evictions;
+  uint64_t corruptions;
+  uint64_t io_errors;
+  uint64_t bytes_read;
+  uint64_t bytes_written;
+  uint64_t estimated_bytes;
+} air2_cache_stats_t;
+
+/* Compute SHA-256 of input AIR / metallib bytes once for reuse in air2_cache_key_desc_t.input_digest. */
+air2_status_t air2_cache_hash_input(const uint8_t *input,
+                                    size_t input_len,
+                                    uint8_t out_digest[32]);
+
+/* Initialize a versioned air2_cache_config_t with safe defaults. */
+air2_status_t air2_cache_config_init(air2_cache_config_t *cfg,
+                                     air2_cache_mode_t mode,
+                                     const char *dir);
+
+/* Open a content-addressed persistent compilation cache.
+ * When cfg->mode == AIR2_CACHE_MODE_OFF, returns AIR2_OK with zero filesystem I/O. */
+air2_status_t air2_cache_open(const air2_cache_config_t *cfg,
+                              air2_cache_t **out_cache,
+                              char *err_buf,
+                              size_t err_cap);
+
+/* Close and release a cache handle opened by air2_cache_open(). */
+void air2_cache_close(air2_cache_t *cache);
+
+/* Look up compiled bytecode + reflection metadata in the cache.
+ * Returns AIR2_OK on hit (populate *out + reflection side-table; free via air2_result_free()).
+ * Returns AIR2_ERR_NOT_FOUND on miss, disabled mode, or corrupted/invalid entry. */
+air2_status_t air2_cache_get(air2_cache_t *cache,
+                             const air2_cache_key_desc_t *key,
+                             air2_compile_result_t *out,
+                             char *err_buf,
+                             size_t err_cap);
+
+/* Store compiled bytecode + reflection metadata into the cache.
+ * Pass gfx_info == NULL (with num_tg_slots == 0) to reuse live reflection metadata registered
+ * for *res, or pass explicit gfx_info and matching tg_slots (gfx_info->num_tg_slots == num_tg_slots).
+ * No-op returning AIR2_OK in AIR2_CACHE_MODE_OFF and AIR2_CACHE_MODE_READ_ONLY. */
+air2_status_t air2_cache_put(air2_cache_t *cache,
+                             const air2_cache_key_desc_t *key,
+                             const air2_compile_result_t *res,
+                             const air2_graphics_info_t *gfx_info,
+                             const air2_tg_slot_info_t *tg_slots,
+                             size_t num_tg_slots,
+                             char *err_buf,
+                             size_t err_cap);
+
+/* Query cumulative cache counters.
+ * Caller must zero-initialize *out_stats (or pre-populate struct_size and abi_version). */
+air2_status_t air2_cache_stats(const air2_cache_t *cache,
+                               air2_cache_stats_t *out_stats);
+
+/* Purge all entries in the active schema epoch directory (no-op unless ReadWrite). */
+air2_status_t air2_cache_purge(air2_cache_t *cache,
+                               uint64_t *out_removed,
+                               char *err_buf,
+                               size_t err_cap);
+
+/* Attach a persistent cache to an air2_context_t (pass NULL to detach).
+ * Retains an internal reference so ctx and cache may be closed in any order. */
+air2_status_t air2_context_set_cache(air2_context_t *ctx, air2_cache_t *cache);
+
 #ifdef __cplusplus
 }
 #endif

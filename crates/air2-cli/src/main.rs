@@ -3,17 +3,21 @@
 
 //! `air2` command-line compiler, inspector, archive extractor, and benchmark utility.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use air2_cache::{
+    hash_input_bytes, resolve_cache_config_from_env, CacheConfig, CacheMode, DiskCache,
+};
 use air2_core::{
-    detect_air_entry_stage, extract_metallib_subset_with_spec, extract_native_binary, fn_type_name,
-    parse_air_entry, unwrap_bitcode_slice, FunctionConstantValue, GpuArch, MetallibArchive,
-    ShaderArgKind, ShaderStageKind, SubgroupMatrixTier, SubsetSpec, TargetCaps, TargetProfile,
-    MAX_FC_SPEC_ID, MAX_IMMEDIATE_BYTES, METALLIB_FN_COMPUTE,
+    extract_metallib_subset_with_spec, extract_native_binary, fn_type_name, unwrap_bitcode_slice,
+    FunctionConstantValue, GpuArch, MetallibArchive, SubgroupMatrixTier, SubsetSpec, TargetCaps,
+    TargetProfile, INPUT_AIR_BITCODE, INPUT_METALLIB, MAX_FC_SPEC_ID, MAX_IMMEDIATE_BYTES,
+    METALLIB_FN_COMPUTE, TARGET_AIRN, TARGET_SPIRV, TARGET_SPIRV_BDA, TARGET_WGSL,
 };
 use air2_naga::CompileOptions;
 
@@ -27,7 +31,7 @@ fn print_usage() {
          \x20 air2 compile <file> --kernel <name> --target <spirv|spirv-bda|airn|wgsl> [OPTIONS]\n\
          \x20 air2 subset <in.metallib> [--kernels-file <list.txt>] [--kernel <name>...] [--match <pat>...] -o <out.metallib>\n\
          \x20 air2 extract-archive <file> [--arch <any|g13|g14|g15|g16|g17|g18>] -o <out>\n\
-         \x20 air2 bench <file.metallib> [--iterations N] [--target <parse|wgsl|spirv|all>] [--profile <name>]\n\n\
+         \x20 air2 bench <file.metallib> [--iterations N] [--target <parse|wgsl|spirv|all>] [--profile <name>] [--air-cache=off|ro|rw] [--air-cache-dir <dir>]\n\n\
          COMPILE OPTIONS:\n\
          \x20 --kernel, --function <name>      Shader entry point name (compute, vertex, or fragment; required)\n\
          \x20 --target <spirv|spirv-bda|airn|wgsl> Target shader format (default: spirv)\n\
@@ -40,6 +44,8 @@ fn print_usage() {
          \x20 --fc <id>=<val>                  Bind Metal [[function_constant(id)]] (repeatable; bool/int/float)\n\
          \x20 --workgroup <X,Y,Z>              Static workgroup size for WGSL output (default: 64,1,1)\n\
          \x20 --max-immediate-bytes <N>        Opt-in small constant buffer PushConstant/immediate cap (0..=256)\n\
+         \x20 --air-cache=off|ro|rw            Persistent compilation cache mode (default: off unless KIDO_AIR_CACHE*)\n\
+         \x20 --air-cache-dir <dir>            Persistent compilation cache directory\n\
          \x20 -o, --output <path>              Output file path\n\n\
          SUBSET OPTIONS:\n\
          \x20 --kernels-file <list.txt>        File with one kernel name per line (# comments allowed)\n\
@@ -160,51 +166,27 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn detect_cli_shader_stage(data: &[u8], is_raw_bc: bool, name: &str) -> Option<ShaderStageKind> {
-    if is_raw_bc {
-        let raw = unwrap_bitcode_slice(data).ok()?;
-        let air = air2_core::bitcode::parse_bitcode(raw).ok()?;
-        detect_air_entry_stage(&air, name)
-    } else {
-        let archive = MetallibArchive::parse(data).ok()?;
-        let mf = archive
-            .find_compute(name)
-            .or_else(|| archive.find_function(name))?;
-        ShaderStageKind::from_fn_type(mf.fn_type)
+fn parse_cache_dir_arg(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("missing value for --air-cache-dir".to_string());
     }
-}
-
-fn cli_compute_requires_naga(data: &[u8], is_raw_bc: bool, name: &str) -> bool {
-    let bc = if is_raw_bc {
-        data
-    } else {
-        let Ok(archive) = MetallibArchive::parse(data) else {
-            return false;
-        };
-        let Some(mf) = archive
-            .find_compute(name)
-            .or_else(|| archive.find_function(name))
-        else {
-            return false;
-        };
-        mf.bitcode
-    };
-    let Ok(raw) = unwrap_bitcode_slice(bc) else {
-        return false;
-    };
-    let Ok(air) = air2_core::bitcode::parse_bitcode(raw) else {
-        return false;
-    };
-    if !air2_core::parse_visible_function_refs_for_entry(&air, Some(name)).is_empty() {
-        return true;
+    if matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "none" | "0" | "off" | "false" | "disabled"
+    ) {
+        return Ok(raw.to_string());
     }
-    let Ok(entry) = parse_air_entry(&air, name, Some(ShaderStageKind::Compute)) else {
-        return false;
-    };
-    entry
-        .args
-        .iter()
-        .any(|a| matches!(a, ShaderArgKind::Texture(_) | ShaderArgKind::Sampler(_)))
+    let p = Path::new(raw);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "unsafe --air-cache-dir '{raw}': path must not contain '..'"
+        ));
+    }
+    if p.is_absolute() {
+        return Ok(raw.to_string());
+    }
+    let cwd = env::current_dir().map_err(|e| format!("failed to resolve cwd: {e}"))?;
+    Ok(cwd.join(p).to_string_lossy().into_owned())
 }
 
 fn cmd_compile(args: &[String]) -> Result<(), String> {
@@ -226,6 +208,8 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut workgroup = DEF_WG_SIZE;
     let mut max_immediate_bytes = 0u32;
     let mut output_path: Option<PathBuf> = None;
+    let mut cache_mode: Option<CacheMode> = None;
+    let mut cache_dir: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -316,6 +300,34 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
                 }
                 max_immediate_bytes = val;
             }
+            "--air-cache" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --air-cache".to_string())?;
+                cache_mode = Some(
+                    CacheMode::parse_str(s)
+                        .ok_or_else(|| format!("invalid --air-cache '{s}' (expected off|ro|rw)"))?,
+                );
+            }
+            flag if flag.starts_with("--air-cache=") => {
+                let s = &flag["--air-cache=".len()..];
+                cache_mode = Some(
+                    CacheMode::parse_str(s)
+                        .ok_or_else(|| format!("invalid --air-cache '{s}' (expected off|ro|rw)"))?,
+                );
+            }
+            "--air-cache-dir" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --air-cache-dir".to_string())?;
+                cache_dir = Some(parse_cache_dir_arg(s)?);
+            }
+            flag if flag.starts_with("--air-cache-dir=") => {
+                let s = &flag["--air-cache-dir=".len()..];
+                cache_dir = Some(parse_cache_dir_arg(s)?);
+            }
             "-o" | "--output" => {
                 i += 1;
                 output_path = Some(PathBuf::from(
@@ -341,7 +353,22 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let data = fs::read(&in_path)
         .map_err(|e| format!("failed to read '{}': {e}", in_path.display()))?;
 
-    let eff_profile = profile.unwrap_or(if target == "wgsl" {
+    let target_id = match target.as_str() {
+        "spirv" | "spv" => TARGET_SPIRV,
+        "wgsl" => TARGET_WGSL,
+        "spirv-bda" | "spv-bda" => TARGET_SPIRV_BDA,
+        "airn" => TARGET_AIRN,
+        other => {
+            return Err(format!(
+                "unsupported --target '{other}' (expected spirv, spirv-bda, airn, or wgsl)"
+            ));
+        }
+    };
+    if target_id != TARGET_WGSL && output_path.is_none() {
+        return Err(format!("binary {target} output requires -o <output>"));
+    }
+
+    let eff_profile = profile.unwrap_or(if target_id == TARGET_WGSL {
         TargetProfile::WebGpu
     } else {
         TargetProfile::VulkanGeneric
@@ -357,257 +384,68 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         caps.has_coop_matrix_fp32_8x8 = true;
     }
     caps.max_immediate_bytes = max_immediate_bytes;
+    if target_id == TARGET_WGSL {
+        caps.wgsl_matrix_tier = match wgsl_matrix_tier {
+            SubgroupMatrixTier::Auto if coop_fp16 || coop_fp32 => {
+                SubgroupMatrixTier::SubgroupMatrix
+            }
+            other => other,
+        };
+    }
     caps.validate().map_err(|e| e.to_string())?;
 
-    let is_raw_bc = unwrap_bitcode_slice(&data).is_ok();
-    let detected_stage = detect_cli_shader_stage(&data, is_raw_bc, &kname);
+    let input_format = if unwrap_bitcode_slice(&data).is_ok() {
+        INPUT_AIR_BITCODE
+    } else {
+        INPUT_METALLIB
+    };
 
-    match target.as_str() {
-        "spirv" | "spv" => {
-            let out_p = output_path.ok_or_else(|| {
-                "binary SPIR-V output requires -o <output.spv>".to_string()
-            })?;
-            let route_to_naga = matches!(
-                detected_stage,
-                Some(ShaderStageKind::Vertex | ShaderStageKind::Fragment)
-            ) || cli_compute_requires_naga(&data, is_raw_bc, &kname);
-            if route_to_naga || max_immediate_bytes > 0 {
-                let mut opts = CompileOptions {
-                    local_size_spec_id_base: if detected_stage == Some(ShaderStageKind::Compute) {
-                        caps.effective_local_size_spec_id_base()
-                    } else {
-                        0
-                    },
-                    function_constants: function_constants.clone(),
-                    max_immediate_bytes,
-                    ..Default::default()
-                };
-                if caps.max_workgroup_memory > 0 {
-                    opts.max_workgroup_memory = caps.max_workgroup_memory;
-                    opts.dynamic_threadgroup_bytes = opts
-                        .dynamic_threadgroup_bytes
-                        .min(caps.max_workgroup_memory);
-                }
-                let naga_res = if is_raw_bc {
-                    air2_naga::compile_bitcode_shader_to_spirv(&data, &kname, detected_stage, &opts)
-                } else {
-                    air2_naga::compile_metallib_shader_to_spirv(&data, &kname, detected_stage, &opts)
-                };
-                if route_to_naga {
-                    let compiled = naga_res.map_err(|e| e.to_string())?;
-                    let bytes = compiled.to_bytes();
-                    fs::write(&out_p, &bytes)
-                        .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
-                    println!(
-                        "compiled '{}' [{}] -> {} ({} bytes, {} words, group={}, bindings=0x{:x}, textures=0x{:x}, samplers=0x{:x}, colors=0x{:x}, imm={:?})",
-                        kname,
-                        compiled.stage.as_str(),
-                        out_p.display(),
-                        bytes.len(),
-                        compiled.words.len(),
-                        compiled.graphics.bind_group,
-                        compiled.binding_mask(),
-                        compiled.texture_mask(),
-                        compiled.sampler_mask(),
-                        compiled.graphics.color_output_mask(),
-                        compiled.immediate_buffer
-                    );
-                    return Ok(());
-                }
-                if let Ok(compiled) = naga_res {
-                    if compiled.immediate_buffer.is_some() {
-                        let bytes = compiled.to_bytes();
-                        fs::write(&out_p, &bytes)
-                            .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
-                        println!(
-                            "compiled '{}' [{}] -> {} ({} bytes, {} words, group={}, bindings=0x{:x}, textures=0x{:x}, samplers=0x{:x}, colors=0x{:x}, imm={:?})",
-                            kname,
-                            compiled.stage.as_str(),
-                            out_p.display(),
-                            bytes.len(),
-                            compiled.words.len(),
-                            compiled.graphics.bind_group,
-                            compiled.binding_mask(),
-                            compiled.texture_mask(),
-                            compiled.sampler_mask(),
-                            compiled.graphics.color_output_mask(),
-                            compiled.immediate_buffer
-                        );
-                        return Ok(());
-                    }
-                }
-            }
+    let cache_cfg = resolve_cache_config_from_env(cache_mode, cache_dir.as_deref())
+        .map_err(|e| e.to_string())?;
+    let disk_cache = DiskCache::open_or_bypass(cache_cfg);
 
-            #[cfg(feature = "llvm")]
-            {
-                let compiled = if is_raw_bc {
-                    air2_llvm::compile_bitcode_to_spirv(&data, &kname, &caps)
-                } else {
-                    air2_llvm::compile_metallib_to_spirv(&data, &kname, &caps)
-                }
-                .map_err(|e| e.to_string())?;
-                let bytes = compiled.to_bytes();
-                fs::write(&out_p, &bytes)
-                    .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
-                println!(
-                    "compiled '{}' -> {} ({} bytes, {} words, bindings=0x{:x}, readonly=0x{:x}, spec_id_base={})",
-                    kname,
-                    out_p.display(),
-                    bytes.len(),
-                    compiled.words.len(),
-                    compiled.binding_mask,
-                    compiled.readonly_mask,
-                    caps.effective_local_size_spec_id_base()
-                );
-                Ok(())
-            }
-            #[cfg(not(feature = "llvm"))]
-            {
-                let mut opts = CompileOptions {
-                    workgroup_size: workgroup,
-                    function_constants,
-                    local_size_spec_id_base: caps.effective_local_size_spec_id_base(),
-                    max_immediate_bytes,
-                    ..Default::default()
-                };
-                if caps.max_workgroup_memory > 0 {
-                    opts.max_workgroup_memory = caps.max_workgroup_memory;
-                    opts.dynamic_threadgroup_bytes = opts
-                        .dynamic_threadgroup_bytes
-                        .min(caps.max_workgroup_memory);
-                }
-                let compiled = if is_raw_bc {
-                    air2_naga::compile_bitcode_shader_to_spirv(&data, &kname, detected_stage, &opts)
-                } else {
-                    air2_naga::compile_metallib_shader_to_spirv(&data, &kname, detected_stage, &opts)
-                }
-                .map_err(|e| e.to_string())?;
-                let bytes = compiled.to_bytes();
-                fs::write(&out_p, &bytes)
-                    .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
-                println!(
-                    "compiled '{}' [{}] -> {} ({} bytes, {} words, group={}, bindings=0x{:x}, textures=0x{:x}, samplers=0x{:x})",
-                    kname,
-                    compiled.stage.as_str(),
-                    out_p.display(),
-                    bytes.len(),
-                    compiled.words.len(),
-                    compiled.graphics.bind_group,
-                    compiled.binding_mask(),
-                    compiled.texture_mask(),
-                    compiled.sampler_mask()
-                );
-                Ok(())
-            }
-        }
-        "wgsl" => {
-            let eff_tier = match wgsl_matrix_tier {
-                SubgroupMatrixTier::Auto if coop_fp16 || coop_fp32 => {
-                    SubgroupMatrixTier::SubgroupMatrix
-                }
-                other => other,
-            };
-            let mut opts = CompileOptions {
-                workgroup_size: workgroup,
-                function_constants,
-                matrix_tier: eff_tier,
-                max_immediate_bytes,
-                ..Default::default()
-            };
-            if caps.max_workgroup_memory > 0 {
-                opts.max_workgroup_memory = caps.max_workgroup_memory;
-                opts.dynamic_threadgroup_bytes = opts
-                    .dynamic_threadgroup_bytes
-                    .min(caps.max_workgroup_memory);
-            }
-            let compiled = if is_raw_bc {
-                air2_naga::compile_bitcode_kernel_to_wgsl(&data, &kname, &opts)
-            } else {
-                air2_naga::compile_metallib_shader_to_wgsl(&data, &kname, detected_stage, &opts)
-            }
-            .map_err(|e| e.to_string())?;
-            if let Some(out_p) = output_path {
-                fs::write(&out_p, compiled.wgsl.as_bytes())
-                    .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
-                println!(
-                    "compiled '{}' [{}] -> {} ({} bytes WGSL, tier={}, subgroups={}, group={}, bindings=0x{:x}, readonly=0x{:x}, textures=0x{:x}, samplers=0x{:x})",
-                    kname,
-                    compiled.stage.as_str(),
-                    out_p.display(),
-                    compiled.wgsl.len(),
-                    compiled.matrix_tier.as_str(),
-                    compiled.uses_subgroups,
-                    compiled.graphics.bind_group,
-                    compiled.binding_mask(),
-                    compiled.readonly_mask(),
-                    compiled.texture_mask(),
-                    compiled.sampler_mask()
-                );
-            } else {
-                print!("{}", compiled.wgsl);
-            }
-            Ok(())
-        }
-        "spirv-bda" | "spv-bda" => {
-            let out_p = output_path.ok_or_else(|| {
-                "binary SPIR-V BDA output requires -o <output.spv>".to_string()
-            })?;
-            let mut lopts =
-                air2_lower::AirLowerOptions::from_caps(&caps, air2_lower::PointerModel::Physical64);
-            lopts.workgroup_size = workgroup;
-            lopts.function_constants = function_constants;
-            let compiled = if is_raw_bc {
-                air2_spirv::compile_bitcode_to_spirv_bda_with_options(&data, &kname, &caps, &lopts)
-            } else {
-                air2_spirv::compile_metallib_to_spirv_bda_with_options(&data, &kname, &caps, &lopts)
-            }
-            .map_err(|e| e.to_string())?;
-            let bytes = compiled.to_bytes();
-            fs::write(&out_p, &bytes)
-                .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
-            println!(
-                "compiled '{}' [spirv-bda] -> {} ({} bytes, {} words, bindings=0x{:x}, readonly=0x{:x}, tg_slots={})",
-                kname,
-                out_p.display(),
-                bytes.len(),
-                compiled.words.len(),
-                compiled.binding_mask,
-                compiled.readonly_mask,
-                compiled.tg_slots.len()
-            );
-            Ok(())
-        }
-        "airn" => {
-            let out_p = output_path.ok_or_else(|| {
-                "binary AIRN output requires -o <output.airn>".to_string()
-            })?;
-            let mut lopts =
-                air2_lower::AirLowerOptions::from_caps(&caps, air2_lower::PointerModel::Physical64);
-            lopts.workgroup_size = workgroup;
-            lopts.function_constants = function_constants;
-            let compiled = if is_raw_bc {
-                air2_nir::compile_bitcode_to_airn_with_options(&data, &kname, &caps, &lopts)
-            } else {
-                air2_nir::compile_metallib_to_airn_with_options(&data, &kname, &caps, &lopts)
-            }
-            .map_err(|e| e.to_string())?;
-            fs::write(&out_p, &compiled.bytes)
-                .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
-            println!(
-                "compiled '{}' [airn] -> {} ({} bytes, bindings=0x{:x}, readonly=0x{:x}, tg_slots={})",
-                kname,
-                out_p.display(),
-                compiled.bytes.len(),
-                compiled.binding_mask,
-                compiled.readonly_mask,
-                compiled.tg_slots.len()
-            );
-            Ok(())
-        }
-        other => Err(format!(
-            "unsupported --target '{other}' (expected spirv, spirv-bda, airn, or wgsl)"
-        )),
+    let outcome = air2::compile_air_cached(
+        Some(&disk_cache),
+        &data,
+        None,
+        input_format,
+        target_id,
+        &kname,
+        &caps,
+        workgroup,
+        &function_constants,
+        &[],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let hit_tag = if outcome.cache_hit { " [cache-hit]" } else { "" };
+    let gi = &outcome.meta.info;
+    let stage_name = fn_type_name(gi.fn_type);
+
+    if let Some(out_p) = output_path {
+        fs::write(&out_p, &outcome.output.bytes)
+            .map_err(|e| format!("failed to write '{}': {e}", out_p.display()))?;
+        println!(
+            "compiled '{}' [{stage_name}]{hit_tag} -> {} ({} bytes, group={}, bindings=0x{:x}, readonly=0x{:x}, textures=0x{:x}, samplers=0x{:x}, colors=0x{:x}, tg_slots={}, imm=slot{}:{}B)",
+            kname,
+            out_p.display(),
+            outcome.output.bytes.len(),
+            gi.bind_group,
+            outcome.output.binding_mask,
+            outcome.output.readonly_mask,
+            gi.texture_mask,
+            gi.sampler_mask,
+            gi.color_output_mask,
+            gi.num_tg_slots,
+            gi.immediate_slot,
+            gi.immediate_size
+        );
+    } else {
+        let text = String::from_utf8(outcome.output.bytes)
+            .map_err(|_| "compiled WGSL output is not valid UTF-8".to_string())?;
+        print!("{text}");
     }
+    Ok(())
 }
 
 fn cmd_extract_archive(args: &[String]) -> Result<(), String> {
@@ -681,6 +519,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut iterations: usize = 20;
     let mut mode = "all".to_string();
     let mut profile = TargetProfile::VulkanGeneric;
+    let mut cache_mode: Option<CacheMode> = None;
+    let mut cache_dir: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -712,6 +552,34 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 profile = TargetProfile::from_name(pname)
                     .ok_or_else(|| format!("unknown profile '{pname}'"))?;
             }
+            "--air-cache" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --air-cache".to_string())?;
+                cache_mode = Some(
+                    CacheMode::parse_str(s)
+                        .ok_or_else(|| format!("invalid --air-cache '{s}' (expected off|ro|rw)"))?,
+                );
+            }
+            flag if flag.starts_with("--air-cache=") => {
+                let s = &flag["--air-cache=".len()..];
+                cache_mode = Some(
+                    CacheMode::parse_str(s)
+                        .ok_or_else(|| format!("invalid --air-cache '{s}' (expected off|ro|rw)"))?,
+                );
+            }
+            "--air-cache-dir" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --air-cache-dir".to_string())?;
+                cache_dir = Some(parse_cache_dir_arg(s)?);
+            }
+            flag if flag.starts_with("--air-cache-dir=") => {
+                let s = &flag["--air-cache-dir=".len()..];
+                cache_dir = Some(parse_cache_dir_arg(s)?);
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option '{flag}'"));
             }
@@ -735,13 +603,14 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .filter(|f| f.fn_type == METALLIB_FN_COMPUTE)
         .copied()
         .collect();
-    if compute_funcs.is_empty() {
-        return Err("metallib contains no compute kernels".to_string());
+    if archive.functions.is_empty() {
+        return Err("metallib contains no shader functions".to_string());
     }
 
     println!(
-        "air2 bench: {} ({} compute kernels, {} iterations)",
+        "air2 bench: {} ({} shaders, {} compute, {} iterations)",
         in_path.display(),
+        archive.functions.len(),
         compute_funcs.len(),
         iterations
     );
@@ -825,6 +694,131 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         {
             let _ = profile;
             println!("  [spirv]  skipped (built without llvm feature)");
+        }
+    }
+
+    let explicit_dir = cache_dir.is_some()
+        || env::var("KIDO_AIR_CACHE_DIR")
+            .ok()
+            .is_some_and(|s| !s.is_empty());
+    let mut cache_cfg = resolve_cache_config_from_env(cache_mode, cache_dir.as_deref())
+        .map_err(|e| e.to_string())?;
+    if cache_cfg.mode != CacheMode::Off {
+        struct BenchTempDir(Option<PathBuf>);
+        impl Drop for BenchTempDir {
+            fn drop(&mut self) {
+                if let Some(p) = &self.0 {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+        let mut _temp_guard = BenchTempDir(None);
+        if !explicit_dir && cache_cfg.mode == CacheMode::ReadWrite {
+            let isolated = env::temp_dir().join(format!(
+                "air2-bench-cache-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&isolated);
+            cache_cfg = CacheConfig::read_write(&isolated);
+            _temp_guard.0 = Some(isolated);
+        }
+        let disk_cache = DiskCache::open(cache_cfg).map_err(|e| e.to_string())?;
+        let caps = TargetCaps::from_profile(profile);
+        let wg_caps = TargetCaps::from_profile(TargetProfile::WebGpu);
+        let input_digest = hash_input_bytes(&data);
+        let empty_fc = BTreeMap::new();
+
+        let percentile_ms = |samples: &mut Vec<f64>, p: f64| -> f64 {
+            if samples.is_empty() {
+                return 0.0;
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((samples.len() - 1) as f64 * p).round() as usize;
+            samples[idx.min(samples.len() - 1)]
+        };
+
+        let run_cached_bench =
+            |label: &str, target_fmt: u32, target_caps: &TargetCaps| -> Result<(), String> {
+                let bytes_before = disk_cache.stats().bytes_written;
+                let mut cold_ms = Vec::new();
+                let mut warm_ms = Vec::new();
+                let mut ok_names: Vec<&str> = Vec::new();
+                for f in &archive.functions {
+                    let t0 = Instant::now();
+                    if let Ok(outcome) = air2::compile_air_cached(
+                        Some(&disk_cache),
+                        &data,
+                        Some(input_digest),
+                        INPUT_METALLIB,
+                        target_fmt,
+                        f.name,
+                        target_caps,
+                        DEF_WG_SIZE,
+                        &empty_fc,
+                        &[],
+                    ) {
+                        let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                        if !outcome.cache_hit {
+                            cold_ms.push(elapsed);
+                        }
+                        ok_names.push(f.name);
+                    }
+                }
+                for _ in 0..iterations {
+                    for &name in &ok_names {
+                        let t0 = Instant::now();
+                        let outcome = air2::compile_air_cached(
+                            Some(&disk_cache),
+                            &data,
+                            Some(input_digest),
+                            INPUT_METALLIB,
+                            target_fmt,
+                            name,
+                            target_caps,
+                            DEF_WG_SIZE,
+                            &empty_fc,
+                            &[],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if outcome.cache_hit {
+                            warm_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                }
+                let cold_p50 = percentile_ms(&mut cold_ms, 0.50);
+                let cold_p99 = percentile_ms(&mut cold_ms, 0.99);
+                let warm_p50 = percentile_ms(&mut warm_ms, 0.50);
+                let warm_p99 = percentile_ms(&mut warm_ms, 0.99);
+                let speedup = if warm_p50 > 0.0 && cold_p50 > 0.0 {
+                    cold_p50 / warm_p50
+                } else {
+                    0.0
+                };
+                let delta_bytes = disk_cache.stats().bytes_written.saturating_sub(bytes_before);
+                println!(
+                    "  [cache:{label:<9}] {} shaders cold p50={:.3}ms p99={:.3}ms | warm p50={:.3}ms p99={:.3}ms | speedup={:.1}x | disk={} B",
+                    ok_names.len(),
+                    cold_p50,
+                    cold_p99,
+                    warm_p50,
+                    warm_p99,
+                    speedup,
+                    delta_bytes
+                );
+                Ok(())
+            };
+
+        if mode == "spirv" || mode == "all" {
+            run_cached_bench("spirv", TARGET_SPIRV, &caps)?;
+        }
+        if mode == "wgsl" || mode == "all" {
+            run_cached_bench("wgsl", TARGET_WGSL, &wg_caps)?;
+        }
+        if mode == "spirv-bda" || mode == "spv-bda" {
+            run_cached_bench("spirv-bda", TARGET_SPIRV_BDA, &caps)?;
+        }
+        if mode == "airn" {
+            run_cached_bench("airn", TARGET_AIRN, &caps)?;
         }
     }
 
