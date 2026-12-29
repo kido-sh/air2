@@ -13,15 +13,19 @@ pub mod graphics_prescan;
 pub mod i64_liveness;
 pub mod inline;
 pub mod lir;
+pub(crate) mod lir_const;
 pub mod lir_graphics;
 pub(crate) mod lir_inst;
 pub(crate) mod lir_intrinsics;
 pub mod lir_lower;
+pub mod lir_matrix;
+pub mod lir_ray;
 pub(crate) mod lir_types;
 pub mod prescan;
 pub mod ptr_prov;
 pub mod push_ssbo;
 pub mod tg_slots;
+pub mod vft_inline;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +69,8 @@ pub use lir_graphics::{
     LirTexQueryKind, LirTextureMeta, LirVaryingInfo, LirVertexInputInfo,
 };
 pub use lir_lower::lower_air_to_lir;
+pub use lir_matrix::LirMatrixLayout;
+pub use lir_ray::{LirRayQueryField, MAX_RAY_QUERIES_PER_SHADER};
 pub use prescan::{
     analyze_immediate_candidates, analyze_storage_elem_kinds, collect_agg_ptr_paths,
     is_coalesced_subword_vector, prescan_memory_usage, propagate_agg_and_alloca_ptr_parents,
@@ -75,4 +81,8 @@ pub use push_ssbo::classify_push_ssbo_and_flags;
 pub use tg_slots::{
     infer_tg_slot_elem_layout, inspect_air_dynamic_tg_slots, inspect_dynamic_tg_slots,
     inspect_input_dynamic_tg_slots, resolved_dyn_tg_alloc_bytes,
+};
+pub use vft_inline::{
+    check_module_lir_node_budget, count_module_lir_nodes, expand_closed_vft_dispatches,
+    MAX_VFT_EXPANDED_INSTS, MAX_VFT_EXPANSIONS, MAX_VFT_LIR_NODES,
 };

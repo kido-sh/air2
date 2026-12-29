@@ -16,12 +16,13 @@ use air2_lower::{
     LirValId, LocalId, PtrSpace, RootId, StorageElemKind,
 };
 
-use crate::emit_helpers::spv_inst_def_id;
 use crate::graphics::StageOutputPlan;
-use crate::helpers::HelperSpecKey;
+use crate::guest_va::func_uses_guest_va;
+use crate::helpers::{spv_inst_def_id, HelperSpecKey};
 use crate::ops_ext::serialize_lir_const_words;
 use crate::push_ssbo::declare_push_ssbo_var;
-use crate::root_block::{LoadedPushRoot, RootPushBlock};
+use crate::ray_query::{declare_accel_structs, RayQuerySlot};
+use crate::root_block::{LoadedPushRoot, LoadedVaDir, RootPushBlock};
 use crate::spv::{
     push_inst, Id, SpvBuilder, BI_WORKGROUP_SIZE, DEC_BUILTIN, EXEC_MODE_EARLY_FRAGMENT_TESTS,
     EXEC_MODE_ORIGIN_UPPER_LEFT, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GLCOMPUTE, EXEC_MODEL_VERTEX,
@@ -79,6 +80,9 @@ pub(crate) enum SpvPtrVal {
     Sampler {
         var_id: Id,
         samp_idx: u32,
+    },
+    AccelStruct {
+        var_id: Id,
     },
     Null,
 }
@@ -146,6 +150,9 @@ pub(crate) struct FuncEmitCtx<'a> {
     pub(crate) options: &'a AirLowerOptions,
     pub(crate) root_push: RootPushBlock,
     pub(crate) loaded_root: LoadedPushRoot,
+    pub(crate) loaded_va_dir: Option<LoadedVaDir>,
+    pub(crate) va_resolver_fn: Option<(Id, Id)>,
+    pub(crate) guest_va_cache: HashMap<Id, (u32, SpvPtrVal)>,
     pub(crate) dyn_tg_var: Option<Id>,
     pub(crate) dyn_tg_total_words: Option<Id>,
     pub(crate) dyn_tg_total_bytes: Option<Id>,
@@ -166,6 +173,7 @@ pub(crate) struct FuncEmitCtx<'a> {
     pub(crate) next_scope_id: u32,
     pub(crate) phi_slots: HashMap<LirValId, PhiSlot>,
     pub(crate) local_vars: HashMap<LocalId, (Id, u32)>,
+    pub(crate) ray_query_vars: HashMap<LocalId, RayQuerySlot>,
     pub(crate) global_ptrs: HashMap<RootId, SpvPtrVal>,
     pub(crate) module_global_val_ptrs: HashMap<LirValId, SpvPtrVal>,
     pub(crate) root_resource_ptrs: HashMap<RootId, SpvPtrVal>,
@@ -239,8 +247,14 @@ pub fn emit_spirv_bda_module(
     // PushConstant Root Block descriptor (offset 0 Compute/Vertex, offset 16 Fragment).
     let root_push = RootPushBlock::declare_for_stage(&mut b, program.stage);
 
-    // Declare Set 2 textures and samplers.
-    let (textures, samplers, root_resource_ptrs) = declare_textures_and_samplers(&mut b, program, caps);
+    // Declare Set 2 textures/samplers and Set 3 acceleration structures.
+    let (textures, samplers, mut root_resource_ptrs) = declare_textures_and_samplers(&mut b, program, caps);
+    if !program.graphics.accel_structs.is_empty() && !caps.has_ray_query {
+        return Err(AirError::Unsupported(
+            "acceleration_structure bindings require caps.has_ray_query".to_string(),
+        ));
+    }
+    declare_accel_structs(&mut b, program, &mut root_resource_ptrs);
 
     // Dynamic threadgroup shared memory pool (single workgroup u32 array sized by power-of-two SpecId).
     let (dyn_tg_var, dyn_tg_total_words, dyn_tg_default_bytes) = if !program.tg_slots.is_empty() {
@@ -350,6 +364,9 @@ pub fn emit_spirv_bda_module(
         options,
         root_push,
         loaded_root,
+        loaded_va_dir: None,
+        va_resolver_fn: None,
+        guest_va_cache: HashMap::new(),
         dyn_tg_var,
         dyn_tg_total_words,
         dyn_tg_total_bytes,
@@ -368,6 +385,7 @@ pub fn emit_spirv_bda_module(
         next_scope_id: 1,
         phi_slots: HashMap::new(),
         local_vars: HashMap::new(),
+        ray_query_vars: HashMap::new(),
         global_ptrs,
         module_global_val_ptrs,
         root_resource_ptrs,
@@ -384,6 +402,15 @@ pub fn emit_spirv_bda_module(
     };
 
     ctx.stage_outputs = ctx.setup_stage_outputs(program, entry_func, entry_fn_id)?;
+    if func_uses_guest_va(entry_func) {
+        ctx.loaded_va_dir = Some(ctx.root_push.emit_load_va_table_dir(
+            ctx.b,
+            &mut ctx.vars,
+            &mut ctx.body,
+            ctx.loaded_root,
+            program.stage,
+        ));
+    }
 
     // Seed entry parameters (builtins, stage I/O, textures/samplers, buffers, dynamic TG slots).
     for param in &entry_func.params {
@@ -518,9 +545,10 @@ pub fn emit_spirv_bda_module(
         }
     }
 
-    // Pre-register function-local allocas, PHI slots, shared tagged pointer pool, and escaped spill vars.
+    // Pre-register function-local allocas, ray queries, PHI slots, shared tagged pointer pool, and escaped spill vars.
     let push_ssbo_phis = ctx.find_push_ssbo_phis(&entry_func.blocks);
     ctx.preallocate_allocas_and_phis(&entry_func.blocks, &push_ssbo_phis)?;
+    ctx.preallocate_ray_queries(&entry_func.blocks)?;
     ctx.populate_shared_tagged_ptr_pool();
     ctx.preallocate_escaped_val_vars(&entry_func.blocks)?;
 
@@ -619,9 +647,10 @@ impl<'a> FuncEmitCtx<'a> {
                 Ok(id)
             }
             LirType::Ptr { .. } => Ok(self.b.ty_u64()),
-            LirType::Matrix8x8 { .. } => Err(AirError::Unsupported(
-                "8x8 matrix value is not yet lowered by direct SPIR-V BDA".to_string(),
-            )),
+            LirType::Matrix8x8 { .. } => {
+                let ty_f32 = self.b.ty_f32();
+                Ok(self.b.ty_vec(ty_f32, 2))
+            }
         }
     }
 
@@ -725,6 +754,12 @@ impl<'a> FuncEmitCtx<'a> {
                     self.ptr_map.insert(*result, p);
                     return Ok(());
                 }
+                if *op == air2_lower::LirCastOp::IntToPtr {
+                    return self.emit_int_to_ptr_cast(*result, ty, *operand);
+                }
+                if *op == air2_lower::LirCastOp::PtrToInt {
+                    return self.emit_ptr_to_int_cast(*result, ty, *operand);
+                }
                 let src_ty = self.type_of_val(*operand);
                 let o = self.eval_val(*operand)?;
                 let v = self.emit_cast(ty, &src_ty, *op, o)?;
@@ -801,6 +836,15 @@ impl<'a> FuncEmitCtx<'a> {
                 let p = self.resolve_lir_ptr(ptr)?;
                 let v = self.emit_load(&p, ty, *align, ptr.align_mul, *atomic)?;
                 self.val_map.insert(*result, v);
+                if matches!(
+                    ty,
+                    LirType::Ptr {
+                        space: PtrSpace::Device | PtrSpace::Constant
+                    }
+                ) {
+                    let bp = self.resolve_guest_va_cached(v)?;
+                    self.ptr_map.insert(*result, bp);
+                }
                 Ok(())
             }
             LirInst::Store {
@@ -1417,6 +1461,18 @@ impl<'a> FuncEmitCtx<'a> {
                 callee_idx,
                 args,
             } => self.emit_helper_call(*callee_idx, *result, ty, args),
+            LirInst::VftCall { .. } => Err(AirError::Unsupported(
+                "unexpanded VftCall reached direct SPIR-V BDA emitter".to_string(),
+            )),
+            LirInst::RayQueryInit { .. }
+            | LirInst::RayQueryProceed { .. }
+            | LirInst::RayQueryConfirm { .. }
+            | LirInst::RayQueryTerminate { .. }
+            | LirInst::RayQueryGet { .. } => self.emit_ray_query_inst(inst),
+            LirInst::MatrixFill { .. }
+            | LirInst::MatrixLoad { .. }
+            | LirInst::MatrixStore { .. }
+            | LirInst::MatrixMad { .. } => self.emit_matrix_inst(inst),
         }
     }
 }

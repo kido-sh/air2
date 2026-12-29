@@ -1340,12 +1340,22 @@ impl<'a> FuncEncCtx<'a> {
             }
             LirInst::Discard
             | LirInst::Call { .. }
+            | LirInst::VftCall { .. }
             | LirInst::Derivative { .. }
             | LirInst::TexSample { .. }
             | LirInst::TexRead { .. }
             | LirInst::TexWrite { .. }
             | LirInst::TexQuery { .. }
-            | LirInst::SaturatingCast { .. } => Err(AirError::Unsupported(format!(
+            | LirInst::SaturatingCast { .. }
+            | LirInst::RayQueryInit { .. }
+            | LirInst::RayQueryProceed { .. }
+            | LirInst::RayQueryConfirm { .. }
+            | LirInst::RayQueryTerminate { .. }
+            | LirInst::RayQueryGet { .. }
+            | LirInst::MatrixFill { .. }
+            | LirInst::MatrixLoad { .. }
+            | LirInst::MatrixStore { .. }
+            | LirInst::MatrixMad { .. } => Err(AirError::Unsupported(format!(
                 "instruction {inst:?} is unsupported in AIRN v1 compute"
             ))),
         }

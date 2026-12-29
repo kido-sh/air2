@@ -1110,6 +1110,7 @@ impl<'a> FuncEmitCtx<'a> {
             | SpvPtrVal::PushSsbo { .. }
             | SpvPtrVal::Texture { .. }
             | SpvPtrVal::Sampler { .. }
+            | SpvPtrVal::AccelStruct { .. }
             | SpvPtrVal::Null => {}
         }
 
@@ -1208,6 +1209,7 @@ impl<'a> FuncEmitCtx<'a> {
             | SpvPtrVal::PushSsbo { .. }
             | SpvPtrVal::Texture { .. }
             | SpvPtrVal::Sampler { .. }
+            | SpvPtrVal::AccelStruct { .. }
             | SpvPtrVal::Null => {}
         }
         Ok(())
@@ -1376,7 +1378,10 @@ impl<'a> FuncEmitCtx<'a> {
             | SpvPtrVal::PrivateConst { offset, .. }
             | SpvPtrVal::Local { offset, .. }
             | SpvPtrVal::Tagged { offset, .. } => offset,
-            SpvPtrVal::Null | SpvPtrVal::Texture { .. } | SpvPtrVal::Sampler { .. } => {
+            SpvPtrVal::Null
+            | SpvPtrVal::Texture { .. }
+            | SpvPtrVal::Sampler { .. }
+            | SpvPtrVal::AccelStruct { .. } => {
                 self.b.const_u32(0)
             }
         }

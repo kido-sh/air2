@@ -200,6 +200,7 @@ impl<'a> FuncEmitCtx<'a> {
             | SpvPtrVal::PushSsbo { .. }
             | SpvPtrVal::Texture { .. }
             | SpvPtrVal::Sampler { .. }
+            | SpvPtrVal::AccelStruct { .. }
             | SpvPtrVal::Null => {
                 return Ok(self.b.const_null(spv_ty));
             }
@@ -650,6 +651,7 @@ impl<'a> FuncEmitCtx<'a> {
             | SpvPtrVal::PushSsbo { .. }
             | SpvPtrVal::Texture { .. }
             | SpvPtrVal::Sampler { .. }
+            | SpvPtrVal::AccelStruct { .. }
             | SpvPtrVal::Null => {}
         }
         Ok(())

@@ -20,19 +20,21 @@ use crate::lir::{
     LirPtr, LirType, LirUnOp, LirValId, LocalId, PointerModel, PtrAccess, PtrRoot, PtrSpace,
 };
 use crate::lir_lower::{LirLowerState, PtrMetaMap, TrackedPtrMeta};
+use crate::lir_ray::{try_lower_ray_call, try_lower_ray_extract, RayLowerState};
 use crate::lir_types::{map_binop, map_cast, map_cmp, parse_subgroup_op};
 
 fn propagate_func_ptr_meta(
     state: &mut LirLowerState<'_>,
     func: &AirFunction,
     seed: &PtrMetaMap,
-) -> Result<(PtrMetaMap, HashMap<ValueId, LocalId>), AirError> {
+) -> Result<(PtrMetaMap, HashMap<ValueId, LocalId>, u32, u32), AirError> {
     let mut meta = seed.clone();
     let mut agg_meta: HashMap<(ValueId, Vec<u32>), TrackedPtrMeta> = HashMap::new();
     let mut poisoned: BTreeSet<ValueId> = BTreeSet::new();
     let mut trackable_ptr_defs: BTreeSet<ValueId> = BTreeSet::new();
     let mut alloca_locals = HashMap::new();
     let mut next_local = 0u32;
+    let mut ray_query_count = 0u32;
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst {
@@ -74,10 +76,33 @@ fn propagate_func_ptr_meta(
                     callee,
                     ..
                 } if callee_name(state.air, func, *callee).is_some_and(|n| {
+                    n.starts_with("air.allocate_intersection_query")
+                }) =>
+                {
+                    let lid = LocalId(next_local);
+                    next_local += 1;
+                    ray_query_count += 1;
+                    trackable_ptr_defs.insert(*res);
+                    meta.insert(
+                        *res,
+                        TrackedPtrMeta {
+                            space: PtrSpace::RayQuery,
+                            root: PtrRoot::Local(lid),
+                            access: PtrAccess::ReadWrite,
+                            const_offset: Some(0),
+                        },
+                    );
+                }
+                AirInst::Call {
+                    result: Some(res),
+                    callee,
+                    ..
+                } if callee_name(state.air, func, *callee).is_some_and(|n| {
                     n == "air.get_read_sampler"
                         || n.starts_with("air.get_read_sampler.")
                         || n.starts_with("air.get_null_texture_")
                         || n.starts_with("air.get_null_depth_")
+                        || n == "air.get_null_intersection_function_table"
                 }) =>
                 {
                     trackable_ptr_defs.insert(*res);
@@ -337,7 +362,7 @@ fn propagate_func_ptr_meta(
             "pointer provenance fixpoint did not converge in canonical LIR".to_string(),
         ));
     }
-    Ok((meta, alloca_locals))
+    Ok((meta, alloca_locals, next_local, ray_query_count))
 }
 
 fn resolve_ptr_val_meta(
@@ -525,6 +550,8 @@ fn lower_block_insts(
     alloca_locals: &HashMap<ValueId, LocalId>,
     fn_index_map: &HashMap<usize, usize>,
     fn_consts: &mut BTreeMap<LirValId, (LirType, LirConst)>,
+    ray: &mut RayLowerState,
+    next_synth_block: &mut BlockId,
 ) -> Result<LirBlock, AirError> {
     let mut insts = Vec::new();
     for inst in &func.blocks[bi].insts {
@@ -777,6 +804,9 @@ fn lower_block_insts(
                 agg,
                 indices,
             } => {
+                if try_lower_ray_extract(state, ray, *result, *ty, *agg, indices, &mut insts)? {
+                    continue;
+                }
                 state.record_operand_const(func, *agg, fn_consts)?;
                 LirInst::ExtractValue {
                     result: LirValId(*result as u32),
@@ -864,6 +894,33 @@ fn lower_block_insts(
                         LirBarrierFlags::Const(0)
                     };
                     LirInst::Barrier { scope, flags }
+                } else if try_lower_ray_call(
+                    state,
+                    func,
+                    ray,
+                    cname,
+                    *result,
+                    *ty,
+                    args,
+                    ptr_align4,
+                    ptr_meta,
+                    fn_consts,
+                    next_synth_block,
+                    &mut insts,
+                )? {
+                    continue;
+                } else if let Some(mat_inst) = crate::lir_matrix::try_lower_matrix_call(
+                    state,
+                    func,
+                    cname,
+                    *result,
+                    *ty,
+                    args,
+                    ptr_align4,
+                    ptr_meta,
+                    fn_consts,
+                )? {
+                    mat_inst
                 } else if let Some(gfx_inst) = crate::lir_graphics::try_lower_graphics_call(
                     state,
                     func,
@@ -954,6 +1011,7 @@ fn lower_structured_nodes(
     alloca_locals: &HashMap<ValueId, LocalId>,
     fn_index_map: &HashMap<usize, usize>,
     fn_consts: &mut BTreeMap<LirValId, (LirType, LirConst)>,
+    ray: &mut RayLowerState,
     next_synth_block: &mut BlockId,
     out: &mut Vec<LirBlock>,
 ) -> Result<(), AirError> {
@@ -978,6 +1036,8 @@ fn lower_structured_nodes(
                     alloca_locals,
                     fn_index_map,
                     fn_consts,
+                    ray,
+                    next_synth_block,
                 )?);
             }
             StructuredNode::If {
@@ -998,6 +1058,7 @@ fn lower_structured_nodes(
                     alloca_locals,
                     fn_index_map,
                     fn_consts,
+                    ray,
                     next_synth_block,
                     &mut then_blocks,
                 )?;
@@ -1010,6 +1071,7 @@ fn lower_structured_nodes(
                     alloca_locals,
                     fn_index_map,
                     fn_consts,
+                    ray,
                     next_synth_block,
                     &mut else_blocks,
                 )?;
@@ -1042,6 +1104,7 @@ fn lower_structured_nodes(
                         alloca_locals,
                         fn_index_map,
                         fn_consts,
+                        ray,
                         next_synth_block,
                         &mut cblocks,
                     )?;
@@ -1057,6 +1120,7 @@ fn lower_structured_nodes(
                     alloca_locals,
                     fn_index_map,
                     fn_consts,
+                    ray,
                     next_synth_block,
                     &mut default_blocks,
                 )?;
@@ -1082,6 +1146,7 @@ fn lower_structured_nodes(
                     alloca_locals,
                     fn_index_map,
                     fn_consts,
+                    ray,
                     next_synth_block,
                     &mut loop_blocks,
                 )?;
@@ -1181,8 +1246,14 @@ pub(crate) fn build_lir_func(
     ptr_align4: &BTreeSet<ValueId>,
     seed_ptr_meta: &PtrMetaMap,
     fn_index_map: &HashMap<usize, usize>,
+    has_ray_query: bool,
 ) -> Result<LirFunc, AirError> {
-    let (ptr_meta, alloca_locals) = propagate_func_ptr_meta(state, func, seed_ptr_meta)?;
+    let (ptr_meta, alloca_locals, next_local, ray_query_count) =
+        propagate_func_ptr_meta(state, func, seed_ptr_meta)?;
+    let synth_val_base = (func.arg_value_base + func.local_values.len())
+        .max(state.air.module_values.len()) as u32
+        + 1024;
+    let mut ray = RayLowerState::new(has_ray_query, next_local, ray_query_count, synth_val_base)?;
     let cfg = CfgInfo::analyze(func)?;
     let tree = cfg.structurize(func);
     let mut blocks = Vec::new();
@@ -1197,6 +1268,7 @@ pub(crate) fn build_lir_func(
         &alloca_locals,
         fn_index_map,
         &mut fn_consts,
+        &mut ray,
         &mut next_synth_block,
         &mut blocks,
     )?;

@@ -16,6 +16,7 @@ use air2_lower::{
 
 use crate::emit::{FuncEmitCtx, PhiSlot, SpvPtrVal};
 use crate::graphics::StageOutputPlan;
+use crate::guest_va::func_uses_guest_va;
 use crate::root_block::{LoadedPushRoot, RootPushBlock};
 use crate::spv::{
     push_inst, Id, SpvBuilder, OP_FUNCTION, OP_FUNCTION_CALL, OP_FUNCTION_END,
@@ -75,6 +76,7 @@ impl<'a> FuncEmitCtx<'a> {
         options: &'a AirLowerOptions,
         root_push: RootPushBlock,
         loaded_root: LoadedPushRoot,
+        va_resolver_fn: Option<(Id, Id)>,
         dyn_tg_var: Option<Id>,
         dyn_tg_total_words: Option<Id>,
         dyn_tg_total_bytes: Option<Id>,
@@ -101,6 +103,9 @@ impl<'a> FuncEmitCtx<'a> {
             options,
             root_push,
             loaded_root,
+            loaded_va_dir: None,
+            va_resolver_fn,
+            guest_va_cache: HashMap::new(),
             dyn_tg_var,
             dyn_tg_total_words,
             dyn_tg_total_bytes,
@@ -119,6 +124,7 @@ impl<'a> FuncEmitCtx<'a> {
             next_scope_id: 1,
             phi_slots: HashMap::new(),
             local_vars: HashMap::new(),
+            ray_query_vars: HashMap::new(),
             global_ptrs,
             module_global_val_ptrs,
             root_resource_ptrs,
@@ -573,6 +579,12 @@ impl<'a> FuncEmitCtx<'a> {
                     SpvPtrVal::Sampler { var_id, samp_idx } => {
                         arg_specs.push(HelperArgSpec::Sampler { var_id, samp_idx });
                     }
+                    SpvPtrVal::AccelStruct { .. } => {
+                        return Err(AirError::Unsupported(
+                            "passing acceleration_structure to outlined helper is unsupported"
+                                .to_string(),
+                        ));
+                    }
                     SpvPtrVal::Null => {
                         arg_specs.push(HelperArgSpec::Null);
                     }
@@ -842,6 +854,7 @@ impl<'a> FuncEmitCtx<'a> {
             self.options,
             self.root_push,
             self.loaded_root,
+            self.va_resolver_fn,
             self.dyn_tg_var,
             self.dyn_tg_total_words,
             self.dyn_tg_total_bytes,
@@ -863,9 +876,21 @@ impl<'a> FuncEmitCtx<'a> {
         if !inherited_tagged.is_empty() {
             h_ctx.tagged_ptr_sets = inherited_tagged;
         }
+        if func_uses_guest_va(callee_fn) {
+            let h_root = h_ctx.root_push.emit_load_push_root(h_ctx.b, &mut h_ctx.body);
+            h_ctx.loaded_root = h_root;
+            h_ctx.loaded_va_dir = Some(h_ctx.root_push.emit_load_va_table_dir(
+                h_ctx.b,
+                &mut h_ctx.vars,
+                &mut h_ctx.body,
+                h_root,
+                h_ctx.stage,
+            ));
+        }
 
         let push_ssbo_phis = h_ctx.find_push_ssbo_phis(&callee_fn.blocks);
         h_ctx.preallocate_allocas_and_phis(&callee_fn.blocks, &push_ssbo_phis)?;
+        h_ctx.preallocate_ray_queries(&callee_fn.blocks)?;
         h_ctx.populate_shared_tagged_ptr_pool();
         h_ctx.preallocate_escaped_val_vars(&callee_fn.blocks)?;
         h_ctx.emit_blocks(&callee_fn.blocks)?;
@@ -882,12 +907,14 @@ impl<'a> FuncEmitCtx<'a> {
         let new_builtins = h_ctx.builtin_vars;
         let new_fcs = h_ctx.fc_spec_ids;
         let new_helpers = h_ctx.emitted_helpers;
+        let new_va_resolver = h_ctx.va_resolver_fn;
         let h_vars = h_ctx.vars;
         let h_body = h_ctx.body;
 
         self.builtin_vars = new_builtins;
         self.fc_spec_ids = new_fcs;
         self.emitted_helpers = new_helpers;
+        self.va_resolver_fn = new_va_resolver;
 
         let entry_lbl = self.b.alloc_id();
         let mut fn_words =
@@ -901,5 +928,270 @@ impl<'a> FuncEmitCtx<'a> {
         self.b.append_function_words(&fn_words);
 
         Ok(fn_id)
+    }
+}
+
+pub(crate) fn spv_inst_def_val(
+    inst: &LirInst,
+    known: &HashMap<LirValId, (u32, LirType)>,
+) -> Option<(LirValId, LirType)> {
+    match inst {
+        LirInst::Const { result, ty, .. }
+        | LirInst::BinOp { result, ty, .. }
+        | LirInst::UnOp { result, ty, .. }
+        | LirInst::Cast { result, ty, .. }
+        | LirInst::SaturatingCast { result, ty, .. }
+        | LirInst::Select { result, ty, .. }
+        | LirInst::Load { result, ty, .. }
+        | LirInst::AtomicRmw { result, ty, .. }
+        | LirInst::MathOp { result, ty, .. }
+        | LirInst::ReadBuiltin { result, ty, .. }
+        | LirInst::ReadFuncConst { result, ty, .. }
+        | LirInst::Derivative { result, ty, .. }
+        | LirInst::TexQuery { result, ty, .. }
+        | LirInst::RayQueryGet { result, ty, .. }
+        | LirInst::MatrixFill { result, ty, .. }
+        | LirInst::MatrixLoad { result, ty, .. }
+        | LirInst::MatrixMad { result, ty, .. }
+        | LirInst::ExtractElement { result, ty, .. }
+        | LirInst::InsertElement { result, ty, .. }
+        | LirInst::ShuffleVector { result, ty, .. }
+        | LirInst::ExtractValue { result, ty, .. }
+        | LirInst::InsertValue { result, ty, .. }
+        | LirInst::Freeze { result, ty, .. } => Some((*result, ty.clone())),
+        LirInst::AtomicCas { result, .. } => Some((
+            *result,
+            LirType::Int {
+                bits: 32,
+                signed: false,
+            },
+        )),
+        LirInst::RayQueryProceed { result, .. } => Some((*result, LirType::Bool)),
+        LirInst::Cmp { result, lhs, .. } => {
+            let ty = match known.get(lhs) {
+                Some((_, LirType::Vec { len, .. })) => LirType::Vec {
+                    elem: std::sync::Arc::new(LirType::Bool),
+                    len: *len,
+                },
+                _ => LirType::Bool,
+            };
+            Some((*result, ty))
+        }
+        LirInst::SubgroupOp {
+            result: Some(r),
+            ty,
+            ..
+        }
+        | LirInst::TexSample {
+            result: Some(r),
+            ty,
+            ..
+        }
+        | LirInst::TexRead {
+            result: Some(r),
+            ty,
+            ..
+        }
+        | LirInst::Call {
+            result: Some(r),
+            ty,
+            ..
+        } => Some((*r, ty.clone())),
+        _ => None,
+    }
+}
+
+pub(crate) fn spv_inst_def_id(inst: &LirInst) -> Option<LirValId> {
+    match inst {
+        LirInst::Const { result, .. }
+        | LirInst::BinOp { result, .. }
+        | LirInst::UnOp { result, .. }
+        | LirInst::Cast { result, .. }
+        | LirInst::SaturatingCast { result, .. }
+        | LirInst::Select { result, .. }
+        | LirInst::Load { result, .. }
+        | LirInst::AtomicRmw { result, .. }
+        | LirInst::MathOp { result, .. }
+        | LirInst::ReadBuiltin { result, .. }
+        | LirInst::ReadFuncConst { result, .. }
+        | LirInst::Derivative { result, .. }
+        | LirInst::TexQuery { result, .. }
+        | LirInst::RayQueryProceed { result, .. }
+        | LirInst::RayQueryGet { result, .. }
+        | LirInst::MatrixFill { result, .. }
+        | LirInst::MatrixLoad { result, .. }
+        | LirInst::MatrixMad { result, .. }
+        | LirInst::ExtractElement { result, .. }
+        | LirInst::InsertElement { result, .. }
+        | LirInst::ShuffleVector { result, .. }
+        | LirInst::ExtractValue { result, .. }
+        | LirInst::InsertValue { result, .. }
+        | LirInst::Freeze { result, .. }
+        | LirInst::AtomicCas { result, .. }
+        | LirInst::Cmp { result, .. } => Some(*result),
+        LirInst::SubgroupOp { result: Some(r), .. }
+        | LirInst::TexSample { result: Some(r), .. }
+        | LirInst::TexRead { result: Some(r), .. }
+        | LirInst::Call { result: Some(r), .. } => Some(*r),
+        _ => None,
+    }
+}
+
+pub(crate) fn spv_collect_uses(inst: &LirInst, out: &mut Vec<LirValId>) {
+    match inst {
+        LirInst::BinOp { lhs, rhs, .. } | LirInst::Cmp { lhs, rhs, .. } => {
+            out.push(*lhs);
+            out.push(*rhs);
+        }
+        LirInst::UnOp { operand, .. }
+        | LirInst::Cast { operand, .. }
+        | LirInst::SaturatingCast { operand, .. }
+        | LirInst::Derivative { val: operand, .. }
+        | LirInst::MatrixFill { scalar: operand, .. } => out.push(*operand),
+        LirInst::MatrixLoad { layout, .. } => collect_matrix_layout_uses(*layout, out),
+        LirInst::MatrixStore { mat, layout, .. } => {
+            out.push(*mat);
+            collect_matrix_layout_uses(*layout, out);
+        }
+        LirInst::MatrixMad { a, b, c, .. } => {
+            out.push(*a);
+            out.push(*b);
+            if let Some(cv) = c {
+                out.push(*cv);
+            }
+        }
+        LirInst::TexSample {
+            coord,
+            array_index,
+            depth_ref,
+            lod,
+            ..
+        } => {
+            out.push(*coord);
+            if let Some(a) = array_index {
+                out.push(*a);
+            }
+            if let Some(d) = depth_ref {
+                out.push(*d);
+            }
+            match lod {
+                air2_lower::LirSampleLod::Explicit(v) | air2_lower::LirSampleLod::Bias(v) => {
+                    out.push(*v)
+                }
+                air2_lower::LirSampleLod::Grad { ddx, ddy } => {
+                    out.push(*ddx);
+                    out.push(*ddy);
+                }
+                _ => {}
+            }
+        }
+        LirInst::TexRead {
+            coord,
+            array_index,
+            lod,
+            sample,
+            ..
+        } => {
+            out.push(*coord);
+            if let Some(a) = array_index {
+                out.push(*a);
+            }
+            if let Some(l) = lod {
+                out.push(*l);
+            }
+            if let Some(s) = sample {
+                out.push(*s);
+            }
+        }
+        LirInst::TexWrite {
+            coord,
+            array_index,
+            val,
+            ..
+        } => {
+            out.push(*coord);
+            if let Some(a) = array_index {
+                out.push(*a);
+            }
+            out.push(*val);
+        }
+        LirInst::TexQuery { lod: Some(l), .. } => out.push(*l),
+        LirInst::Call { args, .. } => out.extend_from_slice(args),
+        LirInst::RayQueryInit {
+            flags,
+            cull_mask,
+            tmin,
+            tmax,
+            origin,
+            dir,
+            ..
+        } => {
+            out.extend_from_slice(&[*flags, *cull_mask, *tmin, *tmax, *origin, *dir]);
+        }
+        LirInst::Select {
+            cond,
+            true_val,
+            false_val,
+            ..
+        } => {
+            out.push(*cond);
+            out.push(*true_val);
+            out.push(*false_val);
+        }
+        LirInst::Store { val, .. } | LirInst::AtomicRmw { val, .. } => out.push(*val),
+        LirInst::AtomicCas { desired, .. } => out.push(*desired),
+        LirInst::MemSet { byte_val, .. } => out.push(*byte_val),
+        LirInst::MathOp { args, .. } | LirInst::SubgroupOp { args, .. } => {
+            out.extend_from_slice(args)
+        }
+        LirInst::Gep { indices, .. } => out.extend_from_slice(indices),
+        LirInst::ExtractElement { vec, index, .. } => {
+            out.push(*vec);
+            out.push(*index);
+        }
+        LirInst::InsertElement {
+            vec, elem, index, ..
+        } => {
+            out.push(*vec);
+            out.push(*elem);
+            out.push(*index);
+        }
+        LirInst::ShuffleVector { v1, v2, mask, .. } => {
+            out.push(*v1);
+            out.push(*v2);
+            out.push(*mask);
+        }
+        LirInst::ExtractValue { agg, .. } => out.push(*agg),
+        LirInst::InsertValue { agg, elem, .. } => {
+            out.push(*agg);
+            out.push(*elem);
+        }
+        LirInst::Freeze { val, .. } => out.push(*val),
+        LirInst::PhiCopy { src, .. } => out.push(*src),
+        LirInst::If { cond, .. } | LirInst::Switch { cond, .. } => out.push(*cond),
+        LirInst::Return { val: Some(v) } => out.push(*v),
+        _ => {}
+    }
+}
+
+fn collect_matrix_layout_uses(layout: air2_lower::LirMatrixLayout, out: &mut Vec<LirValId>) {
+    match layout {
+        air2_lower::LirMatrixLayout::Metal3 {
+            stride,
+            origin,
+            transpose,
+        } => {
+            out.push(stride);
+            if let Some(o) = origin {
+                out.push(o);
+            }
+            if let Some(t) = transpose {
+                out.push(t);
+            }
+        }
+        air2_lower::LirMatrixLayout::Metal4 { strides, origin } => {
+            out.push(strides);
+            out.push(origin);
+        }
     }
 }

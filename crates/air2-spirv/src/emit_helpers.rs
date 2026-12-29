@@ -10,6 +10,7 @@ use air2_core::error::AirError;
 use air2_lower::{func_const_to_lir_const, lir_type_layout, LirConst, LirType, LirValId, PtrRoot};
 
 use crate::emit::{FuncEmitCtx, SpvPtrVal, StructOffsetEntry, StructOffsetKey};
+use crate::helpers::{spv_collect_uses, spv_inst_def_val};
 use crate::ops_ext::f16_bits_to_f32;
 use crate::spv::{
     push_inst, Id, BI_GLOBAL_INVOCATION_ID, BI_LOCAL_INVOCATION_ID, BI_LOCAL_INVOCATION_INDEX,
@@ -194,6 +195,13 @@ impl<'a> FuncEmitCtx<'a> {
                     b,
                 )
             }
+            (
+                SpvPtrVal::AccelStruct { var_id: vt },
+                SpvPtrVal::AccelStruct { var_id: vf },
+            ) if vt == vf => Ok(SpvPtrVal::AccelStruct { var_id: vt }),
+            (SpvPtrVal::AccelStruct { .. }, _) | (_, SpvPtrVal::AccelStruct { .. }) => Err(
+                AirError::Unsupported("dynamic select across distinct acceleration structures is unsupported".to_string()),
+            ),
             (
                 SpvPtrVal::StaticWg { .. }
                 | SpvPtrVal::PrivateConst { .. }
@@ -564,13 +572,16 @@ impl<'a> FuncEmitCtx<'a> {
                 offset: self.emit_sat_add_u32_u64(offset, delta_u64),
                 candidates_idx,
             },
-            SpvPtrVal::Null | SpvPtrVal::Texture { .. } | SpvPtrVal::Sampler { .. } => *ptr,
+            SpvPtrVal::Null
+            | SpvPtrVal::Texture { .. }
+            | SpvPtrVal::Sampler { .. }
+            | SpvPtrVal::AccelStruct { .. } => *ptr,
         }
     }
 
     pub(crate) fn resolve_lir_ptr(&mut self, lp: &air2_lower::LirPtr) -> Result<SpvPtrVal, AirError> {
-        if let Some(&p) = self.ptr_map.get(&lp.val) {
-            return Ok(p);
+        if self.ptr_map.contains_key(&lp.val) {
+            return self.resolve_ptr_val(lp.val);
         }
         match lp.root {
             PtrRoot::Arg(r) => {
@@ -596,8 +607,31 @@ impl<'a> FuncEmitCtx<'a> {
             }
             PtrRoot::Null | PtrRoot::DisabledFc => return Ok(SpvPtrVal::Null),
             PtrRoot::Flat => {
+                if matches!(
+                    lp.space,
+                    air2_lower::PtrSpace::Device | air2_lower::PtrSpace::Constant
+                ) {
+                    let raw = self.eval_val(lp.val)?;
+                    let src_ty = self.type_of_val(lp.val);
+                    let mut va_u64 = self.emit_cast(
+                        &LirType::Int {
+                            bits: 64,
+                            signed: false,
+                        },
+                        &src_ty,
+                        air2_lower::LirCastOp::ZExt,
+                        raw,
+                    )?;
+                    if let Some(off) = lp.const_offset {
+                        if off != 0 {
+                            let c_off = self.b.const_u64(off as u64);
+                            va_u64 = self.emit_add_u64(va_u64, c_off);
+                        }
+                    }
+                    return self.resolve_guest_va_cached(va_u64);
+                }
                 return Err(AirError::Unsupported(
-                    "flat physical pointer without Root Block provenance is unsupported".to_string(),
+                    "flat physical pointer in non-device/constant space is unsupported".to_string(),
                 ));
             }
             _ => {}
@@ -607,6 +641,21 @@ impl<'a> FuncEmitCtx<'a> {
 
     pub(crate) fn resolve_ptr_val(&mut self, vid: LirValId) -> Result<SpvPtrVal, AirError> {
         if let Some(&p) = self.ptr_map.get(&vid) {
+            if self.escaped_val_vars.contains_key(&vid)
+                && self
+                    .val_def_scope
+                    .get(&vid)
+                    .is_none_or(|s| !self.scope_stack.contains(s))
+                && matches!(
+                    self.type_of_val(vid),
+                    LirType::Ptr {
+                        space: air2_lower::PtrSpace::Device | air2_lower::PtrSpace::Constant
+                    }
+                )
+            {
+                let guest_va = self.eval_val(vid)?;
+                return self.resolve_guest_va_cached(guest_va);
+            }
             return Ok(p);
         }
         if let Some((_, c)) = self.func.consts.get(&vid) {
@@ -844,7 +893,9 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_SELECT, &[ty_u32, sat, fits, off32, c_sat]);
                 (self.b.const_u32(idx), sat)
             }
-            SpvPtrVal::Texture { .. } | SpvPtrVal::Sampler { .. } => {
+            SpvPtrVal::Texture { .. }
+            | SpvPtrVal::Sampler { .. }
+            | SpvPtrVal::AccelStruct { .. } => {
                 let idx = self.register_tagged_candidate(p);
                 (self.b.const_u32(idx), self.b.const_u32(0))
             }
@@ -1310,131 +1361,5 @@ pub(crate) fn same_ptr_backing(a: &SpvPtrVal, b: &SpvPtrVal) -> bool {
             SpvPtrVal::Buffer { base_va: a2, byte_len: l2, access: c2, .. },
         ) => a1 == a2 && l1 == l2 && c1 == c2,
         _ => false,
-    }
-}
-
-pub(crate) fn spv_inst_def_val(
-    inst: &air2_lower::LirInst,
-    known: &std::collections::HashMap<LirValId, (u32, LirType)>,
-) -> Option<(LirValId, LirType)> {
-    use air2_lower::LirInst;
-    match inst {
-        LirInst::Const { result, ty, .. }
-        | LirInst::BinOp { result, ty, .. }
-        | LirInst::UnOp { result, ty, .. }
-        | LirInst::Cast { result, ty, .. }
-        | LirInst::SaturatingCast { result, ty, .. }
-        | LirInst::Select { result, ty, .. }
-        | LirInst::Load { result, ty, .. }
-        | LirInst::AtomicRmw { result, ty, .. }
-        | LirInst::MathOp { result, ty, .. }
-        | LirInst::ReadBuiltin { result, ty, .. }
-        | LirInst::ReadFuncConst { result, ty, .. }
-        | LirInst::Derivative { result, ty, .. }
-        | LirInst::TexQuery { result, ty, .. }
-        | LirInst::ExtractElement { result, ty, .. }
-        | LirInst::InsertElement { result, ty, .. }
-        | LirInst::ShuffleVector { result, ty, .. }
-        | LirInst::ExtractValue { result, ty, .. }
-        | LirInst::InsertValue { result, ty, .. }
-        | LirInst::Freeze { result, ty, .. } => Some((*result, ty.clone())),
-        LirInst::AtomicCas { result, .. } => Some((*result, LirType::Int { bits: 32, signed: false })),
-        LirInst::Cmp { result, lhs, .. } => {
-            let ty = match known.get(lhs) {
-                Some((_, LirType::Vec { len, .. })) => LirType::Vec {
-                    elem: Arc::new(LirType::Bool),
-                    len: *len,
-                },
-                _ => LirType::Bool,
-            };
-            Some((*result, ty))
-        }
-        LirInst::SubgroupOp { result: Some(r), ty, .. }
-        | LirInst::TexSample { result: Some(r), ty, .. }
-        | LirInst::TexRead { result: Some(r), ty, .. }
-        | LirInst::Call { result: Some(r), ty, .. } => Some((*r, ty.clone())),
-        _ => None,
-    }
-}
-
-pub(crate) fn spv_inst_def_id(inst: &air2_lower::LirInst) -> Option<LirValId> {
-    use air2_lower::LirInst;
-    match inst {
-        LirInst::Const { result, .. }
-        | LirInst::BinOp { result, .. }
-        | LirInst::UnOp { result, .. }
-        | LirInst::Cast { result, .. }
-        | LirInst::SaturatingCast { result, .. }
-        | LirInst::Select { result, .. }
-        | LirInst::Load { result, .. }
-        | LirInst::AtomicRmw { result, .. }
-        | LirInst::MathOp { result, .. }
-        | LirInst::ReadBuiltin { result, .. }
-        | LirInst::ReadFuncConst { result, .. }
-        | LirInst::Derivative { result, .. }
-        | LirInst::TexQuery { result, .. }
-        | LirInst::ExtractElement { result, .. }
-        | LirInst::InsertElement { result, .. }
-        | LirInst::ShuffleVector { result, .. }
-        | LirInst::ExtractValue { result, .. }
-        | LirInst::InsertValue { result, .. }
-        | LirInst::Freeze { result, .. }
-        | LirInst::AtomicCas { result, .. }
-        | LirInst::Cmp { result, .. } => Some(*result),
-        LirInst::SubgroupOp { result: Some(r), .. }
-        | LirInst::TexSample { result: Some(r), .. }
-        | LirInst::TexRead { result: Some(r), .. }
-        | LirInst::Call { result: Some(r), .. } => Some(*r),
-        _ => None,
-    }
-}
-
-fn spv_collect_uses(inst: &air2_lower::LirInst, out: &mut Vec<LirValId>) {
-    use air2_lower::LirInst;
-    match inst {
-        LirInst::BinOp { lhs, rhs, .. } | LirInst::Cmp { lhs, rhs, .. } => { out.push(*lhs); out.push(*rhs); }
-        LirInst::UnOp { operand, .. }
-        | LirInst::Cast { operand, .. }
-        | LirInst::SaturatingCast { operand, .. }
-        | LirInst::Derivative { val: operand, .. } => out.push(*operand),
-        LirInst::TexSample { coord, array_index, depth_ref, lod, .. } => {
-            out.push(*coord);
-            if let Some(a) = array_index { out.push(*a); }
-            if let Some(d) = depth_ref { out.push(*d); }
-            match lod {
-                air2_lower::LirSampleLod::Explicit(v) | air2_lower::LirSampleLod::Bias(v) => out.push(*v),
-                air2_lower::LirSampleLod::Grad { ddx, ddy } => { out.push(*ddx); out.push(*ddy); }
-                _ => {}
-            }
-        }
-        LirInst::TexRead { coord, array_index, lod, sample, .. } => {
-            out.push(*coord);
-            if let Some(a) = array_index { out.push(*a); }
-            if let Some(l) = lod { out.push(*l); }
-            if let Some(s) = sample { out.push(*s); }
-        }
-        LirInst::TexWrite { coord, array_index, val, .. } => {
-            out.push(*coord);
-            if let Some(a) = array_index { out.push(*a); }
-            out.push(*val);
-        }
-        LirInst::TexQuery { lod: Some(l), .. } => out.push(*l),
-        LirInst::Call { args, .. } => out.extend_from_slice(args),
-        LirInst::Select { cond, true_val, false_val, .. } => { out.push(*cond); out.push(*true_val); out.push(*false_val); }
-        LirInst::Store { val, .. } | LirInst::AtomicRmw { val, .. } => out.push(*val),
-        LirInst::AtomicCas { desired, .. } => out.push(*desired),
-        LirInst::MemSet { byte_val, .. } => out.push(*byte_val),
-        LirInst::MathOp { args, .. } | LirInst::SubgroupOp { args, .. } => out.extend_from_slice(args),
-        LirInst::Gep { indices, .. } => out.extend_from_slice(indices),
-        LirInst::ExtractElement { vec, index, .. } => { out.push(*vec); out.push(*index); }
-        LirInst::InsertElement { vec, elem, index, .. } => { out.push(*vec); out.push(*elem); out.push(*index); }
-        LirInst::ShuffleVector { v1, v2, mask, .. } => { out.push(*v1); out.push(*v2); out.push(*mask); }
-        LirInst::ExtractValue { agg, .. } => out.push(*agg),
-        LirInst::InsertValue { agg, elem, .. } => { out.push(*agg); out.push(*elem); }
-        LirInst::Freeze { val, .. } => out.push(*val),
-        LirInst::PhiCopy { src, .. } => out.push(*src),
-        LirInst::If { cond, .. } | LirInst::Switch { cond, .. } => out.push(*cond),
-        LirInst::Return { val: Some(v) } => out.push(*v),
-        _ => {}
     }
 }

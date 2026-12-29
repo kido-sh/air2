@@ -1148,3 +1148,534 @@ fn quartzcore_system_metallib_compiles_and_validates_under_spirv_bda() {
     );
     assert!(passed >= 190, "expected >= 190 QuartzCore shaders to pass, got {passed}");
 }
+
+#[test]
+fn guest_va_arg_buffer_binary_search_hoisting_and_spirv_val() {
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let f32_ty = LirType::F32;
+    let dev_ptr = LirType::Ptr {
+        space: PtrSpace::Device,
+    };
+    let mut consts = BTreeMap::new();
+    consts.insert(LirValId(90), (u32_ty.clone(), LirConst::Int { bits: 32, value: 0 }));
+    consts.insert(LirValId(91), (u32_ty.clone(), LirConst::Int { bits: 32, value: 1 }));
+    consts.insert(LirValId(92), (u32_ty.clone(), LirConst::Int { bits: 32, value: 4 }));
+    consts.insert(LirValId(93), (f32_ty.clone(), LirConst::F32(1.0)));
+
+    let mut prog = LirProgram {
+        entry_point: "argbuf_loop_kernel".to_string(),
+        stage: ShaderStageKind::Compute,
+        pointer_model: PointerModel::Physical64,
+        workgroup_size: [64, 1, 1],
+        bindings: vec![LirBinding {
+            root: RootId(0),
+            group: 0,
+            binding: 0,
+            space: PtrSpace::Device,
+            read_only: true,
+            atomic: false,
+            elem_kind: StorageElemKind::U32,
+            immediate_bytes: None,
+            push_ssbo_eligible: false,
+        }],
+        tg_slots: Vec::new(),
+        stage_outputs: Vec::new(),
+        graphics: Default::default(),
+        globals: Vec::new(),
+        select_roots: Vec::new(),
+        immediate_slot: None,
+        function_constants: Vec::new(),
+        push_ssbo_mask: 0,
+        shader_flags: 0,
+        uses_subgroups: false,
+        funcs: vec![LirFunc {
+            name: "argbuf_loop_kernel".to_string(),
+            stage: Some(ShaderStageKind::Compute),
+            is_entry: true,
+            params: vec![LirParam {
+                value: LirValId(1),
+                ty: dev_ptr.clone(),
+                kind: LirParamKind::Binding(RootId(0)),
+            }],
+            ret_ty: LirType::Void,
+            consts,
+            blocks: vec![LirBlock {
+                id: 0,
+                insts: vec![
+                    // Load guest VA pointer `device float* arr` from argument buffer 0 outside loop.
+                    LirInst::Load {
+                        result: LirValId(10),
+                        ty: dev_ptr.clone(),
+                        ptr: LirPtr {
+                            val: LirValId(1),
+                            space: PtrSpace::Device,
+                            root: PtrRoot::Arg(RootId(0)),
+                            const_offset: Some(0),
+                            align_mul: 8,
+                            align_off: 0,
+                            access: PtrAccess::ReadOnly,
+                        },
+                        align: 8,
+                        atomic: false,
+                    },
+                    LirInst::PhiCopy {
+                        dst: LirValId(20),
+                        src: LirValId(90),
+                    },
+                    LirInst::Loop {
+                        header: 1,
+                        body: vec![LirBlock {
+                            id: 1,
+                            insts: vec![
+                                LirInst::Phi {
+                                    result: LirValId(20),
+                                    ty: u32_ty.clone(),
+                                    incoming: vec![(LirValId(90), 0), (LirValId(25), 1)],
+                                },
+                                LirInst::Cmp {
+                                    result: LirValId(21),
+                                    pred: LirCmpPred::IUlt,
+                                    lhs: LirValId(20),
+                                    rhs: LirValId(92),
+                                },
+                                LirInst::If {
+                                    cond: LirValId(21),
+                                    then_blocks: vec![LirBlock {
+                                        id: 2,
+                                        insts: vec![
+                                            LirInst::Gep {
+                                                result: LirValId(22),
+                                                base: LirPtr {
+                                                    val: LirValId(10),
+                                                    space: PtrSpace::Device,
+                                                    root: PtrRoot::Flat,
+                                                    const_offset: None,
+                                                    align_mul: 4,
+                                                    align_off: 0,
+                                                    access: PtrAccess::ReadWrite,
+                                                },
+                                                source_elem_ty: f32_ty.clone(),
+                                                source_elem_size: 4,
+                                                indices: vec![LirValId(20)],
+                                            },
+                                            LirInst::Load {
+                                                result: LirValId(23),
+                                                ty: f32_ty.clone(),
+                                                ptr: LirPtr {
+                                                    val: LirValId(22),
+                                                    space: PtrSpace::Device,
+                                                    root: PtrRoot::Flat,
+                                                    const_offset: None,
+                                                    align_mul: 4,
+                                                    align_off: 0,
+                                                    access: PtrAccess::ReadWrite,
+                                                },
+                                                align: 4,
+                                                atomic: false,
+                                            },
+                                            LirInst::BinOp {
+                                                result: LirValId(24),
+                                                ty: f32_ty.clone(),
+                                                op: air2_lower::LirBinOp::FAdd,
+                                                lhs: LirValId(23),
+                                                rhs: LirValId(93),
+                                            },
+                                            LirInst::Store {
+                                                ptr: LirPtr {
+                                                    val: LirValId(22),
+                                                    space: PtrSpace::Device,
+                                                    root: PtrRoot::Flat,
+                                                    const_offset: None,
+                                                    align_mul: 4,
+                                                    align_off: 0,
+                                                    access: PtrAccess::ReadWrite,
+                                                },
+                                                val: LirValId(24),
+                                                align: 4,
+                                                atomic: false,
+                                            },
+                                            LirInst::BinOp {
+                                                result: LirValId(25),
+                                                ty: u32_ty.clone(),
+                                                op: air2_lower::LirBinOp::Add,
+                                                lhs: LirValId(20),
+                                                rhs: LirValId(91),
+                                            },
+                                            LirInst::PhiCopy {
+                                                dst: LirValId(20),
+                                                src: LirValId(25),
+                                            },
+                                            LirInst::Continue,
+                                        ],
+                                    }],
+                                    else_blocks: vec![LirBlock {
+                                        id: 3,
+                                        insts: vec![LirInst::Break],
+                                    }],
+                                },
+                            ],
+                        }],
+                    },
+                    LirInst::Return { val: None },
+                ],
+            }],
+            workgroup_size: [64, 1, 1],
+        }],
+    };
+
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    air2_lower::classify_push_ssbo_and_flags(&mut prog, &opts);
+    assert_ne!(prog.shader_flags & air2_core::SHADER_FLAG_USES_GUEST_VA_TABLE, 0);
+
+    let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit argbuf_loop_kernel");
+    check_spv_valid(&out.words, "argbuf_loop_kernel");
+
+    // Verify Guest-VA binary search is hoisted out of the loop: exactly 1 OpFunctionCall emitted.
+    let mut call_count = 0usize;
+    let mut i = 5;
+    while i < out.words.len() {
+        let wc = (out.words[i] >> 16) as usize;
+        let op = (out.words[i] & 0xFFFF) as u16;
+        if op == crate::spv::OP_FUNCTION_CALL {
+            call_count += 1;
+        }
+        i += wc;
+    }
+    assert_eq!(call_count, 1, "expected 1 hoisted Guest-VA lookup call, got {call_count}");
+
+    // PtrToInt on a direct host buffer parameter must fail closed (never leak device_base).
+    let mut leak_prog = prog.clone();
+    leak_prog.funcs[0].blocks[0].insts.insert(
+        0,
+        LirInst::Cast {
+            result: LirValId(88),
+            ty: LirType::Int {
+                bits: 64,
+                signed: false,
+            },
+            op: air2_lower::LirCastOp::PtrToInt,
+            operand: LirValId(1),
+        },
+    );
+    assert!(
+        emit_spirv_bda(&leak_prog, &caps, &opts).is_err(),
+        "ptrtoint on direct host buffer parameter must fail closed"
+    );
+}
+
+#[test]
+fn closed_vft_if_and_switch_inline_expansion_validates_and_enforces_caps() {
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let dev_ptr = LirType::Ptr {
+        space: PtrSpace::Device,
+    };
+
+    let make_target = |idx: usize, add_val: u64| -> LirFunc {
+        let mut consts = BTreeMap::new();
+        consts.insert(
+            LirValId(50),
+            (
+                u32_ty.clone(),
+                LirConst::Int {
+                    bits: 32,
+                    value: add_val,
+                },
+            ),
+        );
+        LirFunc {
+            name: format!("vft_target_{idx}"),
+            stage: None,
+            is_entry: false,
+            params: vec![LirParam {
+                value: LirValId(1),
+                ty: u32_ty.clone(),
+                kind: LirParamKind::Plain,
+            }],
+            ret_ty: u32_ty.clone(),
+            consts,
+            blocks: vec![LirBlock {
+                id: 0,
+                insts: vec![
+                    LirInst::BinOp {
+                        result: LirValId(2),
+                        ty: u32_ty.clone(),
+                        op: air2_lower::LirBinOp::Add,
+                        lhs: LirValId(1),
+                        rhs: LirValId(50),
+                    },
+                    LirInst::Return {
+                        val: Some(LirValId(2)),
+                    },
+                ],
+            }],
+            workgroup_size: [0, 0, 0],
+        }
+    };
+
+    let build_vft_prog = |num_targets: usize| -> LirProgram {
+        let mut funcs: Vec<LirFunc> = (0..num_targets)
+            .map(|i| make_target(i, (i as u64 + 1) * 10))
+            .collect();
+        let target_ids: Vec<usize> = (0..num_targets).collect();
+        funcs.push(LirFunc {
+            name: format!("vft_entry_{num_targets}"),
+            stage: Some(ShaderStageKind::Compute),
+            is_entry: true,
+            params: vec![
+                LirParam {
+                    value: LirValId(1),
+                    ty: dev_ptr.clone(),
+                    kind: LirParamKind::Binding(RootId(0)),
+                },
+                LirParam {
+                    value: LirValId(2),
+                    ty: u32_ty.clone(),
+                    kind: LirParamKind::Builtin(AirBuiltin::LocalInvocationIndex),
+                },
+            ],
+            ret_ty: LirType::Void,
+            consts: BTreeMap::new(),
+            blocks: vec![LirBlock {
+                id: 0,
+                insts: vec![
+                    LirInst::VftCall {
+                        result: Some(LirValId(10)),
+                        ty: u32_ty.clone(),
+                        selector: LirValId(2),
+                        target_funcs: target_ids,
+                        args: vec![LirValId(2)],
+                    },
+                    LirInst::Store {
+                        ptr: LirPtr {
+                            val: LirValId(1),
+                            space: PtrSpace::Device,
+                            root: PtrRoot::Arg(RootId(0)),
+                            const_offset: Some(0),
+                            align_mul: 4,
+                            align_off: 0,
+                            access: PtrAccess::ReadWrite,
+                        },
+                        val: LirValId(10),
+                        align: 4,
+                        atomic: false,
+                    },
+                    LirInst::Return { val: None },
+                ],
+            }],
+            workgroup_size: [64, 1, 1],
+        });
+        LirProgram {
+            entry_point: format!("vft_entry_{num_targets}"),
+            stage: ShaderStageKind::Compute,
+            pointer_model: PointerModel::Physical64,
+            workgroup_size: [64, 1, 1],
+            bindings: vec![LirBinding {
+                root: RootId(0),
+                group: 0,
+                binding: 0,
+                space: PtrSpace::Device,
+                read_only: false,
+                atomic: false,
+                elem_kind: StorageElemKind::U32,
+                immediate_bytes: None,
+                push_ssbo_eligible: false,
+            }],
+            tg_slots: Vec::new(),
+            stage_outputs: Vec::new(),
+            graphics: Default::default(),
+            globals: Vec::new(),
+            select_roots: Vec::new(),
+            immediate_slot: None,
+            function_constants: Vec::new(),
+            push_ssbo_mask: 0,
+            shader_flags: 0,
+            uses_subgroups: false,
+            funcs,
+        }
+    };
+
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+
+    // 1. <= 4 targets -> bounded binary/chain If dispatch + SHADER_FLAG_USES_VFT + spirv-val.
+    let mut prog_if = build_vft_prog(3);
+    assert!(air2_lower::expand_closed_vft_dispatches(&mut prog_if).expect("expand 3-target VFT"));
+    assert_ne!(prog_if.shader_flags & air2_core::SHADER_FLAG_USES_VFT, 0);
+    assert!(prog_if
+        .funcs
+        .last()
+        .unwrap()
+        .blocks[0]
+        .insts
+        .iter()
+        .any(|i| matches!(i, LirInst::If { .. })));
+    let spv_if = emit_spirv_bda(&prog_if, &caps, &opts).expect("emit 3-target VFT");
+    check_spv_valid(&spv_if.words, "vft_entry_3");
+
+    // 2. > 4 targets -> bounds-checked Switch dispatch + spirv-val.
+    let mut prog_sw = build_vft_prog(6);
+    assert!(air2_lower::expand_closed_vft_dispatches(&mut prog_sw).expect("expand 6-target VFT"));
+    assert_ne!(prog_sw.shader_flags & air2_core::SHADER_FLAG_USES_VFT, 0);
+    assert!(prog_sw
+        .funcs
+        .last()
+        .unwrap()
+        .blocks[0]
+        .insts
+        .iter()
+        .any(|i| matches!(i, LirInst::Switch { .. })));
+    let spv_sw = emit_spirv_bda(&prog_sw, &caps, &opts).expect("emit 6-target VFT");
+    check_spv_valid(&spv_sw.words, "vft_entry_6");
+
+    // 3. Exceeding MAX_VFT_EXPANSIONS (512) fails closed.
+    let mut prog_cap = build_vft_prog(1);
+    let huge_targets = vec![0usize; air2_lower::MAX_VFT_EXPANSIONS + 1];
+    prog_cap.funcs.last_mut().unwrap().blocks[0].insts[0] = LirInst::VftCall {
+        result: Some(LirValId(10)),
+        ty: u32_ty.clone(),
+        selector: LirValId(2),
+        target_funcs: huge_targets,
+        args: vec![LirValId(2)],
+    };
+    assert!(
+        air2_lower::expand_closed_vft_dispatches(&mut prog_cap).is_err(),
+        "VFT exceeding MAX_VFT_EXPANSIONS must fail closed"
+    );
+
+    // 4. Recursive VFT cycle fails closed.
+    let mut prog_cyc = build_vft_prog(1);
+    prog_cyc.funcs[0].blocks[0].insts.insert(
+        0,
+        LirInst::VftCall {
+            result: Some(LirValId(9)),
+            ty: u32_ty,
+            selector: LirValId(1),
+            target_funcs: vec![0],
+            args: vec![LirValId(1)],
+        },
+    );
+    assert!(
+        air2_lower::expand_closed_vft_dispatches(&mut prog_cyc).is_err(),
+        "recursive VFT cycle must fail closed"
+    );
+}
+
+#[test]
+fn real_metal32_and_metal40_raytracing_validate_with_spirv_val() {
+    let m32: &[u8] = include_bytes!("../../air2-naga/tests/fixtures/real_metal32_raytracing.metallib");
+    let m40: &[u8] = include_bytes!("../../air2-naga/tests/fixtures/real_metal40_raytracing.metallib");
+
+    let mut caps_rt = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps_rt.has_robust_buffer_access2 = true;
+    caps_rt.has_ray_query = true;
+
+    let caps_no_rt = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    assert!(!caps_no_rt.has_ray_query);
+
+    let mut total = 0usize;
+    for (tag, data) in [("metal32_rt", m32), ("metal40_rt", m40)] {
+        let archive = air2_core::MetallibArchive::parse(data).expect("parse rt metallib");
+        for mf in &archive.functions {
+            total += 1;
+            // Must fail closed when caps.has_ray_query is false.
+            assert!(
+                crate::compile_metallib_to_spirv_bda(data, mf.name, &caps_no_rt).is_err(),
+                "{tag}::{} must fail closed when has_ray_query == false",
+                mf.name
+            );
+            let out = crate::compile_metallib_to_spirv_bda(data, mf.name, &caps_rt)
+                .unwrap_or_else(|e| panic!("compile {tag}::{} failed: {e}", mf.name));
+            assert_ne!(
+                out.shader_flags & air2_core::SHADER_FLAG_USES_RAY_QUERY,
+                0,
+                "{tag}::{} must set SHADER_FLAG_USES_RAY_QUERY",
+                mf.name
+            );
+            assert_ne!(
+                out.graphics.accel_struct_mask(),
+                0,
+                "{tag}::{} must reflect accel_struct_mask",
+                mf.name
+            );
+            check_spv_valid(&out.words, &format!("{tag}::{}", mf.name));
+        }
+    }
+    assert_eq!(total, 10, "expected 10 real Apple raytracing shaders");
+}
+
+#[test]
+fn all_47_real_apple_fixture_shaders_compile_and_validate_under_spirv_bda() {
+    let fixtures: &[(&str, &[u8])] = &[
+        (
+            "real_apple_kernels",
+            include_bytes!("../../air2-naga/tests/fixtures/real_apple_kernels.metallib"),
+        ),
+        (
+            "real_graphics_shaders",
+            include_bytes!("../../air2-naga/tests/fixtures/real_graphics_shaders.metallib"),
+        ),
+        (
+            "real_compositor_shaders",
+            include_bytes!("../../air2-naga/tests/fixtures/real_compositor_shaders.metallib"),
+        ),
+        (
+            "real_metal32_raytracing",
+            include_bytes!("../../air2-naga/tests/fixtures/real_metal32_raytracing.metallib"),
+        ),
+        (
+            "real_metal40_raytracing",
+            include_bytes!("../../air2-naga/tests/fixtures/real_metal40_raytracing.metallib"),
+        ),
+        (
+            "real_metal40_shaders",
+            include_bytes!("../../air2-naga/tests/fixtures/real_metal40_shaders.metallib"),
+        ),
+        (
+            "real_metal41_shaders",
+            include_bytes!("../../air2-naga/tests/fixtures/real_metal41_shaders.metallib"),
+        ),
+    ];
+
+    let mut caps_push = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps_push.has_robust_buffer_access2 = true;
+    caps_push.has_stencil_export = true;
+    caps_push.has_ray_query = true;
+
+    let mut caps_bda = caps_push;
+    caps_bda.has_robust_buffer_access2 = false;
+
+    let mut total_shaders = 0usize;
+    let mut validated_push = 0usize;
+    let mut validated_bda = 0usize;
+    for &(label, bytes) in fixtures {
+        let archive = air2_core::MetallibArchive::parse(bytes)
+            .unwrap_or_else(|e| panic!("parse {label}: {e}"));
+        for mf in &archive.functions {
+            total_shaders += 1;
+            let out_push = crate::compile_metallib_to_spirv_bda(bytes, mf.name, &caps_push)
+                .unwrap_or_else(|e| panic!("compile {label}::{} (push) failed: {e}", mf.name));
+            check_spv_valid(&out_push.words, &format!("{label}::{}[push]", mf.name));
+            validated_push += 1;
+
+            let out_bda = crate::compile_metallib_to_spirv_bda(bytes, mf.name, &caps_bda)
+                .unwrap_or_else(|e| panic!("compile {label}::{} (bda) failed: {e}", mf.name));
+            check_spv_valid(&out_bda.words, &format!("{label}::{}[bda]", mf.name));
+            assert_eq!(
+                out_bda.push_ssbo_mask, 0,
+                "{label}::{} must not enable Push-SSBO when robustBufferAccess2 is false",
+                mf.name
+            );
+            validated_bda += 1;
+        }
+    }
+    assert_eq!(total_shaders, 47, "expected all 47 real Apple fixture shaders");
+    assert_eq!(validated_push, 47);
+    assert_eq!(validated_bda, 47);
+}

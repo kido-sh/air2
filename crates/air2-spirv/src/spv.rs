@@ -42,6 +42,7 @@ pub const CAP_SHADER_LAYER: u32 = 69;
 pub const CAP_DRAW_PARAMETERS: u32 = 4427;
 pub const CAP_STORAGE_BUFFER_16BIT: u32 = 4433;
 pub const CAP_STORAGE_BUFFER_8BIT: u32 = 4448;
+pub const CAP_RAY_QUERY_KHR: u32 = 4472;
 pub const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
@@ -179,6 +180,20 @@ pub const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 pub const OP_TYPE_STRUCT: u16 = 30;
 pub const OP_TYPE_POINTER: u16 = 32;
 pub const OP_TYPE_FUNCTION: u16 = 33;
+pub const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
+pub const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
+pub const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
+pub const OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: u16 = 4476;
+pub const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
+pub const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u16 = 4479;
+pub const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
+pub const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: u16 = 6019;
+pub const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR: u16 = 6020;
+pub const OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR: u16 = 6022;
+pub const OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR: u16 = 6023;
+pub const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
+pub const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
+pub const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
 pub const OP_CONSTANT_TRUE: u16 = 41;
 pub const OP_CONSTANT_FALSE: u16 = 42;
 pub const OP_CONSTANT: u16 = 43;
@@ -419,6 +434,8 @@ enum TypeKey {
     Image(Id, u32, u32, u32, u32, u32, u32),
     Sampler,
     SampledImage(Id),
+    AccelStruct,
+    RayQuery,
     Array(Id, Id),
     RuntimeArray(Id, u32),
     Struct(Vec<Id>, u32),
@@ -696,6 +713,34 @@ impl SpvBuilder {
             &[id, sampled_ty, dim, depth, arrayed, ms, sampled, format],
         );
         self.type_cache.insert(key, id);
+        id
+    }
+
+    pub fn ty_accel_struct(&mut self) -> Id {
+        self.add_capability(CAP_RAY_QUERY_KHR);
+        self.add_extension("SPV_KHR_ray_query");
+        if let Some(&id) = self.type_cache.get(&TypeKey::AccelStruct) {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_ACCELERATION_STRUCTURE_KHR,
+            &[id],
+        );
+        self.type_cache.insert(TypeKey::AccelStruct, id);
+        id
+    }
+
+    pub fn ty_ray_query(&mut self) -> Id {
+        self.add_capability(CAP_RAY_QUERY_KHR);
+        self.add_extension("SPV_KHR_ray_query");
+        if let Some(&id) = self.type_cache.get(&TypeKey::RayQuery) {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_inst(&mut self.types_consts_globals, OP_TYPE_RAY_QUERY_KHR, &[id]);
+        self.type_cache.insert(TypeKey::RayQuery, id);
         id
     }
 

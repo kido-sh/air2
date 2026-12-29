@@ -859,6 +859,11 @@ pub fn lower_air_to_lir(
                         continue;
                     }
                 }
+                if !options.has_ray_query {
+                    return Err(AirError::Unsupported(
+                        "acceleration_structure parameter requires caps.has_ray_query".to_string(),
+                    ));
+                }
                 let root = RootId(root_seq);
                 root_seq += 1;
                 register_binding(LirBinding {
@@ -1319,6 +1324,7 @@ pub fn lower_air_to_lir(
             &h_align4,
             &h_ptr_meta,
             &fn_index_map,
+            options.has_ray_query,
         )?);
     }
     let entry_func = build_lir_func(
@@ -1335,6 +1341,7 @@ pub fn lower_air_to_lir(
         &ptr_align4,
         &entry_ptr_meta,
         &fn_index_map,
+        options.has_ray_query,
     )?;
     funcs.push(entry_func);
 
@@ -1360,6 +1367,15 @@ pub fn lower_air_to_lir(
         uses_subgroups: false,
         funcs,
     };
+    crate::vft_inline::expand_closed_vft_dispatches(&mut module)?;
     classify_push_ssbo_and_flags(&mut module, options);
+    if air
+        .functions
+        .iter()
+        .any(|f| !f.blocks.is_empty() && f.name.ends_with(".MTL_VISIBLE_FN_REF"))
+    {
+        module.shader_flags |= air2_core::SHADER_FLAG_USES_VFT;
+    }
+    crate::vft_inline::check_module_lir_node_budget(&module)?;
     Ok(module)
 }

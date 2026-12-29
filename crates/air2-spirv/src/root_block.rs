@@ -17,7 +17,8 @@ use air2_core::graphics_ir::ShaderStageKind;
 use air2_core::{
     ROOT_BLOCK_BUF_STRIDE, ROOT_BLOCK_GRID_SIZE_OFF, ROOT_BLOCK_TG_BASE_OFF,
     ROOT_BLOCK_TG_LEN_OFF, ROOT_BLOCK_TG_TOTAL_OFF, ROOT_PUSH_FLAG_HAS_TG_BASES,
-    ROOT_PUSH_FRAGMENT_OFF, ROOT_PUSH_VERTEX_OFF,
+    ROOT_PUSH_FRAGMENT_OFF, ROOT_PUSH_VERTEX_OFF, ROOT_VA_DIR_COMPUTE_OFF,
+    ROOT_VA_DIR_FRAGMENT_OFF, ROOT_VA_DIR_VERTEX_OFF,
 };
 
 use crate::spv::{
@@ -60,6 +61,12 @@ pub struct LoadedBufDesc {
 pub struct LoadedTgDesc {
     pub tg_base: Id,
     pub tg_len: Id,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LoadedVaDir {
+    pub table_base: Id,
+    pub count: Id,
 }
 
 impl RootPushBlock {
@@ -354,6 +361,93 @@ impl RootPushBlock {
         let out = b.alloc_id();
         push_inst(body, OP_LOAD, &[ty_uvec3, out, v_gs]);
         out
+    }
+
+    /// Emit guarded 128-bit load of the Root Block v2 Guest-VA table directory descriptor
+    /// `{ uint64_t table_device_base; uint32_t count; uint32_t reserved_zero; }` at stage offset
+    /// `1296` (Compute), `1312` (Vertex), or `1328` (Fragment).
+    pub fn emit_load_va_table_dir(
+        &self,
+        b: &mut SpvBuilder,
+        vars: &mut Vec<u32>,
+        body: &mut Vec<u32>,
+        root: LoadedPushRoot,
+        stage: ShaderStageKind,
+    ) -> LoadedVaDir {
+        let dir_off = match stage {
+            ShaderStageKind::Compute => u64::from(ROOT_VA_DIR_COMPUTE_OFF),
+            ShaderStageKind::Vertex => u64::from(ROOT_VA_DIR_VERTEX_OFF),
+            ShaderStageKind::Fragment => u64::from(ROOT_VA_DIR_FRAGMENT_OFF),
+        };
+        let ty_bool = b.ty_bool();
+        let ptr_fn_u64 = b.ty_ptr(SC_FUNCTION, self.ty_u64);
+        let ptr_fn_u32 = b.ty_ptr(SC_FUNCTION, self.ty_u32);
+        let c0_u64 = b.const_u64(0);
+        let c0_u32 = b.const_u32(0);
+
+        let v_base = b.alloc_id();
+        let v_cnt = b.alloc_id();
+        push_inst(vars, OP_VARIABLE, &[ptr_fn_u64, v_base, SC_FUNCTION]);
+        push_inst(vars, OP_VARIABLE, &[ptr_fn_u32, v_cnt, SC_FUNCTION]);
+        push_inst(body, OP_STORE, &[v_base, c0_u64]);
+        push_inst(body, OP_STORE, &[v_cnt, c0_u32]);
+
+        let ok_root = b.alloc_id();
+        push_inst(body, OP_I_NOT_EQUAL, &[ty_bool, ok_root, root.root_va, c0_u64]);
+
+        let lbl_then = b.alloc_id();
+        let lbl_merge = b.alloc_id();
+        push_inst(body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+        push_inst(body, OP_BRANCH_CONDITIONAL, &[ok_root, lbl_then, lbl_merge]);
+
+        push_inst(body, OP_LABEL, &[lbl_then]);
+        let (base_val, count_val) = self.load_phys_u64_u32_aligned16(b, body, root.root_va, dir_off);
+        push_inst(body, OP_STORE, &[v_base, base_val]);
+        push_inst(body, OP_STORE, &[v_cnt, count_val]);
+        push_inst(body, OP_BRANCH, &[lbl_merge]);
+
+        push_inst(body, OP_LABEL, &[lbl_merge]);
+        let table_base = b.alloc_id();
+        let count = b.alloc_id();
+        push_inst(body, OP_LOAD, &[self.ty_u64, table_base, v_base]);
+        push_inst(body, OP_LOAD, &[self.ty_u32, count, v_cnt]);
+        LoadedVaDir { table_base, count }
+    }
+
+    fn load_phys_u64_u32_aligned16(
+        &self,
+        b: &mut SpvBuilder,
+        body: &mut Vec<u32>,
+        base_va: Id,
+        byte_off: u64,
+    ) -> (Id, Id) {
+        let addr = if byte_off == 0 {
+            base_va
+        } else {
+            let c_off = b.const_u64(byte_off);
+            let res = b.alloc_id();
+            push_inst(body, OP_I_ADD, &[self.ty_u64, res, base_va, c_off]);
+            res
+        };
+        let ptr = b.alloc_id();
+        push_inst(body, OP_CONVERT_U_TO_PTR, &[self.ptr_phys_uvec4, ptr, addr]);
+        let v4 = b.alloc_id();
+        push_inst(
+            body,
+            OP_LOAD,
+            &[self.ty_uvec4, v4, ptr, MEM_ACCESS_ALIGNED, 16],
+        );
+        let x = b.alloc_id();
+        let y = b.alloc_id();
+        let z = b.alloc_id();
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, x, v4, 0]);
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, y, v4, 1]);
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, z, v4, 2]);
+        let xy = b.alloc_id();
+        push_inst(body, OP_COMPOSITE_CONSTRUCT, &[self.ty_uvec2, xy, x, y]);
+        let first = b.alloc_id();
+        push_inst(body, OP_BITCAST, &[self.ty_u64, first, xy]);
+        (first, z)
     }
 
     fn load_phys_u64_pair_aligned16(

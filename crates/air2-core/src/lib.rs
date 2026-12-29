@@ -45,8 +45,9 @@ pub use graphics_ir::{
     VaryingMeta, VertexInputMeta,
 };
 pub use link::{
-    air_types_compatible, link_visible_functions, parse_visible_function_refs,
-    parse_visible_function_refs_for_entry, visible_callee_signature_compatible,
+    air_types_compatible, link_visible_functions, link_visible_functions_strict,
+    parse_visible_function_refs, parse_visible_function_refs_for_entry, verify_closed_call_graph,
+    visible_callee_signature_compatible,
 };
 pub use metallib::{
     extract_metallib_subset, extract_metallib_subset_with_spec, fn_type_name, match_subset_pattern,

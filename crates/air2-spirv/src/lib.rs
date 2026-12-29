@@ -10,12 +10,15 @@
 pub mod emit;
 pub(crate) mod emit_helpers;
 pub(crate) mod graphics;
+pub(crate) mod guest_va;
 pub(crate) mod helpers;
+pub(crate) mod matrix;
 pub mod mem;
 pub(crate) mod mem_atomic;
 pub mod ops;
 pub(crate) mod ops_ext;
 pub(crate) mod push_ssbo;
+pub(crate) mod ray_query;
 pub mod root_block;
 pub mod spv;
 pub(crate) mod textures;
@@ -171,7 +174,13 @@ pub fn compile_metallib_shader_to_spirv_bda(
     }
     .ok_or_else(|| AirError::Metallib(format!("shader '{shader_name}' not found in metallib")))?;
     let eff_stage = stage_hint.or_else(|| ShaderStageKind::from_fn_type(mf.fn_type));
-    compile_bitcode_shader_to_spirv_bda(mf.bitcode, shader_name, eff_stage, caps, options)
+    let raw = unwrap_bitcode_slice(mf.bitcode)?;
+    let mut air = air2_core::bitcode::parse_bitcode(raw)?;
+    if !air2_core::parse_visible_function_refs_for_entry(&air, Some(shader_name)).is_empty() {
+        air2_core::link_visible_functions_strict(&mut air, &archive, Some(shader_name))?;
+    }
+    let lir = lower_air_to_lir(&air, shader_name, eff_stage, options)?;
+    emit_spirv_bda(&lir, caps, options)
 }
 
 /// Compile a named shader from raw Apple AIR bitcode to direct BDA SPIR-V.

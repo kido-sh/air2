@@ -94,9 +94,9 @@ fn select_outlined_helpers(air: &AirModule, root_idx: usize) -> Result<BTreeSet<
         &mut postorder,
     );
 
-    if cyclic.contains(&root_idx) {
-        return Err(AirError::Lower(
-            "recursive call to shader entry point is unsupported".to_string(),
+    if !cyclic.is_empty() {
+        return Err(AirError::Unsupported(
+            "recursive call-graph cycle is unsupported in bounded inlining".to_string(),
         ));
     }
 

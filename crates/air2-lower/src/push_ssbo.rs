@@ -69,10 +69,11 @@ pub fn classify_push_ssbo_and_flags(module: &mut LirModule, options: &AirLowerOp
             &mut uses_subgroups,
             &mut uses_guest_va_table,
             &mut uses_vertex_stores,
+            &mut uses_ray_query,
         );
     }
 
-    let mut shader_flags = 0u32;
+    let mut shader_flags = module.shader_flags & air2_core::SHADER_FLAG_USES_VFT;
     if uses_subgroups {
         shader_flags |= SHADER_FLAG_USES_SUBGROUPS;
     }
@@ -207,6 +208,7 @@ fn scan_blocks_flags(
     uses_subgroups: &mut bool,
     uses_guest_va_table: &mut bool,
     uses_vertex_stores: &mut bool,
+    uses_ray_query: &mut bool,
 ) {
     for bb in blocks {
         for inst in &bb.insts {
@@ -230,8 +232,30 @@ fn scan_blocks_flags(
                 } => {
                     *uses_subgroups = true;
                 }
-                LirInst::Load { ptr, .. } => {
-                    if ptr.root == PtrRoot::Flat {
+                LirInst::Load { ty, ptr, .. } => {
+                    if ptr.root == PtrRoot::Flat
+                        || matches!(
+                            ty,
+                            LirType::Ptr {
+                                space: PtrSpace::Device | PtrSpace::Constant
+                            }
+                        )
+                    {
+                        *uses_guest_va_table = true;
+                    }
+                }
+                LirInst::Cast {
+                    ty:
+                        LirType::Ptr {
+                            space: PtrSpace::Device | PtrSpace::Constant,
+                        },
+                    op: LirCastOp::IntToPtr,
+                    ..
+                } => {
+                    *uses_guest_va_table = true;
+                }
+                LirInst::Gep { base, .. } => {
+                    if base.root == PtrRoot::Flat {
                         *uses_guest_va_table = true;
                     }
                 }
@@ -249,6 +273,19 @@ fn scan_blocks_flags(
                     if stage == ShaderStageKind::Vertex {
                         *uses_vertex_stores = true;
                     }
+                }
+                LirInst::RayQueryInit { .. }
+                | LirInst::RayQueryProceed { .. }
+                | LirInst::RayQueryConfirm { .. }
+                | LirInst::RayQueryTerminate { .. }
+                | LirInst::RayQueryGet { .. } => {
+                    *uses_ray_query = true;
+                }
+                LirInst::MatrixFill { .. }
+                | LirInst::MatrixLoad { .. }
+                | LirInst::MatrixStore { .. }
+                | LirInst::MatrixMad { .. } => {
+                    *uses_subgroups = true;
                 }
                 LirInst::AtomicCas {
                     ptr, expected_ptr, ..
@@ -293,6 +330,7 @@ fn scan_blocks_flags(
                         uses_subgroups,
                         uses_guest_va_table,
                         uses_vertex_stores,
+                        uses_ray_query,
                     );
                     scan_blocks_flags(
                         else_blocks,
@@ -300,6 +338,7 @@ fn scan_blocks_flags(
                         uses_subgroups,
                         uses_guest_va_table,
                         uses_vertex_stores,
+                        uses_ray_query,
                     );
                 }
                 LirInst::Switch {
@@ -314,6 +353,7 @@ fn scan_blocks_flags(
                             uses_subgroups,
                             uses_guest_va_table,
                             uses_vertex_stores,
+                            uses_ray_query,
                         );
                     }
                     scan_blocks_flags(
@@ -322,6 +362,7 @@ fn scan_blocks_flags(
                         uses_subgroups,
                         uses_guest_va_table,
                         uses_vertex_stores,
+                        uses_ray_query,
                     );
                 }
                 LirInst::Loop { body, .. } => {
@@ -331,6 +372,7 @@ fn scan_blocks_flags(
                         uses_subgroups,
                         uses_guest_va_table,
                         uses_vertex_stores,
+                        uses_ray_query,
                     );
                 }
                 _ => {}
@@ -669,8 +711,14 @@ fn collect_val_types_in_blocks(blocks: &[LirBlock], val_types: &mut HashMap<LirV
                         },
                     );
                 }
-                LirInst::Cmp { result, .. } => {
+                LirInst::Cmp { result, .. } | LirInst::RayQueryProceed { result, .. } => {
                     val_types.insert(*result, LirType::Bool);
+                }
+                LirInst::RayQueryGet { result, ty, .. }
+                | LirInst::MatrixFill { result, ty, .. }
+                | LirInst::MatrixLoad { result, ty, .. }
+                | LirInst::MatrixMad { result, ty, .. } => {
+                    val_types.insert(*result, ty.clone());
                 }
                 LirInst::SubgroupOp {
                     result: Some(r),
@@ -688,6 +736,11 @@ fn collect_val_types_in_blocks(blocks: &[LirBlock], val_types: &mut HashMap<LirV
                     ..
                 }
                 | LirInst::Call {
+                    result: Some(r),
+                    ty,
+                    ..
+                }
+                | LirInst::VftCall {
                     result: Some(r),
                     ty,
                     ..
@@ -968,6 +1021,38 @@ fn audit_uses_in_blocks(
                 | LirInst::Call { args, .. } => {
                     for &a in args {
                         disqualify_if_derived(a, val_root, disqualified);
+                    }
+                }
+                LirInst::VftCall { selector, args, .. } => {
+                    disqualify_if_derived(*selector, val_root, disqualified);
+                    for &a in args {
+                        disqualify_if_derived(a, val_root, disqualified);
+                    }
+                }
+                LirInst::RayQueryInit {
+                    flags,
+                    cull_mask,
+                    tmin,
+                    tmax,
+                    origin,
+                    dir,
+                    ..
+                } => {
+                    for &v in &[*flags, *cull_mask, *tmin, *tmax, *origin, *dir] {
+                        disqualify_if_derived(v, val_root, disqualified);
+                    }
+                }
+                LirInst::MatrixFill { scalar, .. } => {
+                    disqualify_if_derived(*scalar, val_root, disqualified);
+                }
+                LirInst::MatrixLoad { ptr, .. } | LirInst::MatrixStore { ptr, .. } => {
+                    disqualify_if_derived(ptr.val, val_root, disqualified);
+                }
+                LirInst::MatrixMad { a, b, c, .. } => {
+                    disqualify_if_derived(*a, val_root, disqualified);
+                    disqualify_if_derived(*b, val_root, disqualified);
+                    if let Some(cv) = c {
+                        disqualify_if_derived(*cv, val_root, disqualified);
                     }
                 }
                 LirInst::Return { val: Some(v) } => {
