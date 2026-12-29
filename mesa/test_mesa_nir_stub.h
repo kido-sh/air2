@@ -29,8 +29,15 @@ typedef enum {
 } mesa_scope;
 
 typedef enum {
-  NIR_MEMORY_ACQ_REL = 1,
+  NIR_MEMORY_ACQUIRE = 1 << 0,
+  NIR_MEMORY_RELEASE = 1 << 1,
+  NIR_MEMORY_ACQ_REL = 1 << 2,
 } nir_memory_semantics;
+
+enum gl_access_qualifier {
+  ACCESS_COHERENT = 1 << 0,
+  ACCESS_VOLATILE = 1 << 1,
+};
 
 typedef enum {
   nir_var_mem_shared = 1 << 0,

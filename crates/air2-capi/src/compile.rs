@@ -683,7 +683,9 @@ pub(crate) fn compile_spirv_bda_impl(
     } else {
         air2_spirv::compile_bitcode_to_spirv_bda_with_options(input, kernel_name, caps, &opts)?
     };
-    let ginfo = default_compute_graphics_info(&compiled.tg_slots);
+    let mut ginfo = default_compute_graphics_info(&compiled.tg_slots);
+    ginfo.push_ssbo_mask = compiled.push_ssbo_mask;
+    ginfo.shader_flags = compiled.shader_flags;
     let tg_slots = compiled.tg_slots.iter().map(tg_slot_info_from_lir).collect();
     Ok((
         CompiledOutput {

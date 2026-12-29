@@ -252,6 +252,9 @@ fn emit_airn_rejects_flat_pointer_and_preserves_global_offset() {
         select_roots: Vec::new(),
         immediate_slot: None,
         function_constants: Vec::new(),
+        push_ssbo_mask: 0,
+        shader_flags: 0,
+        uses_subgroups: false,
         funcs: vec![LirFunc {
             name: "flat_k".to_string(),
             stage: Some(ShaderStageKind::Compute),
@@ -392,5 +395,35 @@ fn airn_specializes_function_constants_from_options() {
             &air2_lower::LirType::BF16
         ),
         air2_lower::LirConst::BF16(0x4B81)
+    );
+}
+
+#[test]
+fn airn_subgroup_flag_tracks_actual_shader_usage() {
+    use crate::format::AIRN_FLAG_HAS_SUBGROUPS;
+
+    const METAL40_MLIB: &[u8] =
+        include_bytes!("../../air2-naga/tests/fixtures/real_metal40_shaders.metallib");
+
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    assert_ne!(caps.subgroup_ops, 0);
+
+    // Non-subgroup kernel must NOT set AIRN_FLAG_HAS_SUBGROUPS even when caps.subgroup_ops != 0.
+    let plain = compile_metallib_to_airn(REAL_APPLE_KERNELS, "vec_add", &caps).expect("vec_add");
+    let plain_flags = u32::from_le_bytes(plain.bytes[12..16].try_into().unwrap());
+    assert_eq!(
+        plain_flags & AIRN_FLAG_HAS_SUBGROUPS,
+        0,
+        "vec_add does not use subgroups and must not set AIRN_FLAG_HAS_SUBGROUPS"
+    );
+
+    // Subgroup-using kernel MUST set AIRN_FLAG_HAS_SUBGROUPS.
+    let sg = compile_metallib_to_airn(METAL40_MLIB, "atomics_tg_and_ballot", &caps)
+        .expect("atomics_tg_and_ballot");
+    let sg_flags = u32::from_le_bytes(sg.bytes[12..16].try_into().unwrap());
+    assert_ne!(
+        sg_flags & AIRN_FLAG_HAS_SUBGROUPS,
+        0,
+        "atomics_tg_and_ballot uses subgroup ballot and must set AIRN_FLAG_HAS_SUBGROUPS"
     );
 }

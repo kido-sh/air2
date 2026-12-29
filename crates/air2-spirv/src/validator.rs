@@ -21,10 +21,16 @@ use crate::spv::{
     OP_MEMORY_BARRIER, OP_MEMORY_MODEL, OP_MEMBER_DECORATE, OP_MEMBER_NAME, OP_NAME, OP_RETURN,
     OP_RETURN_VALUE, OP_SELECTION_MERGE, OP_SPEC_CONSTANT, OP_SPEC_CONSTANT_COMPOSITE,
     OP_SPEC_CONSTANT_FALSE, OP_SPEC_CONSTANT_TRUE, OP_STORE, OP_SWITCH, OP_TYPE_ARRAY,
-    OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT,
-    OP_TYPE_VECTOR, OP_TYPE_VOID, OP_UNREACHABLE, OP_VARIABLE, OP_VECTOR_SHUFFLE, SC_FUNCTION,
-    SC_INPUT, SC_PHYSICAL_STORAGE_BUFFER, SPV_MAGIC, SPV_VERSION_1_5,
+    OP_TYPE_BOOL, OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER,
+    OP_TYPE_RUNTIME_ARRAY, OP_TYPE_STRUCT, OP_TYPE_VECTOR, OP_TYPE_VOID, OP_UNREACHABLE,
+    OP_VARIABLE, OP_VECTOR_SHUFFLE, SC_FUNCTION, SC_INPUT, SC_PHYSICAL_STORAGE_BUFFER, SPV_MAGIC,
+    SPV_VERSION_1_5,
 };
+
+/// Pre-allocation structural caps to prevent malicious CFG DoS / OOM in SPIR-V validation.
+const MAX_VAL_BLOCKS: usize = 65_536;
+const MAX_VAL_EDGES: usize = 262_144;
+const MAX_VAL_USES: usize = 2_097_152;
 
 fn decode_spv_string(words: &[u32]) -> String {
     let mut bytes = Vec::with_capacity(words.len() * 4);
@@ -50,7 +56,8 @@ fn section_rank(op: u16) -> u8 {
         OP_NAME | OP_MEMBER_NAME => 7,
         OP_DECORATE | OP_MEMBER_DECORATE => 8,
         OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_VECTOR
-        | OP_TYPE_ARRAY | OP_TYPE_STRUCT | OP_TYPE_POINTER | OP_TYPE_FUNCTION
+        | OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY | OP_TYPE_STRUCT | OP_TYPE_POINTER
+        | OP_TYPE_FUNCTION
         | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT | OP_CONSTANT_COMPOSITE
         | OP_CONSTANT_NULL
         | OP_SPEC_CONSTANT_TRUE
@@ -180,7 +187,7 @@ pub fn validate_spirv_bda(words: &[u32]) -> Result<(), String> {
                 }
             }
             OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_VECTOR
-            | OP_TYPE_ARRAY | OP_TYPE_STRUCT | OP_TYPE_FUNCTION => {
+            | OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY | OP_TYPE_STRUCT | OP_TYPE_FUNCTION => {
                 let id = ops[0];
                 if id == 0 || id >= bound || !defined_ids.insert(id) {
                     return Err(format!("invalid/duplicate type ID {id}"));
@@ -288,6 +295,11 @@ pub fn validate_spirv_bda(words: &[u32]) -> Result<(), String> {
                 }
                 if in_block {
                     is_entry_block = false;
+                }
+                if fn_blocks.len() >= MAX_VAL_BLOCKS {
+                    return Err(format!(
+                        "SPIR-V function exceeds maximum {MAX_VAL_BLOCKS} basic blocks"
+                    ));
                 }
                 in_block = true;
                 block_terminated = false;
@@ -565,6 +577,32 @@ fn verify_function_dominance(
         return Ok(());
     }
     let n = blocks.len();
+    if n > MAX_VAL_BLOCKS {
+        return Err(format!(
+            "SPIR-V function exceeds maximum {MAX_VAL_BLOCKS} basic blocks"
+        ));
+    }
+
+    // Enforce edge and SSA-use caps before allocating CFG tables.
+    let mut total_edges = 0usize;
+    let mut total_uses = 0usize;
+    for b in blocks {
+        total_edges = total_edges.saturating_add(b.succ_labels.len());
+        if total_edges > MAX_VAL_EDGES {
+            return Err(format!(
+                "SPIR-V function exceeds maximum {MAX_VAL_EDGES} CFG edges"
+            ));
+        }
+        for (_, uses) in &b.insts {
+            total_uses = total_uses.saturating_add(uses.len());
+            if total_uses > MAX_VAL_USES {
+                return Err(format!(
+                    "SPIR-V function exceeds maximum {MAX_VAL_USES} SSA uses"
+                ));
+            }
+        }
+    }
+
     let label_to_idx: HashMap<u32, usize> =
         blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
 
@@ -581,50 +619,98 @@ fn verify_function_dominance(
         }
     }
 
-    let mut reachable = vec![false; n];
-    let mut work = vec![0usize];
-    reachable[0] = true;
-    while let Some(u) = work.pop() {
-        for &v in &succs[u] {
-            if !reachable[v] {
-                reachable[v] = true;
-                work.push(v);
+    // Iterative DFS from entry block 0 to compute reverse postorder (RPO) without recursion.
+    const UNDEF: usize = usize::MAX;
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut dfs_stack: Vec<(usize, usize)> = vec![(0usize, 0usize)];
+    visited[0] = true;
+    while let Some((u, next_ei)) = dfs_stack.last_mut() {
+        let u_idx = *u;
+        if *next_ei < succs[u_idx].len() {
+            let v = succs[u_idx][*next_ei];
+            *next_ei += 1;
+            if !visited[v] {
+                visited[v] = true;
+                dfs_stack.push((v, 0));
+            }
+        } else {
+            postorder.push(u_idx);
+            dfs_stack.pop();
+        }
+    }
+
+    let mut rpo = postorder;
+    rpo.reverse();
+    let mut rpo_num = vec![UNDEF; n];
+    for (pos, &b) in rpo.iter().enumerate() {
+        rpo_num[b] = pos;
+    }
+
+    // Cooper-Harvey-Kennedy iterative immediate-dominator tree in O(N) memory.
+    let mut idom = vec![UNDEF; n];
+    idom[0] = 0;
+
+    let intersect = |mut b1: usize, mut b2: usize, idom: &[usize], rpo_num: &[usize]| -> usize {
+        while b1 != b2 {
+            while rpo_num[b1] > rpo_num[b2] {
+                b1 = idom[b1];
+            }
+            while rpo_num[b2] > rpo_num[b1] {
+                b2 = idom[b2];
+            }
+        }
+        b1
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new_idom = UNDEF;
+            for &p in &preds[b] {
+                if rpo_num[p] == UNDEF || idom[p] == UNDEF {
+                    continue;
+                }
+                if new_idom == UNDEF {
+                    new_idom = p;
+                } else {
+                    new_idom = intersect(p, new_idom, &idom, &rpo_num);
+                }
+            }
+            if new_idom != UNDEF && idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
             }
         }
     }
 
-    let all_reach: HashSet<usize> = (0..n).filter(|&i| reachable[i]).collect();
-    let mut dom: Vec<HashSet<usize>> = (0..n)
-        .map(|i| {
-            if i == 0 {
-                HashSet::from([0usize])
-            } else if reachable[i] {
-                all_reach.clone()
-            } else {
-                HashSet::new()
-            }
-        })
-        .collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in 1..n {
-            if !reachable[b] {
-                continue;
-            }
-            let rpreds: Vec<usize> = preds[b].iter().copied().filter(|&p| reachable[p]).collect();
-            if rpreds.is_empty() {
-                continue;
-            }
-            let mut next_dom = dom[rpreds[0]].clone();
-            for &p in &rpreds[1..] {
-                next_dom.retain(|x| dom[p].contains(x));
-            }
-            next_dom.insert(b);
-            if next_dom != dom[b] {
-                dom[b] = next_dom;
-                changed = true;
-            }
+    // Build dominator tree and compute iterative Euler tour [tin, tout] for O(1) dominance queries.
+    let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in rpo.iter().skip(1) {
+        let parent = idom[b];
+        if parent != UNDEF && parent != b {
+            dom_children[parent].push(b);
+        }
+    }
+    let mut tin = vec![0usize; n];
+    let mut tout = vec![0usize; n];
+    let mut timer = 0usize;
+    let mut tour_stack: Vec<(usize, usize)> = vec![(0usize, 0usize)];
+    tin[0] = timer;
+    timer += 1;
+    while let Some((u, ci)) = tour_stack.last_mut() {
+        let u_idx = *u;
+        if *ci < dom_children[u_idx].len() {
+            let child = dom_children[u_idx][*ci];
+            *ci += 1;
+            tin[child] = timer;
+            timer += 1;
+            tour_stack.push((child, 0));
+        } else {
+            tout[u_idx] = timer;
+            timer += 1;
+            tour_stack.pop();
         }
     }
 
@@ -638,7 +724,7 @@ fn verify_function_dominance(
     }
 
     for (bi, b) in blocks.iter().enumerate() {
-        if !reachable[bi] {
+        if rpo_num[bi] == UNDEF {
             continue;
         }
         for (ii, (_, uses)) in b.insts.iter().enumerate() {
@@ -650,7 +736,7 @@ fn verify_function_dominance(
                     let ok = if db == bi {
                         di < ii
                     } else {
-                        dom[bi].contains(&db)
+                        rpo_num[db] != UNDEF && tin[db] <= tin[bi] && tout[bi] <= tout[db]
                     };
                     if !ok {
                         return Err(format!(

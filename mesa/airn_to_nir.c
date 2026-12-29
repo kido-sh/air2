@@ -434,8 +434,28 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
     }
   }
 
-  /* 4. Globals (static shared memory layout placed strictly after dynamic TG budget) */
-  uint64_t static_shared_bytes = tg_total_default;
+  /* 4. Globals (static shared memory layout placed strictly after dynamic TG budget).
+   * Honor MESA_SPEC_ID_TG_BUCKET (local_size_spec_id_base + 3, in 4-byte words) before
+   * placing static shared globals so dynamic TG and static shared memory never overlap. */
+  uint32_t dyn_tg_budget_bytes = tg_total_default;
+#ifdef AIRN_MESA_BUILD
+  if (num_tg_slots > 0u && hdr.local_size_spec_id_base != 0u && spec != NULL && num_spec > 0u) {
+    uint32_t tg_sid = hdr.local_size_spec_id_base + 3u;
+    for (unsigned si = 0; si < num_spec; ++si) {
+      if (spec[si].id == tg_sid) {
+        uint32_t tg_words = spec[si].value.u32;
+        if (tg_words == 0u || (uint64_t)tg_words * 4u > AIRN_MAX_BLOB_BYTES) {
+          set_err(err_buf, err_cap, "AIRN specialized dynamic TG bucket out of range");
+          st = AIRN_ERR_BOUNDS;
+          goto cleanup;
+        }
+        dyn_tg_budget_bytes = tg_words * 4u;
+        break;
+      }
+    }
+  }
+#endif
+  uint64_t static_shared_bytes = dyn_tg_budget_bytes;
   if (hdr.num_globals > 0u) {
     globals = (airn_global_meta_t *)calloc(hdr.num_globals, sizeof(airn_global_meta_t));
     if (!globals) { st = AIRN_ERR_OOM; goto cleanup; }
@@ -561,7 +581,8 @@ static airn_status_t decode_airn_internal(const uint8_t *blob,
   mc.pc_root_va = nir_load_push_constant(&nb, 1, 64, nir_imm_int(&nb, 0), .base = 0, .range = 16);
   mc.pc_num_bufs = nir_load_push_constant(&nb, 1, 32, nir_imm_int(&nb, 8), .base = 0, .range = 16);
   mc.pc_flags = nir_load_push_constant(&nb, 1, 32, nir_imm_int(&nb, 12), .base = 0, .range = 16);
-  mc.dyn_tg_total_bytes = airn_mesa_load_dyn_tg_total(&nb, mc.pc_root_va, mc.pc_flags, tg_total_default);
+  mc.dyn_tg_total_bytes =
+      airn_mesa_load_dyn_tg_total(&nb, mc.pc_root_va, mc.pc_flags, dyn_tg_budget_bytes);
   mc.static_shared_bytes = nir_imm_int64(&nb, static_shared_bytes);
 #endif
 

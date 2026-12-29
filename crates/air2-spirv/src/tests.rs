@@ -131,6 +131,7 @@ fn subword_store_uses_cas_fallback_when_no_8bit_storage() {
             atomic: false,
             elem_kind: StorageElemKind::U32,
             immediate_bytes: None,
+            push_ssbo_eligible: false,
         }],
         tg_slots: Vec::new(),
         stage_outputs: Vec::new(),
@@ -138,6 +139,9 @@ fn subword_store_uses_cas_fallback_when_no_8bit_storage() {
         select_roots: Vec::new(),
         immediate_slot: None,
         function_constants: Vec::new(),
+        push_ssbo_mask: 0,
+        shader_flags: 0,
+        uses_subgroups: false,
         funcs: vec![LirFunc {
             name: "subword_byte_store".to_string(),
             stage: Some(ShaderStageKind::Compute),
@@ -268,6 +272,7 @@ fn ptr_select_dyn_tg_barrier_subgroup_and_atomics_validate() {
                 atomic: false,
                 elem_kind: StorageElemKind::U32,
                 immediate_bytes: None,
+                push_ssbo_eligible: false,
             },
             LirBinding {
                 root: RootId(1),
@@ -278,6 +283,7 @@ fn ptr_select_dyn_tg_barrier_subgroup_and_atomics_validate() {
                 atomic: true,
                 elem_kind: StorageElemKind::U32,
                 immediate_bytes: None,
+                push_ssbo_eligible: false,
             },
         ],
         tg_slots: vec![LirTgSlot {
@@ -292,6 +298,9 @@ fn ptr_select_dyn_tg_barrier_subgroup_and_atomics_validate() {
         select_roots: vec![vec![RootId(0), RootId(1)]],
         immediate_slot: None,
         function_constants: Vec::new(),
+        push_ssbo_mask: 0,
+        shader_flags: 0,
+        uses_subgroups: false,
         funcs: vec![LirFunc {
             name: "ptr_sel_tg_sg".to_string(),
             stage: Some(ShaderStageKind::Compute),
@@ -468,6 +477,7 @@ fn spirv_bda_handles_64bit_switch_bitops_workgroup_size_struct_select_quad_and_f
             atomic: true,
             elem_kind: StorageElemKind::U32,
             immediate_bytes: None,
+            push_ssbo_eligible: false,
         }],
         tg_slots: Vec::new(),
         stage_outputs: Vec::new(),
@@ -475,6 +485,9 @@ fn spirv_bda_handles_64bit_switch_bitops_workgroup_size_struct_select_quad_and_f
         select_roots: Vec::new(),
         immediate_slot: None,
         function_constants: Vec::new(),
+        push_ssbo_mask: 0,
+        shader_flags: 0,
+        uses_subgroups: false,
         funcs: vec![LirFunc {
             name: "edge_cases_kernel".to_string(),
             stage: Some(ShaderStageKind::Compute),
@@ -694,6 +707,7 @@ fn spirv_bda_handles_bool_fc_pingpong_phi_i33_const_and_bf16_bitcast() {
             atomic: false,
             elem_kind: StorageElemKind::U32,
             immediate_bytes: None,
+            push_ssbo_eligible: false,
         }],
         tg_slots: Vec::new(),
         stage_outputs: Vec::new(),
@@ -730,6 +744,9 @@ fn spirv_bda_handles_bool_fc_pingpong_phi_i33_const_and_bf16_bitcast() {
         select_roots: Vec::new(),
         immediate_slot: None,
         function_constants: Vec::new(),
+        push_ssbo_mask: 0,
+        shader_flags: 0,
+        uses_subgroups: false,
         funcs: vec![LirFunc {
             name: "pingpong_i33_bf16".to_string(),
             stage: Some(ShaderStageKind::Compute),
@@ -862,4 +879,140 @@ fn spirv_bda_handles_bool_fc_pingpong_phi_i33_const_and_bf16_bitcast() {
     let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
     let out = emit_spirv_bda(&synth, &caps, &opts).expect("emit synth");
     check_spv_valid(&out.words, "pingpong_i33_bf16");
+}
+
+#[test]
+fn push_ssbo_fast_path_and_128bit_root_block_validate_on_real_kernels() {
+    use crate::spv::{MEM_ACCESS_ALIGNED, OP_CONVERT_U_TO_PTR, OP_LOAD};
+
+    let mut caps_push = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps_push.has_robust_buffer_access2 = true;
+
+    let caps_bda = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    assert!(!caps_bda.has_robust_buffer_access2);
+
+    let archive = air2_core::MetallibArchive::parse(REAL_APPLE_KERNELS).expect("parse metallib");
+    for mf in &archive.functions {
+        // 1. With has_robust_buffer_access2 = true -> Set 0 Push-SSBO fast path.
+        let out_push = compile_metallib_to_spirv_bda(REAL_APPLE_KERNELS, mf.name, &caps_push)
+            .unwrap_or_else(|e| panic!("push_ssbo compile {} failed: {e}", mf.name));
+        check_spv_valid(&out_push.words, &format!("{}_push_ssbo", mf.name));
+        assert_eq!(
+            out_push.push_ssbo_mask, out_push.binding_mask,
+            "expected all direct buffers in {} to use Set 0 Push-SSBO",
+            mf.name
+        );
+        assert!(
+            !contains_opcode(&out_push.words, OP_CONVERT_U_TO_PTR),
+            "pure Push-SSBO kernel {} should emit zero OpConvertUToPtr BDA casts",
+            mf.name
+        );
+
+        // 2. With has_robust_buffer_access2 = false -> pure checked BDA with 128-bit Aligned 16 Root Block load.
+        let out_bda = compile_metallib_to_spirv_bda(REAL_APPLE_KERNELS, mf.name, &caps_bda)
+            .unwrap_or_else(|e| panic!("bda compile {} failed: {e}", mf.name));
+        check_spv_valid(&out_bda.words, &format!("{}_bda128", mf.name));
+        assert_eq!(out_bda.push_ssbo_mask, 0);
+        // Verify at least one OpLoad with Aligned 16 (128-bit uvec4 Root Block descriptor fetch).
+        let mut saw_aligned16 = false;
+        let mut idx = 5usize;
+        while idx < out_bda.words.len() {
+            let hdr = out_bda.words[idx];
+            let wc = (hdr >> 16) as usize;
+            let op = (hdr & 0xFFFF) as u16;
+            if op == OP_LOAD
+                && wc >= 6
+                && (out_bda.words[idx + 4] & MEM_ACCESS_ALIGNED) != 0
+                && out_bda.words[idx + 5] == 16
+            {
+                saw_aligned16 = true;
+                break;
+            }
+            idx += wc;
+        }
+        assert!(
+            saw_aligned16,
+            "expected 128-bit Aligned 16 Root Block load in {}",
+            mf.name
+        );
+    }
+}
+
+#[test]
+fn validator_handles_12500_blocks_in_linear_memory_and_catches_dominance_bug() {
+    use crate::spv::{
+        push_inst, SpvBuilder, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_FUNCTION, OP_FUNCTION_END,
+        OP_I_ADD, OP_LABEL, OP_RETURN, OP_SELECTION_MERGE,
+    };
+
+    const NUM_DIAMONDS: usize = 4200; // 4200 * 3 + 1 = 12,601 basic blocks
+
+    let build_large_cfg = |inject_dom_violation: bool| -> Vec<u32> {
+        let mut b = SpvBuilder::new("large_cfg");
+        let ty_void = b.ty_void();
+        let ty_u32 = b.ty_u32();
+        let fn_ty = b.ty_func(ty_void, &[]);
+        let fn_id = b.alloc_id();
+        b.set_entry_func(fn_id);
+        let c_true = b.const_bool(true);
+        let c1 = b.const_u32(1);
+
+        let mut fn_words = Vec::with_capacity(NUM_DIAMONDS * 24);
+        push_inst(&mut fn_words, OP_FUNCTION, &[ty_void, fn_id, 0, fn_ty]);
+        let entry_lbl = b.alloc_id();
+        push_inst(&mut fn_words, OP_LABEL, &[entry_lbl]);
+        let root_val = b.alloc_id();
+        push_inst(&mut fn_words, OP_I_ADD, &[ty_u32, root_val, c1, c1]);
+
+        let mut last_then_val = root_val;
+        for _ in 0..NUM_DIAMONDS {
+            let lbl_then = b.alloc_id();
+            let lbl_else = b.alloc_id();
+            let lbl_merge = b.alloc_id();
+            push_inst(&mut fn_words, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+            push_inst(
+                &mut fn_words,
+                OP_BRANCH_CONDITIONAL,
+                &[c_true, lbl_then, lbl_else],
+            );
+
+            push_inst(&mut fn_words, OP_LABEL, &[lbl_then]);
+            last_then_val = b.alloc_id();
+            push_inst(&mut fn_words, OP_I_ADD, &[ty_u32, last_then_val, root_val, c1]);
+            push_inst(&mut fn_words, OP_BRANCH, &[lbl_merge]);
+
+            push_inst(&mut fn_words, OP_LABEL, &[lbl_else]);
+            push_inst(&mut fn_words, OP_BRANCH, &[lbl_merge]);
+
+            push_inst(&mut fn_words, OP_LABEL, &[lbl_merge]);
+        }
+        let final_use = b.alloc_id();
+        let operand = if inject_dom_violation {
+            last_then_val
+        } else {
+            root_val
+        };
+        push_inst(&mut fn_words, OP_I_ADD, &[ty_u32, final_use, operand, c1]);
+        push_inst(&mut fn_words, OP_RETURN, &[]);
+        push_inst(&mut fn_words, OP_FUNCTION_END, &[]);
+        b.append_function_words(&fn_words);
+        b.finish()
+    };
+
+    let valid_words = build_large_cfg(false);
+    let t0 = std::time::Instant::now();
+    crate::validate_spirv_bda(&valid_words).expect("12,601-block valid CFG must pass");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "12,601-block CHK dominance check took too long: {elapsed:?}"
+    );
+
+    let invalid_words = build_large_cfg(true);
+    let err = crate::validate_spirv_bda(&invalid_words)
+        .expect_err("dominance violation in block 12,600 must be rejected");
+    assert!(
+        err.contains("dominance violation"),
+        "unexpected error: {err}"
+    );
 }

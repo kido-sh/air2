@@ -48,6 +48,16 @@ impl<'a> FuncEmitCtx<'a> {
         // Proven alignment: never claim more than known `align`/`align_mul` or natural alignment.
         let proven_align = prev_pow2_u32(align.max(align_mul).max(1)).min(nat_align.max(1));
 
+        if let SpvPtrVal::PushSsbo {
+            var_id,
+            elem_kind,
+            offset,
+            ..
+        } = *ptr
+        {
+            return self.emit_push_ssbo_load(var_id, elem_kind, offset, ty, spv_ty, atomic);
+        }
+
         if let SpvPtrVal::Tagged {
             tag,
             offset,
@@ -126,6 +136,16 @@ impl<'a> FuncEmitCtx<'a> {
             return Ok(());
         }
         let proven_align = prev_pow2_u32(align.max(align_mul).max(1)).min(nat_align.max(1));
+
+        if let SpvPtrVal::PushSsbo {
+            var_id,
+            read_only,
+            elem_kind,
+            offset,
+        } = *ptr
+        {
+            return self.emit_push_ssbo_store(var_id, read_only, elem_kind, offset, ty, val, atomic);
+        }
 
         if let SpvPtrVal::Tagged {
             tag,
@@ -1086,7 +1106,7 @@ impl<'a> FuncEmitCtx<'a> {
             } => {
                 self.emit_array_word_load(var_id, SC_FUNCTION, sz, offset, check_width, res_var);
             }
-            SpvPtrVal::Tagged { .. } | SpvPtrVal::Null => {}
+            SpvPtrVal::Tagged { .. } | SpvPtrVal::PushSsbo { .. } | SpvPtrVal::Null => {}
         }
 
         let out = self.b.alloc_id();
@@ -1179,7 +1199,10 @@ impl<'a> FuncEmitCtx<'a> {
             } => {
                 self.emit_array_word_store(var_id, SC_FUNCTION, sz, offset, val_u32);
             }
-            SpvPtrVal::PrivateConst { .. } | SpvPtrVal::Tagged { .. } | SpvPtrVal::Null => {}
+            SpvPtrVal::PrivateConst { .. }
+            | SpvPtrVal::Tagged { .. }
+            | SpvPtrVal::PushSsbo { .. }
+            | SpvPtrVal::Null => {}
         }
         Ok(())
     }
@@ -1331,7 +1354,7 @@ impl<'a> FuncEmitCtx<'a> {
     fn ptr_byte_offset_u32(&mut self, ptr: &SpvPtrVal) -> Id {
         let ty_u32 = self.b.ty_u32();
         match *ptr {
-            SpvPtrVal::Buffer { offset, .. } => {
+            SpvPtrVal::PushSsbo { offset, .. } | SpvPtrVal::Buffer { offset, .. } => {
                 let u = self.b.alloc_id();
                 push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, u, offset]);
                 u

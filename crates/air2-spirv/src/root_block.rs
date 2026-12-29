@@ -20,9 +20,10 @@ use air2_core::{
 
 use crate::spv::{
     push_inst, Id, SpvBuilder, DEC_BLOCK, DEC_OFFSET, MEM_ACCESS_ALIGNED, OP_ACCESS_CHAIN,
-    OP_BITWISE_AND, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_CONVERT_U_TO_PTR,
-    OP_I_ADD, OP_I_NOT_EQUAL, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_SELECTION_MERGE, OP_STORE,
-    OP_U_LESS_THAN, OP_VARIABLE, SC_FUNCTION, SC_PHYSICAL_STORAGE_BUFFER, SC_PUSH_CONSTANT,
+    OP_BITCAST, OP_BITWISE_AND, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT,
+    OP_COMPOSITE_EXTRACT, OP_CONVERT_U_TO_PTR, OP_I_ADD, OP_I_NOT_EQUAL, OP_LABEL, OP_LOAD,
+    OP_LOGICAL_AND, OP_SELECTION_MERGE, OP_STORE, OP_U_LESS_THAN, OP_VARIABLE, SC_FUNCTION,
+    SC_PHYSICAL_STORAGE_BUFFER, SC_PUSH_CONSTANT,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -30,10 +31,13 @@ pub struct RootPushBlock {
     pub var_id: Id,
     pub ty_u64: Id,
     pub ty_u32: Id,
+    pub ty_uvec2: Id,
+    pub ty_uvec4: Id,
     pub ptr_pc_u64: Id,
     pub ptr_pc_u32: Id,
     pub ptr_phys_u64: Id,
     pub ptr_phys_u32: Id,
+    pub ptr_phys_uvec4: Id,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,19 +78,25 @@ impl RootPushBlock {
         let var_id = b.global_var(ptr_st, SC_PUSH_CONSTANT, None);
         b.name(var_id, "root_push");
 
+        let ty_uvec2 = b.ty_vec(ty_u32, 2);
+        let ty_uvec4 = b.ty_vec(ty_u32, 4);
         let ptr_pc_u64 = b.ty_ptr(SC_PUSH_CONSTANT, ty_u64);
         let ptr_pc_u32 = b.ty_ptr(SC_PUSH_CONSTANT, ty_u32);
         let ptr_phys_u64 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty_u64);
         let ptr_phys_u32 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty_u32);
+        let ptr_phys_uvec4 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty_uvec4);
 
         Self {
             var_id,
             ty_u64,
             ty_u32,
+            ty_uvec2,
+            ty_uvec4,
             ptr_pc_u64,
             ptr_pc_u32,
             ptr_phys_u64,
             ptr_phys_u32,
+            ptr_phys_uvec4,
         }
     }
 
@@ -158,9 +168,10 @@ impl RootPushBlock {
         push_inst(body, OP_BRANCH_CONDITIONAL, &[cond, lbl_then, lbl_merge]);
 
         push_inst(body, OP_LABEL, &[lbl_then]);
+        // Load (base_va, byte_len) as a single 128-bit uvec4 (Aligned 16) so Mesa vectorizes
+        // Root Block header fetches into one 128-bit load (e.g., ldg.u32 ..., 4 on Turnip).
         let base_off = u64::from(slot) * u64::from(ROOT_BLOCK_BUF_STRIDE);
-        let va_val = self.load_phys_u64(b, body, root.root_va, base_off);
-        let len_val = self.load_phys_u64(b, body, root.root_va, base_off + 8);
+        let (va_val, len_val) = self.load_phys_u64_pair_aligned16(b, body, root.root_va, base_off);
         let acc_val = self.load_phys_u32(b, body, root.root_va, base_off + 16);
         push_inst(body, OP_STORE, &[v_va, va_val]);
         push_inst(body, OP_STORE, &[v_len, len_val]);
@@ -335,7 +346,56 @@ impl RootPushBlock {
         out
     }
 
-    fn load_phys_u64(&self, b: &mut SpvBuilder, body: &mut Vec<u32>, base_va: Id, byte_off: u64) -> Id {
+    fn load_phys_u64_pair_aligned16(
+        &self,
+        b: &mut SpvBuilder,
+        body: &mut Vec<u32>,
+        base_va: Id,
+        byte_off: u64,
+    ) -> (Id, Id) {
+        let addr = if byte_off == 0 {
+            base_va
+        } else {
+            let c_off = b.const_u64(byte_off);
+            let res = b.alloc_id();
+            push_inst(body, OP_I_ADD, &[self.ty_u64, res, base_va, c_off]);
+            res
+        };
+        let ptr = b.alloc_id();
+        push_inst(body, OP_CONVERT_U_TO_PTR, &[self.ptr_phys_uvec4, ptr, addr]);
+        let v4 = b.alloc_id();
+        push_inst(
+            body,
+            OP_LOAD,
+            &[self.ty_uvec4, v4, ptr, MEM_ACCESS_ALIGNED, 16],
+        );
+        let x = b.alloc_id();
+        let y = b.alloc_id();
+        let z = b.alloc_id();
+        let w = b.alloc_id();
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, x, v4, 0]);
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, y, v4, 1]);
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, z, v4, 2]);
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, w, v4, 3]);
+        let xy = b.alloc_id();
+        let zw = b.alloc_id();
+        push_inst(body, OP_COMPOSITE_CONSTRUCT, &[self.ty_uvec2, xy, x, y]);
+        push_inst(body, OP_COMPOSITE_CONSTRUCT, &[self.ty_uvec2, zw, z, w]);
+        let first = b.alloc_id();
+        let second = b.alloc_id();
+        push_inst(body, OP_BITCAST, &[self.ty_u64, first, xy]);
+        push_inst(body, OP_BITCAST, &[self.ty_u64, second, zw]);
+        (first, second)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn load_phys_u64(
+        &self,
+        b: &mut SpvBuilder,
+        body: &mut Vec<u32>,
+        base_va: Id,
+        byte_off: u64,
+    ) -> Id {
         let addr = if byte_off == 0 {
             base_va
         } else {

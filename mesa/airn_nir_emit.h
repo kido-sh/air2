@@ -310,8 +310,8 @@ static void airn_mesa_load_root_tg(airn_mesa_ctx_t *mc,
 static nir_def *airn_mesa_load_dyn_tg_total(nir_builder *b,
                                             nir_def *pc_root_va,
                                             nir_def *pc_flags,
-                                            uint32_t default_bytes) {
-  nir_def *def64 = nir_imm_int64(b, default_bytes);
+                                            uint32_t budget_bytes) {
+  nir_def *cap64 = nir_imm_int64(b, budget_bytes);
   nir_def *has_tg = nir_ine_imm(b, nir_iand_imm(b, pc_flags, AIRN_ROOT_PUSH_FLAG_HAS_TG), 0);
   nir_def *ok = nir_iand(b, has_tg, nir_ine_imm(b, pc_root_va, 0));
   nir_def *ld64 = NULL;
@@ -319,10 +319,10 @@ static nir_def *airn_mesa_load_dyn_tg_total(nir_builder *b,
   {
     nir_def *ld32 = nir_build_load_global(
         b, 1, 32, nir_iadd_imm(b, pc_root_va, AIRN_ROOT_BLOCK_TG_TOTAL_OFF), .align_mul = 4);
-    ld64 = nir_umin(b, nir_u2uN(b, ld32, 64), def64);
+    ld64 = nir_umin(b, nir_u2uN(b, ld32, 64), cap64);
   }
   nir_pop_if(b, NULL);
-  return nir_if_phi(b, ld64, def64);
+  return nir_if_phi(b, ld64, cap64);
 }
 
 static nir_def *airn_mesa_emit_builtin(airn_mesa_ctx_t *mc,
@@ -744,12 +744,17 @@ static nir_def *airn_mesa_guarded_load(airn_mesa_ctx_t *mc,
   if (atomic) {
     if (comps != 1u || (bs != 32u && bs != 64u)) return NULL;
     if (p->space == AIRN_SPACE_DEVICE || p->space == AIRN_SPACE_CONSTANT) {
+      /* Perform a genuine read-only coherent load + acquire fence so READ-only
+       * device/constant buffers are never subjected to write-side atomic RMW ops. */
       nir_def *in_b = airn_mesa_buf_bounds_check(b, p, width, AIRN_ROOT_BUF_ACCESS_READ);
       nir_def *ld = NULL;
       nir_push_if(b, in_b);
       {
         nir_def *addr = nir_iadd(b, p->base_va, p->offset);
-        ld = nir_global_atomic(b, bs, addr, nir_imm_intN_t(b, 0, bs), .atomic_op = nir_atomic_op_iadd);
+        ld = nir_build_load_global(b, 1, bs, addr, .align_mul = eb,
+                                   .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+        nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
+                    .memory_semantics = NIR_MEMORY_ACQUIRE, .memory_modes = nir_var_mem_global);
       }
       nir_pop_if(b, NULL);
       return nir_if_phi(b, ld, zero);
@@ -760,7 +765,11 @@ static nir_def *airn_mesa_guarded_load(airn_mesa_ctx_t *mc,
       nir_def *in_b = airn_mesa_shared_bounds_check(b, p, budget, width, &abs32);
       nir_def *ld = NULL;
       nir_push_if(b, in_b);
-      ld = nir_shared_atomic(b, 32, abs32, nir_imm_int(b, 0), .atomic_op = nir_atomic_op_iadd);
+      {
+        ld = nir_load_shared(b, 1, 32, abs32, .align_mul = 4);
+        nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP,
+                    .memory_semantics = NIR_MEMORY_ACQUIRE, .memory_modes = nir_var_mem_shared);
+      }
       nir_pop_if(b, NULL);
       return nir_if_phi(b, ld, zero);
     }

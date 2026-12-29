@@ -12,6 +12,7 @@ pub(crate) mod emit_helpers;
 pub mod mem;
 pub(crate) mod mem_atomic;
 pub mod ops;
+pub(crate) mod push_ssbo;
 pub mod root_block;
 pub mod spv;
 pub mod validator;
@@ -40,6 +41,8 @@ pub struct SpirvBdaOutput {
     pub entry_point: String,
     pub binding_mask: u32,
     pub readonly_mask: u32,
+    pub push_ssbo_mask: u32,
+    pub shader_flags: u32,
     pub workgroup_size: [u32; 3],
     pub tg_slots: Vec<LirTgSlot>,
 }
@@ -104,6 +107,8 @@ impl LirEmitter for SpirvBdaEmitter {
             entry_point: module.entry_point.clone(),
             binding_mask,
             readonly_mask,
+            push_ssbo_mask: module.push_ssbo_mask,
+            shader_flags: module.shader_flags,
             workgroup_size: module.workgroup_size,
             tg_slots: module.tg_slots.clone(),
         })

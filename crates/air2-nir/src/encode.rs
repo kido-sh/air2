@@ -516,7 +516,7 @@ pub fn encode_airn_module(
     if caps.has_storage_8bit {
         flags |= AIRN_FLAG_HAS_STORAGE_8BIT;
     }
-    if caps.subgroup_ops != 0 {
+    if program.uses_subgroups {
         flags |= AIRN_FLAG_HAS_SUBGROUPS;
     }
     if !program.tg_slots.is_empty() {

@@ -31,6 +31,28 @@ impl<'a> FuncEmitCtx<'a> {
         let ty_u32 = self.b.ty_u32();
         match (pt, pf) {
             (
+                SpvPtrVal::PushSsbo {
+                    var_id: vt,
+                    read_only: rt,
+                    elem_kind: et,
+                    offset: ot,
+                },
+                SpvPtrVal::PushSsbo {
+                    var_id: vf,
+                    offset: of,
+                    ..
+                },
+            ) if vt == vf => {
+                let off = self.b.alloc_id();
+                push_inst(&mut self.body, OP_SELECT, &[ty_u64, off, cond, ot, of]);
+                Ok(SpvPtrVal::PushSsbo {
+                    var_id: vt,
+                    read_only: rt,
+                    elem_kind: et,
+                    offset: off,
+                })
+            }
+            (
                 SpvPtrVal::Buffer {
                     base_va: va_t,
                     byte_len: len_t,
@@ -466,6 +488,17 @@ impl<'a> FuncEmitCtx<'a> {
 
     pub(crate) fn offset_ptr_dynamic(&mut self, ptr: &SpvPtrVal, delta_u64: Id) -> SpvPtrVal {
         match *ptr {
+            SpvPtrVal::PushSsbo {
+                var_id,
+                read_only,
+                elem_kind,
+                offset,
+            } => SpvPtrVal::PushSsbo {
+                var_id,
+                read_only,
+                elem_kind,
+                offset: self.emit_add_u64(offset, delta_u64),
+            },
             SpvPtrVal::Buffer {
                 base_va,
                 byte_len,

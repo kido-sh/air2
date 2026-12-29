@@ -27,6 +27,7 @@ use crate::prescan::{
     analyze_immediate_candidates, analyze_storage_elem_kinds, prescan_memory_usage,
 };
 use crate::lir_inst::{build_lir_func, lower_air_type_cached, LirTypeCache};
+use crate::push_ssbo::classify_push_ssbo_and_flags;
 use crate::tg_slots::inspect_dynamic_tg_slots;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,6 +528,7 @@ pub fn lower_air_to_lir(
                             atomic: false,
                             elem_kind: StorageElemKind::U32,
                             immediate_bytes: Some(imm_bytes),
+                            push_ssbo_eligible: false,
                         })?;
                         if i < entry_param_kinds.len() {
                             entry_param_kinds[i] = LirParamKind::Binding(root);
@@ -580,6 +582,7 @@ pub fn lower_air_to_lir(
                     atomic: is_atomic && !read_only,
                     elem_kind,
                     immediate_bytes: None,
+                    push_ssbo_eligible: false,
                 })?;
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::Binding(root);
@@ -631,6 +634,7 @@ pub fn lower_air_to_lir(
                     atomic: false,
                     elem_kind: StorageElemKind::U32,
                     immediate_bytes: None,
+                    push_ssbo_eligible: false,
                 })?;
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::Binding(root);
@@ -686,6 +690,7 @@ pub fn lower_air_to_lir(
                     atomic: false,
                     elem_kind: StorageElemKind::U32,
                     immediate_bytes: None,
+                    push_ssbo_eligible: false,
                 })?;
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::Binding(root);
@@ -737,6 +742,7 @@ pub fn lower_air_to_lir(
                     atomic: false,
                     elem_kind: StorageElemKind::U32,
                     immediate_bytes: None,
+                    push_ssbo_eligible: false,
                 })?;
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::Binding(root);
@@ -949,7 +955,7 @@ pub fn lower_air_to_lir(
     )?;
     funcs.push(entry_func);
 
-    Ok(LirModule {
+    let mut module = LirModule {
         entry_point: sanitize_ident(&prepared.entry.name),
         stage: entry_meta.stage,
         pointer_model: options.pointer_model,
@@ -965,6 +971,11 @@ pub fn lower_air_to_lir(
         select_roots: state.select_roots,
         immediate_slot,
         function_constants: used_fc_ids.into_iter().collect(),
+        push_ssbo_mask: 0,
+        shader_flags: 0,
+        uses_subgroups: false,
         funcs,
-    })
+    };
+    classify_push_ssbo_and_flags(&mut module, options);
+    Ok(module)
 }

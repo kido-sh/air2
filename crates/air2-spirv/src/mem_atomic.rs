@@ -37,6 +37,15 @@ impl<'a> FuncEmitCtx<'a> {
                 "only 32-bit atomic RMW is supported in direct SPIR-V BDA (got {byte_size}B)"
             )));
         }
+        if let SpvPtrVal::PushSsbo {
+            var_id,
+            read_only,
+            offset,
+            ..
+        } = *ptr
+        {
+            return self.emit_push_ssbo_atomic_rmw(var_id, read_only, offset, ty, spv_ty, op, val);
+        }
         if let SpvPtrVal::Tagged {
             tag,
             offset,
@@ -188,6 +197,7 @@ impl<'a> FuncEmitCtx<'a> {
             SpvPtrVal::Local { .. }
             | SpvPtrVal::PrivateConst { .. }
             | SpvPtrVal::Tagged { .. }
+            | SpvPtrVal::PushSsbo { .. }
             | SpvPtrVal::Null => {
                 return Ok(self.b.const_null(spv_ty));
             }
@@ -211,6 +221,22 @@ impl<'a> FuncEmitCtx<'a> {
             return Err(AirError::Unsupported(format!(
                 "only 32-bit atomic CAS is supported in direct SPIR-V BDA (got {byte_size}B)"
             )));
+        }
+        if let SpvPtrVal::PushSsbo {
+            var_id,
+            read_only,
+            offset,
+            ..
+        } = *ptr
+        {
+            return self.emit_push_ssbo_atomic_cas(
+                var_id,
+                read_only,
+                offset,
+                expected_ptr,
+                ty,
+                desired,
+            );
         }
         if let SpvPtrVal::Tagged {
             tag,
@@ -617,7 +643,10 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
                 push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
             }
-            SpvPtrVal::PrivateConst { .. } | SpvPtrVal::Tagged { .. } | SpvPtrVal::Null => {}
+            SpvPtrVal::PrivateConst { .. }
+            | SpvPtrVal::Tagged { .. }
+            | SpvPtrVal::PushSsbo { .. }
+            | SpvPtrVal::Null => {}
         }
         Ok(())
     }
@@ -714,7 +743,7 @@ impl<'a> FuncEmitCtx<'a> {
         Ok(())
     }
 
-    fn emit_float_atomic_cas_loop(
+    pub(crate) fn emit_float_atomic_cas_loop(
         &mut self,
         ptr_u32: Id,
         op: AtomicRmwOp,
@@ -998,7 +1027,7 @@ impl<'a> FuncEmitCtx<'a> {
     }
 
 
-    fn emit_spv_atomic_op(
+    pub(crate) fn emit_spv_atomic_op(
         &mut self,
         ptr: Id,
         op: AtomicRmwOp,

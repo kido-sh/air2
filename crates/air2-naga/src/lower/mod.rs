@@ -238,6 +238,7 @@ impl CompileOptions {
             grid_size: self.grid_size,
             local_size_spec_id_base: self.local_size_spec_id_base,
             max_immediate_bytes: self.max_immediate_bytes,
+            ..Default::default()
         }
     }
 }

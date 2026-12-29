@@ -50,13 +50,14 @@ int main(int argc, char **argv) {
       ls_base = 65536u;
       memcpy(buf + 44u, &ls_base, 4u);
     }
-    struct nir_spirv_specialization specs[3];
+    struct nir_spirv_specialization specs[4];
     memset(specs, 0, sizeof(specs));
     specs[0].id = ls_base + 0u; specs[0].value.u32 = 32; specs[0].defined_on_module = false;
     specs[1].id = ls_base + 1u; specs[1].value.u32 = 2;  specs[1].defined_on_module = false;
     specs[2].id = ls_base + 2u; specs[2].value.u32 = 1;  specs[2].defined_on_module = false;
+    specs[3].id = ls_base + 3u; specs[3].value.u32 = 4096u; specs[3].defined_on_module = false;
 
-    nir_shader *s = airn_to_nir((const uint32_t *)buf, len / 4u, specs, 3u, MESA_SHADER_COMPUTE,
+    nir_shader *s = airn_to_nir((const uint32_t *)buf, len / 4u, specs, 4u, MESA_SHADER_COMPUTE,
                                 NULL, &sopt, &nopt);
     if (!s) {
       fprintf(stderr, "FAIL: airn_to_nir returned NULL for %s\n", argv[i]);

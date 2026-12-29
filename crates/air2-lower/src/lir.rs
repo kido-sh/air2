@@ -275,6 +275,9 @@ pub struct LirBinding {
     pub elem_kind: StorageElemKind,
     /// Populated with the 4-byte-aligned size when promoted to Immediate / PushConstant.
     pub immediate_bytes: Option<u32>,
+    /// True when full-use provenance proves this buffer can bind as a Set 0 Push-Descriptor SSBO
+    /// under `VK_EXT_robustness2` (`robustBufferAccess2`).
+    pub push_ssbo_eligible: bool,
 }
 
 /// Canonical scalar, aggregate, or global-address constant in LIR.
@@ -786,6 +789,12 @@ pub struct LirModule {
     pub select_roots: Vec<Vec<RootId>>,
     pub immediate_slot: Option<(u32, u32)>,
     pub function_constants: Vec<u32>,
+    /// Bitmask of Metal `[[buffer(i)]]` slots statically eligible for Set 0 Push-SSBO.
+    pub push_ssbo_mask: u32,
+    /// Reflection bitmask (`AIR2_SHADER_FLAG_*`) derived from actual shader IR usage.
+    pub shader_flags: u32,
+    /// True when the shader actually uses subgroup ops, subgroup barriers, or subgroup builtins.
+    pub uses_subgroups: bool,
     pub funcs: Vec<LirFunc>,
 }
 
@@ -941,7 +950,13 @@ pub struct AirLowerOptions {
     pub has_int64: bool,
     pub has_float16: bool,
     pub has_storage_16bit: bool,
+    pub has_storage_8bit: bool,
     pub has_subgroup_extended_types: bool,
+    pub has_robust_buffer_access2: bool,
+    pub has_storage_image_read_without_format: bool,
+    pub has_clip_distance: bool,
+    pub has_vertex_stores_and_atomics: bool,
+    pub max_storage_buffer_range: u32,
     pub allow_non_wgsl_builtins: bool,
     pub allow_stencil_export: bool,
     pub matrix_tier: SubgroupMatrixTier,
@@ -964,7 +979,13 @@ impl Default for AirLowerOptions {
             has_int64: false,
             has_float16: false,
             has_storage_16bit: false,
+            has_storage_8bit: false,
             has_subgroup_extended_types: false,
+            has_robust_buffer_access2: false,
+            has_storage_image_read_without_format: true,
+            has_clip_distance: true,
+            has_vertex_stores_and_atomics: true,
+            max_storage_buffer_range: air2_core::DEFAULT_MAX_STORAGE_BUFFER_RANGE,
             allow_non_wgsl_builtins: false,
             allow_stencil_export: false,
             matrix_tier: SubgroupMatrixTier::Auto,
@@ -999,7 +1020,13 @@ impl AirLowerOptions {
         self.has_int64 = caps.has_int64;
         self.has_float16 = caps.has_float16;
         self.has_storage_16bit = caps.has_storage_16bit;
+        self.has_storage_8bit = caps.has_storage_8bit;
         self.has_subgroup_extended_types = caps.has_subgroup_extended_types;
+        self.has_robust_buffer_access2 = caps.has_robust_buffer_access2;
+        self.has_storage_image_read_without_format = caps.has_storage_image_read_without_format;
+        self.has_clip_distance = caps.has_clip_distance;
+        self.has_vertex_stores_and_atomics = caps.has_vertex_stores_and_atomics;
+        self.max_storage_buffer_range = caps.effective_max_storage_buffer_range();
         self.allow_stencil_export = caps.has_stencil_export;
         self.max_immediate_bytes = caps.max_immediate_bytes.min(MAX_IMMEDIATE_BYTES);
         self.local_size_spec_id_base = caps.local_size_spec_id_base;

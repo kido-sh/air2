@@ -10,12 +10,14 @@ use air2_core::air_ir::AirBuiltin;
 use air2_core::caps::TargetCaps;
 use air2_core::error::AirError;
 use air2_core::graphics_ir::ShaderStageKind;
+use air2_core::{BDA_GFX_FRAG_SSBO_BASE, BDA_SET_PUSH_SSBO};
 use air2_lower::{
-    lir_type_layout, AirLowerOptions, LirBlock, LirFunc, LirInst, LirParamKind, LirProgram,
-    LirType, LirValId, LocalId, PtrSpace, RootId,
+    lir_type_layout, AirLowerOptions, LirBinding, LirBlock, LirFunc, LirInst, LirParamKind,
+    LirProgram, LirType, LirValId, LocalId, PtrSpace, RootId, StorageElemKind,
 };
 
 use crate::emit_helpers::{serialize_lir_const_words, spv_inst_def_id};
+use crate::push_ssbo::declare_push_ssbo_var;
 use crate::root_block::{LoadedPushRoot, RootPushBlock};
 use crate::spv::{
     push_inst, Id, SpvBuilder, BI_WORKGROUP_SIZE, DEC_BUILTIN, OP_BRANCH, OP_BRANCH_CONDITIONAL,
@@ -28,6 +30,12 @@ use crate::spv::{
 /// Tracked pointer value in `air2-spirv`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SpvPtrVal {
+    PushSsbo {
+        var_id: Id,
+        read_only: bool,
+        elem_kind: StorageElemKind,
+        offset: Id,
+    },
     Buffer {
         base_va: Id,
         byte_len: Id,
@@ -67,6 +75,12 @@ pub(crate) enum PhiSlot {
     Value {
         var_id: Id,
         spv_ty: Id,
+    },
+    PushSsboPtr {
+        var_id: Id,
+        read_only: bool,
+        elem_kind: StorageElemKind,
+        v_off: Id,
     },
     BufferPtr {
         v_va: Id,
@@ -279,10 +293,10 @@ pub fn emit_spirv_bda_module(
         None => None,
     };
 
-    // Map binding RootId -> Metal slot.
-    let mut root_to_slot: HashMap<RootId, u32> = HashMap::new();
+    // Map binding RootId -> LirBinding metadata.
+    let mut root_to_binding: HashMap<RootId, &LirBinding> = HashMap::new();
     for bind in &program.bindings {
-        root_to_slot.insert(bind.root, bind.binding);
+        root_to_binding.insert(bind.root, bind);
     }
     let mut tg_slot_alloc: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut tg_fallback_cursor = 0u32;
@@ -332,24 +346,52 @@ pub fn emit_spirv_bda_module(
                 ctx.val_map.insert(param.value, v);
             }
             LirParamKind::Binding(root) => {
-                let slot = root_to_slot.get(root).copied().unwrap_or(0);
-                let desc = ctx.root_push.emit_load_buffer_desc(
-                    ctx.b,
-                    &mut ctx.vars,
-                    &mut ctx.body,
-                    ctx.loaded_root,
-                    slot,
-                );
-                let c0 = ctx.b.const_u64(0);
-                ctx.ptr_map.insert(
-                    param.value,
-                    SpvPtrVal::Buffer {
-                        base_va: desc.base_va,
-                        byte_len: desc.byte_len,
-                        access: desc.access,
-                        offset: c0,
-                    },
-                );
+                if let Some(bind) = root_to_binding.get(root).copied() {
+                    if bind.push_ssbo_eligible && ctx.caps.has_robust_buffer_access2 {
+                        let set0_binding = if program.stage == ShaderStageKind::Fragment {
+                            BDA_GFX_FRAG_SSBO_BASE + bind.binding
+                        } else {
+                            bind.binding
+                        };
+                        let var_id = declare_push_ssbo_var(
+                            ctx.b,
+                            BDA_SET_PUSH_SSBO,
+                            set0_binding,
+                            bind.read_only,
+                            bind.elem_kind,
+                        );
+                        let c0 = ctx.b.const_u64(0);
+                        ctx.ptr_map.insert(
+                            param.value,
+                            SpvPtrVal::PushSsbo {
+                                var_id,
+                                read_only: bind.read_only,
+                                elem_kind: bind.elem_kind,
+                                offset: c0,
+                            },
+                        );
+                    } else {
+                        let desc = ctx.root_push.emit_load_buffer_desc(
+                            ctx.b,
+                            &mut ctx.vars,
+                            &mut ctx.body,
+                            ctx.loaded_root,
+                            bind.binding,
+                        );
+                        let c0 = ctx.b.const_u64(0);
+                        ctx.ptr_map.insert(
+                            param.value,
+                            SpvPtrVal::Buffer {
+                                base_va: desc.base_va,
+                                byte_len: desc.byte_len,
+                                access: desc.access,
+                                offset: c0,
+                            },
+                        );
+                    }
+                } else {
+                    ctx.ptr_map.insert(param.value, SpvPtrVal::Null);
+                }
             }
             LirParamKind::TgSlot { slot, .. } => {
                 let (fb_base, fb_len) = tg_slot_alloc.get(slot).copied().unwrap_or((0, 0));
@@ -384,7 +426,8 @@ pub fn emit_spirv_bda_module(
     }
 
     // Pre-register function-local allocas, PHI slots, shared tagged pointer pool, and escaped spill vars.
-    ctx.preallocate_allocas_and_phis(&entry_func.blocks)?;
+    let push_ssbo_phis = ctx.find_push_ssbo_phis(&entry_func.blocks);
+    ctx.preallocate_allocas_and_phis(&entry_func.blocks, &push_ssbo_phis)?;
     ctx.populate_shared_tagged_ptr_pool();
     ctx.preallocate_escaped_val_vars(&entry_func.blocks)?;
 
@@ -489,7 +532,11 @@ impl<'a> FuncEmitCtx<'a> {
         }
     }
 
-    fn preallocate_allocas_and_phis(&mut self, blocks: &[LirBlock]) -> Result<(), AirError> {
+    fn preallocate_allocas_and_phis(
+        &mut self,
+        blocks: &[LirBlock],
+        push_ssbo_phis: &HashMap<LirValId, (Id, bool, StorageElemKind)>,
+    ) -> Result<(), AirError> {
         for bb in blocks {
             for inst in &bb.insts {
                 match inst {
@@ -528,7 +575,22 @@ impl<'a> FuncEmitCtx<'a> {
                                 PtrSpace::Constant => !self.phi_uses_private_const(*result),
                                 _ => false,
                             };
-                            let slot = if use_buf_ptr {
+                            let slot = if let Some(&(var_id, read_only, elem_kind)) =
+                                push_ssbo_phis.get(result)
+                            {
+                                let ty_u64 = self.b.ty_u64();
+                                let p64 = self.b.ty_ptr(SC_FUNCTION, ty_u64);
+                                let v_off = self.b.alloc_id();
+                                let z64 = self.b.const_u64(0);
+                                push_inst(&mut self.vars, OP_VARIABLE, &[p64, v_off, SC_FUNCTION]);
+                                push_inst(&mut self.body, OP_STORE, &[v_off, z64]);
+                                PhiSlot::PushSsboPtr {
+                                    var_id,
+                                    read_only,
+                                    elem_kind,
+                                    v_off,
+                                }
+                            } else if use_buf_ptr {
                                 let ty_u64 = self.b.ty_u64();
                                 let ty_u32 = self.b.ty_u32();
                                 let p64 = self.b.ty_ptr(SC_FUNCTION, ty_u64);
@@ -610,8 +672,8 @@ impl<'a> FuncEmitCtx<'a> {
                         else_blocks,
                         ..
                     } => {
-                        self.preallocate_allocas_and_phis(then_blocks)?;
-                        self.preallocate_allocas_and_phis(else_blocks)?;
+                        self.preallocate_allocas_and_phis(then_blocks, push_ssbo_phis)?;
+                        self.preallocate_allocas_and_phis(else_blocks, push_ssbo_phis)?;
                     }
                     LirInst::Switch {
                         cases,
@@ -619,12 +681,12 @@ impl<'a> FuncEmitCtx<'a> {
                         ..
                     } => {
                         for (_, cb) in cases {
-                            self.preallocate_allocas_and_phis(cb)?;
+                            self.preallocate_allocas_and_phis(cb, push_ssbo_phis)?;
                         }
-                        self.preallocate_allocas_and_phis(default_blocks)?;
+                        self.preallocate_allocas_and_phis(default_blocks, push_ssbo_phis)?;
                     }
                     LirInst::Loop { body, .. } => {
-                        self.preallocate_allocas_and_phis(body)?;
+                        self.preallocate_allocas_and_phis(body, push_ssbo_phis)?;
                     }
                     _ => {}
                 }
@@ -683,6 +745,15 @@ impl<'a> FuncEmitCtx<'a> {
                 PhiSlot::Value { var_id, .. } => {
                     let sv = self.eval_val(src)?;
                     pending.push(Pending::Val(var_id, sv));
+                }
+                PhiSlot::PushSsboPtr { v_off, .. } => {
+                    let p = self.resolve_ptr_val(src)?;
+                    let off = if let SpvPtrVal::PushSsbo { offset, .. } = p {
+                        offset
+                    } else {
+                        self.b.const_u64(0)
+                    };
+                    pending.push(Pending::Val(v_off, off));
                 }
                 PhiSlot::BufferPtr {
                     v_va,
@@ -1122,6 +1193,25 @@ impl<'a> FuncEmitCtx<'a> {
                         let v = self.b.alloc_id();
                         push_inst(&mut self.body, OP_LOAD, &[spv_ty, v, var_id]);
                         self.val_map.insert(*result, v);
+                    }
+                    PhiSlot::PushSsboPtr {
+                        var_id,
+                        read_only,
+                        elem_kind,
+                        v_off,
+                    } => {
+                        let ty_u64 = self.b.ty_u64();
+                        let offset = self.b.alloc_id();
+                        push_inst(&mut self.body, OP_LOAD, &[ty_u64, offset, v_off]);
+                        self.ptr_map.insert(
+                            *result,
+                            SpvPtrVal::PushSsbo {
+                                var_id,
+                                read_only,
+                                elem_kind,
+                                offset,
+                            },
+                        );
                     }
                     PhiSlot::BufferPtr {
                         v_va,

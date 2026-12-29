@@ -44,6 +44,7 @@ pub const SC_WORKGROUP: u32 = 4;
 pub const SC_PRIVATE: u32 = 6;
 pub const SC_FUNCTION: u32 = 7;
 pub const SC_PUSH_CONSTANT: u32 = 9;
+pub const SC_STORAGE_BUFFER: u32 = 12;
 pub const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
 // Decorations
@@ -52,6 +53,8 @@ pub const DEC_BLOCK: u32 = 2;
 pub const DEC_ARRAY_STRIDE: u32 = 6;
 pub const DEC_BUILTIN: u32 = 11;
 pub const DEC_NON_WRITABLE: u32 = 24;
+pub const DEC_BINDING: u32 = 33;
+pub const DEC_DESCRIPTOR_SET: u32 = 34;
 pub const DEC_OFFSET: u32 = 35;
 
 // BuiltIns
@@ -103,6 +106,7 @@ pub const OP_TYPE_INT: u16 = 21;
 pub const OP_TYPE_FLOAT: u16 = 22;
 pub const OP_TYPE_VECTOR: u16 = 23;
 pub const OP_TYPE_ARRAY: u16 = 28;
+pub const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 pub const OP_TYPE_STRUCT: u16 = 30;
 pub const OP_TYPE_POINTER: u16 = 32;
 pub const OP_TYPE_FUNCTION: u16 = 33;
@@ -308,6 +312,7 @@ enum TypeKey {
     Float(u32),
     Vec(Id, u32),
     Array(Id, Id),
+    RuntimeArray(Id, u32),
     Struct(Vec<Id>, u32),
     Pointer(u32, Id),
     Func(Id, Vec<Id>),
@@ -558,6 +563,24 @@ impl SpvBuilder {
             OP_TYPE_ARRAY,
             &[id, elem_ty, len_const_id],
         );
+        self.type_cache.insert(key, id);
+        id
+    }
+
+    pub fn ty_runtime_array(&mut self, elem_ty: Id, stride: u32) -> Id {
+        let key = TypeKey::RuntimeArray(elem_ty, stride);
+        if let Some(&id) = self.type_cache.get(&key) {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.types_consts_globals,
+            OP_TYPE_RUNTIME_ARRAY,
+            &[id, elem_ty],
+        );
+        if stride > 0 {
+            self.decorate(id, DEC_ARRAY_STRIDE, &[stride]);
+        }
         self.type_cache.insert(key, id);
         id
     }

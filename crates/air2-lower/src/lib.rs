@@ -18,6 +18,7 @@ pub(crate) mod lir_intrinsics;
 pub mod lir_lower;
 pub mod prescan;
 pub mod ptr_prov;
+pub mod push_ssbo;
 pub mod tg_slots;
 
 #[cfg(test)]
@@ -63,6 +64,7 @@ pub use prescan::{
     type_contains_pointer, type_has_subword_stores, MemoryUsagePrescan, TypeContainsPtrCache,
 };
 pub use ptr_prov::{propagate_ptr_provenance, PtrProvenanceState};
+pub use push_ssbo::classify_push_ssbo_and_flags;
 pub use tg_slots::{
     infer_tg_slot_elem_layout, inspect_air_dynamic_tg_slots, inspect_dynamic_tg_slots,
     inspect_input_dynamic_tg_slots, resolved_dyn_tg_alloc_bytes,
