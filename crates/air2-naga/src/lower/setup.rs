@@ -11,6 +11,7 @@ use air2_core::air_ir::{AirBuiltin, AirType, KernelArgMeta, TypeId, ValueId};
 use air2_core::caps::SubgroupMatrixTier;
 use air2_core::error::AirError;
 use air2_core::graphics_ir::{ShaderArgKind, ShaderStageKind};
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 use air2_lower::{MemoryUsagePrescan, ParamAlignHint, StorageElemKind};
 
 use super::{
@@ -161,16 +162,23 @@ impl<'a> LowerCtx<'a> {
             self.has_user_workgroup_mem = true;
             let lower_opts = self.options.to_air_lower_options();
             let max_wg_bytes = lower_opts.effective_max_workgroup_memory();
-            let bytes = air2_lower::resolved_dyn_tg_alloc_bytes(&lower_opts)?;
+            let bytes =
+                air2_lower::resolved_dyn_tg_alloc_bytes_for(&lower_opts, &self.func.name)?;
             self.total_workgroup_bytes = self
                 .total_workgroup_bytes
                 .checked_add(bytes)
                 .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
             if self.total_workgroup_bytes > max_wg_bytes {
-                return Err(AirError::Lower(format!(
-                    "total workgroup memory {} exceeds {max_wg_bytes} bytes",
-                    self.total_workgroup_bytes
-                )));
+                return Err(Air2Refusal::new(
+                    RefusalReason::WorkgroupLimitExceeded,
+                    &self.func.name,
+                    format!(
+                        "total workgroup memory {} exceeds {max_wg_bytes} bytes",
+                        self.total_workgroup_bytes
+                    ),
+                )
+                .with_capability("maxComputeSharedMemorySize")
+                .into_error());
             }
             let words = (bytes / 4).max(1);
             let is_atomic =
@@ -281,18 +289,32 @@ impl<'a> LowerCtx<'a> {
                 .get(&arg_val_id)
                 .copied()
                 .unwrap_or(StorageElemKind::U32);
+            let proven_atomic = elem_kind == StorageElemKind::U32 && atomic_roots.contains(&arg_val_id);
             let is_atomic = elem_kind == StorageElemKind::U32
-                && (atomic_roots.contains(&arg_val_id)
+                && (proven_atomic
                     || (mem_usage.has_unknown_atomic_provenance
                         && meta.addr_space == 1
                         && meta.is_writable));
             let is_written = written_roots.contains(&arg_val_id);
-            let read_only = self.entry_meta.stage == ShaderStageKind::Vertex
-                || (!is_atomic
-                    && !is_written
-                    && (!mem_usage.has_unknown_write_provenance
-                        || meta.addr_space == 2
-                        || !meta.is_writable));
+            let has_write = is_atomic
+                || is_written
+                || (mem_usage.has_unknown_write_provenance
+                    && meta.addr_space == 1
+                    && meta.is_writable);
+            // WebGPU WGSL forbids writable storage buffers in vertex shaders; Vulkan SPIR-V
+            // allows them only when `vertexPipelineStoresAndAtomics` (`allow_vertex_stores`) is set.
+            let allow_vs_store =
+                self.options.allow_vertex_stores && self.options.allow_non_wgsl_builtins;
+            let vertex_ro = self.entry_meta.stage == ShaderStageKind::Vertex && !allow_vs_store;
+            if vertex_ro && (proven_atomic || is_written) {
+                return Err(Air2Refusal::new(
+                    RefusalReason::MissingVertexStores,
+                    &self.func.name,
+                    "vertex shader storage buffer is read-only without vertexPipelineStoresAndAtomics",
+                )
+                .into_error());
+            }
+            let read_only = vertex_ro || !has_write;
             let access = if read_only {
                 naga::StorageAccess::LOAD
             } else {
@@ -330,6 +352,20 @@ impl<'a> LowerCtx<'a> {
                 read_only,
                 atomic: is_atomic && !read_only,
             });
+            if self.options.max_storage_buffers_per_stage > 0
+                && self.binding_infos.len() > self.options.max_storage_buffers_per_stage as usize
+            {
+                return Err(Air2Refusal::new(
+                    RefusalReason::StorageBufferLimitExceeded,
+                    &self.func.name,
+                    format!(
+                        "active storage buffer count {} exceeds target limit {}",
+                        self.binding_infos.len(),
+                        self.options.max_storage_buffers_per_stage
+                    ),
+                )
+                .into_error());
+            }
             let base = PtrBase::Storage {
                 global: gv,
                 atomic: is_atomic && !read_only,
@@ -649,10 +685,16 @@ impl<'a> LowerCtx<'a> {
                     .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
                 let max_wg_bytes = self.options.effective_max_workgroup_memory();
                 if self.total_workgroup_bytes > max_wg_bytes {
-                    return Err(AirError::Lower(format!(
-                        "threadgroup global '{}' pushes total workgroup memory past {max_wg_bytes} bytes",
-                        gv.name
-                    )));
+                    return Err(Air2Refusal::new(
+                        RefusalReason::WorkgroupLimitExceeded,
+                        &self.func.name,
+                        format!(
+                            "threadgroup global '{}' pushes total workgroup memory past {max_wg_bytes} bytes",
+                            gv.name
+                        ),
+                    )
+                    .with_capability("maxComputeSharedMemorySize")
+                    .into_error());
                 }
                 let is_atomic = mem_usage.atomic.contains(&gv.value_id)
                     || mem_usage.has_unknown_atomic_provenance;

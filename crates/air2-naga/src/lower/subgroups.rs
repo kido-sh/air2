@@ -9,6 +9,7 @@ use air2_core::air_ir::{AirBuiltin, AirType, TypeId, ValueId};
 use air2_core::caps::SubgroupMatrixTier;
 use air2_core::error::AirError;
 use air2_core::graphics_ir::ShaderStageKind;
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use super::{add_type, LowerCtx};
 
@@ -17,6 +18,14 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         name: &str,
     ) -> Result<naga::Handle<naga::GlobalVariable>, AirError> {
+        if self.entry_meta.stage != ShaderStageKind::Compute {
+            return Err(Air2Refusal::new(
+                RefusalReason::MissingSubgroupOps,
+                &self.func.name,
+                "workgroup subgroup scratchpad cannot be allocated in non-compute shader stage",
+            )
+            .into_error());
+        }
         let wg_total = self.options.workgroup_size[0]
             .saturating_mul(self.options.workgroup_size[1])
             .saturating_mul(self.options.workgroup_size[2])
@@ -30,9 +39,15 @@ impl<'a> LowerCtx<'a> {
             .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
         let max_wg_bytes = self.options.effective_max_workgroup_memory();
         if self.total_workgroup_bytes > max_wg_bytes {
-            return Err(AirError::Lower(format!(
-                "Baseline subgroup scratchpad pushes total workgroup memory past {max_wg_bytes} bytes"
-            )));
+            return Err(Air2Refusal::new(
+                RefusalReason::WorkgroupLimitExceeded,
+                &self.func.name,
+                format!(
+                    "Baseline subgroup scratchpad pushes total workgroup memory past {max_wg_bytes} bytes"
+                ),
+            )
+            .with_capability("maxComputeSharedMemorySize")
+            .into_error());
         }
         let arr_ty = add_type(
             &mut self.module,

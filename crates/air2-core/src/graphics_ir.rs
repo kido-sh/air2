@@ -13,6 +13,9 @@ use crate::air_ir::{
 };
 use crate::error::AirError;
 use crate::metallib::{METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX};
+use crate::refusal::{
+    is_tile_or_imageblock_metadata, Air2Refusal, RefusalReason, AIR_ADDR_SPACE_IMAGEBLOCK,
+};
 
 /// Shader execution stage represented in Apple AIR metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -352,6 +355,15 @@ pub fn parse_air_entry(
         }
     }
 
+    if found.is_none() && find_entry_md_in_list(air, "air.tile", name).is_some() {
+        return Err(Air2Refusal::new(
+            RefusalReason::UnsupportedTileImageblock,
+            name,
+            "Metal !air.tile shader entry points have no Vulkan/WebGPU lowering",
+        )
+        .into_error());
+    }
+
     let (fn_idx, stage, entry_ops) = found.ok_or_else(|| {
         let label = stage_hint.map_or("shader", ShaderStageKind::as_str);
         AirError::Lower(format!(
@@ -504,6 +516,14 @@ fn parse_stage_outputs(
                             arg_name,
                         }
                     }
+                    other if is_tile_or_imageblock_metadata(other) => {
+                        return Err(Air2Refusal::new(
+                            RefusalReason::UnsupportedTileImageblock,
+                            &func.name,
+                            format!("unsupported tile/imageblock stage output metadata '{other}'"),
+                        )
+                        .into_error());
+                    }
                     other => StageOutputKind::Other(other.to_string()),
                 };
 
@@ -545,6 +565,21 @@ fn parse_stage_inputs(
     let n_args = func.param_tys.len();
     let mut args = vec![ShaderArgKind::Unused; n_args];
     let mut seen = vec![false; n_args];
+
+    for (idx, &pty) in func.param_tys.iter().enumerate() {
+        if let Ok(AirType::Pointer { addr_space, .. }) = air.get_type(pty) {
+            if *addr_space == AIR_ADDR_SPACE_IMAGEBLOCK {
+                return Err(Air2Refusal::new(
+                    RefusalReason::UnsupportedTileImageblock,
+                    &func.name,
+                    format!(
+                        "parameter {idx} uses threadgroup_imageblock address space {AIR_ADDR_SPACE_IMAGEBLOCK}"
+                    ),
+                )
+                .into_error());
+            }
+        }
+    }
 
     let Some(inputs_md_id) = entry_ops.get(2).and_then(|o| *o) else {
         return Ok(args);
@@ -651,6 +686,16 @@ fn parse_stage_inputs(
                     {
                         km.addr_space = *addr_space;
                     }
+                }
+                if km.addr_space == AIR_ADDR_SPACE_IMAGEBLOCK {
+                    return Err(Air2Refusal::new(
+                        RefusalReason::UnsupportedTileImageblock,
+                        &func.name,
+                        format!(
+                            "parameter {aidx_u} uses threadgroup_imageblock address space {AIR_ADDR_SPACE_IMAGEBLOCK}"
+                        ),
+                    )
+                    .into_error());
                 }
                 ShaderArgKind::Buffer(km)
             }
@@ -786,6 +831,14 @@ fn parse_stage_inputs(
                     arg_type_name,
                     arg_name,
                 }
+            }
+            other if is_tile_or_imageblock_metadata(other) => {
+                return Err(Air2Refusal::new(
+                    RefusalReason::UnsupportedTileImageblock,
+                    &func.name,
+                    format!("unsupported tile/imageblock shader argument metadata '{other}'"),
+                )
+                .into_error());
             }
             other => {
                 let builtin = parse_builtin_tag(other).ok_or_else(|| {

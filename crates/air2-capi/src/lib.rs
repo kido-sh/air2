@@ -24,8 +24,9 @@ mod msl;
 mod tests;
 
 use air2_core::{
-    extract_native_binary, AirError, ArchiveError, CompilerContext, FunctionConstantValue, GpuArch,
-    MetallibArchive, TargetCaps, TargetProfile, INPUT_AIR_BITCODE, INPUT_METALLIB,
+    extract_native_binary, resolve_gpu_quirks, AirError, ArchiveError, CompilerContext,
+    FunctionConstantValue, GpuArch, GpuDeviceDescriptor, GpuDriverId, GpuQuirkFlags,
+    MetallibArchive, RefusalReason, TargetCaps, TargetProfile, INPUT_AIR_BITCODE, INPUT_METALLIB,
     INPUT_MSL_SOURCE, TARGET_AIRN, TARGET_GLSL, TARGET_SPIRV, TARGET_SPIRV_BDA, TARGET_WGSL,
 };
 use air2_lower::inspect_input_dynamic_tg_slots;
@@ -34,20 +35,23 @@ use air2_nir::AirnBackend;
 use air2_spirv::SpirvBdaBackend;
 
 pub use abi::{
-    Air2CompileResult, Air2FreeAirFn, Air2Frontend, Air2FuncConst, Air2GraphicsInfo,
-    Air2LowerToAirFn, Air2MetallibFunc, Air2MetallibIndex, Air2MslMacro, Air2NativeBinary,
-    Air2Status, Air2TargetCaps, Air2TgSlotInfo, AIR2_ABI_VERSION, FC_TYPE_BOOL, FC_TYPE_F32,
-    FC_TYPE_I32, FC_TYPE_I64, FC_TYPE_U32, FC_TYPE_U64, TARGET_BIT_AIRN, TARGET_BIT_GLSL,
-    TARGET_BIT_SPIRV, TARGET_BIT_SPIRV_BDA, TARGET_BIT_WGSL,
+    Air2CompileResult, Air2FreeAirFn, Air2Frontend, Air2FuncConst, Air2GpuDeviceDesc,
+    Air2GpuQuirkResult, Air2GraphicsInfo, Air2LowerToAirFn, Air2MetallibFunc, Air2MetallibIndex,
+    Air2MslMacro, Air2NativeBinary, Air2RefusalInfo, Air2Status, Air2TargetCaps, Air2TgSlotInfo,
+    AIR2_ABI_VERSION, AIR2_REFUSAL_CAP_MAX, AIR2_REFUSAL_DETAIL_MAX, AIR2_REFUSAL_SHADER_MAX,
+    FC_TYPE_BOOL, FC_TYPE_F32, FC_TYPE_I32, FC_TYPE_I64, FC_TYPE_U32, FC_TYPE_U64, TARGET_BIT_AIRN,
+    TARGET_BIT_GLSL, TARGET_BIT_SPIRV, TARGET_BIT_SPIRV_BDA, TARGET_BIT_WGSL,
 };
 pub use compile::{
     routing_telemetry_snapshot, RoutingFallbackReason, RoutingTelemetrySnapshot, SpirvBackendChoice,
 };
 
 use abi::{
-    guard_ffi, parse_c_str, parse_caps, parse_func_consts, result_meta_table, slice_from_raw,
-    tg_slot_info_from_lir, vec_to_raw_owned, write_compile_output, write_compile_output_with_meta,
-    write_tg_slots_out, zero_result, ResultReflectionMeta, DEF_WG_SIZE,
+    clear_last_refusal, copy_utf8_to_c_array, get_last_refusal_snapshot, guard_ffi, parse_c_str,
+    parse_caps, parse_driver_version_from_desc, parse_func_consts, parse_optional_utf8_slice,
+    result_meta_table, slice_from_raw, tg_slot_info_from_lir, vec_to_raw_owned,
+    write_compile_output, write_compile_output_with_meta, write_tg_slots_out, zero_result,
+    ResultReflectionMeta, DEF_WG_SIZE, MAX_DEVICE_NAME_LEN,
 };
 use compile::{
     builtin_supported_targets, compile_airn_impl, compile_spirv_bda_impl, compile_spirv_impl,
@@ -66,7 +70,11 @@ pub extern "C" fn air2_abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn air2_supported_targets(input_format: u32) -> u32 {
-    catch_unwind(AssertUnwindSafe(|| builtin_supported_targets(input_format))).unwrap_or(0)
+    catch_unwind(AssertUnwindSafe(|| {
+        clear_last_refusal();
+        builtin_supported_targets(input_format)
+    }))
+    .unwrap_or(0)
 }
 
 /// # Safety
@@ -78,6 +86,7 @@ pub unsafe extern "C" fn air2_context_supports_target(
     target_format: u32,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_refusal();
         if input_format == 0 || target_format == 0 {
             return false;
         }
@@ -110,11 +119,16 @@ pub unsafe extern "C" fn air2_caps_init_preset(caps: *mut Air2TargetCaps, profil
         if caps.is_null() {
             return Err(AirError::InvalidInput("caps pointer is null".to_string()));
         }
+        if !caps.is_aligned() {
+            return Err(AirError::InvalidInput(
+                "caps pointer is misaligned".to_string(),
+            ));
+        }
         let prof = TargetProfile::from_u32(profile).ok_or_else(|| {
             AirError::InvalidInput(format!("unknown target profile id {profile}"))
         })?;
         let tc = TargetCaps::from_profile(prof);
-        // SAFETY: caller passed valid writable pointer to Air2TargetCaps.
+        // SAFETY: caller passed valid writable aligned pointer to Air2TargetCaps.
         unsafe {
             *caps = Air2TargetCaps {
                 struct_size: std::mem::size_of::<Air2TargetCaps>() as u32,
@@ -143,11 +157,174 @@ pub unsafe extern "C" fn air2_caps_init_preset(caps: *mut Air2TargetCaps, profil
                 has_clip_distance: tc.has_clip_distance,
                 has_vertex_stores_and_atomics: tc.has_vertex_stores_and_atomics,
                 max_storage_buffer_range: tc.max_storage_buffer_range,
-                reserved: [0; 5],
+                quirk_flags_lo: tc.quirk_flags.bits() as u32,
+                quirk_flags_hi: (tc.quirk_flags.bits() >> 32) as u32,
+                reserved: [0; 3],
             };
         }
         Ok(())
     })
+}
+
+/// # Safety
+/// `desc` and `out` must be valid aligned pointers to initialized `Air2GpuDeviceDesc` and
+/// zero-initialized (or header-initialized) `Air2GpuQuirkResult` structs.
+#[no_mangle]
+pub unsafe extern "C" fn air2_resolve_gpu_quirks(
+    desc: *const Air2GpuDeviceDesc,
+    out: *mut Air2GpuQuirkResult,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> Air2Status {
+    guard_ffi(err_buf, err_cap, || {
+        if desc.is_null() || out.is_null() {
+            return Err(AirError::InvalidInput(
+                "gpu device descriptor or quirk result pointer is null".to_string(),
+            ));
+        }
+        if !desc.is_aligned() || !out.is_aligned() {
+            return Err(AirError::InvalidInput(
+                "gpu device descriptor or quirk result pointer is misaligned".to_string(),
+            ));
+        }
+        // SAFETY: validate struct_size BEFORE reading abi_version or creating references
+        // so undersized buffers are rejected without reading past struct_size.
+        let out_size = unsafe { ptr::addr_of!((*out).struct_size).read() };
+        if out_size != 0 && out_size as usize != std::mem::size_of::<Air2GpuQuirkResult>() {
+            return Err(AirError::InvalidInput(format!(
+                "air2_gpu_quirk_result_t struct_size mismatch: got {out_size}, expected {}",
+                std::mem::size_of::<Air2GpuQuirkResult>()
+            )));
+        }
+        let out_abi = unsafe { ptr::addr_of!((*out).abi_version).read() };
+        if out_abi != 0 && out_abi != AIR2_ABI_VERSION {
+            return Err(AirError::InvalidInput(format!(
+                "air2_gpu_quirk_result_t abi_version mismatch: got {out_abi}, expected {AIR2_ABI_VERSION}"
+            )));
+        }
+        let desc_size = unsafe { ptr::addr_of!((*desc).struct_size).read() };
+        if desc_size as usize != std::mem::size_of::<Air2GpuDeviceDesc>() {
+            return Err(AirError::InvalidInput(format!(
+                "air2_gpu_device_desc_t struct_size mismatch: got {desc_size}, expected {}",
+                std::mem::size_of::<Air2GpuDeviceDesc>()
+            )));
+        }
+        let desc_abi = unsafe { ptr::addr_of!((*desc).abi_version).read() };
+        if desc_abi != AIR2_ABI_VERSION {
+            return Err(AirError::InvalidInput(format!(
+                "air2_gpu_device_desc_t abi_version mismatch: got {desc_abi}, expected {AIR2_ABI_VERSION}"
+            )));
+        }
+        // SAFETY: pointer alignment, struct_size, and abi_version verified against exact layout.
+        let out_ref = unsafe { &mut *out };
+        *out_ref = Air2GpuQuirkResult {
+            struct_size: std::mem::size_of::<Air2GpuQuirkResult>() as u32,
+            abi_version: AIR2_ABI_VERSION,
+            resolved_vendor: 0,
+            matched_rule_count: 0,
+            quirk_flags: 0,
+            recommended_subgroup_size: 0,
+            recommended_max_workgroup_memory: 0,
+            recommended_max_workgroup_invocations: 0,
+            reserved: [0; 3],
+        };
+        let raw = unsafe { &*desc };
+        let device_name = parse_optional_utf8_slice(
+            raw.device_name,
+            raw.device_name_len,
+            MAX_DEVICE_NAME_LEN,
+            "device_name",
+        )?;
+        let driver_version = parse_driver_version_from_desc(raw)?;
+        let driver_id = GpuDriverId::from_u32(raw.driver_id);
+        let d = GpuDeviceDescriptor::new(raw.vendor_id, driver_id, driver_version, device_name);
+        let resolved = resolve_gpu_quirks(&d);
+        *out_ref = Air2GpuQuirkResult {
+            struct_size: std::mem::size_of::<Air2GpuQuirkResult>() as u32,
+            abi_version: AIR2_ABI_VERSION,
+            resolved_vendor: resolved.vendor as u32,
+            matched_rule_count: resolved.matched_rules.len().min(u32::MAX as usize) as u32,
+            quirk_flags: resolved.flags.bits(),
+            recommended_subgroup_size: resolved.recommended_subgroup_size,
+            recommended_max_workgroup_memory: resolved.recommended_max_workgroup_memory,
+            recommended_max_workgroup_invocations: resolved.recommended_max_workgroup_invocations,
+            reserved: [0; 3],
+        };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `caps` must be a valid aligned writable pointer to an initialized `Air2TargetCaps` struct.
+#[no_mangle]
+pub unsafe extern "C" fn air2_caps_apply_gpu_quirks(
+    caps: *mut Air2TargetCaps,
+    quirk_flags: u64,
+) -> Air2Status {
+    guard_ffi(ptr::null_mut(), 0, || {
+        if caps.is_null() {
+            return Err(AirError::InvalidInput("caps pointer is null".to_string()));
+        }
+        let (mut tc, _) = parse_caps(caps.cast_const(), TargetProfile::VulkanGeneric)?;
+        let flags = GpuQuirkFlags::from_bits_truncate(quirk_flags);
+        flags.apply_to_caps(&mut tc);
+        // SAFETY: `caps` was validated non-null, aligned, and exact struct_size by `parse_caps`.
+        let out = unsafe { &mut *caps };
+        out.has_int64 = tc.has_int64;
+        out.has_subgroup_extended_types = tc.has_subgroup_extended_types;
+        out.has_storage_image_read_without_format = tc.has_storage_image_read_without_format;
+        out.has_clip_distance = tc.has_clip_distance;
+        out.has_vertex_stores_and_atomics = tc.has_vertex_stores_and_atomics;
+        out.has_storage_8bit = tc.has_storage_8bit;
+        out.max_workgroup_memory = tc.max_workgroup_memory;
+        out.subgroup_ops = tc.subgroup_ops;
+        out.subgroup_size = tc.subgroup_size;
+        let combined_bits = tc.quirk_flags.bits();
+        out.quirk_flags_lo = combined_bits as u32;
+        out.quirk_flags_hi = (combined_bits >> 32) as u32;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `out` must be a valid aligned writable pointer to a zero-initialized (or header-initialized)
+/// `Air2RefusalInfo` struct.
+#[no_mangle]
+pub unsafe extern "C" fn air2_last_refusal_info(out: *mut Air2RefusalInfo) -> Air2Status {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if out.is_null() || !out.is_aligned() {
+            return Air2Status::ErrInvalidArg;
+        }
+        // SAFETY: validate struct_size BEFORE reading abi_version or creating `&mut`.
+        let out_size = unsafe { ptr::addr_of!((*out).struct_size).read() };
+        if out_size != 0 && out_size as usize != std::mem::size_of::<Air2RefusalInfo>() {
+            return Air2Status::ErrInvalidArg;
+        }
+        let out_abi = unsafe { ptr::addr_of!((*out).abi_version).read() };
+        if out_abi != 0 && out_abi != AIR2_ABI_VERSION {
+            return Air2Status::ErrInvalidArg;
+        }
+        // SAFETY: validated alignment, struct_size, and abi_version match `Air2RefusalInfo`.
+        let o = unsafe { &mut *out };
+        o.struct_size = std::mem::size_of::<Air2RefusalInfo>() as u32;
+        o.abi_version = AIR2_ABI_VERSION;
+        o._pad = 0;
+        o.capability.fill(0);
+        o.shader_name.fill(0);
+        o.detail.fill(0);
+        if let Some(refusal) = get_last_refusal_snapshot() {
+            o.code = refusal.reason as u32;
+            copy_utf8_to_c_array(&refusal.required_capability, &mut o.capability);
+            copy_utf8_to_c_array(&refusal.shader_name, &mut o.shader_name);
+            copy_utf8_to_c_array(&refusal.detail, &mut o.detail);
+        } else {
+            o.code = RefusalReason::None as u32;
+        }
+        Air2Status::Ok
+    })) {
+        Ok(st) => st,
+        Err(_) => Air2Status::ErrInternal,
+    }
 }
 
 /// # Safety
@@ -330,6 +507,7 @@ pub unsafe extern "C" fn air2_compile_msl(
 #[no_mangle]
 pub unsafe extern "C" fn air2_index_free(idx: *mut Air2MetallibIndex) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_refusal();
         if idx.is_null() {
             return;
         }
@@ -449,6 +627,7 @@ pub unsafe extern "C" fn air2_compile_bitcode_wgsl(
 #[no_mangle]
 pub unsafe extern "C" fn air2_result_free(res: *mut Air2CompileResult) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_refusal();
         if res.is_null() {
             return;
         }
@@ -657,6 +836,7 @@ pub unsafe extern "C" fn air2_archive_extract_native(
 #[no_mangle]
 pub unsafe extern "C" fn air2_binary_free(bin: *mut Air2NativeBinary) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_refusal();
         if bin.is_null() {
             return;
         }
@@ -675,6 +855,7 @@ pub unsafe extern "C" fn air2_binary_free(bin: *mut Air2NativeBinary) {
 #[no_mangle]
 pub extern "C" fn air2_context_create() -> *mut Air2Context {
     let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_refusal();
         let ctx = CompilerContext::new();
         let _ = ctx.register_backend(Arc::new(WgslBackend::default()));
         let _ = ctx.register_backend(Arc::new(HybridSpirvBackend));
@@ -690,6 +871,7 @@ pub extern "C" fn air2_context_create() -> *mut Air2Context {
 #[no_mangle]
 pub unsafe extern "C" fn air2_context_destroy(ctx: *mut Air2Context) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_refusal();
         if !ctx.is_null() {
             // SAFETY: pointer was created by `air2_context_create`.
             unsafe { drop(Box::from_raw(ctx)) };

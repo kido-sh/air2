@@ -821,10 +821,14 @@ entry:
 
         // Visible-function routing hint must trigger only for visible_caller_kernel.
         assert!(
-            inspect_compute_routing(&bc, false, "visible_caller_kernel").uses_visible_functions
+            inspect_compute_routing(&bc, false, "visible_caller_kernel")
+                .expect("visible_caller_kernel routing")
+                .uses_visible_functions
         );
         assert!(
-            !inspect_compute_routing(&bc, false, "plain_sibling_kernel").uses_visible_functions
+            !inspect_compute_routing(&bc, false, "plain_sibling_kernel")
+                .expect("plain_sibling_kernel routing")
+                .uses_visible_functions
         );
 
         let mut caps = std::mem::MaybeUninit::<Air2TargetCaps>::zeroed();
@@ -1327,8 +1331,11 @@ entry:
                     ptr::null_mut(), 0, &mut n, err.as_mut_ptr(), err.len(),
                 )
             },
-            Air2Status::ErrCompile
+            Air2Status::ErrUnsupported
         );
+        let mut rinfo = unsafe { std::mem::zeroed::<Air2RefusalInfo>() };
+        assert_eq!(unsafe { air2_last_refusal_info(&mut rinfo) }, Air2Status::Ok);
+        assert_eq!(rinfo.code, RefusalReason::WorkgroupLimitExceeded as u32);
         let mut v3d_spv = std::mem::MaybeUninit::<Air2CompileResult>::zeroed();
         assert_eq!(
             unsafe {
@@ -1767,4 +1774,467 @@ kernel void dup_tg(device uint *out [[buffer(0)]],
         unsafe { air2_result_free(&mut { bda_gfx }) };
 
         unsafe { air2_context_destroy(ctx) };
+    }
+
+    #[test]
+    fn capi_resolve_gpu_quirks_apply_caps_and_refusal_info() {
+        use std::ffi::CStr;
+
+        // 1. Resolve ARM Mali r53p0 via untrusted version string slice.
+        let dev_name = b"Mali-G720-Immortalis MC10";
+        let ver_str = b"r53p0";
+        let desc = Air2GpuDeviceDesc {
+            struct_size: std::mem::size_of::<Air2GpuDeviceDesc>() as u32,
+            abi_version: AIR2_ABI_VERSION,
+            vendor_id: air2_core::PCI_VID_ARM,
+            driver_id: air2_core::GpuDriverId::ArmProprietary as u32,
+            driver_version_major: 0,
+            driver_version_minor: 0,
+            driver_version_patch: 0,
+            has_driver_version: false,
+            _pad: [0; 3],
+            device_name: dev_name.as_ptr().cast::<c_char>(),
+            device_name_len: dev_name.len(),
+            driver_version_str: ver_str.as_ptr().cast::<c_char>(),
+            driver_version_str_len: ver_str.len(),
+            reserved: [0; 4],
+        };
+        let mut qres = unsafe { std::mem::zeroed::<Air2GpuQuirkResult>() };
+        let mut err = [0 as c_char; 256];
+        assert_eq!(
+            unsafe { air2_resolve_gpu_quirks(&desc, &mut qres, err.as_mut_ptr(), err.len()) },
+            Air2Status::Ok
+        );
+        assert_eq!(qres.resolved_vendor, air2_core::GpuVendor::Arm as u32);
+        assert!(qres.matched_rule_count >= 3);
+        let flags = GpuQuirkFlags::from_bits_truncate(qres.quirk_flags);
+        assert!(flags.contains(GpuQuirkFlags::AVOID_LOGICAL_NOT_EQUAL));
+        assert!(flags.contains(GpuQuirkFlags::ENABLE_HW_ASTC));
+        assert!(flags.contains(GpuQuirkFlags::DISABLE_CLIP_DISTANCE));
+        assert_eq!(qres.recommended_subgroup_size, 16);
+
+        // 2. Reject invalid version string, null+nonzero len, embedded NUL, and bad struct_size.
+        let bad_ver = b"not-a-version";
+        let mut bad_desc = desc;
+        bad_desc.driver_version_str = bad_ver.as_ptr().cast::<c_char>();
+        bad_desc.driver_version_str_len = bad_ver.len();
+        assert_eq!(
+            unsafe { air2_resolve_gpu_quirks(&bad_desc, &mut qres, err.as_mut_ptr(), err.len()) },
+            Air2Status::ErrInvalidArg
+        );
+
+        let nul_name = b"Mali\0G720";
+        let mut nul_desc = desc;
+        nul_desc.device_name = nul_name.as_ptr().cast::<c_char>();
+        nul_desc.device_name_len = nul_name.len();
+        assert_eq!(
+            unsafe { air2_resolve_gpu_quirks(&nul_desc, &mut qres, err.as_mut_ptr(), err.len()) },
+            Air2Status::ErrInvalidArg
+        );
+
+        let mut null_name_nonzero = desc;
+        null_name_nonzero.device_name = ptr::null();
+        null_name_nonzero.device_name_len = 8;
+        assert_eq!(
+            unsafe {
+                air2_resolve_gpu_quirks(&null_name_nonzero, &mut qres, err.as_mut_ptr(), err.len())
+            },
+            Air2Status::ErrInvalidArg
+        );
+
+        let mut null_ver_nonzero = desc;
+        null_ver_nonzero.driver_version_str = ptr::null();
+        null_ver_nonzero.driver_version_str_len = 5;
+        assert_eq!(
+            unsafe {
+                air2_resolve_gpu_quirks(&null_ver_nonzero, &mut qres, err.as_mut_ptr(), err.len())
+            },
+            Air2Status::ErrInvalidArg
+        );
+
+        let mut bad_out = qres;
+        bad_out.struct_size = 8;
+        assert_eq!(
+            unsafe { air2_resolve_gpu_quirks(&desc, &mut bad_out, err.as_mut_ptr(), err.len()) },
+            Air2Status::ErrInvalidArg
+        );
+
+        // 3. Apply V3D quirks onto a VulkanGeneric caps struct (and verify quirk_flags_lo/hi).
+        let v3d_desc = Air2GpuDeviceDesc {
+            struct_size: std::mem::size_of::<Air2GpuDeviceDesc>() as u32,
+            abi_version: AIR2_ABI_VERSION,
+            vendor_id: air2_core::PCI_VID_BROADCOM,
+            driver_id: air2_core::GpuDriverId::MesaV3dv as u32,
+            driver_version_major: 26,
+            driver_version_minor: 2,
+            driver_version_patch: 8,
+            has_driver_version: true,
+            _pad: [0; 3],
+            device_name: b"V3D 7.1".as_ptr().cast::<c_char>(),
+            device_name_len: 7,
+            driver_version_str: ptr::null(),
+            driver_version_str_len: 0,
+            reserved: [0; 4],
+        };
+        let mut v3d_res = unsafe { std::mem::zeroed::<Air2GpuQuirkResult>() };
+        assert_eq!(
+            unsafe { air2_resolve_gpu_quirks(&v3d_desc, &mut v3d_res, err.as_mut_ptr(), err.len()) },
+            Air2Status::Ok
+        );
+        let mut caps = unsafe { std::mem::zeroed::<Air2TargetCaps>() };
+        assert_eq!(
+            unsafe { air2_caps_init_preset(&mut caps, TargetProfile::VulkanGeneric as u32) },
+            Air2Status::Ok
+        );
+        assert!(caps.has_int64);
+        assert!(caps.has_clip_distance);
+        assert_eq!(
+            unsafe { air2_caps_apply_gpu_quirks(&mut caps, v3d_res.quirk_flags) },
+            Air2Status::Ok
+        );
+        assert!(!caps.has_int64);
+        assert!(!caps.has_clip_distance);
+        assert!(!caps.has_vertex_stores_and_atomics);
+        assert_eq!(caps.subgroup_size, 16);
+        assert_eq!(caps.max_workgroup_memory, 16 * 1024);
+        let stored_quirks = u64::from(caps.quirk_flags_lo) | (u64::from(caps.quirk_flags_hi) << 32);
+        assert_eq!(stored_quirks, v3d_res.quirk_flags);
+
+        // Verify quirk flags propagate into WGSL compilation (CAP_WORKGROUP_INVOCATIONS_256).
+        const KERNEL_MLIB: &[u8] =
+            include_bytes!("../../air2-naga/tests/fixtures/real_apple_kernels.metallib");
+        let mut wg_caps = unsafe { std::mem::zeroed::<Air2TargetCaps>() };
+        assert_eq!(
+            unsafe { air2_caps_init_preset(&mut wg_caps, TargetProfile::WebGpu as u32) },
+            Air2Status::Ok
+        );
+        assert_eq!(
+            unsafe {
+                air2_caps_apply_gpu_quirks(
+                    &mut wg_caps,
+                    GpuQuirkFlags::CAP_WORKGROUP_INVOCATIONS_256.bits(),
+                )
+            },
+            Air2Status::Ok
+        );
+        wg_caps.wgsl_workgroup_size = [16, 32, 1];
+        let vec_add = CString::new("vec_add").unwrap();
+        let mut wg_res = unsafe { std::mem::zeroed::<Air2CompileResult>() };
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_wgsl(
+                    KERNEL_MLIB.as_ptr(),
+                    KERNEL_MLIB.len(),
+                    vec_add.as_ptr(),
+                    &wg_caps,
+                    &mut wg_res,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::ErrUnsupported
+        );
+        let mut wg_rinfo = unsafe { std::mem::zeroed::<Air2RefusalInfo>() };
+        assert_eq!(unsafe { air2_last_refusal_info(&mut wg_rinfo) }, Air2Status::Ok);
+        assert_eq!(wg_rinfo.code, RefusalReason::WorkgroupLimitExceeded as u32);
+        let wg_sh = unsafe { CStr::from_ptr(wg_rinfo.shader_name.as_ptr()) }.to_str().unwrap();
+        assert_eq!(wg_sh, "vec_add");
+
+        // 4. Typed refusal propagation through C ABI: clip_distance on Mali/V3D & stencil export.
+        let comp_mlib =
+            include_bytes!("../../air2-naga/tests/fixtures/real_compositor_shaders.metallib");
+        let clip_name = CString::new("clip_halfplane_vs").unwrap();
+        let mut res = unsafe { std::mem::zeroed::<Air2CompileResult>() };
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    comp_mlib.as_ptr(),
+                    comp_mlib.len(),
+                    clip_name.as_ptr(),
+                    &caps,
+                    &mut res,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::ErrUnsupported
+        );
+        let mut rinfo = unsafe { std::mem::zeroed::<Air2RefusalInfo>() };
+        assert_eq!(unsafe { air2_last_refusal_info(&mut rinfo) }, Air2Status::Ok);
+        assert_eq!(rinfo.code, RefusalReason::MissingClipDistance as u32);
+        let cap_str = unsafe { CStr::from_ptr(rinfo.capability.as_ptr()) }.to_str().unwrap();
+        let sh_str = unsafe { CStr::from_ptr(rinfo.shader_name.as_ptr()) }.to_str().unwrap();
+        assert_eq!(cap_str, "shaderClipDistance");
+        assert_eq!(sh_str, "clip_halfplane_vs");
+
+        // Second read is non-destructive; subsequent successful call clears thread-local refusal.
+        let mut rinfo2 = unsafe { std::mem::zeroed::<Air2RefusalInfo>() };
+        assert_eq!(unsafe { air2_last_refusal_info(&mut rinfo2) }, Air2Status::Ok);
+        assert_eq!(rinfo2.code, RefusalReason::MissingClipDistance as u32);
+
+        let stencil_name = CString::new("stencil_export_fs").unwrap();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    comp_mlib.as_ptr(),
+                    comp_mlib.len(),
+                    stencil_name.as_ptr(),
+                    &caps,
+                    &mut res,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::ErrUnsupported
+        );
+        assert_eq!(unsafe { air2_last_refusal_info(&mut rinfo) }, Air2Status::Ok);
+        assert_eq!(rinfo.code, RefusalReason::MissingStencilExport as u32);
+
+        // Compile succeeds on valid shader -> clears thread-local refusal to NONE.
+        let fbfetch_name = CString::new("fbfetch_invert_fs").unwrap();
+        assert_eq!(
+            unsafe {
+                air2_compile_metallib_spirv(
+                    comp_mlib.as_ptr(),
+                    comp_mlib.len(),
+                    fbfetch_name.as_ptr(),
+                    &caps,
+                    &mut res,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            Air2Status::Ok
+        );
+        unsafe { air2_result_free(&mut res) };
+        assert_eq!(unsafe { air2_last_refusal_info(&mut rinfo) }, Air2Status::Ok);
+        assert_eq!(rinfo.code, RefusalReason::None as u32);
+
+        // Null and bad struct_size rejected cleanly.
+        assert_eq!(unsafe { air2_last_refusal_info(ptr::null_mut()) }, Air2Status::ErrInvalidArg);
+        rinfo.struct_size = 12;
+        assert_eq!(unsafe { air2_last_refusal_info(&mut rinfo) }, Air2Status::ErrInvalidArg);
+    }
+
+    #[test]
+    fn capi_header_quirk_vendor_driver_and_refusal_constants_match_rust() {
+        use air2_core::{GpuDriverId, GpuVendor};
+
+        const HEADER: &str = include_str!("../../../include/air2.h");
+
+        let parse_c_u64 = |expr: &str| -> u64 {
+            let expr = expr.trim().trim_end_matches(',');
+            if let Some(inner) = expr.strip_prefix("(1ULL << ").and_then(|s| s.strip_suffix(')')) {
+                let shift: u32 = inner.trim().parse().expect("bit shift");
+                return 1u64 << shift;
+            }
+            let cleaned = expr
+                .trim_end_matches("ULL")
+                .trim_end_matches('u')
+                .trim_end_matches('U');
+            if let Some(hex) = cleaned.strip_prefix("0x").or_else(|| cleaned.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).expect("hex constant")
+            } else {
+                cleaned.parse::<u64>().expect("decimal constant")
+            }
+        };
+
+        let find_define = |name: &str| -> u64 {
+            for line in HEADER.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("#define ") {
+                    let mut parts = rest.splitn(2, char::is_whitespace);
+                    if parts.next() == Some(name) {
+                        let val = parts.next().unwrap().trim();
+                        let val = val.split("/*").next().unwrap().trim();
+                        return parse_c_u64(val);
+                    }
+                }
+            }
+            panic!("missing #define {name} in include/air2.h");
+        };
+
+        let find_enum = |name: &str| -> u64 {
+            for line in HEADER.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix(name) {
+                    if let Some(eq_rest) = rest.trim_start().strip_prefix('=') {
+                        let val = eq_rest.split("/*").next().unwrap().trim();
+                        return parse_c_u64(val);
+                    }
+                }
+            }
+            panic!("missing enum value {name} in include/air2.h");
+        };
+
+        let vendor_pairs = [
+            ("AIR2_GPU_VENDOR_UNKNOWN", GpuVendor::Unknown as u64),
+            ("AIR2_GPU_VENDOR_AMD", GpuVendor::Amd as u64),
+            ("AIR2_GPU_VENDOR_INTEL", GpuVendor::Intel as u64),
+            ("AIR2_GPU_VENDOR_NVIDIA", GpuVendor::Nvidia as u64),
+            ("AIR2_GPU_VENDOR_ARM", GpuVendor::Arm as u64),
+            ("AIR2_GPU_VENDOR_QUALCOMM", GpuVendor::Qualcomm as u64),
+            ("AIR2_GPU_VENDOR_BROADCOM", GpuVendor::Broadcom as u64),
+            ("AIR2_GPU_VENDOR_APPLE", GpuVendor::Apple as u64),
+            ("AIR2_GPU_VENDOR_WEBGPU", GpuVendor::WebGpu as u64),
+            ("AIR2_GPU_VENDOR_SOFTWARE", GpuVendor::Software as u64),
+        ];
+        for (c_name, rust_val) in vendor_pairs {
+            assert_eq!(find_define(c_name), rust_val, "vendor mismatch for {c_name}");
+        }
+
+        let driver_pairs = [
+            ("AIR2_DRIVER_ID_UNKNOWN", GpuDriverId::Unknown as u64),
+            ("AIR2_DRIVER_ID_AMD_PROPRIETARY", GpuDriverId::AmdProprietary as u64),
+            ("AIR2_DRIVER_ID_AMD_OPEN_SOURCE", GpuDriverId::AmdOpenSource as u64),
+            ("AIR2_DRIVER_ID_MESA_RADV", GpuDriverId::MesaRadv as u64),
+            ("AIR2_DRIVER_ID_NVIDIA_PROPRIETARY", GpuDriverId::NvidiaProprietary as u64),
+            (
+                "AIR2_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS",
+                GpuDriverId::IntelProprietaryWindows as u64,
+            ),
+            ("AIR2_DRIVER_ID_INTEL_OPEN_SOURCE_MESA", GpuDriverId::IntelOpenSourceMesa as u64),
+            ("AIR2_DRIVER_ID_QUALCOMM_PROPRIETARY", GpuDriverId::QualcommProprietary as u64),
+            ("AIR2_DRIVER_ID_ARM_PROPRIETARY", GpuDriverId::ArmProprietary as u64),
+            ("AIR2_DRIVER_ID_GOOGLE_SWIFTSHADER", GpuDriverId::GoogleSwiftshader as u64),
+            ("AIR2_DRIVER_ID_BROADCOM_PROPRIETARY", GpuDriverId::BroadcomProprietary as u64),
+            ("AIR2_DRIVER_ID_MESA_LLVMPIPE", GpuDriverId::MesaLlvmPipe as u64),
+            ("AIR2_DRIVER_ID_MOLTENVK", GpuDriverId::MoltenVk as u64),
+            ("AIR2_DRIVER_ID_MESA_TURNIP", GpuDriverId::MesaTurnip as u64),
+            ("AIR2_DRIVER_ID_MESA_V3DV", GpuDriverId::MesaV3dv as u64),
+            ("AIR2_DRIVER_ID_MESA_PANVK", GpuDriverId::MesaPanvk as u64),
+            ("AIR2_DRIVER_ID_MESA_NVK", GpuDriverId::MesaNvk as u64),
+            ("AIR2_DRIVER_ID_MESA_HONEYKRISP", GpuDriverId::MesaHoneykrisp as u64),
+            ("AIR2_DRIVER_ID_WEBGPU_DAWN", GpuDriverId::WebGpuDawn as u64),
+            ("AIR2_DRIVER_ID_WEBGPU_WEBKIT", GpuDriverId::WebGpuWebKit as u64),
+            ("AIR2_DRIVER_ID_WEBGPU_WGPU", GpuDriverId::WebGpuWgpu as u64),
+        ];
+        for (c_name, rust_val) in driver_pairs {
+            assert_eq!(find_define(c_name), rust_val, "driver_id mismatch for {c_name}");
+        }
+
+        let quirk_pairs = [
+            ("AIR2_QUIRK_NONE", GpuQuirkFlags::NONE.bits()),
+            ("AIR2_QUIRK_PREFER_SUBGROUP_SIZE_32", GpuQuirkFlags::PREFER_SUBGROUP_SIZE_32.bits()),
+            (
+                "AIR2_QUIRK_EMULATE_32_LANE_SUBGROUPS",
+                GpuQuirkFlags::EMULATE_32_LANE_SUBGROUPS.bits(),
+            ),
+            ("AIR2_QUIRK_CLAMP_SUBGROUP_SIZE_64", GpuQuirkFlags::CLAMP_SUBGROUP_SIZE_64.bits()),
+            ("AIR2_QUIRK_AVOID_LOGICAL_NOT_EQUAL", GpuQuirkFlags::AVOID_LOGICAL_NOT_EQUAL.bits()),
+            ("AIR2_QUIRK_ENABLE_HEADER_SPEC_OPT", GpuQuirkFlags::ENABLE_HEADER_SPEC_OPT.bits()),
+            ("AIR2_QUIRK_NO_SHADER_INT64", GpuQuirkFlags::NO_SHADER_INT64.bits()),
+            (
+                "AIR2_QUIRK_NO_SUBGROUP_EXTENDED_TYPES",
+                GpuQuirkFlags::NO_SUBGROUP_EXTENDED_TYPES.bits(),
+            ),
+            ("AIR2_QUIRK_NO_HW_ASTC", GpuQuirkFlags::NO_HW_ASTC.bits()),
+            ("AIR2_QUIRK_NO_HW_BC_COMPRESSION", GpuQuirkFlags::NO_HW_BC_COMPRESSION.bits()),
+            (
+                "AIR2_QUIRK_REQUIRE_EXPLICIT_STORAGE_IMAGE_FMT",
+                GpuQuirkFlags::REQUIRE_EXPLICIT_STORAGE_IMAGE_FORMAT.bits(),
+            ),
+            (
+                "AIR2_QUIRK_REQUIRE_HOST_PTR_EXT_MEMORY",
+                GpuQuirkFlags::REQUIRE_HOST_PTR_EXT_MEMORY.bits(),
+            ),
+            ("AIR2_QUIRK_DISABLE_CLIP_DISTANCE", GpuQuirkFlags::DISABLE_CLIP_DISTANCE.bits()),
+            ("AIR2_QUIRK_DISABLE_VERTEX_STORES", GpuQuirkFlags::DISABLE_VERTEX_STORES.bits()),
+            (
+                "AIR2_QUIRK_CAP_WORKGROUP_INVOCATIONS_256",
+                GpuQuirkFlags::CAP_WORKGROUP_INVOCATIONS_256.bits(),
+            ),
+            (
+                "AIR2_QUIRK_AVOID_ATOMIC_CMPXCHG_WEAK",
+                GpuQuirkFlags::AVOID_ATOMIC_CMPXCHG_WEAK.bits(),
+            ),
+            ("AIR2_QUIRK_CAP_STORAGE_BUFFERS_10", GpuQuirkFlags::CAP_STORAGE_BUFFERS_10.bits()),
+            (
+                "AIR2_QUIRK_REQUIRE_NON_UNIFORM_DERIVATIVE_DIAG",
+                GpuQuirkFlags::REQUIRE_NON_UNIFORM_DERIVATIVE_DIAG.bits(),
+            ),
+            (
+                "AIR2_QUIRK_REQUIRE_16K_PAGE_ALIGNMENT",
+                GpuQuirkFlags::REQUIRE_16K_PAGE_ALIGNMENT.bits(),
+            ),
+            ("AIR2_QUIRK_FALLBACK_D24S8_ONLY", GpuQuirkFlags::FALLBACK_D24S8_ONLY.bits()),
+            ("AIR2_QUIRK_NO_D24S8_FORMAT", GpuQuirkFlags::NO_D24S8_FORMAT.bits()),
+            ("AIR2_QUIRK_REQUIRE_TAIL_GUARD_PAGE", GpuQuirkFlags::REQUIRE_TAIL_GUARD_PAGE.bits()),
+            (
+                "AIR2_QUIRK_DISABLE_STORAGE_BUFFER_8BIT",
+                GpuQuirkFlags::DISABLE_STORAGE_BUFFER_8BIT.bits(),
+            ),
+            (
+                "AIR2_QUIRK_REQUIRE_FBFETCH_RENDERPASS_FALLBACK",
+                GpuQuirkFlags::REQUIRE_FBFETCH_RENDERPASS_FALLBACK.bits(),
+            ),
+            (
+                "AIR2_QUIRK_FORCE_NO_LOOP_BOUNDING_SPIRV",
+                GpuQuirkFlags::FORCE_NO_LOOP_BOUNDING_SPIRV.bits(),
+            ),
+            (
+                "AIR2_QUIRK_PREFER_BDA_OVER_SSBO_RANGE",
+                GpuQuirkFlags::PREFER_BDA_OVER_SSBO_RANGE.bits(),
+            ),
+            (
+                "AIR2_QUIRK_SERIALIZE_WGPU_INSTANCE_TEARDOWN",
+                GpuQuirkFlags::SERIALIZE_WGPU_INSTANCE_TEARDOWN.bits(),
+            ),
+            ("AIR2_QUIRK_BLOCK_TILE_IMAGEBLOCK", GpuQuirkFlags::BLOCK_TILE_IMAGEBLOCK.bits()),
+            ("AIR2_QUIRK_ENABLE_HW_ASTC", GpuQuirkFlags::ENABLE_HW_ASTC.bits()),
+            ("AIR2_QUIRK_CAP_WORKGROUP_MEM_16K", GpuQuirkFlags::CAP_WORKGROUP_MEM_16K.bits()),
+            ("AIR2_QUIRK_DISABLE_SUBGROUPS", GpuQuirkFlags::DISABLE_SUBGROUPS.bits()),
+        ];
+        let mut union = 0u64;
+        for (c_name, rust_val) in quirk_pairs {
+            assert_eq!(find_define(c_name), rust_val, "quirk mismatch for {c_name}");
+            union |= rust_val;
+        }
+        assert_eq!(union, GpuQuirkFlags::ALL_KNOWN_MASK, "missing quirk flag from header parity test");
+
+        let refusal_pairs = [
+            ("AIR2_REFUSAL_NONE", RefusalReason::None as u64),
+            ("AIR2_REFUSAL_MISSING_INT64", RefusalReason::MissingInt64 as u64),
+            ("AIR2_REFUSAL_MISSING_FLOAT16", RefusalReason::MissingFloat16 as u64),
+            ("AIR2_REFUSAL_MISSING_SUBGROUP_OPS", RefusalReason::MissingSubgroupOps as u64),
+            (
+                "AIR2_REFUSAL_MISSING_SUBGROUP_EXTENDED_TYPES",
+                RefusalReason::MissingSubgroupExtendedTypes as u64,
+            ),
+            (
+                "AIR2_REFUSAL_MISSING_FRAMEBUFFER_FETCH",
+                RefusalReason::MissingFramebufferFetch as u64,
+            ),
+            (
+                "AIR2_REFUSAL_UNSUPPORTED_TILE_IMAGEBLOCK",
+                RefusalReason::UnsupportedTileImageblock as u64,
+            ),
+            (
+                "AIR2_REFUSAL_UNSUPPORTED_RAY_TRACING",
+                RefusalReason::UnsupportedRayTracing as u64,
+            ),
+            (
+                "AIR2_REFUSAL_UNSUPPORTED_PIXEL_FORMAT",
+                RefusalReason::UnsupportedPixelFormat as u64,
+            ),
+            (
+                "AIR2_REFUSAL_WORKGROUP_LIMIT_EXCEEDED",
+                RefusalReason::WorkgroupLimitExceeded as u64,
+            ),
+            ("AIR2_REFUSAL_MISSING_STENCIL_EXPORT", RefusalReason::MissingStencilExport as u64),
+            ("AIR2_REFUSAL_MISSING_CLIP_DISTANCE", RefusalReason::MissingClipDistance as u64),
+            ("AIR2_REFUSAL_MISSING_VERTEX_STORES", RefusalReason::MissingVertexStores as u64),
+            ("AIR2_REFUSAL_DRIVER_QUIRK_BLOCKED", RefusalReason::DriverQuirkBlocked as u64),
+            (
+                "AIR2_REFUSAL_STORAGE_BUFFER_LIMIT_EXCEEDED",
+                RefusalReason::StorageBufferLimitExceeded as u64,
+            ),
+            (
+                "AIR2_REFUSAL_UNSUPPORTED_STORAGE_TEXTURE_FORMAT",
+                RefusalReason::UnsupportedStorageTextureFormat as u64,
+            ),
+        ];
+        for (c_name, rust_val) in refusal_pairs {
+            assert_eq!(find_enum(c_name), rust_val, "refusal mismatch for {c_name}");
+        }
     }

@@ -10,6 +10,7 @@
 
 use air2_core::air_ir::{AirConst, AirType, AirValueKind, TypeId, ValueId};
 use air2_core::error::AirError;
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use crate::air2naga::{add_type, ByteOffset, LowerCtx, PtrBase, PtrInfo};
 
@@ -910,6 +911,14 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<bool, AirError> {
         if !is_raytracing_intrinsic(name) {
             return Ok(false);
+        }
+        if !self.options.allow_ray_query {
+            return Err(Air2Refusal::new(
+                RefusalReason::UnsupportedRayTracing,
+                &self.func.name,
+                format!("raytracing intrinsic '{name}' requires VK_KHR_ray_query"),
+            )
+            .into_error());
         }
 
         if name == "air.get_null_intersection_function_table" {

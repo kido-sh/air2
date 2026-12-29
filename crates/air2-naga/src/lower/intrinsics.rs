@@ -7,6 +7,7 @@ use air2_core::air_ir::{
     AirBuiltin, AirType, AirValue, AirValueKind, AtomicRmwOp, CmpPred, TypeId, ValueId,
 };
 use air2_core::error::AirError;
+use air2_core::refusal::{is_tile_or_imageblock_intrinsic, Air2Refusal, RefusalReason};
 
 use super::{
     ByteOffset, LowerCtx, PtrInfo, BYTE_SPLAT_MUL, F32_ABS_MASK, F32_EXP_MASK, F32_SIGN_MASK,
@@ -44,6 +45,14 @@ impl<'a> LowerCtx<'a> {
             || name == "air.assume"
         {
             return Ok(());
+        }
+        if is_tile_or_imageblock_intrinsic(&name) {
+            return Err(Air2Refusal::new(
+                RefusalReason::UnsupportedTileImageblock,
+                &self.func.name,
+                format!("tile/imageblock intrinsic '{name}' has no Vulkan/WebGPU lowering"),
+            )
+            .into_error());
         }
         if self.try_emit_graphics_call(&name, result, ret_ty, args, out)? {
             return Ok(());
@@ -340,8 +349,30 @@ impl<'a> LowerCtx<'a> {
 
         // Apple AIR atomic intrinsics: `air.atomic.global.<op>.*` / `air.atomic.local.<op>.*`.
         if name.starts_with("air.atomic.") && !args.is_empty() {
-            let pinfo = self.eval_ptr(args[0], out)?;
             let op_part = name.split('.').nth(3).unwrap_or("");
+            let is_i64_atomic = name.ends_with(".i64")
+                || matches!(self.air.get_type(ret_ty), Ok(AirType::Int(64)))
+                || if op_part == "cmpxchg" {
+                    args.get(2)
+                        .and_then(|&a| self.air.resolve_value(self.func, a).ok())
+                        .is_some_and(|v| matches!(self.air.get_type(v.ty), Ok(AirType::Int(64))))
+                } else {
+                    args.get(1)
+                        .and_then(|&a| self.air.resolve_value(self.func, a).ok())
+                        .is_some_and(|v| matches!(self.air.get_type(v.ty), Ok(AirType::Int(64))))
+                };
+            if is_i64_atomic {
+                return Err(Air2Refusal::new(
+                    RefusalReason::MissingInt64,
+                    &self.func.name,
+                    format!(
+                        "64-bit atomic intrinsic '{name}' is unsupported on 32-bit atomic backing"
+                    ),
+                )
+                .with_capability("VK_KHR_shader_atomic_int64")
+                .into_error());
+            }
+            let pinfo = self.eval_ptr(args[0], out)?;
             let is_fp = matches!(
                 self.air.get_type(ret_ty),
                 Ok(AirType::Float | AirType::Half | AirType::BFloat)

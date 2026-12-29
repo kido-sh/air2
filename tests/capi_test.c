@@ -65,7 +65,9 @@ typedef char chk_tg_slot_abi[(sizeof(air2_tg_slot_info_t) == 32u &&
                               offsetof(air2_target_caps_t, has_clip_distance) == 58u &&
                               offsetof(air2_target_caps_t, has_vertex_stores_and_atomics) == 59u &&
                               offsetof(air2_target_caps_t, max_storage_buffer_range) == 60u &&
-                              offsetof(air2_target_caps_t, reserved) == 64u &&
+                              offsetof(air2_target_caps_t, quirk_flags_lo) == 64u &&
+                              offsetof(air2_target_caps_t, quirk_flags_hi) == 68u &&
+                              offsetof(air2_target_caps_t, reserved) == 72u &&
                               sizeof(air2_graphics_info_t) == 72u &&
                               offsetof(air2_graphics_info_t, num_tg_slots) == 56u &&
                               offsetof(air2_graphics_info_t, tg_slot_mask) == 60u &&
@@ -109,6 +111,37 @@ typedef char chk_ptr_tags[(AIR2_PTR_TAG_BYTES == 0x80000000u &&
                            AIR2_ROOT_BLOCK_ALIGNED_BYTES == 1344u)
                               ? 1
                               : -1];
+typedef char chk_quirk_refusal_abi[
+    (sizeof(air2_refusal_info_t) == 464u &&
+     offsetof(air2_refusal_info_t, struct_size) == 0u &&
+     offsetof(air2_refusal_info_t, abi_version) == 4u &&
+     offsetof(air2_refusal_info_t, code) == 8u &&
+     offsetof(air2_refusal_info_t, capability) == 16u &&
+     offsetof(air2_refusal_info_t, shader_name) == 80u &&
+     offsetof(air2_refusal_info_t, detail) == 208u &&
+     sizeof(air2_gpu_quirk_result_t) == 48u &&
+     offsetof(air2_gpu_quirk_result_t, struct_size) == 0u &&
+     offsetof(air2_gpu_quirk_result_t, abi_version) == 4u &&
+     offsetof(air2_gpu_quirk_result_t, resolved_vendor) == 8u &&
+     offsetof(air2_gpu_quirk_result_t, matched_rule_count) == 12u &&
+     offsetof(air2_gpu_quirk_result_t, quirk_flags) == 16u &&
+     sizeof(air2_gpu_device_desc_t) == (48u + 4u * sizeof(void *)) &&
+     offsetof(air2_gpu_device_desc_t, has_driver_version) == 28u &&
+     offsetof(air2_gpu_device_desc_t, device_name) == 32u &&
+     offsetof(air2_gpu_quirk_result_t, recommended_subgroup_size) == 24u &&
+     offsetof(air2_gpu_quirk_result_t, recommended_max_workgroup_memory) == 28u &&
+     offsetof(air2_gpu_quirk_result_t, recommended_max_workgroup_invocations) == 32u &&
+     AIR2_DRIVER_ID_MESA_RADV == 3u &&
+     AIR2_DRIVER_ID_MESA_NVK == 24u &&
+     AIR2_DRIVER_ID_MESA_HONEYKRISP == 26u &&
+     AIR2_DRIVER_ID_WEBGPU_DAWN == 0x10001u &&
+     AIR2_DRIVER_ID_WEBGPU_WEBKIT == 0x10002u &&
+     AIR2_REFUSAL_UNSUPPORTED_TILE_IMAGEBLOCK == 6u &&
+     AIR2_REFUSAL_UNSUPPORTED_STORAGE_TEXTURE_FORMAT == 15u &&
+     AIR2_QUIRK_AVOID_LOGICAL_NOT_EQUAL == (1ULL << 3) &&
+     AIR2_QUIRK_DISABLE_SUBGROUPS == (1ULL << 29))
+        ? 1
+        : -1];
 
 #define SPV_MAGIC          0x07230203u
 #define SPV_OP_CAPABILITY  17u
@@ -1118,6 +1151,74 @@ int main(int argc, char **argv) {
     CHECK(air2_compile_with_fc(NULL, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
                                "saxpy_fc", &bad_fc, 1u, &vk_caps, &fc_res, err, sizeof(err)) ==
           AIR2_ERR_INVALID_ARG);
+  }
+
+  /* GPU driver quirk resolution, caps application, and typed refusal inspection. */
+  {
+    const char dev_mali[] = "Mali-G720-Immortalis MC10";
+    const char ver_mali[] = "r53p0";
+    air2_gpu_device_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.struct_size = sizeof(air2_gpu_device_desc_t);
+    desc.abi_version = AIR2_ABI_VERSION;
+    desc.vendor_id = 0x13B5u;
+    desc.driver_id = AIR2_DRIVER_ID_ARM_PROPRIETARY;
+    desc.has_driver_version = false;
+    desc.device_name = dev_mali;
+    desc.device_name_len = sizeof(dev_mali) - 1u;
+    desc.driver_version_str = ver_mali;
+    desc.driver_version_str_len = sizeof(ver_mali) - 1u;
+
+    air2_gpu_quirk_result_t qres;
+    memset(&qres, 0, sizeof(qres));
+    CHECK(air2_resolve_gpu_quirks(&desc, &qres, err, sizeof(err)) == AIR2_OK);
+    CHECK(qres.resolved_vendor == AIR2_GPU_VENDOR_ARM);
+    CHECK((qres.quirk_flags & AIR2_QUIRK_AVOID_LOGICAL_NOT_EQUAL) != 0ULL);
+    CHECK((qres.quirk_flags & AIR2_QUIRK_ENABLE_HW_ASTC) != 0ULL);
+    CHECK(qres.recommended_subgroup_size == 16u);
+
+    air2_target_caps_t patched_caps = vk_caps;
+    CHECK(air2_caps_apply_gpu_quirks(&patched_caps, qres.quirk_flags) == AIR2_OK);
+    CHECK(!patched_caps.has_clip_distance);
+    CHECK(patched_caps.subgroup_size == 16u);
+    CHECK((((uint64_t)patched_caps.quirk_flags_hi << 32) | (uint64_t)patched_caps.quirk_flags_lo) ==
+          qres.quirk_flags);
+
+    /* Trigger a real typed refusal across C ABI: workgroup invocation cap 256 vs 512 WGSL size. */
+    air2_target_caps_t capped_wgsl_caps;
+    CHECK(air2_caps_init_preset(&capped_wgsl_caps, AIR2_PROFILE_WEBGPU) == AIR2_OK);
+    CHECK(air2_caps_apply_gpu_quirks(&capped_wgsl_caps, AIR2_QUIRK_CAP_WORKGROUP_INVOCATIONS_256) ==
+          AIR2_OK);
+    capped_wgsl_caps.wgsl_workgroup_size[0] = 512u;
+    capped_wgsl_caps.wgsl_workgroup_size[1] = 1u;
+    capped_wgsl_caps.wgsl_workgroup_size[2] = 1u;
+    air2_compile_result_t refused_res;
+    memset(&refused_res, 0, sizeof(refused_res));
+    CHECK(air2_compile_metallib_wgsl(mlib, mlib_len, "vec_add", &capped_wgsl_caps, &refused_res,
+                                     err, sizeof(err)) == AIR2_ERR_UNSUPPORTED);
+    air2_refusal_info_t rinfo;
+    memset(&rinfo, 0, sizeof(rinfo));
+    CHECK(air2_last_refusal_info(&rinfo) == AIR2_OK);
+    CHECK(rinfo.code == AIR2_REFUSAL_WORKGROUP_LIMIT_EXCEEDED);
+    CHECK(rinfo.capability[0] != '\0');
+    CHECK(strcmp(rinfo.shader_name, "vec_add") == 0);
+    CHECK(rinfo.detail[0] != '\0');
+
+    /* Subsequent non-refusal API call clears thread-local refusal state. */
+    CHECK(air2_supported_targets(AIR2_INPUT_METALLIB) != 0u);
+    memset(&rinfo, 0, sizeof(rinfo));
+    CHECK(air2_last_refusal_info(&rinfo) == AIR2_OK);
+    CHECK(rinfo.code == AIR2_REFUSAL_NONE);
+
+    /* Invalid version string rejected cleanly. */
+    desc.driver_version_str = "bad-ver";
+    desc.driver_version_str_len = 7u;
+    CHECK(air2_resolve_gpu_quirks(&desc, &qres, err, sizeof(err)) == AIR2_ERR_INVALID_ARG);
+
+    /* Last refusal info remains AIR2_REFUSAL_NONE after non-refusal invalid-arg error. */
+    memset(&rinfo, 0, sizeof(rinfo));
+    CHECK(air2_last_refusal_info(&rinfo) == AIR2_OK);
+    CHECK(rinfo.code == AIR2_REFUSAL_NONE);
   }
 
   air2_context_destroy(ctx);

@@ -3,6 +3,7 @@
 
 //! C99 ABI types, compile-time layout parity checks, reflection side-table, and FFI helpers.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
@@ -11,13 +12,14 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 use air2_core::{
-    AirError, ArchiveError, CompiledOutput, FunctionConstantValue, TargetCaps, TargetProfile,
-    AIRN_MAGIC, AIRN_SPV_COMPAT_VERSION, BDA_GFX_FRAG_SSBO_BASE, BDA_GFX_MAX_STAGE_SSBOS,
-    BDA_SET_ACCEL_STRUCT, BDA_SET_PUSH_SSBO, BDA_SET_RING_INPUT, BDA_SET_TEXTURES,
-    G18_LOCAL_SIZE_ID, GUEST_VA_ENTRY_STRIDE, INPUT_ATT_BIND_BASE, LOCAL_SIZE_ID_BASE,
-    MAX_FC_SPEC_ID, MAX_IMMEDIATE_BYTES, METALLIB_FN_COMPUTE, PTR_TAG_BYTES, PTR_TAG_FN,
-    PTR_TAG_LUT, PTR_TAG_TG, ROOT_BLOCK_ALIGNED_BYTES, ROOT_BLOCK_BYTES, ROOT_BLOCK_V2_BYTES,
-    ROOT_PUSH_CONST_BYTES, ROOT_PUSH_CONST_GFX_BYTES, ROOT_PUSH_FRAGMENT_OFF, ROOT_PUSH_VERTEX_OFF,
+    Air2Refusal, AirError, ArchiveError, CompiledOutput, DriverVersion, FunctionConstantValue,
+    GpuDriverId, GpuQuirkFlags, GpuVendor, RefusalReason, TargetCaps, TargetProfile, AIRN_MAGIC,
+    AIRN_SPV_COMPAT_VERSION, BDA_GFX_FRAG_SSBO_BASE, BDA_GFX_MAX_STAGE_SSBOS, BDA_SET_ACCEL_STRUCT,
+    BDA_SET_PUSH_SSBO, BDA_SET_RING_INPUT, BDA_SET_TEXTURES, G18_LOCAL_SIZE_ID,
+    GUEST_VA_ENTRY_STRIDE, INPUT_ATT_BIND_BASE, LOCAL_SIZE_ID_BASE, MAX_FC_SPEC_ID,
+    MAX_IMMEDIATE_BYTES, METALLIB_FN_COMPUTE, PTR_TAG_BYTES, PTR_TAG_FN, PTR_TAG_LUT, PTR_TAG_TG,
+    ROOT_BLOCK_ALIGNED_BYTES, ROOT_BLOCK_BYTES, ROOT_BLOCK_V2_BYTES, ROOT_PUSH_CONST_BYTES,
+    ROOT_PUSH_CONST_GFX_BYTES, ROOT_PUSH_FRAGMENT_OFF, ROOT_PUSH_VERTEX_OFF,
     ROOT_VA_DIR_COMPUTE_OFF, ROOT_VA_DIR_FRAGMENT_OFF, ROOT_VA_DIR_STRIDE, ROOT_VA_DIR_VERTEX_OFF,
     SAMP_BIND_BASE, SHADER_FLAG_USES_FBFETCH, SHADER_FLAG_USES_RAY_QUERY,
     SHADER_FLAG_USES_SUBGROUPS, TARGET_AIRN, TARGET_GLSL, TARGET_SPIRV, TARGET_SPIRV_BDA,
@@ -44,6 +46,11 @@ pub const FC_TYPE_I64: u32 = 6;
 pub(crate) const DEF_WG_SIZE: [u32; 3] = [64, 1, 1];
 pub(crate) const ERR_BUF_CAP: usize = 512;
 const MAX_FUNC_CONST_ENTRIES: usize = 4096;
+pub const AIR2_REFUSAL_CAP_MAX: usize = 64;
+pub const AIR2_REFUSAL_SHADER_MAX: usize = 128;
+pub const AIR2_REFUSAL_DETAIL_MAX: usize = 256;
+pub(crate) const MAX_DEVICE_NAME_LEN: usize = 4096;
+pub(crate) const MAX_DRIVER_VERSION_STR_LEN: usize = 64;
 
 // Compile-time parity checks against canonical shader ABI constants in `include/air2.h`.
 const _: () = {
@@ -94,6 +101,37 @@ const _: () = {
     assert!(std::mem::align_of::<Air2GraphicsInfo>() == 4);
     assert!(std::mem::size_of::<Air2FuncConst>() == 16);
     assert!(std::mem::align_of::<Air2FuncConst>() == 8);
+    assert!(std::mem::size_of::<Air2RefusalInfo>() == 464);
+    assert!(std::mem::align_of::<Air2RefusalInfo>() == 4);
+    assert!(std::mem::size_of::<Air2GpuQuirkResult>() == 48);
+    assert!(std::mem::align_of::<Air2GpuQuirkResult>() == std::mem::align_of::<u64>());
+    assert!(
+        std::mem::size_of::<Air2GpuDeviceDesc>() == 48 + 4 * std::mem::size_of::<usize>()
+    );
+    assert!(std::mem::offset_of!(Air2GpuDeviceDesc, has_driver_version) == 28);
+    assert!(std::mem::offset_of!(Air2GpuDeviceDesc, device_name) == 32);
+    assert!(std::mem::offset_of!(Air2TargetCaps, quirk_flags_lo) == 64);
+    assert!(std::mem::offset_of!(Air2TargetCaps, quirk_flags_hi) == 68);
+    assert!(std::mem::offset_of!(Air2TargetCaps, reserved) == 72);
+    assert!(GpuVendor::Unknown as u32 == 0);
+    assert!(GpuVendor::Software as u32 == 9);
+    assert!(GpuDriverId::MesaRadv as u32 == 3);
+    assert!(GpuDriverId::NvidiaProprietary as u32 == 4);
+    assert!(GpuDriverId::IntelOpenSourceMesa as u32 == 6);
+    assert!(GpuDriverId::ArmProprietary as u32 == 9);
+    assert!(GpuDriverId::MesaTurnip as u32 == 18);
+    assert!(GpuDriverId::MesaV3dv as u32 == 19);
+    assert!(GpuDriverId::MesaPanvk as u32 == 20);
+    assert!(GpuDriverId::MesaNvk as u32 == 24);
+    assert!(GpuDriverId::MesaHoneykrisp as u32 == 26);
+    assert!(GpuDriverId::WebGpuDawn as u32 == 0x1_0001);
+    assert!(GpuDriverId::WebGpuWebKit as u32 == 0x1_0002);
+    assert!(GpuDriverId::WebGpuWgpu as u32 == 0x1_0003);
+    assert!(RefusalReason::None as u32 == 0);
+    assert!(RefusalReason::UnsupportedTileImageblock as u32 == 6);
+    assert!(RefusalReason::UnsupportedStorageTextureFormat as u32 == 15);
+    assert!(GpuQuirkFlags::AVOID_LOGICAL_NOT_EQUAL.bits() == (1u64 << 3));
+    assert!(GpuQuirkFlags::DISABLE_SUBGROUPS.bits() == (1u64 << 29));
 };
 
 #[repr(C)]
@@ -140,7 +178,9 @@ pub struct Air2TargetCaps {
     pub has_clip_distance: bool,
     pub has_vertex_stores_and_atomics: bool,
     pub max_storage_buffer_range: u32,
-    pub reserved: [u32; 5],
+    pub quirk_flags_lo: u32,
+    pub quirk_flags_hi: u32,
+    pub reserved: [u32; 3],
 }
 
 #[repr(C)]
@@ -227,6 +267,150 @@ pub struct Air2TgSlotInfo {
     pub atomic: bool,
     pub _pad: [u8; 3],
     pub reserved: [u32; 1],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Air2RefusalInfo {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub code: u32,
+    pub _pad: u32,
+    pub capability: [c_char; AIR2_REFUSAL_CAP_MAX],
+    pub shader_name: [c_char; AIR2_REFUSAL_SHADER_MAX],
+    pub detail: [c_char; AIR2_REFUSAL_DETAIL_MAX],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Air2GpuDeviceDesc {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub vendor_id: u32,
+    pub driver_id: u32,
+    pub driver_version_major: u32,
+    pub driver_version_minor: u32,
+    pub driver_version_patch: u32,
+    pub has_driver_version: bool,
+    pub _pad: [u8; 3],
+    pub device_name: *const c_char,
+    pub device_name_len: usize,
+    pub driver_version_str: *const c_char,
+    pub driver_version_str_len: usize,
+    pub reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Air2GpuQuirkResult {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub resolved_vendor: u32,
+    pub matched_rule_count: u32,
+    pub quirk_flags: u64,
+    pub recommended_subgroup_size: u32,
+    pub recommended_max_workgroup_memory: u32,
+    pub recommended_max_workgroup_invocations: u32,
+    pub reserved: [u32; 3],
+}
+
+thread_local! {
+    static LAST_REFUSAL: RefCell<Option<Air2Refusal>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn clear_last_refusal() {
+    let _ = LAST_REFUSAL.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
+        }
+    });
+}
+
+pub(crate) fn set_last_refusal(refusal: Air2Refusal) {
+    let _ = LAST_REFUSAL.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = Some(refusal);
+        }
+    });
+}
+
+pub(crate) fn get_last_refusal_snapshot() -> Option<Air2Refusal> {
+    LAST_REFUSAL
+        .try_with(|slot| slot.try_borrow().ok().and_then(|g| g.clone()))
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn copy_utf8_to_c_array<const N: usize>(src: &str, dst: &mut [c_char; N]) {
+    dst.fill(0);
+    if N <= 1 {
+        return;
+    }
+    let max_bytes = N - 1;
+    let bytes = src.as_bytes();
+    let nul_pos = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let mut len = nul_pos.min(max_bytes);
+    while len > 0 && !src.is_char_boundary(len) {
+        len -= 1;
+    }
+    for (d, &b) in dst.iter_mut().zip(&bytes[..len]) {
+        *d = b as c_char;
+    }
+    dst[len] = 0;
+}
+
+pub(crate) fn parse_optional_utf8_slice<'a>(
+    ptr: *const c_char,
+    len: usize,
+    max_len: usize,
+    label: &str,
+) -> Result<&'a str, AirError> {
+    if len == 0 {
+        return Ok("");
+    }
+    if ptr.is_null() {
+        return Err(AirError::InvalidInput(format!(
+            "{label} pointer is null with non-zero length {len}"
+        )));
+    }
+    if len > max_len {
+        return Err(AirError::InvalidInput(format!(
+            "{label} length {len} exceeds maximum {max_len}"
+        )));
+    }
+    // SAFETY: caller guarantees `ptr` is valid for `len` readable bytes.
+    let raw = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    if raw.contains(&0) {
+        return Err(AirError::InvalidInput(format!(
+            "{label} contains an embedded NUL byte"
+        )));
+    }
+    std::str::from_utf8(raw)
+        .map_err(|_| AirError::InvalidInput(format!("{label} is not valid UTF-8")))
+}
+
+pub(crate) fn parse_driver_version_from_desc(
+    raw: &Air2GpuDeviceDesc,
+) -> Result<Option<DriverVersion>, AirError> {
+    if raw.has_driver_version {
+        return Ok(Some(DriverVersion::new(
+            raw.driver_version_major,
+            raw.driver_version_minor,
+            raw.driver_version_patch,
+        )));
+    }
+    let ver_str = parse_optional_utf8_slice(
+        raw.driver_version_str,
+        raw.driver_version_str_len,
+        MAX_DRIVER_VERSION_STR_LEN,
+        "driver_version_str",
+    )?;
+    if ver_str.is_empty() {
+        return Ok(None);
+    }
+    DriverVersion::parse(ver_str).map(Some).ok_or_else(|| {
+        AirError::InvalidInput(format!("invalid driver_version_str '{ver_str}'"))
+    })
 }
 
 #[repr(C)]
@@ -444,7 +628,7 @@ pub(crate) fn map_error(err: &AirError) -> Air2Status {
         AirError::Lower(_) | AirError::Validate(_) | AirError::Backend(_) => {
             Air2Status::ErrCompile
         }
-        AirError::Unsupported(_) => Air2Status::ErrUnsupported,
+        AirError::Unsupported(_) | AirError::Refused(_) => Air2Status::ErrUnsupported,
         AirError::NoFrontend(_) => Air2Status::ErrNoFrontend,
         AirError::NoBackend(_) => Air2Status::ErrNoBackend,
     }
@@ -457,22 +641,29 @@ pub(crate) fn parse_caps(
     if caps_ptr.is_null() {
         return Ok((TargetCaps::from_profile(default_profile), DEF_WG_SIZE));
     }
-    // SAFETY: caller passed non-null pointer to Air2TargetCaps; check size/ABI fields first.
-    let raw = unsafe { &*caps_ptr };
-    if raw.struct_size as usize != std::mem::size_of::<Air2TargetCaps>() {
+    if !caps_ptr.is_aligned() {
+        return Err(AirError::InvalidInput(
+            "air2_target_caps_t pointer is misaligned".to_string(),
+        ));
+    }
+    // SAFETY: validate struct_size before reading abi_version or dereferencing full struct.
+    let struct_size = unsafe { ptr::addr_of!((*caps_ptr).struct_size).read() };
+    if struct_size as usize != std::mem::size_of::<Air2TargetCaps>() {
         return Err(AirError::InvalidInput(format!(
-            "air2_target_caps_t struct_size mismatch: got {}, expected {}",
-            raw.struct_size,
+            "air2_target_caps_t struct_size mismatch: got {struct_size}, expected {}",
             std::mem::size_of::<Air2TargetCaps>()
         )));
     }
-    if raw.abi_version != AIR2_ABI_VERSION {
+    let abi_version = unsafe { ptr::addr_of!((*caps_ptr).abi_version).read() };
+    if abi_version != AIR2_ABI_VERSION {
         return Err(AirError::InvalidInput(format!(
-            "air2_target_caps_t abi_version mismatch: got {}, expected {}",
-            raw.abi_version, AIR2_ABI_VERSION
+            "air2_target_caps_t abi_version mismatch: got {abi_version}, expected {AIR2_ABI_VERSION}"
         )));
     }
-    let tc = TargetCaps {
+    // SAFETY: pointer alignment, struct_size, and abi_version are verified above.
+    let raw = unsafe { &*caps_ptr };
+    let quirk_bits = (u64::from(raw.quirk_flags_hi) << 32) | u64::from(raw.quirk_flags_lo);
+    let mut tc = TargetCaps {
         local_size_spec_id_base: raw.local_size_spec_id_base,
         has_float16: raw.has_float16,
         has_bfloat16: raw.has_bfloat16,
@@ -497,7 +688,11 @@ pub(crate) fn parse_caps(
         ssbo_offset_align: raw.ssbo_offset_align,
         max_immediate_bytes: raw.max_immediate_bytes,
         wgsl_matrix_tier: air2_core::SubgroupMatrixTier::Auto,
+        quirk_flags: GpuQuirkFlags::from_bits_truncate(quirk_bits),
     };
+    if !tc.quirk_flags.is_empty() {
+        tc.quirk_flags.apply_to_caps(&mut tc);
+    }
     tc.validate()?;
     let wg = if raw.wgsl_workgroup_size[0] > 0
         && raw.wgsl_workgroup_size[1] > 0
@@ -688,9 +883,15 @@ pub(crate) fn guard_ffi<F>(err_buf: *mut c_char, err_cap: usize, f: F) -> Air2St
 where
     F: FnOnce() -> Result<(), AirError>,
 {
-    match catch_unwind(AssertUnwindSafe(f)) {
+    match catch_unwind(AssertUnwindSafe(|| {
+        clear_last_refusal();
+        f()
+    })) {
         Ok(Ok(())) => Air2Status::Ok,
         Ok(Err(e)) => {
+            if let Some(refusal) = e.refusal() {
+                set_last_refusal(refusal.clone());
+            }
             write_err(err_buf, err_cap, &e.to_string());
             map_error(&e)
         }

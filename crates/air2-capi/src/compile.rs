@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use air2_core::{
-    detect_air_entry_stage, parse_air_entry, unwrap_bitcode_slice, AirError, AirPayload, Backend,
-    CompiledOutput, Frontend, FunctionConstantValue, MetallibArchive, ShaderArgKind,
-    ShaderStageKind, TargetCaps, INPUT_AIR_BITCODE, INPUT_METALLIB, INPUT_MSL_SOURCE, TARGET_AIRN,
-    TARGET_GLSL, TARGET_SPIRV, TARGET_SPIRV_BDA, TARGET_WGSL,
+    detect_air_entry_stage, parse_air_entry, unwrap_bitcode_slice, Air2Refusal, AirError,
+    AirPayload, Backend, CompiledOutput, Frontend, FunctionConstantValue, MetallibArchive,
+    RefusalReason, ShaderArgKind, ShaderStageKind, TargetCaps, INPUT_AIR_BITCODE, INPUT_METALLIB,
+    INPUT_MSL_SOURCE, TARGET_AIRN, TARGET_GLSL, TARGET_SPIRV, TARGET_SPIRV_BDA, TARGET_WGSL,
 };
-use air2_lower::{AirLowerOptions, LirTgSlot, PointerModel};
+use air2_lower::{AirLowerOptions, PointerModel};
+#[cfg(feature = "llvm")]
+use air2_lower::LirTgSlot;
 use air2_naga::CompileOptions;
 
 use crate::abi::{
@@ -167,48 +169,52 @@ pub(crate) fn inspect_compute_routing(
     input: &[u8],
     is_metallib: bool,
     name: &str,
-) -> ComputeRoutingHints {
+) -> Result<ComputeRoutingHints, AirError> {
     let mut hints = ComputeRoutingHints::default();
     let bc = if is_metallib {
         let Ok(archive) = MetallibArchive::parse(input) else {
-            return hints;
+            return Ok(hints);
         };
         let Some(mf) = archive
             .find_compute(name)
             .or_else(|| archive.find_function(name))
         else {
-            return hints;
+            return Ok(hints);
         };
         mf.bitcode
     } else {
         input
     };
     let Ok(raw) = unwrap_bitcode_slice(bc) else {
-        return hints;
+        return Ok(hints);
     };
     let Ok(air) = air2_core::bitcode::parse_bitcode(raw) else {
-        return hints;
+        return Ok(hints);
     };
-    if let Ok(entry) = parse_air_entry(&air, name, Some(ShaderStageKind::Compute)) {
-        hints.uses_texture_or_sampler = entry
-            .args
-            .iter()
-            .any(|a| matches!(a, ShaderArgKind::Texture(_) | ShaderArgKind::Sampler(_)));
-        hints.uses_ray_query = entry
-            .args
-            .iter()
-            .any(|a| matches!(a, ShaderArgKind::AccelerationStructure(_)));
-        hints.uses_subgroup_ops = entry.args.iter().any(|a| {
-            matches!(
-                a,
-                ShaderArgKind::Builtin(
-                    air2_core::air_ir::AirBuiltin::SubgroupLocalInvocationId
-                        | air2_core::air_ir::AirBuiltin::SubgroupSize
-                        | air2_core::air_ir::AirBuiltin::SubgroupId
-                        | air2_core::air_ir::AirBuiltin::NumSubgroups
+    match parse_air_entry(&air, name, Some(ShaderStageKind::Compute)) {
+        Ok(entry) => {
+            hints.uses_texture_or_sampler = entry
+                .args
+                .iter()
+                .any(|a| matches!(a, ShaderArgKind::Texture(_) | ShaderArgKind::Sampler(_)));
+            hints.uses_ray_query = entry
+                .args
+                .iter()
+                .any(|a| matches!(a, ShaderArgKind::AccelerationStructure(_)));
+            hints.uses_subgroup_ops = entry.args.iter().any(|a| {
+                matches!(
+                    a,
+                    ShaderArgKind::Builtin(
+                        air2_core::air_ir::AirBuiltin::SubgroupLocalInvocationId
+                            | air2_core::air_ir::AirBuiltin::SubgroupSize
+                            | air2_core::air_ir::AirBuiltin::SubgroupId
+                            | air2_core::air_ir::AirBuiltin::NumSubgroups
+                    )
                 )
-            )
-        });
+            });
+        }
+        Err(err) if err.is_refusal() => return Err(err),
+        Err(_) => {}
     }
     if !air2_core::parse_visible_function_refs_for_entry(&air, Some(name)).is_empty() {
         hints.uses_visible_functions = true;
@@ -225,7 +231,7 @@ pub(crate) fn inspect_compute_routing(
             hints.uses_ray_query = true;
         }
     }
-    hints
+    Ok(hints)
 }
 
 /// Deterministic SPIR-V backend routing decision for a single shader compilation.
@@ -368,15 +374,18 @@ pub(crate) fn compile_spirv_impl(
     fc_map: &BTreeMap<u32, FunctionConstantValue>,
 ) -> Result<(CompiledOutput, ResultReflectionMeta), AirError> {
     let stage = detect_shader_stage(input, is_metallib, kernel_name);
-    let hints = if stage == Some(ShaderStageKind::Compute) {
-        inspect_compute_routing(input, is_metallib, kernel_name)
+    let hints = if stage == Some(ShaderStageKind::Compute) || stage.is_none() {
+        inspect_compute_routing(input, is_metallib, kernel_name)?
     } else {
         ComputeRoutingHints::default()
     };
     if hints.uses_ray_query && !caps.has_ray_query {
-        return Err(AirError::Unsupported(
-            "shader uses raytracing queries but target caps.has_ray_query is false".to_string(),
-        ));
+        return Err(Air2Refusal::new(
+            RefusalReason::UnsupportedRayTracing,
+            kernel_name,
+            "shader uses raytracing queries but target caps.has_ray_query is false",
+        )
+        .into_error());
     }
 
     let choice = if !fc_map.is_empty() {
@@ -486,6 +495,9 @@ pub(crate) fn compile_spirv_impl(
                     }
                 }
                 Err(err) => {
+                    if err.is_refusal() {
+                        return Err(err);
+                    }
                     fallback_reason = RoutingFallbackReason::NagaImmediateError;
                     ROUTING_TELEMETRY
                         .naga_immediate_fallback_error
@@ -597,6 +609,7 @@ pub(crate) fn compile_wgsl_impl(
         max_immediate_bytes: caps.max_immediate_bytes,
         matrix_tier: caps.wgsl_matrix_tier.resolve(caps),
         allow_stencil_export: false,
+        allow_vertex_stores: false,
         function_constants: fc_map.clone(),
         ..Default::default()
     };
@@ -606,6 +619,14 @@ pub(crate) fn compile_wgsl_impl(
             .dynamic_threadgroup_bytes
             .min(caps.max_workgroup_memory);
     }
+    if !caps.quirk_flags.is_empty() {
+        opts.apply_quirks(caps.quirk_flags);
+    }
+    opts.has_int64 = false;
+    opts.has_float16 = false;
+    opts.has_storage_16bit = false;
+    opts.has_subgroup_extended_types = false;
+    opts.allow_vertex_stores = false;
     let compiled = if is_metallib {
         air2_naga::compile_metallib_kernel_to_wgsl(input, kernel_name, &opts)?
     } else {

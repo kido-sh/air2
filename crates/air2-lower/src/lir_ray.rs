@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use air2_core::air_ir::{AirConst, AirFunction, AirValueKind, BlockId, TypeId, ValueId};
 use air2_core::error::AirError;
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use crate::air_util::is_raytracing_intrinsic;
 use crate::lir::{
@@ -55,6 +56,7 @@ struct RayIntersectMeta {
 
 /// Per-function state for lowering Apple AIR raytracing intrinsics into canonical LIR.
 pub(crate) struct RayLowerState {
+    shader_name: String,
     pub(crate) has_ray_query: bool,
     next_local: u32,
     ray_query_count: u32,
@@ -64,22 +66,32 @@ pub(crate) struct RayLowerState {
 
 impl RayLowerState {
     pub(crate) fn new(
+        shader_name: &str,
         has_ray_query: bool,
         next_local: u32,
         initial_query_count: u32,
         next_synth_val: u32,
     ) -> Result<Self, AirError> {
         if initial_query_count > MAX_RAY_QUERIES_PER_SHADER {
-            return Err(AirError::Unsupported(format!(
-                "shader allocates {initial_query_count} ray queries, exceeding cap {MAX_RAY_QUERIES_PER_SHADER}"
-            )));
+            return Err(Air2Refusal::new(
+                RefusalReason::UnsupportedRayTracing,
+                shader_name,
+                format!(
+                    "shader allocates {initial_query_count} ray queries, exceeding cap {MAX_RAY_QUERIES_PER_SHADER}"
+                ),
+            )
+            .into_error());
         }
         if initial_query_count > 0 && !has_ray_query {
-            return Err(AirError::Unsupported(
-                "raytracing intersection_query requires caps.has_ray_query".to_string(),
-            ));
+            return Err(Air2Refusal::new(
+                RefusalReason::UnsupportedRayTracing,
+                shader_name,
+                "raytracing intersection_query requires VK_KHR_ray_query",
+            )
+            .into_error());
         }
         Ok(Self {
+            shader_name: shader_name.to_string(),
             has_ray_query,
             next_local,
             ray_query_count: initial_query_count,
@@ -90,14 +102,22 @@ impl RayLowerState {
 
     fn alloc_query(&mut self) -> Result<LocalId, AirError> {
         if !self.has_ray_query {
-            return Err(AirError::Unsupported(
-                "raytracing requires caps.has_ray_query".to_string(),
-            ));
+            return Err(Air2Refusal::new(
+                RefusalReason::UnsupportedRayTracing,
+                &self.shader_name,
+                "raytracing requires VK_KHR_ray_query",
+            )
+            .into_error());
         }
         if self.ray_query_count >= MAX_RAY_QUERIES_PER_SHADER {
-            return Err(AirError::Unsupported(format!(
-                "ray query allocation count exceeds hard cap {MAX_RAY_QUERIES_PER_SHADER}"
-            )));
+            return Err(Air2Refusal::new(
+                RefusalReason::UnsupportedRayTracing,
+                &self.shader_name,
+                format!(
+                    "ray query allocation count exceeds hard cap {MAX_RAY_QUERIES_PER_SHADER}"
+                ),
+            )
+            .into_error());
         }
         let lid = LocalId(self.next_local);
         self.next_local = self.next_local.saturating_add(1);
@@ -560,9 +580,12 @@ pub(crate) fn try_lower_ray_call(
     }
 
     if !ray.has_ray_query {
-        return Err(AirError::Unsupported(format!(
-            "raytracing intrinsic '{name}' requires caps.has_ray_query"
-        )));
+        return Err(Air2Refusal::new(
+            RefusalReason::UnsupportedRayTracing,
+            &func.name,
+            format!("raytracing intrinsic '{name}' requires VK_KHR_ray_query"),
+        )
+        .into_error());
     }
 
     if name == "air.intersect" || name.starts_with("air.intersect.") {

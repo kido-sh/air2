@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use air2_core::air_ir::{AirBuiltin, AtomicRmwOp, BlockId, FunctionConstantValue};
 use air2_core::caps::{SubgroupMatrixTier, TargetCaps};
+use air2_core::quirks::{recommended_limits_from_quirks, GpuQuirkFlags};
 use air2_core::error::AirError;
 use air2_core::graphics_ir::{InterpolationMode, SamplingMode, ShaderStageKind, StageOutputKind};
 
@@ -995,6 +996,9 @@ pub struct AirLowerOptions {
     pub max_storage_buffer_range: u32,
     pub allow_non_wgsl_builtins: bool,
     pub allow_stencil_export: bool,
+    pub allow_framebuffer_fetch: bool,
+    pub max_workgroup_invocations: u32,
+    pub quirk_flags: GpuQuirkFlags,
     pub matrix_tier: SubgroupMatrixTier,
     pub grid_size: Option<[u32; 3]>,
     pub local_size_spec_id_base: u32,
@@ -1026,6 +1030,9 @@ impl Default for AirLowerOptions {
             max_storage_buffer_range: air2_core::DEFAULT_MAX_STORAGE_BUFFER_RANGE,
             allow_non_wgsl_builtins: false,
             allow_stencil_export: false,
+            allow_framebuffer_fetch: true,
+            max_workgroup_invocations: 0,
+            quirk_flags: GpuQuirkFlags::NONE,
             matrix_tier: SubgroupMatrixTier::Auto,
             grid_size: None,
             local_size_spec_id_base: 0,
@@ -1074,6 +1081,48 @@ impl AirLowerOptions {
             self.dynamic_threadgroup_bytes = self
                 .dynamic_threadgroup_bytes
                 .min(caps.max_workgroup_memory);
+        }
+        let combined_quirks = self.quirk_flags | caps.quirk_flags;
+        if !combined_quirks.is_empty() {
+            self.apply_quirks(combined_quirks);
+        }
+    }
+
+    /// Apply conservative capability restrictions derived from [`GpuQuirkFlags`].
+    pub fn apply_quirks(&mut self, quirks: GpuQuirkFlags) {
+        self.quirk_flags |= quirks;
+        if quirks.contains(GpuQuirkFlags::NO_SHADER_INT64) {
+            self.has_int64 = false;
+        }
+        if quirks.contains(GpuQuirkFlags::NO_SUBGROUP_EXTENDED_TYPES) {
+            self.has_subgroup_extended_types = false;
+        }
+        if quirks.contains(GpuQuirkFlags::REQUIRE_EXPLICIT_STORAGE_IMAGE_FORMAT) {
+            self.has_storage_image_read_without_format = false;
+        }
+        if quirks.contains(GpuQuirkFlags::DISABLE_CLIP_DISTANCE) {
+            self.has_clip_distance = false;
+        }
+        if quirks.contains(GpuQuirkFlags::DISABLE_VERTEX_STORES) {
+            self.has_vertex_stores_and_atomics = false;
+        }
+        if quirks.contains(GpuQuirkFlags::DISABLE_STORAGE_BUFFER_8BIT) {
+            self.has_storage_8bit = false;
+        }
+        if quirks.contains(GpuQuirkFlags::DISABLE_SUBGROUPS) {
+            self.matrix_tier = SubgroupMatrixTier::Baseline;
+        }
+        let (_, rec_wg_mem, rec_wg_inv) = recommended_limits_from_quirks(quirks);
+        if quirks.contains(GpuQuirkFlags::CAP_WORKGROUP_MEM_16K)
+            && (self.max_workgroup_memory == 0 || self.max_workgroup_memory > rec_wg_mem)
+        {
+            self.max_workgroup_memory = rec_wg_mem;
+            self.dynamic_threadgroup_bytes = self.dynamic_threadgroup_bytes.min(rec_wg_mem);
+        }
+        if quirks.contains(GpuQuirkFlags::CAP_WORKGROUP_INVOCATIONS_256)
+            && (self.max_workgroup_invocations == 0 || self.max_workgroup_invocations > rec_wg_inv)
+        {
+            self.max_workgroup_invocations = rec_wg_inv;
         }
     }
 

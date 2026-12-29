@@ -7,6 +7,7 @@ use air2_core::air_ir::{
     AirBuiltin, AirInst, AirType, BinOp, CastOp, CmpPred, TypeId, UnOp, ValueId,
 };
 use air2_core::error::AirError;
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 use air2_core::graphics_ir::ShaderArgKind;
 
 use super::{
@@ -475,12 +476,24 @@ impl<'a> LowerCtx<'a> {
                 align,
                 ..
             } => {
-                if matches!(inst, AirInst::AtomicLoad { .. })
-                    && !matches!(self.air.get_type(*ty)?, AirType::Int(32) | AirType::Float)
-                {
-                    return Err(AirError::Unsupported(
-                        "atomic load only supports 32-bit scalar types".to_string(),
-                    ));
+                if matches!(inst, AirInst::AtomicLoad { .. }) {
+                    match self.air.get_type(*ty)? {
+                        AirType::Int(32) | AirType::Float => {}
+                        AirType::Int(64) => {
+                            return Err(Air2Refusal::new(
+                                RefusalReason::MissingInt64,
+                                &self.func.name,
+                                "64-bit atomic load is unsupported on 32-bit atomic backing",
+                            )
+                            .with_capability("VK_KHR_shader_atomic_int64")
+                            .into_error());
+                        }
+                        _ => {
+                            return Err(AirError::Unsupported(
+                                "atomic load only supports 32-bit scalar types".to_string(),
+                            ));
+                        }
+                    }
                 }
                 let mut pinfo = self.eval_ptr(*ptr, out)?;
                 if matches!(pinfo.offset, ByteOffset::Dynamic(_))
@@ -537,15 +550,24 @@ impl<'a> LowerCtx<'a> {
             AirInst::Store { ptr, val, align } | AirInst::AtomicStore { ptr, val, align, .. } => {
                 let mut pinfo = self.eval_ptr(*ptr, out)?;
                 let val_ty = self.air.resolve_value(self.func, *val)?.ty;
-                if matches!(inst, AirInst::AtomicStore { .. })
-                    && !matches!(
-                        self.air.get_type(val_ty)?,
-                        AirType::Int(32) | AirType::Float
-                    )
-                {
-                    return Err(AirError::Unsupported(
-                        "atomic store only supports 32-bit scalar types".to_string(),
-                    ));
+                if matches!(inst, AirInst::AtomicStore { .. }) {
+                    match self.air.get_type(val_ty)? {
+                        AirType::Int(32) | AirType::Float => {}
+                        AirType::Int(64) => {
+                            return Err(Air2Refusal::new(
+                                RefusalReason::MissingInt64,
+                                &self.func.name,
+                                "64-bit atomic store is unsupported on 32-bit atomic backing",
+                            )
+                            .with_capability("VK_KHR_shader_atomic_int64")
+                            .into_error());
+                        }
+                        _ => {
+                            return Err(AirError::Unsupported(
+                                "atomic store only supports 32-bit scalar types".to_string(),
+                            ));
+                        }
+                    }
                 }
                 if matches!(pinfo.offset, ByteOffset::Dynamic(_))
                     && (self.ptr_align4.contains(ptr)
@@ -1059,11 +1081,21 @@ impl<'a> LowerCtx<'a> {
             }
             AirInst::AtomicRmw {
                 result,
+                ty,
                 op,
                 ptr,
                 val,
                 ..
             } => {
+                if matches!(self.air.get_type(*ty), Ok(AirType::Int(64))) {
+                    return Err(Air2Refusal::new(
+                        RefusalReason::MissingInt64,
+                        &self.func.name,
+                        "64-bit atomic RMW instruction requires VK_KHR_shader_atomic_int64",
+                    )
+                    .with_capability("VK_KHR_shader_atomic_int64")
+                    .into_error());
+                }
                 let pinfo = self.eval_ptr(*ptr, out)?;
                 let v = self.eval_value(*val, out)?;
                 let res = self.emit_atomic_rmw(pinfo, *op, v, out)?;

@@ -21,7 +21,8 @@ mod tests;
 pub use compute::{patch_local_size_id, strip_non_explicit_array_strides};
 pub use graphics::{patch_graphics_spirv, GraphicsPatchInfo};
 pub use passes::{
-    patch_logical_not_equal, patch_storage_image_unknown_format, strip_unused_16bit_storage_caps,
+    patch_logical_not_equal, patch_storage_image_unknown_format,
+    patch_storage_image_unknown_format_for_target, strip_unused_16bit_storage_caps,
 };
 
 use air2_core::error::AirError;

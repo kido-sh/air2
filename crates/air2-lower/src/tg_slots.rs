@@ -14,6 +14,7 @@ use air2_core::caps::TargetCaps;
 use air2_core::error::AirError;
 use air2_core::graphics_ir::{parse_air_entry, ShaderArgKind, ShaderEntryMeta, ShaderStageKind};
 use air2_core::metallib::{MetallibArchive, METALLIB_FN_COMPUTE};
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 use air2_core::unwrap_bitcode_slice;
 
 use crate::air_util::{
@@ -29,16 +30,33 @@ use crate::prescan::{prescan_memory_usage, MemoryUsagePrescan};
 ///
 /// Guarantees a non-zero multiple of 4 that never exceeds `options.effective_max_workgroup_memory()`,
 /// matching the exact size of the emitted `array<u32, N>` workgroup backing.
-pub fn resolved_dyn_tg_alloc_bytes(options: &AirLowerOptions) -> Result<u32, AirError> {
+pub fn resolved_dyn_tg_alloc_bytes_for(
+    options: &AirLowerOptions,
+    shader_name: &str,
+) -> Result<u32, AirError> {
     let max_wg_bytes = options.effective_max_workgroup_memory();
     if max_wg_bytes < 4 {
-        return Err(AirError::Lower(format!(
-            "max_workgroup_memory {max_wg_bytes} is too small for dynamic threadgroup allocation"
-        )));
+        return Err(Air2Refusal::new(
+            RefusalReason::WorkgroupLimitExceeded,
+            shader_name,
+            format!(
+                "max_workgroup_memory {max_wg_bytes} is too small for dynamic threadgroup allocation"
+            ),
+        )
+        .with_capability("maxComputeSharedMemorySize")
+        .into_error());
     }
     let max_aligned = max_wg_bytes & !3;
     let requested = options.dynamic_threadgroup_bytes.clamp(4, max_aligned);
     Ok(requested.div_ceil(4).saturating_mul(4).min(max_aligned))
+}
+
+/// Resolve the 4-byte-aligned per-slot dynamic threadgroup allocation in bytes.
+///
+/// Guarantees a non-zero multiple of 4 that never exceeds `options.effective_max_workgroup_memory()`,
+/// matching the exact size of the emitted `array<u32, N>` workgroup backing.
+pub fn resolved_dyn_tg_alloc_bytes(options: &AirLowerOptions) -> Result<u32, AirError> {
+    resolved_dyn_tg_alloc_bytes_for(options, "")
 }
 
 fn infer_opaque_access_layout_inner(
@@ -287,9 +305,13 @@ pub fn inspect_dynamic_tg_slots(
         }
     }
     if total_wg_bytes > max_wg_bytes {
-        return Err(AirError::Lower(format!(
-            "total workgroup memory {total_wg_bytes} exceeds {max_wg_bytes} bytes"
-        )));
+        return Err(Air2Refusal::new(
+            RefusalReason::WorkgroupLimitExceeded,
+            &func.name,
+            format!("total workgroup memory {total_wg_bytes} exceeds {max_wg_bytes} bytes"),
+        )
+        .with_capability("maxComputeSharedMemorySize")
+        .into_error());
     }
 
     let mut seen_slots = BTreeSet::new();
@@ -343,14 +365,18 @@ pub fn inspect_dynamic_tg_slots(
                 meta.slot
             )));
         }
-        let alloc_bytes = resolved_dyn_tg_alloc_bytes(options)?;
+        let alloc_bytes = resolved_dyn_tg_alloc_bytes_for(options, &func.name)?;
         total_wg_bytes = total_wg_bytes
             .checked_add(alloc_bytes)
             .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
         if total_wg_bytes > max_wg_bytes {
-            return Err(AirError::Lower(format!(
-                "total workgroup memory {total_wg_bytes} exceeds {max_wg_bytes} bytes"
-            )));
+            return Err(Air2Refusal::new(
+                RefusalReason::WorkgroupLimitExceeded,
+                &func.name,
+                format!("total workgroup memory {total_wg_bytes} exceeds {max_wg_bytes} bytes"),
+            )
+            .with_capability("maxComputeSharedMemorySize")
+            .into_error());
         }
         let (elem_size, elem_align) =
             infer_tg_slot_elem_layout(air, func, helpers, i, arg_val_id, meta);

@@ -4,6 +4,7 @@
 //! Target GPU capability profiles and capability flags shared across all `air2` backends.
 
 use crate::error::AirError;
+use crate::quirks::GpuQuirkFlags;
 
 /// Deterministic graphics binding base for Metal `[[texture(i)]]` (`AIR2_TEX_BIND_BASE`).
 pub const TEX_BIND_BASE: u32 = 32;
@@ -244,6 +245,8 @@ pub struct TargetCaps {
     pub max_immediate_bytes: u32,
     /// Adaptive `simdgroup_matrix_8x8` tier selection for WGSL output.
     pub wgsl_matrix_tier: SubgroupMatrixTier,
+    /// Resolved GPU driver quirk bitmask propagated alongside hardware caps.
+    pub quirk_flags: GpuQuirkFlags,
 }
 
 impl Default for TargetCaps {
@@ -286,6 +289,7 @@ impl TargetCaps {
                 ssbo_offset_align: 0,
                 max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
+                quirk_flags: GpuQuirkFlags::NONE,
             },
             TargetProfile::HikariG18 => Self {
                 local_size_spec_id_base: G18_LOCAL_SIZE_ID,
@@ -312,6 +316,7 @@ impl TargetCaps {
                 ssbo_offset_align: 0,
                 max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
+                quirk_flags: GpuQuirkFlags::NONE,
             },
             TargetProfile::MaliPanvk => Self {
                 local_size_spec_id_base: LOCAL_SIZE_ID_BASE,
@@ -338,6 +343,7 @@ impl TargetCaps {
                 ssbo_offset_align: ARM_SSBO_ALIGN,
                 max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
+                quirk_flags: GpuQuirkFlags::NONE,
             },
             TargetProfile::BroadcomV3d => Self {
                 local_size_spec_id_base: LOCAL_SIZE_ID_BASE,
@@ -364,6 +370,7 @@ impl TargetCaps {
                 ssbo_offset_align: ARM_SSBO_ALIGN,
                 max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
+                quirk_flags: GpuQuirkFlags::NONE,
             },
             TargetProfile::WebGpu => Self {
                 local_size_spec_id_base: LOCAL_SIZE_ID_BASE,
@@ -390,6 +397,7 @@ impl TargetCaps {
                 ssbo_offset_align: WEBGPU_SSBO_ALIGN,
                 max_immediate_bytes: 0,
                 wgsl_matrix_tier: SubgroupMatrixTier::Auto,
+                quirk_flags: GpuQuirkFlags::NONE,
             },
         }
     }

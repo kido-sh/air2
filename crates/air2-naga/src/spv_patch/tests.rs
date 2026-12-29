@@ -1024,6 +1024,7 @@ fn strip_non_explicit_array_strides_cleans_function_private_and_workgroup_arrays
         uses_subgroup_matrix: false,
         uses_ray_query: false,
         matrix_tier: SubgroupMatrixTier::Auto,
+        allow_storage_image_read_without_format: true,
     };
 
     let spv_words = crate::to_spirv(&lowered).expect("to_spirv for vertex arrays");
@@ -1304,6 +1305,7 @@ fn to_spirv_emits_unknown_format_for_write_storage_texture_while_wgsl_keeps_rgba
         uses_subgroup_matrix: false,
         uses_ray_query: false,
         matrix_tier: SubgroupMatrixTier::Auto,
+        allow_storage_image_read_without_format: true,
     };
 
     let wgsl = crate::to_wgsl(&lowered).expect("to_wgsl");

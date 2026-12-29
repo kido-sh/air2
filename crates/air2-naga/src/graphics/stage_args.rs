@@ -11,6 +11,7 @@ use air2_core::graphics_ir::{
     is_signed_metal_type_name, InterpolationMode, ShaderArgKind, ShaderStageKind, TextureAccess,
     TextureDim, TextureSampleKind, VaryingMeta,
 };
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use crate::air2naga::{add_type, sanitize_ident, ByteOffset, LowerCtx, PtrBase, PtrInfo};
 use crate::lower::MemoryUsagePrescan;
@@ -94,6 +95,17 @@ impl<'a> LowerCtx<'a> {
                     let is_storage = !is_depth
                         && (matches!(tm.access, TextureAccess::Write | TextureAccess::ReadWrite)
                             || gscan.written_textures.contains(&arg_val_id));
+                    if self.entry_meta.stage == ShaderStageKind::Vertex
+                        && is_storage
+                        && !self.options.allow_vertex_stores
+                    {
+                        return Err(Air2Refusal::new(
+                            RefusalReason::MissingVertexStores,
+                            &self.func.name,
+                            "vertex shader storage texture writes require vertexPipelineStoresAndAtomics",
+                        )
+                        .into_error());
+                    }
 
                     let (naga_dim, arrayed) = match tm.dim {
                         TextureDim::D1 => (naga::ImageDimension::D1, false),
@@ -286,6 +298,14 @@ impl<'a> LowerCtx<'a> {
                             continue;
                         }
                     }
+                    if !self.options.allow_ray_query {
+                        return Err(Air2Refusal::new(
+                            RefusalReason::UnsupportedRayTracing,
+                            &self.func.name,
+                            "acceleration_structure parameter requires VK_KHR_ray_query",
+                        )
+                        .into_error());
+                    }
                     if !used_buf_slots.insert(am.slot) {
                         return Err(AirError::Lower(format!(
                             "duplicate buffer/acceleration_structure binding slot {}",
@@ -462,6 +482,16 @@ impl<'a> LowerCtx<'a> {
                     arg_type_name,
                     arg_name,
                 } => {
+                    if !self.options.allow_framebuffer_fetch {
+                        return Err(Air2Refusal::new(
+                            RefusalReason::MissingFramebufferFetch,
+                            &self.func.name,
+                            format!(
+                                "fragment [[color({index})]] framebuffer fetch is unavailable on target"
+                            ),
+                        )
+                        .into_error());
+                    }
                     if *index >= MAX_COLOR_ATTACHMENTS {
                         return Err(AirError::Lower(format!(
                             "fragment color input attachment index {index} out of range (max {MAX_COLOR_ATTACHMENTS})"

@@ -35,6 +35,8 @@ use air2_core::graphics_ir::{
     parse_air_entry, ConstexprSamplerState, ShaderArgKind, ShaderEntryMeta, ShaderStageKind,
     TextureDim, TextureSampleKind,
 };
+use air2_core::quirks::{recommended_limits_from_quirks, GpuQuirkFlags};
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use crate::graphics::{to_naga_stage, GraphicsReflection, PendingColorInput, StageReturnPlan};
 
@@ -117,6 +119,29 @@ pub struct CompileOptions {
     /// Allow SPIR-V `SPV_EXT_shader_stencil_export` (`[[stencil]]` fragment output).
     /// Disabled by default until enabled by a host GPU advertising `VK_EXT_shader_stencil_export`.
     pub allow_stencil_export: bool,
+    /// Allow SPIR-V `Capability ClipDistance` (`[[clip_distance]]` vertex output).
+    /// Enabled by default; set false for GPUs lacking `shaderClipDistance` (Mali PanVK, V3D).
+    pub allow_clip_distance: bool,
+    /// Allow writable storage buffers or storage textures in vertex shaders.
+    /// Enabled by default; set false for GPUs lacking `vertexPipelineStoresAndAtomics` and WGSL.
+    pub allow_vertex_stores: bool,
+    /// Allow fragment `[[color(n)]]` framebuffer fetch input attachment lowering.
+    /// Enabled by default; set false when target runtime forbids framebuffer fetch.
+    pub allow_framebuffer_fetch: bool,
+    /// Allow `acceleration_structure` bindings and ray query intrinsics.
+    /// Enabled by default for standalone lowering; gated from `caps.has_ray_query` on SPIR-V.
+    pub allow_ray_query: bool,
+    /// Allow SPIR-V `StorageImageReadWithoutFormat` (rewrite readable storage images to Unknown).
+    /// Enabled by default; set false for GPUs lacking `shaderStorageImageReadWithoutFormat` (ANV, V3D).
+    pub allow_storage_image_read_without_format: bool,
+    /// Optional cap on static compute workgroup invocations (`workgroup_size[0]*[1]*[2]`).
+    /// `0` disables the invocation cap check.
+    pub max_workgroup_invocations: u32,
+    /// Optional cap on active storage buffer bindings per shader stage (e.g., 10 for Dawn).
+    /// `0` disables the binding count cap check.
+    pub max_storage_buffers_per_stage: u32,
+    /// Resolved GPU driver quirk flags controlling conservative capability and lowering gates.
+    pub quirk_flags: GpuQuirkFlags,
     /// Enable native 64-bit integer (`OpTypeInt 64` / `Capability Int64`) lowering on SPIR-V.
     /// Disabled by default for WebGPU WGSL and GPUs without `shaderInt64`.
     pub has_int64: bool,
@@ -169,6 +194,14 @@ impl Default for CompileOptions {
             storage_texture_formats: BTreeMap::new(),
             allow_non_wgsl_builtins: false,
             allow_stencil_export: false,
+            allow_clip_distance: true,
+            allow_vertex_stores: true,
+            allow_framebuffer_fetch: true,
+            allow_ray_query: true,
+            allow_storage_image_read_without_format: true,
+            max_workgroup_invocations: 0,
+            max_storage_buffers_per_stage: 0,
+            quirk_flags: GpuQuirkFlags::NONE,
             has_int64: false,
             has_float16: false,
             has_storage_16bit: false,
@@ -208,6 +241,10 @@ impl CompileOptions {
         self.has_storage_16bit = caps.has_storage_16bit;
         self.has_subgroup_extended_types = caps.has_subgroup_extended_types;
         self.allow_stencil_export = caps.has_stencil_export;
+        self.allow_clip_distance = caps.has_clip_distance;
+        self.allow_vertex_stores = caps.has_vertex_stores_and_atomics;
+        self.allow_ray_query = caps.has_ray_query;
+        self.allow_storage_image_read_without_format = caps.has_storage_image_read_without_format;
         self.max_immediate_bytes = caps.max_immediate_bytes;
         if caps.max_workgroup_memory > 0 {
             self.max_workgroup_memory = caps.max_workgroup_memory;
@@ -215,11 +252,55 @@ impl CompileOptions {
                 .dynamic_threadgroup_bytes
                 .min(caps.max_workgroup_memory);
         }
+        let combined_quirks = self.quirk_flags | caps.quirk_flags;
+        if !combined_quirks.is_empty() {
+            self.apply_quirks(combined_quirks);
+        }
+    }
+
+    /// Apply conservative lowering limits and capability gates implied by [`GpuQuirkFlags`].
+    pub fn apply_quirks(&mut self, quirks: GpuQuirkFlags) {
+        self.quirk_flags |= quirks;
+        if quirks.contains(GpuQuirkFlags::NO_SHADER_INT64) {
+            self.has_int64 = false;
+        }
+        if quirks.contains(GpuQuirkFlags::NO_SUBGROUP_EXTENDED_TYPES) {
+            self.has_subgroup_extended_types = false;
+        }
+        if quirks.contains(GpuQuirkFlags::REQUIRE_EXPLICIT_STORAGE_IMAGE_FORMAT) {
+            self.allow_storage_image_read_without_format = false;
+        }
+        if quirks.contains(GpuQuirkFlags::DISABLE_CLIP_DISTANCE) {
+            self.allow_clip_distance = false;
+        }
+        if quirks.contains(GpuQuirkFlags::DISABLE_VERTEX_STORES) {
+            self.allow_vertex_stores = false;
+        }
+        if quirks.contains(GpuQuirkFlags::DISABLE_SUBGROUPS) {
+            self.matrix_tier = SubgroupMatrixTier::Baseline;
+        }
+        if quirks.contains(GpuQuirkFlags::CAP_STORAGE_BUFFERS_10)
+            && (self.max_storage_buffers_per_stage == 0 || self.max_storage_buffers_per_stage > 10)
+        {
+            self.max_storage_buffers_per_stage = 10;
+        }
+        let (_, rec_wg_mem, rec_wg_inv) = recommended_limits_from_quirks(quirks);
+        if quirks.contains(GpuQuirkFlags::CAP_WORKGROUP_MEM_16K)
+            && (self.max_workgroup_memory == 0 || self.max_workgroup_memory > rec_wg_mem)
+        {
+            self.max_workgroup_memory = rec_wg_mem;
+            self.dynamic_threadgroup_bytes = self.dynamic_threadgroup_bytes.min(rec_wg_mem);
+        }
+        if quirks.contains(GpuQuirkFlags::CAP_WORKGROUP_INVOCATIONS_256)
+            && (self.max_workgroup_invocations == 0 || self.max_workgroup_invocations > rec_wg_inv)
+        {
+            self.max_workgroup_invocations = rec_wg_inv;
+        }
     }
 
     /// Convert into backend-agnostic [`air2_lower::AirLowerOptions`].
     pub fn to_air_lower_options(&self) -> air2_lower::AirLowerOptions {
-        air2_lower::AirLowerOptions {
+        let mut opts = air2_lower::AirLowerOptions {
             workgroup_size: self.workgroup_size,
             function_constants: self.function_constants.clone(),
             emit_overrides_for_unspecified: self.emit_overrides_for_unspecified,
@@ -232,14 +313,25 @@ impl CompileOptions {
             has_float16: self.has_float16,
             has_storage_16bit: self.has_storage_16bit,
             has_subgroup_extended_types: self.has_subgroup_extended_types,
+            has_storage_image_read_without_format: self.allow_storage_image_read_without_format,
+            has_clip_distance: self.allow_clip_distance,
+            has_vertex_stores_and_atomics: self.allow_vertex_stores,
+            has_ray_query: self.allow_ray_query,
             allow_non_wgsl_builtins: self.allow_non_wgsl_builtins,
             allow_stencil_export: self.allow_stencil_export,
+            allow_framebuffer_fetch: self.allow_framebuffer_fetch,
+            max_workgroup_invocations: self.max_workgroup_invocations,
+            quirk_flags: self.quirk_flags,
             matrix_tier: self.matrix_tier,
             grid_size: self.grid_size,
             local_size_spec_id_base: self.local_size_spec_id_base,
             max_immediate_bytes: self.max_immediate_bytes,
             ..Default::default()
+        };
+        if !self.quirk_flags.is_empty() {
+            opts.apply_quirks(self.quirk_flags);
         }
+        opts
     }
 }
 
@@ -276,6 +368,7 @@ pub struct LoweredKernel {
     pub uses_subgroups: bool,
     pub uses_subgroup_matrix: bool,
     pub uses_ray_query: bool,
+    pub allow_storage_image_read_without_format: bool,
     pub matrix_tier: SubgroupMatrixTier,
     pub module: naga::Module,
     pub module_info: naga::valid::ModuleInfo,
@@ -388,6 +481,7 @@ pub fn lower_shader(
         uses_subgroups,
         uses_subgroup_matrix,
         uses_ray_query,
+        allow_storage_image_read_without_format: options.allow_storage_image_read_without_format,
         matrix_tier,
         module: ctx.module,
         module_info,
@@ -752,6 +846,40 @@ impl<'a> LowerCtx<'a> {
             }
         }
         let has_emulated_subgroups = (baseline && has_subgroup_calls) || has_i64_emul_subgroup_calls;
+        if entry_meta.stage == ShaderStageKind::Compute && options.max_workgroup_invocations > 0 {
+            let wg_total = options.workgroup_size[0]
+                .saturating_mul(options.workgroup_size[1])
+                .saturating_mul(options.workgroup_size[2]);
+            if wg_total > options.max_workgroup_invocations {
+                return Err(Air2Refusal::new(
+                    RefusalReason::WorkgroupLimitExceeded,
+                    &func.name,
+                    format!(
+                        "workgroup invocations {wg_total} ({}x{}x{}) exceed target limit {}",
+                        options.workgroup_size[0],
+                        options.workgroup_size[1],
+                        options.workgroup_size[2],
+                        options.max_workgroup_invocations
+                    ),
+                )
+                .with_capability("maxComputeWorkGroupInvocations")
+                .into_error());
+            }
+        }
+        if entry_meta.stage != ShaderStageKind::Compute && has_emulated_subgroups {
+            let (reason, detail) = if baseline && has_subgroup_calls {
+                (
+                    RefusalReason::MissingSubgroupOps,
+                    "subgroup/quadgroup operations in non-compute shader cannot be emulated with workgroup shared memory",
+                )
+            } else {
+                (
+                    RefusalReason::MissingSubgroupExtendedTypes,
+                    "64-bit subgroup collectives in non-compute shader require shaderSubgroupExtendedTypes",
+                )
+            };
+            return Err(Air2Refusal::new(reason, &func.name, detail).into_error());
+        }
         if has_emulated_subgroups || has_simdgroup_matrix {
             // Emulated Baseline subgroup ops and scratchpad/staging MMA emit `workgroupBarrier()`,
             // so early non-uniform grid bounds returns must be suppressed just like explicit barriers.

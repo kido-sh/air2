@@ -11,6 +11,7 @@ use air2_core::graphics_ir::{
     is_signed_metal_type_name, InterpolationMode, SamplingMode, ShaderStageKind, StageOutputKind,
     VaryingMeta,
 };
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use crate::air2naga::{add_type, sanitize_ident, to_vec_size, LowerCtx};
 
@@ -148,6 +149,14 @@ impl<'a> LowerCtx<'a> {
                     });
                 }
                 StageOutputKind::ClipDistance { count } => {
+                    if !self.options.allow_clip_distance {
+                        return Err(Air2Refusal::new(
+                            RefusalReason::MissingClipDistance,
+                            &self.func.name,
+                            "vertex [[clip_distance]] requires shaderClipDistance",
+                        )
+                        .into_error());
+                    }
                     if !self.options.allow_non_wgsl_builtins {
                         continue;
                     }
@@ -299,10 +308,12 @@ impl<'a> LowerCtx<'a> {
                 StageOutputKind::FragStencil => {
                     self.graphics.writes_stencil = true;
                     if !self.options.allow_stencil_export {
-                        return Err(AirError::Unsupported(
-                            "fragment [[stencil]] export requires SPV_EXT_shader_stencil_export"
-                                .to_string(),
-                        ));
+                        return Err(Air2Refusal::new(
+                            RefusalReason::MissingStencilExport,
+                            &self.func.name,
+                            "fragment [[stencil]] export requires SPV_EXT_shader_stencil_export",
+                        )
+                        .into_error());
                     }
                     prepared.push(PreparedOut {
                         name: "frag_stencil".to_string(),

@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use crate::refusal::Air2Refusal;
+
 /// Structured error categories for Tier-0 `MTLBinaryArchive` native extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArchiveError {
@@ -54,6 +56,34 @@ pub enum AirError {
     NoBackend(u32),
     InvalidInput(String),
     Unsupported(String),
+    Refused(Box<Air2Refusal>),
+}
+
+impl AirError {
+    /// Wrap a structured [`Air2Refusal`] into [`AirError::Refused`].
+    pub fn refused(refusal: Air2Refusal) -> Self {
+        Self::Refused(Box::new(refusal))
+    }
+
+    /// Borrow the underlying [`Air2Refusal`] if this error is a typed capability refusal.
+    pub fn refusal(&self) -> Option<&Air2Refusal> {
+        match self {
+            Self::Refused(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Return true when this error represents a typed capability refusal rather than
+    /// a parser or internal compiler failure.
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
+}
+
+impl From<Air2Refusal> for AirError {
+    fn from(r: Air2Refusal) -> Self {
+        Self::Refused(Box::new(r))
+    }
 }
 
 impl From<ArchiveError> for AirError {
@@ -80,6 +110,7 @@ impl fmt::Display for AirError {
             }
             Self::InvalidInput(s) => write!(f, "invalid input: {s}"),
             Self::Unsupported(s) => write!(f, "unsupported feature: {s}"),
+            Self::Refused(r) => write!(f, "{r}"),
         }
     }
 }

@@ -25,3 +25,7 @@ pollster = "1.0"
 [[test]]
 name = "graphics_e2e"
 required-features = ["spv"]
+
+[[test]]
+name = "ios_compositor_conformance"
+required-features = ["spv"]

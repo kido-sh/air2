@@ -16,12 +16,15 @@ pub mod raytracing;
 pub mod spv_patch;
 
 pub use air2_core::{
-    extract_metallib_subset, extract_metallib_subset_with_spec, unwrap_bitcode_slice, AirError,
-    Backend, CompiledOutput, FunctionConstantValue, InterpolationMode, MetallibArchive,
-    MetallibFunc, SamplingMode, ShaderStageKind, SubgroupMatrixTier, SubsetReport, SubsetSpec,
-    TargetCaps, TextureAccess, TextureDim, TextureSampleKind, INPUT_AIR_BITCODE,
-    INPUT_ATT_BIND_BASE, INPUT_METALLIB, METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT,
-    METALLIB_FN_VERTEX, SAMP_BIND_BASE, TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
+    classify_metal_pixel_format, extract_metallib_subset, extract_metallib_subset_with_spec,
+    resolve_gpu_quirk_flags, resolve_gpu_quirks, unwrap_bitcode_slice, validate_pixel_format_support,
+    Air2Refusal, AirError, Backend, CompiledOutput, DriverVersion, FunctionConstantValue,
+    GpuDeviceDescriptor, GpuDriverId, GpuQuirkFlags, GpuVendor, InterpolationMode,
+    MetalPixelFormatClass, MetallibArchive, MetallibFunc, RefusalReason, ResolvedGpuQuirks,
+    SamplingMode, ShaderStageKind, SubgroupMatrixTier, SubsetReport, SubsetSpec, TargetCaps,
+    TextureAccess, TextureDim, TextureSampleKind, INPUT_AIR_BITCODE, INPUT_ATT_BIND_BASE,
+    INPUT_METALLIB, METALLIB_FN_COMPUTE, METALLIB_FN_FRAGMENT, METALLIB_FN_VERTEX, SAMP_BIND_BASE,
+    TARGET_SPIRV, TARGET_WGSL, TEX_BIND_BASE,
 };
 pub use air2_lower::LirTgSlot;
 pub use air2naga::{
@@ -198,6 +201,27 @@ pub fn storage_format_from_mtl_pixel_format(mtl_pixel_format: u32) -> Option<Sto
     }
 }
 
+/// Map a Metal `MTLPixelFormat` numeric code to a WebGPU WGSL `StorageFormat`, returning
+/// a typed [`RefusalReason::UnsupportedPixelFormat`] refusal when direct WGSL storage format
+/// mapping is unavailable (for example XR10, 2-plane YCbCr, or block-compressed formats).
+pub fn storage_format_from_mtl_pixel_format_checked(
+    mtl_pixel_format: u32,
+    shader_name: &str,
+) -> Result<StorageFormat, AirError> {
+    storage_format_from_mtl_pixel_format(mtl_pixel_format).ok_or_else(|| {
+        let class = classify_metal_pixel_format(mtl_pixel_format);
+        Air2Refusal::new(
+            RefusalReason::UnsupportedPixelFormat,
+            shader_name,
+            format!(
+                "MTLPixelFormat {mtl_pixel_format} ({class:?}) has no direct WGSL storage texture format"
+            ),
+        )
+        .with_capability("wgsl.storage_texture_format")
+        .into_error()
+    })
+}
+
 /// List all compute kernel names present inside an Apple `.metallib` or FAT Mach-O
 /// container wrapping `.metallib`.
 pub fn list_metallib_compute_kernels(data: &[u8]) -> Result<Vec<String>, AirError> {
@@ -213,10 +237,12 @@ pub fn list_metallib_compute_kernels(data: &[u8]) -> Result<Vec<String>, AirErro
 /// Emit validated WebGPU WGSL source from a lowered Naga kernel.
 pub fn to_wgsl(lowered: &LoweredKernel) -> Result<String, AirError> {
     if lowered.uses_ray_query {
-        return Err(AirError::Unsupported(
-            "WGSL backend does not support ray queries; target Vulkan SPIR-V 1.4 instead"
-                .to_string(),
-        ));
+        return Err(Air2Refusal::new(
+            RefusalReason::UnsupportedRayTracing,
+            &lowered.entry_point,
+            "WGSL backend does not support ray queries; target Vulkan SPIR-V 1.4 instead",
+        )
+        .into_error());
     }
     let mut wgsl = naga::back::wgsl::write_string(
         &lowered.module,
@@ -612,7 +638,10 @@ pub fn to_spirv(lowered: &LoweredKernel) -> Result<Vec<u32>, AirError> {
         writes_stencil: lowered.graphics.writes_stencil,
     };
     let words = spv_patch::patch_graphics_spirv(&words, &patch_info)?;
-    let words = spv_patch::patch_storage_image_unknown_format(&words)?;
+    let words = spv_patch::patch_storage_image_unknown_format_for_target(
+        &words,
+        lowered.allow_storage_image_read_without_format,
+    )?;
     let words = spv_patch::strip_unused_16bit_storage_caps(&words)?;
     spv_patch::patch_logical_not_equal(&words)
 }
@@ -662,6 +691,7 @@ fn wgsl_compile_options(options: &CompileOptions) -> CompileOptions {
     wgsl_opts.has_float16 = false;
     wgsl_opts.has_storage_16bit = false;
     wgsl_opts.has_subgroup_extended_types = false;
+    wgsl_opts.allow_vertex_stores = false;
     wgsl_opts
 }
 

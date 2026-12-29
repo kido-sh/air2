@@ -127,6 +127,79 @@ extern "C" {
 #define AIR2_PTR_TAG_FN    0x20000000u
 #define AIR2_PTR_TAG_LUT   0x10000000u
 
+/* GPU vendor family identifiers for air2_resolve_gpu_quirks(). */
+#define AIR2_GPU_VENDOR_UNKNOWN  0u
+#define AIR2_GPU_VENDOR_AMD      1u
+#define AIR2_GPU_VENDOR_INTEL    2u
+#define AIR2_GPU_VENDOR_NVIDIA   3u
+#define AIR2_GPU_VENDOR_ARM      4u
+#define AIR2_GPU_VENDOR_QUALCOMM 5u
+#define AIR2_GPU_VENDOR_BROADCOM 6u
+#define AIR2_GPU_VENDOR_APPLE    7u
+#define AIR2_GPU_VENDOR_WEBGPU   8u
+#define AIR2_GPU_VENDOR_SOFTWARE 9u
+
+/* GPU driver identifiers aligned with Khronos VkDriverId plus WebGPU runtime IDs. */
+#define AIR2_DRIVER_ID_UNKNOWN                   0u
+#define AIR2_DRIVER_ID_AMD_PROPRIETARY           1u
+#define AIR2_DRIVER_ID_AMD_OPEN_SOURCE           2u
+#define AIR2_DRIVER_ID_MESA_RADV                 3u
+#define AIR2_DRIVER_ID_NVIDIA_PROPRIETARY        4u
+#define AIR2_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS 5u
+#define AIR2_DRIVER_ID_INTEL_OPEN_SOURCE_MESA    6u
+#define AIR2_DRIVER_ID_QUALCOMM_PROPRIETARY      8u
+#define AIR2_DRIVER_ID_ARM_PROPRIETARY           9u
+#define AIR2_DRIVER_ID_GOOGLE_SWIFTSHADER        10u
+#define AIR2_DRIVER_ID_BROADCOM_PROPRIETARY      12u
+#define AIR2_DRIVER_ID_MESA_LLVMPIPE             13u
+#define AIR2_DRIVER_ID_MOLTENVK                  14u
+#define AIR2_DRIVER_ID_MESA_TURNIP               18u
+#define AIR2_DRIVER_ID_MESA_V3DV                 19u
+#define AIR2_DRIVER_ID_MESA_PANVK                20u
+#define AIR2_DRIVER_ID_MESA_NVK                  24u
+#define AIR2_DRIVER_ID_MESA_HONEYKRISP           26u
+#define AIR2_DRIVER_ID_WEBGPU_DAWN               0x10001u
+#define AIR2_DRIVER_ID_WEBGPU_WEBKIT             0x10002u
+#define AIR2_DRIVER_ID_WEBGPU_WGPU               0x10003u
+
+/* GPU driver quirk bitflags (uint64_t bitmask matching air2_core::GpuQuirkFlags). */
+#define AIR2_QUIRK_NONE                                0ULL
+#define AIR2_QUIRK_PREFER_SUBGROUP_SIZE_32             (1ULL << 0)
+#define AIR2_QUIRK_EMULATE_32_LANE_SUBGROUPS           (1ULL << 1)
+#define AIR2_QUIRK_CLAMP_SUBGROUP_SIZE_64              (1ULL << 2)
+#define AIR2_QUIRK_AVOID_LOGICAL_NOT_EQUAL             (1ULL << 3)
+#define AIR2_QUIRK_ENABLE_HEADER_SPEC_OPT              (1ULL << 4)
+#define AIR2_QUIRK_NO_SHADER_INT64                     (1ULL << 5)
+#define AIR2_QUIRK_NO_SUBGROUP_EXTENDED_TYPES          (1ULL << 6)
+#define AIR2_QUIRK_NO_HW_ASTC                          (1ULL << 7)
+#define AIR2_QUIRK_NO_HW_BC_COMPRESSION                (1ULL << 8)
+#define AIR2_QUIRK_REQUIRE_EXPLICIT_STORAGE_IMAGE_FMT  (1ULL << 9)
+#define AIR2_QUIRK_REQUIRE_HOST_PTR_EXT_MEMORY         (1ULL << 10)
+#define AIR2_QUIRK_DISABLE_CLIP_DISTANCE               (1ULL << 11)
+#define AIR2_QUIRK_DISABLE_VERTEX_STORES               (1ULL << 12)
+#define AIR2_QUIRK_CAP_WORKGROUP_INVOCATIONS_256       (1ULL << 13)
+#define AIR2_QUIRK_AVOID_ATOMIC_CMPXCHG_WEAK           (1ULL << 14)
+#define AIR2_QUIRK_CAP_STORAGE_BUFFERS_10              (1ULL << 15)
+#define AIR2_QUIRK_REQUIRE_NON_UNIFORM_DERIVATIVE_DIAG (1ULL << 16)
+#define AIR2_QUIRK_REQUIRE_16K_PAGE_ALIGNMENT          (1ULL << 17)
+#define AIR2_QUIRK_FALLBACK_D24S8_ONLY                 (1ULL << 18)
+#define AIR2_QUIRK_NO_D24S8_FORMAT                     (1ULL << 19)
+#define AIR2_QUIRK_REQUIRE_TAIL_GUARD_PAGE             (1ULL << 20)
+#define AIR2_QUIRK_DISABLE_STORAGE_BUFFER_8BIT         (1ULL << 21)
+#define AIR2_QUIRK_REQUIRE_FBFETCH_RENDERPASS_FALLBACK (1ULL << 22)
+#define AIR2_QUIRK_FORCE_NO_LOOP_BOUNDING_SPIRV        (1ULL << 23)
+#define AIR2_QUIRK_PREFER_BDA_OVER_SSBO_RANGE          (1ULL << 24)
+#define AIR2_QUIRK_SERIALIZE_WGPU_INSTANCE_TEARDOWN    (1ULL << 25)
+#define AIR2_QUIRK_BLOCK_TILE_IMAGEBLOCK               (1ULL << 26)
+#define AIR2_QUIRK_ENABLE_HW_ASTC                      (1ULL << 27)
+#define AIR2_QUIRK_CAP_WORKGROUP_MEM_16K               (1ULL << 28)
+#define AIR2_QUIRK_DISABLE_SUBGROUPS                   (1ULL << 29)
+
+/* Fixed-size string capacities in air2_refusal_info_t (NUL-terminated). */
+#define AIR2_REFUSAL_CAP_MAX    64u
+#define AIR2_REFUSAL_SHADER_MAX 128u
+#define AIR2_REFUSAL_DETAIL_MAX 256u
+
 typedef enum air2_status {
   AIR2_OK = 0,
   AIR2_ERR_INVALID_ARG = 1,
@@ -157,6 +230,84 @@ typedef enum air2_gpu_arch {
   AIR2_ARCH_APPLE_G17 = 5,
   AIR2_ARCH_APPLE_G18 = 6
 } air2_gpu_arch_t;
+
+/* Machine-readable typed refusal reasons returned via air2_last_refusal_info(). */
+typedef enum air2_refusal_code {
+  AIR2_REFUSAL_NONE = 0,
+  AIR2_REFUSAL_MISSING_INT64 = 1,
+  AIR2_REFUSAL_MISSING_FLOAT16 = 2,
+  AIR2_REFUSAL_MISSING_SUBGROUP_OPS = 3,
+  AIR2_REFUSAL_MISSING_SUBGROUP_EXTENDED_TYPES = 4,
+  AIR2_REFUSAL_MISSING_FRAMEBUFFER_FETCH = 5,
+  AIR2_REFUSAL_UNSUPPORTED_TILE_IMAGEBLOCK = 6,
+  AIR2_REFUSAL_UNSUPPORTED_RAY_TRACING = 7,
+  AIR2_REFUSAL_UNSUPPORTED_PIXEL_FORMAT = 8,
+  AIR2_REFUSAL_WORKGROUP_LIMIT_EXCEEDED = 9,
+  AIR2_REFUSAL_MISSING_STENCIL_EXPORT = 10,
+  AIR2_REFUSAL_MISSING_CLIP_DISTANCE = 11,
+  AIR2_REFUSAL_MISSING_VERTEX_STORES = 12,
+  AIR2_REFUSAL_DRIVER_QUIRK_BLOCKED = 13,
+  AIR2_REFUSAL_STORAGE_BUFFER_LIMIT_EXCEEDED = 14,
+  AIR2_REFUSAL_UNSUPPORTED_STORAGE_TEXTURE_FORMAT = 15
+} air2_refusal_code_t;
+
+/*
+ * Thread-local structured capability refusal diagnostic populated when a shader
+ * compilation fails closed due to an unsupported target capability or quirk policy.
+ * Callers MUST zero-initialize (= {0}) or set struct_size = sizeof(air2_refusal_info_t)
+ * and abi_version = AIR2_ABI_VERSION before calling air2_last_refusal_info().
+ */
+typedef struct air2_refusal_info {
+  uint32_t struct_size; /* sizeof(air2_refusal_info_t) == 464 */
+  uint32_t abi_version; /* AIR2_ABI_VERSION */
+  uint32_t code;        /* air2_refusal_code_t */
+  uint32_t _pad;
+  char capability[AIR2_REFUSAL_CAP_MAX];
+  char shader_name[AIR2_REFUSAL_SHADER_MAX];
+  char detail[AIR2_REFUSAL_DETAIL_MAX];
+} air2_refusal_info_t;
+
+/*
+ * Versioned GPU identity descriptor passed to air2_resolve_gpu_quirks().
+ * Zero-initialize and set struct_size = sizeof(air2_gpu_device_desc_t) and
+ * abi_version = AIR2_ABI_VERSION before populating fields.
+ * For ARM Mali releases (`rXXpY`), pass major = XX, minor = Y, patch = 0 when
+ * has_driver_version is true, or pass driver_version_str ("r53p0", "v1.r53p0-01eac0",
+ * "26.2.4", "Mesa 26.2.4"; max 64 bytes) when has_driver_version is false.
+ */
+typedef struct air2_gpu_device_desc {
+  uint32_t struct_size;
+  uint32_t abi_version;
+  uint32_t vendor_id;            /* PCI vendor ID (e.g., 0x1002, 0x10de) or 0 */
+  uint32_t driver_id;            /* Khronos VkDriverId or AIR2_DRIVER_ID_* */
+  uint32_t driver_version_major; /* Major driver version when has_driver_version is true */
+  uint32_t driver_version_minor; /* Minor driver version when has_driver_version is true */
+  uint32_t driver_version_patch; /* Patch driver version when has_driver_version is true */
+  bool has_driver_version;       /* True when numeric major/minor/patch fields are valid */
+  uint8_t _pad[3];
+  const char *device_name;       /* Optional UTF-8 device name slice (NULL allowed when len == 0) */
+  size_t device_name_len;        /* Exact byte length of device_name (max 256) */
+  const char *driver_version_str;/* Optional version string parsed when !has_driver_version (max 64) */
+  size_t driver_version_str_len; /* Exact byte length of driver_version_str */
+  uint32_t reserved[4];
+} air2_gpu_device_desc_t;
+
+/*
+ * Versioned output returned by air2_resolve_gpu_quirks().
+ * Callers MUST zero-initialize (= {0}) or set struct_size = sizeof(air2_gpu_quirk_result_t)
+ * and abi_version = AIR2_ABI_VERSION before calling air2_resolve_gpu_quirks().
+ */
+typedef struct air2_gpu_quirk_result {
+  uint32_t struct_size; /* sizeof(air2_gpu_quirk_result_t) == 48 */
+  uint32_t abi_version; /* AIR2_ABI_VERSION */
+  uint32_t resolved_vendor; /* AIR2_GPU_VENDOR_* */
+  uint32_t matched_rule_count;
+  uint64_t quirk_flags; /* AIR2_QUIRK_* bitmask */
+  uint32_t recommended_subgroup_size;
+  uint32_t recommended_max_workgroup_memory;
+  uint32_t recommended_max_workgroup_invocations;
+  uint32_t reserved[3];
+} air2_gpu_quirk_result_t;
 
 /*
  * Forward-compatible versioned target capability descriptor.
@@ -189,7 +340,9 @@ typedef struct air2_target_caps {
   bool has_clip_distance; /* VkPhysicalDeviceFeatures::shaderClipDistance (false on PanVK). */
   bool has_vertex_stores_and_atomics; /* VkPhysicalDeviceFeatures::vertexPipelineStoresAndAtomics. */
   uint32_t max_storage_buffer_range; /* VkPhysicalDeviceLimits::maxStorageBufferRange (0 = 128 MiB). */
-  uint32_t reserved[5];
+  uint32_t quirk_flags_lo;           /* Lower 32 bits of resolved AIR2_QUIRK_* bitmask. */
+  uint32_t quirk_flags_hi;           /* Upper 32 bits of resolved AIR2_QUIRK_* bitmask. */
+  uint32_t reserved[3];
 } air2_target_caps_t;
 
 typedef struct air2_metallib_func {
@@ -335,6 +488,27 @@ bool air2_context_supports_target(const air2_context_t *ctx,
 
 /* Initialize a versioned air2_target_caps_t struct from a preset profile. */
 air2_status_t air2_caps_init_preset(air2_target_caps_t *caps, air2_profile_t profile);
+
+/*
+ * Resolve GPU driver quirks and recommended limits from vendor/driver/version/device metadata.
+ */
+air2_status_t air2_resolve_gpu_quirks(const air2_gpu_device_desc_t *desc,
+                                      air2_gpu_quirk_result_t *out,
+                                      char *err_buf,
+                                      size_t err_cap);
+
+/*
+ * Apply conservative capability restrictions from a resolved AIR2_QUIRK_* bitmask
+ * onto an initialized air2_target_caps_t struct.
+ */
+air2_status_t air2_caps_apply_gpu_quirks(air2_target_caps_t *caps, uint64_t quirk_flags);
+
+/*
+ * Read the current thread's most recent structured capability refusal diagnostic.
+ * If the last API call on this thread did not fail with a typed refusal, populates
+ * out->code = AIR2_REFUSAL_NONE and empty NUL-terminated strings.
+ */
+air2_status_t air2_last_refusal_info(air2_refusal_info_t *out);
 
 typedef struct air2_msl_macro {
   const char *key;

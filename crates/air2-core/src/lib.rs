@@ -23,6 +23,8 @@ pub mod graphics_ir;
 pub mod link;
 pub mod metallib;
 pub mod pipeline;
+pub mod quirks;
+pub mod refusal;
 
 pub use air_ir::{AirVersion, FunctionConstantValue, MetalLanguageVersion};
 pub use archive::{extract_native_binary, ExtractedNativeBinary, GpuArch};
@@ -35,6 +37,19 @@ pub use caps::{
     SUBGROUP_SHUFFLE_RELATIVE, SUBGROUP_VOTE, TEX_BIND_BASE,
 };
 pub use error::{AirError, ArchiveError};
+pub use quirks::{
+    recommended_limits_from_quirks, resolve_gpu_quirk_flags, resolve_gpu_quirk_flags_from_table,
+    resolve_gpu_quirks, resolve_gpu_quirks_from_table, ArchPattern, DriverVersion,
+    GpuDeviceDescriptor, GpuDriverId, GpuDriverQuirkEntry, GpuQuirkFlags, GpuVendor,
+    ResolvedGpuQuirks, VersionBound, VersionRange, GPU_DRIVER_QUIRK_TABLE, PCI_VID_AMD,
+    PCI_VID_APPLE, PCI_VID_ARM, PCI_VID_BROADCOM, PCI_VID_INTEL, PCI_VID_NVIDIA, PCI_VID_QUALCOMM,
+    PCI_VID_QUALCOMM_PCIE,
+};
+pub use refusal::{
+    classify_metal_pixel_format, is_tile_or_imageblock_intrinsic, is_tile_or_imageblock_metadata,
+    validate_pixel_format_support, Air2Refusal, MetalPixelFormatClass, RefusalReason,
+    AIR_ADDR_SPACE_IMAGEBLOCK,
+};
 pub use graphics_ir::{
     detect_air_entry_stage, is_signed_metal_type_name, parse_air_entry, parse_texture_type_name,
     parse_user_locn, strip_user_tag, AccelStructArgMeta, ConstexprSamplerMeta,

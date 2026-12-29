@@ -11,6 +11,7 @@ use air2_core::air_ir::{
 };
 use air2_core::cfg::{CfgInfo, StructuredNode};
 use air2_core::error::AirError;
+use air2_core::refusal::{is_tile_or_imageblock_intrinsic, Air2Refusal, RefusalReason};
 use air2_core::graphics_ir::ShaderStageKind;
 
 use crate::air_util::{callee_name, const_u32, sanitize_ident, MAX_RECURSION_DEPTH};
@@ -683,13 +684,24 @@ fn lower_block_insts(
                 ptr,
                 align,
                 ..
-            } => LirInst::Load {
-                result: LirValId(*result as u32),
-                ty: state.lower_type(*ty)?,
-                ptr: build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, false)?,
-                align: *align,
-                atomic: true,
-            },
+            } => {
+                if !state.has_int64 && matches!(state.air.get_type(*ty)?, AirType::Int(64)) {
+                    return Err(Air2Refusal::new(
+                        RefusalReason::MissingInt64,
+                        &func.name,
+                        "64-bit atomic load requires shaderInt64 / VK_KHR_shader_atomic_int64",
+                    )
+                    .with_capability("VK_KHR_shader_atomic_int64")
+                    .into_error());
+                }
+                LirInst::Load {
+                    result: LirValId(*result as u32),
+                    ty: state.lower_type(*ty)?,
+                    ptr: build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, false)?,
+                    align: *align,
+                    atomic: true,
+                }
+            }
             AirInst::Store { ptr, val, align } => {
                 state.record_operand_const(func, *val, fn_consts)?;
                 LirInst::Store {
@@ -702,6 +714,16 @@ fn lower_block_insts(
             AirInst::AtomicStore {
                 ptr, val, align, ..
             } => {
+                let val_ty = state.air.resolve_value(func, *val)?.ty;
+                if !state.has_int64 && matches!(state.air.get_type(val_ty)?, AirType::Int(64)) {
+                    return Err(Air2Refusal::new(
+                        RefusalReason::MissingInt64,
+                        &func.name,
+                        "64-bit atomic store requires shaderInt64 / VK_KHR_shader_atomic_int64",
+                    )
+                    .with_capability("VK_KHR_shader_atomic_int64")
+                    .into_error());
+                }
                 state.record_operand_const(func, *val, fn_consts)?;
                 LirInst::Store {
                     ptr: build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, true)?,
@@ -717,6 +739,15 @@ fn lower_block_insts(
                 ptr,
                 val,
             } => {
+                if !state.has_int64 && matches!(state.air.get_type(*ty)?, AirType::Int(64)) {
+                    return Err(Air2Refusal::new(
+                        RefusalReason::MissingInt64,
+                        &func.name,
+                        "64-bit atomic RMW requires shaderInt64 / VK_KHR_shader_atomic_int64",
+                    )
+                    .with_capability("VK_KHR_shader_atomic_int64")
+                    .into_error());
+                }
                 state.record_operand_const(func, *val, fn_consts)?;
                 LirInst::AtomicRmw {
                     result: LirValId(*result as u32),
@@ -921,6 +952,13 @@ fn lower_block_insts(
                     fn_consts,
                 )? {
                     mat_inst
+                } else if is_tile_or_imageblock_intrinsic(cname) {
+                    return Err(Air2Refusal::new(
+                        RefusalReason::UnsupportedTileImageblock,
+                        &func.name,
+                        format!("tile/imageblock intrinsic '{cname}' has no Vulkan/WebGPU lowering"),
+                    )
+                    .into_error());
                 } else if let Some(gfx_inst) = crate::lir_graphics::try_lower_graphics_call(
                     state,
                     func,
@@ -1253,7 +1291,13 @@ pub(crate) fn build_lir_func(
     let synth_val_base = (func.arg_value_base + func.local_values.len())
         .max(state.air.module_values.len()) as u32
         + 1024;
-    let mut ray = RayLowerState::new(has_ray_query, next_local, ray_query_count, synth_val_base)?;
+    let mut ray = RayLowerState::new(
+        &func.name,
+        has_ray_query,
+        next_local,
+        ray_query_count,
+        synth_val_base,
+    )?;
     let cfg = CfgInfo::analyze(func)?;
     let tree = cfg.structurize(func);
     let mut blocks = Vec::new();

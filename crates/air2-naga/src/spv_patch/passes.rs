@@ -17,6 +17,19 @@ use super::*;
 /// `ImageFormat::Unknown` with the without-format capability when dispatching
 /// against runtime pixel formats like `RGBA16Float` or `RGBA8Unorm`.
 pub fn patch_storage_image_unknown_format(words: &[u32]) -> Result<Vec<u32>, AirError> {
+    patch_storage_image_unknown_format_for_target(words, true)
+}
+
+/// Target-aware storage image format patcher.
+///
+/// When `allow_read_without_format` is `false` (Intel ANV, Broadcom V3D, Mali PanVK),
+/// only write-only (`NonReadable`) storage images are rewritten to `ImageFormat::Unknown`
+/// (`StorageImageWriteWithoutFormat`), while readable storage images keep their explicit
+/// SPIR-V format so `StorageImageReadWithoutFormat` (capability 55) is never emitted.
+pub fn patch_storage_image_unknown_format_for_target(
+    words: &[u32],
+    allow_read_without_format: bool,
+) -> Result<Vec<u32>, AirError> {
     if words.len() < SPV_HDR_WORDS || words[0] != SPV_MAGIC {
         return Err(AirError::Backend("invalid SPIR-V header".to_string()));
     }
@@ -25,13 +38,13 @@ pub fn patch_storage_image_unknown_format(words: &[u32]) -> Result<Vec<u32>, Air
     let mut non_writable: HashSet<u32> = HashSet::new();
     let mut non_readable: HashSet<u32> = HashSet::new();
     let mut storage_img_tys: HashSet<u32> = HashSet::new();
-    let mut storage_arr_tys: HashSet<u32> = HashSet::new();
-    let mut storage_ptr_tys: HashSet<u32> = HashSet::new();
-    let mut storage_vars: HashSet<u32> = HashSet::new();
-    let mut storage_ptrs: HashSet<u32> = HashSet::new();
-    let mut storage_vals: HashSet<u32> = HashSet::new();
-    let mut has_image_read = false;
-    let mut has_image_write = false;
+    let mut arr_elem_ty: HashMap<u32, u32> = HashMap::new();
+    let mut ptr_pointee_ty: HashMap<u32, u32> = HashMap::new();
+    let mut storage_vars: Vec<(u32, u32)> = Vec::new(); // (var_id, base_img_ty)
+    let mut ptr_img_ty: HashMap<u32, u32> = HashMap::new();
+    let mut val_img_ty: HashMap<u32, u32> = HashMap::new();
+    let mut img_ty_read: HashSet<u32> = HashSet::new();
+    let mut img_ty_write: HashSet<u32> = HashSet::new();
 
     let mut pos = SPV_HDR_WORDS;
     while pos < words.len() {
@@ -66,47 +79,56 @@ pub fn patch_storage_image_unknown_format(words: &[u32]) -> Result<Vec<u32>, Air
                 }
             }
             OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if wc >= 3 => {
-                if storage_img_tys.contains(&inst[2]) || storage_arr_tys.contains(&inst[2]) {
-                    storage_arr_tys.insert(inst[1]);
+                if storage_img_tys.contains(&inst[2]) {
+                    arr_elem_ty.insert(inst[1], inst[2]);
+                } else if let Some(&base) = arr_elem_ty.get(&inst[2]) {
+                    arr_elem_ty.insert(inst[1], base);
                 }
             }
             OP_TYPE_PTR if wc >= 4 => {
-                if storage_img_tys.contains(&inst[3]) || storage_arr_tys.contains(&inst[3]) {
-                    storage_ptr_tys.insert(inst[1]);
+                if storage_img_tys.contains(&inst[3]) {
+                    ptr_pointee_ty.insert(inst[1], inst[3]);
+                } else if let Some(&base) = arr_elem_ty.get(&inst[3]) {
+                    ptr_pointee_ty.insert(inst[1], base);
                 }
             }
             OP_VARIABLE if wc >= 4 => {
-                if storage_ptr_tys.contains(&inst[1]) {
-                    storage_vars.insert(inst[2]);
-                    storage_ptrs.insert(inst[2]);
+                if let Some(&img_ty) = ptr_pointee_ty.get(&inst[1]) {
+                    storage_vars.push((inst[2], img_ty));
+                    ptr_img_ty.insert(inst[2], img_ty);
                 }
             }
             OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if wc >= 4 => {
-                if storage_ptrs.contains(&inst[3]) || storage_ptr_tys.contains(&inst[1]) {
-                    storage_ptrs.insert(inst[2]);
+                if let Some(&img_ty) = ptr_img_ty
+                    .get(&inst[3])
+                    .or_else(|| ptr_pointee_ty.get(&inst[1]))
+                {
+                    ptr_img_ty.insert(inst[2], img_ty);
                 }
             }
             OP_LOAD if wc >= 4 => {
-                if storage_img_tys.contains(&inst[1]) || storage_ptrs.contains(&inst[3]) {
-                    storage_vals.insert(inst[2]);
+                if storage_img_tys.contains(&inst[1]) {
+                    val_img_ty.insert(inst[2], inst[1]);
+                } else if let Some(&img_ty) = ptr_img_ty.get(&inst[3]) {
+                    val_img_ty.insert(inst[2], img_ty);
                 }
             }
             OP_COPY_OBJECT if wc >= 4 => {
-                if storage_vals.contains(&inst[3]) {
-                    storage_vals.insert(inst[2]);
+                if let Some(&img_ty) = val_img_ty.get(&inst[3]) {
+                    val_img_ty.insert(inst[2], img_ty);
                 }
-                if storage_ptrs.contains(&inst[3]) {
-                    storage_ptrs.insert(inst[2]);
+                if let Some(&img_ty) = ptr_img_ty.get(&inst[3]) {
+                    ptr_img_ty.insert(inst[2], img_ty);
                 }
             }
             OP_IMAGE_READ if wc >= 5 => {
-                if storage_vals.contains(&inst[3]) {
-                    has_image_read = true;
+                if let Some(&img_ty) = val_img_ty.get(&inst[3]) {
+                    img_ty_read.insert(img_ty);
                 }
             }
             OP_IMAGE_WRITE if wc >= 4 => {
-                if storage_vals.contains(&inst[1]) {
-                    has_image_write = true;
+                if let Some(&img_ty) = val_img_ty.get(&inst[1]) {
+                    img_ty_write.insert(img_ty);
                 }
             }
             _ => {}
@@ -117,16 +139,30 @@ pub fn patch_storage_image_unknown_format(words: &[u32]) -> Result<Vec<u32>, Air
         return Ok(words.to_vec());
     }
 
-    let mut need_read = has_image_read;
-    let mut need_write = has_image_write;
-    for &vid in &storage_vars {
+    for &(vid, img_ty) in &storage_vars {
         if !non_readable.contains(&vid) {
-            need_read = true;
+            img_ty_read.insert(img_ty);
         }
         if !non_writable.contains(&vid) {
-            need_write = true;
+            img_ty_write.insert(img_ty);
         }
     }
+
+    let rewrite_tys: HashSet<u32> = if allow_read_without_format {
+        storage_img_tys
+    } else {
+        storage_img_tys
+            .into_iter()
+            .filter(|ty| !img_ty_read.contains(ty))
+            .collect()
+    };
+
+    if rewrite_tys.is_empty() {
+        return Ok(words.to_vec());
+    }
+
+    let need_read = rewrite_tys.iter().any(|ty| img_ty_read.contains(ty));
+    let mut need_write = rewrite_tys.iter().any(|ty| img_ty_write.contains(ty));
     if !need_read && !need_write {
         need_write = true;
     }
@@ -159,7 +195,7 @@ pub fn patch_storage_image_unknown_format(words: &[u32]) -> Result<Vec<u32>, Air
             emitted_caps = true;
         }
 
-        if op == OP_TYPE_IMAGE && wc >= 9 && storage_img_tys.contains(&inst[1]) {
+        if op == OP_TYPE_IMAGE && wc >= 9 && rewrite_tys.contains(&inst[1]) {
             out.extend_from_slice(&inst[..8]);
             out.push(0); // ImageFormat = Unknown
             out.extend_from_slice(&inst[9..]);

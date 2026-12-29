@@ -15,6 +15,7 @@ use air2_core::graphics_ir::{
     is_signed_metal_type_name, parse_air_entry, InterpolationMode, ShaderArgKind, ShaderStageKind,
     StageOutputKind, TextureAccess, TextureSampleKind, VaryingMeta,
 };
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use crate::air_util::{
     build_val_def_inst, collect_referenced_module_values, is_fc_predicate_statically_false,
@@ -54,6 +55,7 @@ pub(crate) struct LirLowerState<'a> {
     pub(crate) air: &'a AirModule,
     pub(crate) stage: ShaderStageKind,
     pub(crate) pointer_model: PointerModel,
+    pub(crate) has_int64: bool,
     gv_roots: HashMap<ValueId, RootId>,
     select_roots: Vec<Vec<RootId>>,
     type_cache: LirTypeCache,
@@ -368,6 +370,26 @@ pub fn lower_air_to_lir(
     options: &AirLowerOptions,
 ) -> Result<LirModule, AirError> {
     let entry_meta = parse_air_entry(air, shader_name, stage_hint)?;
+    if entry_meta.stage == ShaderStageKind::Compute && options.max_workgroup_invocations > 0 {
+        let wg_total = options.workgroup_size[0]
+            .saturating_mul(options.workgroup_size[1])
+            .saturating_mul(options.workgroup_size[2]);
+        if wg_total > options.max_workgroup_invocations {
+            return Err(Air2Refusal::new(
+                RefusalReason::WorkgroupLimitExceeded,
+                shader_name,
+                format!(
+                    "workgroup invocations {wg_total} ({}x{}x{}) exceed target limit {}",
+                    options.workgroup_size[0],
+                    options.workgroup_size[1],
+                    options.workgroup_size[2],
+                    options.max_workgroup_invocations
+                ),
+            )
+            .with_capability("maxComputeWorkGroupInvocations")
+            .into_error());
+        }
+    }
     if entry_meta.stage == ShaderStageKind::Compute
         && (options.workgroup_size[0] == 0
             || options.workgroup_size[1] == 0
@@ -610,10 +632,12 @@ pub fn lower_air_to_lir(
                     && has_write
                     && !options.has_vertex_stores_and_atomics
                 {
-                    return Err(AirError::Unsupported(
-                        "vertex shader buffer stores or atomics require caps.has_vertex_stores_and_atomics"
-                            .to_string(),
-                    ));
+                    return Err(Air2Refusal::new(
+                        RefusalReason::MissingVertexStores,
+                        shader_name,
+                        "vertex shader buffer stores or atomics require caps.has_vertex_stores_and_atomics",
+                    )
+                    .into_error());
                 }
                 let read_only = !has_write;
                 let space = if meta.addr_space == 2 {
@@ -702,10 +726,12 @@ pub fn lower_air_to_lir(
                     && is_storage
                     && !options.has_vertex_stores_and_atomics
                 {
-                    return Err(AirError::Unsupported(
-                        "vertex shader storage texture writes require caps.has_vertex_stores_and_atomics"
-                            .to_string(),
-                    ));
+                    return Err(Air2Refusal::new(
+                        RefusalReason::MissingVertexStores,
+                        shader_name,
+                        "vertex shader storage texture writes require caps.has_vertex_stores_and_atomics",
+                    )
+                    .into_error());
                 }
                 let root = RootId(root_seq);
                 root_seq += 1;
@@ -860,9 +886,12 @@ pub fn lower_air_to_lir(
                     }
                 }
                 if !options.has_ray_query {
-                    return Err(AirError::Unsupported(
-                        "acceleration_structure parameter requires caps.has_ray_query".to_string(),
-                    ));
+                    return Err(Air2Refusal::new(
+                        RefusalReason::UnsupportedRayTracing,
+                        shader_name,
+                        "acceleration_structure parameter requires caps.has_ray_query",
+                    )
+                    .into_error());
                 }
                 let root = RootId(root_seq);
                 root_seq += 1;
@@ -954,6 +983,16 @@ pub fn lower_air_to_lir(
                 arg_type_name,
                 arg_name,
             } => {
+                if !options.allow_framebuffer_fetch {
+                    return Err(Air2Refusal::new(
+                        RefusalReason::MissingFramebufferFetch,
+                        shader_name,
+                        format!(
+                            "fragment [[color({index})]] framebuffer fetch is unavailable on target"
+                        ),
+                    )
+                    .into_error());
+                }
                 if *index >= 8 {
                     return Err(AirError::Lower(format!(
                         "fragment color input attachment index {index} out of range (max 8)"
@@ -1116,6 +1155,7 @@ pub fn lower_air_to_lir(
         air,
         stage: entry_meta.stage,
         pointer_model: options.pointer_model,
+        has_int64: options.has_int64,
         gv_roots,
         select_roots: Vec::new(),
         type_cache: LirTypeCache::default(),
@@ -1171,9 +1211,12 @@ pub fn lower_air_to_lir(
             }
             StageOutputKind::ClipDistance { count } => {
                 if !options.has_clip_distance {
-                    return Err(AirError::Unsupported(
-                        "vertex [[clip_distance]] requires caps.has_clip_distance".to_string(),
-                    ));
+                    return Err(Air2Refusal::new(
+                        RefusalReason::MissingClipDistance,
+                        shader_name,
+                        "vertex [[clip_distance]] requires caps.has_clip_distance",
+                    )
+                    .into_error());
                 }
                 let (eff_count, is_scalar) = match fty.and_then(|t| air.get_type(t).ok()) {
                     Some(AirType::Array { len, .. }) => (*len as u32, false),
@@ -1233,9 +1276,12 @@ pub fn lower_air_to_lir(
             StageOutputKind::FragStencil => {
                 graphics.writes_stencil = true;
                 if !options.allow_stencil_export {
-                    return Err(AirError::Unsupported(
-                        "fragment [[stencil]] export requires caps.has_stencil_export".to_string(),
-                    ));
+                    return Err(Air2Refusal::new(
+                        RefusalReason::MissingStencilExport,
+                        shader_name,
+                        "fragment [[stencil]] export requires caps.has_stencil_export",
+                    )
+                    .into_error());
                 }
             }
             _ => {}

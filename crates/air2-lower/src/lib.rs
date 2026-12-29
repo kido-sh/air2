@@ -81,7 +81,7 @@ pub use ptr_prov::{propagate_ptr_provenance, PtrProvenanceState};
 pub use push_ssbo::classify_push_ssbo_and_flags;
 pub use tg_slots::{
     infer_tg_slot_elem_layout, inspect_air_dynamic_tg_slots, inspect_dynamic_tg_slots,
-    inspect_input_dynamic_tg_slots, resolved_dyn_tg_alloc_bytes,
+    inspect_input_dynamic_tg_slots, resolved_dyn_tg_alloc_bytes, resolved_dyn_tg_alloc_bytes_for,
 };
 pub use vft_inline::{
     check_module_lir_node_budget, count_module_lir_nodes, expand_closed_vft_dispatches,

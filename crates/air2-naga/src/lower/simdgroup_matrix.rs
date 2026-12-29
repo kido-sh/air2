@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use air2_core::air_ir::{AirBuiltin, AirType, TypeId, ValueId};
 use air2_core::caps::SubgroupMatrixTier;
 use air2_core::error::AirError;
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use super::{
     add_type, ByteOffset, LowerCtx, MmaScratchMode, PtrInfo, MMA_DUAL_VEC2S,
@@ -269,9 +270,15 @@ impl<'a> LowerCtx<'a> {
             .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
         let max_wg_bytes = self.options.effective_max_workgroup_memory();
         if self.total_workgroup_bytes > max_wg_bytes {
-            return Err(AirError::Lower(format!(
-                "Baseline MMA scratchpad pushes total workgroup memory past {max_wg_bytes} bytes"
-            )));
+            return Err(Air2Refusal::new(
+                RefusalReason::WorkgroupLimitExceeded,
+                &self.func.name,
+                format!(
+                    "Baseline MMA scratchpad pushes total workgroup memory past {max_wg_bytes} bytes"
+                ),
+            )
+            .with_capability("maxComputeSharedMemorySize")
+            .into_error());
         }
         let arr_ty = add_type(
             &mut self.module,
@@ -319,9 +326,15 @@ impl<'a> LowerCtx<'a> {
             .ok_or_else(|| AirError::Lower("total workgroup size overflow".to_string()))?;
         let max_wg_bytes = self.options.effective_max_workgroup_memory();
         if self.total_workgroup_bytes > max_wg_bytes {
-            return Err(AirError::Lower(format!(
-                "SubgroupMatrix staging array pushes total workgroup memory past {max_wg_bytes} bytes"
-            )));
+            return Err(Air2Refusal::new(
+                RefusalReason::WorkgroupLimitExceeded,
+                &self.func.name,
+                format!(
+                    "SubgroupMatrix staging array pushes total workgroup memory past {max_wg_bytes} bytes"
+                ),
+            )
+            .with_capability("maxComputeSharedMemorySize")
+            .into_error());
         }
         let arr_ty = add_type(
             &mut self.module,

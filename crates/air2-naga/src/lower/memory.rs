@@ -5,6 +5,8 @@
 
 use air2_core::air_ir::{AirType, AtomicRmwOp, TypeId};
 use air2_core::error::AirError;
+use air2_core::quirks::GpuQuirkFlags;
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use super::{
     ByteOffset, LowerCtx, PtrBase, PtrInfo, StorageElemKind, MAX_NAGA_EXPRS, MAX_RECURSION_DEPTH,
@@ -101,6 +103,20 @@ impl<'a> LowerCtx<'a> {
                 naga::Span::UNDEFINED,
             );
             return Ok(self.bitcast_kind(old_bits, naga::ScalarKind::Float, out));
+        }
+
+        if self
+            .options
+            .quirk_flags
+            .contains(GpuQuirkFlags::AVOID_ATOMIC_CMPXCHG_WEAK)
+        {
+            return Err(Air2Refusal::new(
+                RefusalReason::DriverQuirkBlocked,
+                &self.func.name,
+                "float atomic CAS loop requires atomicCompareExchangeWeak, blocked by active driver quirk",
+            )
+            .with_capability("atomicCompareExchangeWeak")
+            .into_error());
         }
 
         let cas_ty = self.module.generate_predeclared_type(
@@ -239,6 +255,19 @@ impl<'a> LowerCtx<'a> {
                 },
             );
         }
+        if self
+            .options
+            .quirk_flags
+            .contains(GpuQuirkFlags::AVOID_ATOMIC_CMPXCHG_WEAK)
+        {
+            return Err(Air2Refusal::new(
+                RefusalReason::DriverQuirkBlocked,
+                &self.func.name,
+                "atomic compare-exchange requires atomicCompareExchangeWeak, blocked by active driver quirk",
+            )
+            .with_capability("atomicCompareExchangeWeak")
+            .into_error());
+        }
         let word_ptr = self.word_ptr_expr(dst_pinfo.base, dst_pinfo.offset, out)?;
         let expected = self.load_u32_word(exp_pinfo, out)?;
         let cas_ty = self.module.generate_predeclared_type(
@@ -312,6 +341,20 @@ impl<'a> LowerCtx<'a> {
             );
         }
         let word_ptr = self.word_ptr_expr(pinfo.base, pinfo.offset, out)?;
+        if self
+            .options
+            .quirk_flags
+            .contains(GpuQuirkFlags::AVOID_ATOMIC_CMPXCHG_WEAK)
+        {
+            return Err(Air2Refusal::new(
+                RefusalReason::DriverQuirkBlocked,
+                &self.func.name,
+                "signed i32 atomic min/max CAS loop requires atomicCompareExchangeWeak, blocked by active driver quirk",
+            )
+            .with_capability("atomicCompareExchangeWeak")
+            .into_error());
+        }
+
         let cas_ty = self.module.generate_predeclared_type(
             naga::PredeclaredType::AtomicCompareExchangeWeakResult(naga::Scalar::U32),
         );

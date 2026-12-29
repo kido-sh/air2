@@ -10,6 +10,7 @@ use air2_core::air_ir::{
     AirBuiltin, AirFunction, AirType, AtomicRmwOp, ValueId,
 };
 use air2_core::error::AirError;
+use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use crate::air_util::{const_u32, MAX_MEMOP_UNROLL_BYTES};
 use crate::lir::{
@@ -217,6 +218,28 @@ pub(crate) fn try_lower_intrinsic_call(
         let op_part = cname.split('.').nth(3).unwrap_or("");
         if op_part == "fence" {
             return Ok(Some(LirInst::Fence));
+        }
+        let is_i64_atomic = cname.ends_with(".i64")
+            || matches!(state.air.get_type(ret_ty), Ok(AirType::Int(64)))
+            || if op_part == "cmpxchg" {
+                args.get(2)
+                    .and_then(|&a| state.air.resolve_value(func, a).ok())
+                    .is_some_and(|v| matches!(state.air.get_type(v.ty), Ok(AirType::Int(64))))
+            } else {
+                args.get(1)
+                    .and_then(|&a| state.air.resolve_value(func, a).ok())
+                    .is_some_and(|v| matches!(state.air.get_type(v.ty), Ok(AirType::Int(64))))
+            };
+        if is_i64_atomic && !state.has_int64 {
+            return Err(Air2Refusal::new(
+                RefusalReason::MissingInt64,
+                &func.name,
+                format!(
+                    "64-bit atomic intrinsic '{cname}' requires shaderInt64 / VK_KHR_shader_atomic_int64"
+                ),
+            )
+            .with_capability("VK_KHR_shader_atomic_int64")
+            .into_error());
         }
         if op_part == "load" {
             let Some(r) = result else {
