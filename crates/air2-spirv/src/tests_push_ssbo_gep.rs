@@ -23,6 +23,50 @@ use crate::spv::{
 };
 use crate::tests::{check_spv_valid, contains_opcode, make_minimal_compute_prog};
 
+fn spirv_has_u32_const(words: &[u32], needle: u32) -> bool {
+    let mut i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if op == OP_CONSTANT && wc == 4 && words[i + 3] == needle {
+            return true;
+        }
+        i += wc.max(1);
+    }
+    false
+}
+
+fn spirv_iadd_uses_u64_const(words: &[u32], needle: u64) -> bool {
+    let lo = needle as u32;
+    let hi = (needle >> 32) as u32;
+    let mut const_ids = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if op == OP_CONSTANT && wc == 5 && words[i + 3] == lo && words[i + 4] == hi {
+            const_ids.push(words[i + 2]);
+        }
+        i += wc.max(1);
+    }
+    if const_ids.is_empty() {
+        return false;
+    }
+    let mut i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if op == OP_I_ADD
+            && wc == 5
+            && (const_ids.contains(&words[i + 3]) || const_ids.contains(&words[i + 4]))
+        {
+            return true;
+        }
+        i += wc.max(1);
+    }
+    false
+}
+
 fn spirv_has_u64_const(words: &[u32], needle: u64) -> bool {
     let lo = needle as u32;
     let hi = (needle >> 32) as u32;
@@ -438,6 +482,14 @@ fn push_ssbo_gep_negative_const_base_cancels_with_positive_zext_child() {
     assert!(
         spirv_has_u64_const(&out.words, (-4i64) as u64),
         "negative constant base (-4) must stay exact 64-bit so zext(i + 1) cancels to 4*i"
+    );
+    assert!(
+        spirv_iadd_uses_u64_const(&out.words, (-4i64) as u64),
+        "64-bit OpIAdd must consume the -4 byte base directly instead of saturating to u32::MAX"
+    );
+    assert!(
+        !spirv_has_u32_const(&out.words, u32::MAX),
+        "negative constant base must not be clamped to u32::MAX saturating OOB sentinel"
     );
     assert!(
         !spirv_has_glsl_umin(&out.words),

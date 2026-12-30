@@ -6,7 +6,7 @@
 //! Keeps Push-SSBO index math in 32-bit integer arithmetic (`GLSL_UMIN` / `u32` shift)
 //! whenever exact 64-bit signed/unsigned cancellation cannot occur across child GEPs.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use air2_core::error::AirError;
 use air2_lower::{LirBlock, LirCastOp, LirConst, LirInst, LirType, LirValId, PushSsboKind};
@@ -179,41 +179,23 @@ fn scan_direct_gep_uses(
     }
 }
 
-fn propagate_gep_uses_back(blocks: &[LirBlock], uses: &mut PushSsboGepUses, changed: &mut bool) {
+fn collect_ptr_use_parents(
+    blocks: &[LirBlock],
+    parents: &mut HashMap<LirValId, Vec<LirValId>>,
+) {
     for bb in blocks {
         for inst in &bb.insts {
             match inst {
                 LirInst::Gep { result, base, .. } => {
-                    if uses.used_in_any_child_gep.contains(result)
-                        && uses.used_in_any_child_gep.insert(base.val)
-                    {
-                        *changed = true;
-                    }
-                    if uses.used_in_neg_child_gep.contains(result)
-                        && uses.used_in_neg_child_gep.insert(base.val)
-                    {
-                        *changed = true;
-                    }
+                    parents.entry(*result).or_default().push(base.val);
                 }
                 LirInst::Phi {
                     result,
                     ty: LirType::Ptr { .. },
                     incoming,
                 } => {
-                    if uses.used_in_any_child_gep.contains(result) {
-                        for &(v, _) in incoming {
-                            if uses.used_in_any_child_gep.insert(v) {
-                                *changed = true;
-                            }
-                        }
-                    }
-                    if uses.used_in_neg_child_gep.contains(result) {
-                        for &(v, _) in incoming {
-                            if uses.used_in_neg_child_gep.insert(v) {
-                                *changed = true;
-                            }
-                        }
-                    }
+                    let entry = parents.entry(*result).or_default();
+                    entry.extend(incoming.iter().map(|&(v, _)| v));
                 }
                 LirInst::Cast {
                     result,
@@ -221,32 +203,14 @@ fn propagate_gep_uses_back(blocks: &[LirBlock], uses: &mut PushSsboGepUses, chan
                     operand,
                     ..
                 } => {
-                    if uses.used_in_any_child_gep.contains(result)
-                        && uses.used_in_any_child_gep.insert(*operand)
-                    {
-                        *changed = true;
-                    }
-                    if uses.used_in_neg_child_gep.contains(result)
-                        && uses.used_in_neg_child_gep.insert(*operand)
-                    {
-                        *changed = true;
-                    }
+                    parents.entry(*result).or_default().push(*operand);
                 }
                 LirInst::Freeze {
                     result,
                     ty: LirType::Ptr { .. },
                     val,
                 } => {
-                    if uses.used_in_any_child_gep.contains(result)
-                        && uses.used_in_any_child_gep.insert(*val)
-                    {
-                        *changed = true;
-                    }
-                    if uses.used_in_neg_child_gep.contains(result)
-                        && uses.used_in_neg_child_gep.insert(*val)
-                    {
-                        *changed = true;
-                    }
+                    parents.entry(*result).or_default().push(*val);
                 }
                 LirInst::Select {
                     result,
@@ -255,30 +219,17 @@ fn propagate_gep_uses_back(blocks: &[LirBlock], uses: &mut PushSsboGepUses, chan
                     false_val,
                     ..
                 } => {
-                    if uses.used_in_any_child_gep.contains(result) {
-                        if uses.used_in_any_child_gep.insert(*true_val) {
-                            *changed = true;
-                        }
-                        if uses.used_in_any_child_gep.insert(*false_val) {
-                            *changed = true;
-                        }
-                    }
-                    if uses.used_in_neg_child_gep.contains(result) {
-                        if uses.used_in_neg_child_gep.insert(*true_val) {
-                            *changed = true;
-                        }
-                        if uses.used_in_neg_child_gep.insert(*false_val) {
-                            *changed = true;
-                        }
-                    }
+                    let entry = parents.entry(*result).or_default();
+                    entry.push(*true_val);
+                    entry.push(*false_val);
                 }
                 LirInst::If {
                     then_blocks,
                     else_blocks,
                     ..
                 } => {
-                    propagate_gep_uses_back(then_blocks, uses, changed);
-                    propagate_gep_uses_back(else_blocks, uses, changed);
+                    collect_ptr_use_parents(then_blocks, parents);
+                    collect_ptr_use_parents(else_blocks, parents);
                 }
                 LirInst::Switch {
                     cases,
@@ -286,14 +237,30 @@ fn propagate_gep_uses_back(blocks: &[LirBlock], uses: &mut PushSsboGepUses, chan
                     ..
                 } => {
                     for (_, cb) in cases {
-                        propagate_gep_uses_back(cb, uses, changed);
+                        collect_ptr_use_parents(cb, parents);
                     }
-                    propagate_gep_uses_back(default_blocks, uses, changed);
+                    collect_ptr_use_parents(default_blocks, parents);
                 }
                 LirInst::Loop { body, .. } => {
-                    propagate_gep_uses_back(body, uses, changed);
+                    collect_ptr_use_parents(body, parents);
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+fn propagate_use_set_back(
+    parents: &HashMap<LirValId, Vec<LirValId>>,
+    set: &mut HashSet<LirValId>,
+) {
+    let mut worklist: VecDeque<LirValId> = set.iter().copied().collect();
+    while let Some(v) = worklist.pop_front() {
+        if let Some(srcs) = parents.get(&v) {
+            for &src in srcs {
+                if set.insert(src) {
+                    worklist.push_back(src);
+                }
             }
         }
     }
@@ -307,13 +274,10 @@ pub(crate) fn collect_push_ssbo_gep_uses(
     collect_ext32_unsigned(blocks, &mut zext32);
     let mut uses = PushSsboGepUses::default();
     scan_direct_gep_uses(blocks, consts, &zext32, &mut uses);
-    loop {
-        let mut changed = false;
-        propagate_gep_uses_back(blocks, &mut uses, &mut changed);
-        if !changed {
-            break;
-        }
-    }
+    let mut parents: HashMap<LirValId, Vec<LirValId>> = HashMap::new();
+    collect_ptr_use_parents(blocks, &mut parents);
+    propagate_use_set_back(&parents, &mut uses.used_in_any_child_gep);
+    propagate_use_set_back(&parents, &mut uses.used_in_neg_child_gep);
     uses
 }
 

@@ -309,20 +309,18 @@ fn push_ssbo_multi_phi_loop_with_select_never_falls_back_to_null_buffer_ptr() {
         (u32_ty.clone(), LirConst::Int { bits: 32, value: 4 }),
     );
 
-    // Multi-PHI loop in valid SSA order where `p_alt` (Phi #1) depends on `p_cur` (Phi #2) and
-    // `p_step`, so on pass 1 of `find_push_ssbo_phis`, `p_alt` is still unvisited (`None`) when
-    // `Select(cond, p_step, p_alt)` runs. Under a 2-state Select rule this poisoned `Select` and
-    // dropped `p_cur` to a zeroed `BufferPtr`; the 3-state optimistic rule keeps both on PushSsboPtr.
+    // Multi-PHI loop where `p_alt` and `p_cur` feed a pointer `Select` and backedges in SSA order;
+    // both pointer PHIs and the `Select` must stay on PushSsboPtr without falling back to BDA.
     let loop_body = vec![LirBlock {
         id: 1,
         insts: vec![
             LirInst::Phi {
-                result: LirValId(25), // p_alt: visited before p_cur/p_step -> unvisited on pass 1
+                result: LirValId(25),
                 ty: dev_ptr.clone(),
                 incoming: vec![(LirValId(19), 0), (LirValId(22), 1)],
             },
             LirInst::Phi {
-                result: LirValId(20), // p_cur: gets root from LirValId(1) on pass 1
+                result: LirValId(20),
                 ty: dev_ptr.clone(),
                 incoming: vec![(LirValId(1), 0), (LirValId(24), 1)],
             },
@@ -431,16 +429,6 @@ fn push_ssbo_multi_phi_loop_with_select_never_falls_back_to_null_buffer_ptr() {
         ],
     }];
 
-    // LirValId(19) is a preheader GEP placed inside a second block AFTER the loop in vec order?
-    // Even simpler: LirValId(19) = p_alt's preheader derived from LirValId(20) isn't valid SSA,
-    // so place LirValId(19) = gep(arg0, 0) in preheader, while p_alt's preheader arm is a second
-    // Phi in an outer block or simply use `p_alt` with incoming `[(LirValId(29), 0), (LirValId(22), 1)]`
-    // where `LirValId(29) = Select(cond0, LirValId(1), LirValId(1))` is placed in preheader,
-    // wait: if LirValId(25) only has `(LirValId(22), 1)` + `(LirValId(29), 0)` and `LirValId(29)`
-    // is already visited in block 0, `LirValId(25)` would get `Some(k)` on pass 1. To keep
-    // `LirValId(25)` unvisited on pass 1 while preserving strict SSA dominance, wrap the inner
-    // loop so `LirValId(25)`'s preheader incoming is an outer-loop PHI `LirValId(19)` whose own
-    // initial value is `LirValId(1)` and whose `Phi` is ordered before `LirValId(20)`!
     let mut prog = make_minimal_compute_prog(
         "multi_phi_select_push_ssbo",
         bindings,
@@ -486,9 +474,6 @@ fn push_ssbo_multi_phi_loop_with_select_never_falls_back_to_null_buffer_ptr() {
             LirInst::Return { val: None },
         ],
     );
-    // Also place a second loop whose PHI `p_alt2` has incoming `(p_sel2, 1)` and `(p_step2, 0)` where
-    // `p_alt2` is defined AFTER a `Select(c, arg0, p_alt2)` via an `If` branch, ensuring strict
-    // 3-state Select coverage across non-trivial multi-PHI cycles.
     prog.push_ssbo_mask = 1u32;
 
     let (caps, opts) = push_ssbo_caps_and_opts();
@@ -542,24 +527,20 @@ fn push_ssbo_select_with_delayed_phi_arm_stays_push_ssbo_and_asymmetric_phicopy_
     );
     consts.insert(LirValId(9), (dev_ptr.clone(), LirConst::Null));
 
-    // In `If` (then_blocks before else_blocks), `p_outer` Phi gets root from `arg0` only via a
-    // `Select` whose second arm `p_inner` is a nested-loop PHI defined AFTER the first arm's GEP;
-    // on pass 1 of `find_push_ssbo_phis`:
-    //   1. `p_cur` Phi is visited before `p_sel` -> gets root from `arg0`.
-    //   2. `p_latched` Phi has incoming `[(p_cur, 0), (p_latched, 1)]`? Wait: put `p_latched` BEFORE
-    //      `p_cur` in the header so on pass 1 `p_latched` sees `p_cur == None` and stays `None`,
-    //      then `p_cur` gets `Some(root)`, then `p_sel = Select(c, p_cur, p_latched)` sees
-    //      `(Some(Some(root)), None)`! Under the old 2-state bug `p_sel` got poisoned to `Some(None)`.
-    let loop_body = vec![LirBlock {
+    // Place `p_latched` (`LirValId(25)`) before `p_cur` (`LirValId(20)`) with incoming edges
+    // referencing `p_cur`. On pass 1 of `find_push_ssbo_phis`, `p_latched` stays unvisited (`None`)
+    // while `p_cur` resolves to `Some(Some(root))`, so `Select(cond, p_cur, p_latched)` observes
+    // `(Some(Some(root)), None)` and must remain optimistic until pass 2 resolves `p_latched`.
+    let loop_body_delayed = vec![LirBlock {
         id: 1,
         insts: vec![
             LirInst::Phi {
-                result: LirValId(25), // p_latched: visited before p_cur, stays None on pass 1!
+                result: LirValId(25),
                 ty: dev_ptr.clone(),
-                incoming: vec![(LirValId(19), 0), (LirValId(20), 1)],
+                incoming: vec![(LirValId(20), 0), (LirValId(20), 1)],
             },
             LirInst::Phi {
-                result: LirValId(20), // p_cur: gets Some(root) from LirValId(1) on pass 1
+                result: LirValId(20),
                 ty: dev_ptr.clone(),
                 incoming: vec![(LirValId(1), 0), (LirValId(24), 1)],
             },
@@ -574,7 +555,6 @@ fn push_ssbo_select_with_delayed_phi_arm_stays_push_ssbo_and_asymmetric_phicopy_
                 lhs: LirValId(21),
                 rhs: LirValId(7),
             },
-            // Pass 1 sees `origins[20] = Some(Some(k))` and `origins[25] = None`!
             LirInst::Select {
                 result: LirValId(24),
                 ty: dev_ptr.clone(),
@@ -653,17 +633,6 @@ fn push_ssbo_select_with_delayed_phi_arm_stays_push_ssbo_and_asymmetric_phicopy_
             },
         ],
     }];
-
-    // Preheader uses an outer Phi `19` whose incoming is `arg0`, visited AFTER `25` in the inner
-    // loop? No, even cleaner: make `19` a preheader Phi placed in block 0, initialized from `1`,
-    // wait: block 0 runs before loop_body. To truly defer `25` past pass 1, give `25` incoming
-    // `[(20, 1)]` (single backedge from `20`, plus `20` from preheader via PhiCopy)!
-    let mut loop_body_delayed = loop_body;
-    loop_body_delayed[0].insts[0] = LirInst::Phi {
-        result: LirValId(25),
-        ty: dev_ptr.clone(),
-        incoming: vec![(LirValId(20), 0), (LirValId(20), 1)],
-    };
 
     let mut prog = make_minimal_compute_prog(
         "delayed_phi_select_push_ssbo",
@@ -757,4 +726,3 @@ fn push_ssbo_select_with_delayed_phi_arm_stays_push_ssbo_and_asymmetric_phicopy_
         "asymmetric PhiCopy with non-root src into root-derived dst must disqualify Push-SSBO"
     );
 }
-

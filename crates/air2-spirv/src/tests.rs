@@ -3986,4 +3986,3 @@ fn unused_subgroup_builtins_do_not_require_subgroup_capabilities_in_spirv_bda() 
         "unused subgroup params must not emit GroupNonUniform capability"
     );
 }
-
