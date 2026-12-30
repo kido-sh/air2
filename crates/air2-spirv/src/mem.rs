@@ -148,6 +148,11 @@ impl<'a> FuncEmitCtx<'a> {
             }
         }
 
+        // Coalesced single-bounds-check vector/64b load for Workgroup / DynTg memory.
+        if let Some(wg_vec) = self.try_emit_wg_vec_load(ptr, ty, spv_ty, proven_align)? {
+            return Ok(wg_vec);
+        }
+
         // General byte/word-decomposed load supporting all types, sub-word, and unaligned accesses.
         self.emit_generic_load(ptr, ty, spv_ty, proven_align)
     }
@@ -293,6 +298,10 @@ impl<'a> FuncEmitCtx<'a> {
                 return Ok(());
             }
             return self.emit_generic_store(ptr, ty, val, proven_align);
+        }
+
+        if self.try_emit_wg_vec_store(ptr, ty, val, proven_align)? {
+            return Ok(());
         }
 
         self.emit_generic_store(ptr, ty, val, proven_align)
@@ -1056,6 +1065,271 @@ impl<'a> FuncEmitCtx<'a> {
             crate::spv::OP_ATOMIC_STORE,
             &[p, c_scope, c_sem, u32_val],
         );
+        push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
+        push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
+        Ok(true)
+    }
+
+    fn try_emit_wg_vec_load(
+        &mut self,
+        ptr: &SpvPtrVal,
+        ty: &LirType,
+        spv_ty: Id,
+        align: u32,
+    ) -> Result<Option<Id>, AirError> {
+        if align < 4 {
+            return Ok(None);
+        }
+        let (word_count, elem_ty_opt) = match ty {
+            LirType::Vec { elem, len }
+                if matches!(elem.as_ref(), LirType::F32 | LirType::Int { bits: 32, .. })
+                    && matches!(*len, 2..=4) =>
+            {
+                (u32::from(*len), Some(elem.as_ref()))
+            }
+            LirType::Int { bits: 64, .. } | LirType::F64 => (2u32, None),
+            _ => return Ok(None),
+        };
+        let byte_size = word_count * 4;
+        let ty_u32 = self.b.ty_u32();
+        let ptr_wg = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
+        let c0 = self.b.const_u32(0);
+
+        let (wg_var, in_bounds, word_idx, can_branchless) = match *ptr {
+            SpvPtrVal::StaticWg {
+                var_id,
+                byte_size: sz,
+                offset,
+            } => {
+                if sz < byte_size {
+                    return Ok(Some(self.b.const_null(spv_ty)));
+                }
+                let (ib, wi) = self.emit_static_bounds_and_word(offset, byte_size, sz);
+                (var_id, ib, wi, true)
+            }
+            SpvPtrVal::DynTg {
+                tg_base,
+                tg_len,
+                offset,
+            } => {
+                let Some(wg_var) = self.dyn_tg_var else {
+                    return Ok(Some(self.b.const_null(spv_ty)));
+                };
+                let (ib, wi) = self.emit_dyn_tg_bounds_and_word(tg_base, tg_len, offset, byte_size);
+                (wg_var, ib, wi, false)
+            }
+            _ => return Ok(None),
+        };
+
+        let mut words = Vec::with_capacity(word_count as usize);
+        if can_branchless {
+            let safe_base = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_SELECT,
+                &[ty_u32, safe_base, in_bounds, word_idx, c0],
+            );
+            for i in 0..word_count {
+                let idx = if i == 0 {
+                    safe_base
+                } else {
+                    let ci = self.b.const_u32(i);
+                    let s = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_I_ADD, &[ty_u32, s, safe_base, ci]);
+                    s
+                };
+                let p = self.b.alloc_id();
+                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_wg, p, wg_var, idx]);
+                let w = self.b.alloc_id();
+                push_inst(&mut self.body, OP_LOAD, &[ty_u32, w, p]);
+                words.push(w);
+            }
+        } else {
+            let ptr_fn = self.b.ty_ptr(SC_FUNCTION, ty_u32);
+            let mut vars = Vec::with_capacity(word_count as usize);
+            for _ in 0..word_count {
+                let v = self.b.alloc_id();
+                push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn, v, SC_FUNCTION]);
+                push_inst(&mut self.body, OP_STORE, &[v, c0]);
+                vars.push(v);
+            }
+            let lbl_then = self.b.alloc_id();
+            let lbl_merge = self.b.alloc_id();
+            push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+            push_inst(
+                &mut self.body,
+                OP_BRANCH_CONDITIONAL,
+                &[in_bounds, lbl_then, lbl_merge],
+            );
+            push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
+            for (i, &v) in vars.iter().enumerate() {
+                let idx = if i == 0 {
+                    word_idx
+                } else {
+                    let ci = self.b.const_u32(i as u32);
+                    let s = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_I_ADD, &[ty_u32, s, word_idx, ci]);
+                    s
+                };
+                let p = self.b.alloc_id();
+                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_wg, p, wg_var, idx]);
+                let w = self.b.alloc_id();
+                push_inst(&mut self.body, OP_LOAD, &[ty_u32, w, p]);
+                push_inst(&mut self.body, OP_STORE, &[v, w]);
+            }
+            push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
+            push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
+            for v in vars {
+                let w = self.b.alloc_id();
+                push_inst(&mut self.body, OP_LOAD, &[ty_u32, w, v]);
+                words.push(w);
+            }
+        }
+
+        let built = if let Some(elem) = elem_ty_opt {
+            let elem_spv = self.lower_type(elem)?;
+            let mut lanes = Vec::with_capacity(words.len());
+            for w in words {
+                lanes.push(self.bitcast_from_u32(elem, elem_spv, w)?);
+            }
+            let out = self.b.alloc_id();
+            let mut ops = vec![spv_ty, out];
+            ops.extend(lanes);
+            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &ops);
+            out
+        } else {
+            let ty_u64 = self.b.ty_u64();
+            let lo64 = self.b.alloc_id();
+            let hi64 = self.b.alloc_id();
+            push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, lo64, words[0]]);
+            push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, hi64, words[1]]);
+            let c32 = self.b.const_u64(32);
+            let sh = self.b.alloc_id();
+            push_inst(&mut self.body, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, sh, hi64, c32]);
+            let combined = self.b.alloc_id();
+            push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u64, combined, lo64, sh]);
+            if matches!(ty, LirType::F64) {
+                let f = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITCAST, &[spv_ty, f, combined]);
+                f
+            } else {
+                combined
+            }
+        };
+
+        if can_branchless {
+            let zero = self.b.const_null(spv_ty);
+            let out = self.b.alloc_id();
+            push_inst(&mut self.body, OP_SELECT, &[spv_ty, out, in_bounds, built, zero]);
+            Ok(Some(out))
+        } else {
+            Ok(Some(built))
+        }
+    }
+
+    fn try_emit_wg_vec_store(
+        &mut self,
+        ptr: &SpvPtrVal,
+        ty: &LirType,
+        val: Id,
+        align: u32,
+    ) -> Result<bool, AirError> {
+        if align < 4 {
+            return Ok(false);
+        }
+        let (word_count, elem_ty_opt) = match ty {
+            LirType::Vec { elem, len }
+                if matches!(elem.as_ref(), LirType::F32 | LirType::Int { bits: 32, .. })
+                    && matches!(*len, 2..=4) =>
+            {
+                (u32::from(*len), Some(elem.as_ref()))
+            }
+            LirType::Int { bits: 64, .. } | LirType::F64 => (2u32, None),
+            _ => return Ok(false),
+        };
+        let byte_size = word_count * 4;
+        let ty_u32 = self.b.ty_u32();
+        let (wg_var, in_bounds, word_idx) = match *ptr {
+            SpvPtrVal::StaticWg {
+                var_id,
+                byte_size: sz,
+                offset,
+            } => {
+                if sz < byte_size {
+                    return Ok(true);
+                }
+                let (ib, wi) = self.emit_static_bounds_and_word(offset, byte_size, sz);
+                (var_id, ib, wi)
+            }
+            SpvPtrVal::DynTg {
+                tg_base,
+                tg_len,
+                offset,
+            } => {
+                let Some(wg_var) = self.dyn_tg_var else {
+                    return Ok(true);
+                };
+                let (ib, wi) = self.emit_dyn_tg_bounds_and_word(tg_base, tg_len, offset, byte_size);
+                (wg_var, ib, wi)
+            }
+            _ => return Ok(false),
+        };
+
+        let mut words = Vec::with_capacity(word_count as usize);
+        if let Some(elem) = elem_ty_opt {
+            let elem_spv = self.lower_type(elem)?;
+            for i in 0..word_count {
+                let lane = self.b.alloc_id();
+                push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[elem_spv, lane, val, i]);
+                words.push(self.bitcast_to_u32(elem, lane)?);
+            }
+        } else {
+            let ty_u64 = self.b.ty_u64();
+            let bits64 = if matches!(ty, LirType::F64) {
+                let b64 = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITCAST, &[ty_u64, b64, val]);
+                b64
+            } else {
+                val
+            };
+            let lo = self.b.alloc_id();
+            push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, lo, bits64]);
+            let c32 = self.b.const_u64(32);
+            let hi64 = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[ty_u64, hi64, bits64, c32],
+            );
+            let hi = self.b.alloc_id();
+            push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, hi, hi64]);
+            words.push(lo);
+            words.push(hi);
+        }
+
+        let lbl_then = self.b.alloc_id();
+        let lbl_merge = self.b.alloc_id();
+        push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+        push_inst(
+            &mut self.body,
+            OP_BRANCH_CONDITIONAL,
+            &[in_bounds, lbl_then, lbl_merge],
+        );
+        push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
+        let ptr_wg = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
+        for (i, w) in words.into_iter().enumerate() {
+            let idx = if i == 0 {
+                word_idx
+            } else {
+                let ci = self.b.const_u32(i as u32);
+                let s = self.b.alloc_id();
+                push_inst(&mut self.body, OP_I_ADD, &[ty_u32, s, word_idx, ci]);
+                s
+            };
+            let p = self.b.alloc_id();
+            push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_wg, p, wg_var, idx]);
+            push_inst(&mut self.body, OP_STORE, &[p, w]);
+        }
         push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
         push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
         Ok(true)
@@ -1994,7 +2268,8 @@ impl<'a> FuncEmitCtx<'a> {
     fn ptr_byte_offset_u32(&mut self, ptr: &SpvPtrVal) -> Id {
         let ty_u32 = self.b.ty_u32();
         match *ptr {
-            SpvPtrVal::PushSsbo { offset, .. } | SpvPtrVal::Buffer { offset, .. } => {
+            SpvPtrVal::PushSsbo { offset, kind, .. } => self.push_ssbo_offset_low_u32(offset, kind),
+            SpvPtrVal::Buffer { offset, .. } => {
                 let u = self.b.alloc_id();
                 push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, u, offset]);
                 u

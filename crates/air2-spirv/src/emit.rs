@@ -21,6 +21,7 @@ use crate::guest_va::func_uses_guest_va;
 use crate::helpers::{spv_inst_def_id, HelperSpecKey};
 use crate::ops_ext::serialize_lir_const_words;
 use crate::push_ssbo::declare_push_ssbo_var;
+use crate::push_ssbo_gep::{collect_push_ssbo_gep_uses, PushSsboGepUses, PushSsboOffset};
 use crate::ray_query::{declare_accel_structs, RayQuerySlot};
 use crate::root_block::{LoadedPushRoot, LoadedVaDir, RootPushBlock};
 use crate::spv::{
@@ -46,7 +47,7 @@ pub(crate) enum SpvPtrVal {
         var_id: Id,
         read_only: bool,
         kind: PushSsboKind,
-        offset: Id,
+        offset: PushSsboOffset,
     },
     Buffer {
         base_va: Id,
@@ -173,6 +174,7 @@ pub(crate) struct FuncEmitCtx<'a> {
     /// Tracks 64-bit integer values produced by `ZExt` (is_signed=false) or `SExt` (is_signed=true)
     /// from a scalar <=32-bit integer operand so small-space GEPs can stay in pure 32-bit math.
     pub(crate) ext32_src: HashMap<LirValId, (LirValId, bool)>,
+    pub(crate) push_ssbo_gep_uses: PushSsboGepUses,
     pub(crate) ptr_map: HashMap<LirValId, SpvPtrVal>,
     pub(crate) agg_ptr_map: HashMap<(LirValId, Vec<u32>), SpvPtrVal>,
     pub(crate) tagged_ptr_sets: Vec<Vec<SpvPtrVal>>,
@@ -420,6 +422,7 @@ pub fn emit_spirv_bda_module(
         val_map: HashMap::new(),
         val_types: HashMap::new(),
         ext32_src: HashMap::new(),
+        push_ssbo_gep_uses: collect_push_ssbo_gep_uses(&entry_func.blocks, &entry_func.consts),
         ptr_map: global_val_ptrs,
         agg_ptr_map: HashMap::new(),
         tagged_ptr_sets: vec![Vec::new()],
@@ -539,7 +542,7 @@ pub fn emit_spirv_bda_module(
                                 var_id,
                                 read_only: bind.read_only,
                                 kind: bind.push_ssbo_kind,
-                                offset: c0,
+                                offset: PushSsboOffset::BytesU64(c0),
                             },
                         );
                     } else {
@@ -1089,6 +1092,14 @@ impl<'a> FuncEmitCtx<'a> {
                     self.try_emit_small_space_gep(&bp, source_elem_ty, *source_elem_size, indices)?
                 {
                     small
+                } else if let Some(push) = self.try_emit_push_ssbo_gep(
+                    *result,
+                    &bp,
+                    source_elem_ty,
+                    *source_elem_size,
+                    indices,
+                )? {
+                    push
                 } else {
                     let delta =
                         self.compute_gep_byte_delta(source_elem_ty, *source_elem_size, indices)?;
@@ -1268,7 +1279,7 @@ impl<'a> FuncEmitCtx<'a> {
                                 var_id,
                                 read_only,
                                 kind,
-                                offset,
+                                offset: PushSsboOffset::BytesU64(offset),
                             },
                         );
                     }

@@ -18,6 +18,7 @@ pub(crate) mod mem_atomic;
 pub mod ops;
 pub(crate) mod ops_ext;
 pub(crate) mod push_ssbo;
+pub(crate) mod push_ssbo_gep;
 pub(crate) mod ray_query;
 pub mod root_block;
 pub mod spv;

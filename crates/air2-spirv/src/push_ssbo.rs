@@ -10,30 +10,19 @@ use air2_core::error::AirError;
 use air2_lower::{lir_type_layout, LirAtomicSem, LirType, PushSsboKind};
 
 use crate::emit::{FuncEmitCtx, SpvPtrVal};
-use crate::mem_atomic::{atomic_cas_spirv_mem_semantics, atomic_spirv_mem_semantics};
+use crate::mem_atomic::{
+    atomic_cas_spirv_mem_semantics, atomic_spirv_mem_semantics, QuadCoalesceKey,
+};
+use crate::push_ssbo_gep::PushSsboOffset;
 use crate::spv::{
     push_inst, Id, SpvBuilder, CAP_STORAGE_BUFFER_16BIT, CAP_STORAGE_BUFFER_8BIT, DEC_BINDING,
     DEC_BLOCK, DEC_DESCRIPTOR_SET, DEC_NON_WRITABLE, DEC_OFFSET, OP_ACCESS_CHAIN, OP_ARRAY_LENGTH,
     OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_LOAD, OP_ATOMIC_STORE, OP_BITCAST, OP_BITWISE_AND,
     OP_BITWISE_OR, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
-    OP_I_ADD, OP_I_EQUAL, OP_I_NOT_EQUAL, OP_I_SUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_NOT,
-    OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE,
-    OP_U_CONVERT, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL, SCOPE_DEVICE, SC_STORAGE_BUFFER,
+    OP_I_ADD, OP_I_EQUAL, OP_I_NOT_EQUAL, OP_LABEL, OP_LOAD, OP_NOT, OP_SELECT, OP_SELECTION_MERGE,
+    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_U_CONVERT, OP_U_LESS_THAN,
+    SCOPE_DEVICE, SC_STORAGE_BUFFER,
 };
-
-/// OOB sentinels whose `idx * stride` stays below 4 GiB and exceeds every valid Push-SSBO range
-/// (`VkPhysicalDeviceLimits::maxStorageBufferRange <= UINT32_MAX`).
-const OOB_SENTINEL_U32_IDX: u32 = 0x3FFF_FFFF;
-const OOB_SENTINEL_16B_IDX: u32 = 0x7FFF_FFFF;
-const OOB_SENTINEL_U8_IDX: u32 = 0xFFFF_FFFF;
-
-fn push_ssbo_shift_and_sentinel(kind: PushSsboKind) -> (u64, u32) {
-    match kind {
-        PushSsboKind::F16 | PushSsboKind::U16 => (1u64, OOB_SENTINEL_16B_IDX),
-        PushSsboKind::U8 => (0u64, OOB_SENTINEL_U8_IDX),
-        PushSsboKind::U32 | PushSsboKind::ByteInU32 => (2u64, OOB_SENTINEL_U32_IDX),
-    }
-}
 
 /// Declare a Set 0 `StorageBuffer` runtime-array variable for a `PUSH_SSBO` slot.
 pub(crate) fn declare_push_ssbo_var(
@@ -75,127 +64,6 @@ pub(crate) fn declare_push_ssbo_var(
 }
 
 impl<'a> FuncEmitCtx<'a> {
-    /// Compute a branchless, wrap-safe element index (`u32`) into a Push-SSBO runtime array.
-    /// Rejects negative signed GEP offsets and >= 4 GiB byte offsets before 32-bit element
-    /// indexing so `idx * stride` in Mesa NIR cannot wrap back to offset 0.
-    fn emit_push_ssbo_elem_idx(
-        &mut self,
-        offset_u64: Id,
-        kind: PushSsboKind,
-        extra_elems: u32,
-    ) -> Id {
-        let (shift, sentinel) = push_ssbo_shift_and_sentinel(kind);
-        let Some(max_base_idx) = sentinel.checked_sub(extra_elems).map(u64::from) else {
-            return self.b.const_u32(sentinel);
-        };
-        if let Some(off) = self.b.lookup_const_u64(offset_u64) {
-            let base_idx = off >> shift;
-            if base_idx <= max_base_idx {
-                return self.b.const_u32((base_idx as u32) + extra_elems);
-            }
-            return self.b.const_u32(sentinel);
-        }
-        let ty_u64 = self.b.ty_u64();
-        let ty_u32 = self.b.ty_u32();
-        let ty_bool = self.b.ty_bool();
-        let idx64 = if shift == 0 {
-            offset_u64
-        } else {
-            let c_shift = self.b.const_u64(shift);
-            let shifted = self.b.alloc_id();
-            push_inst(
-                &mut self.body,
-                OP_SHIFT_RIGHT_LOGICAL,
-                &[ty_u64, shifted, offset_u64, c_shift],
-            );
-            shifted
-        };
-        let c_max = self.b.const_u64(max_base_idx);
-        let fits = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_U_LESS_THAN_EQUAL,
-            &[ty_bool, fits, idx64, c_max],
-        );
-        let base32 = self.b.alloc_id();
-        push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, base32, idx64]);
-        let idx32 = if extra_elems == 0 {
-            base32
-        } else {
-            let c_extra = self.b.const_u32(extra_elems);
-            let sum = self.b.alloc_id();
-            push_inst(&mut self.body, OP_I_ADD, &[ty_u32, sum, base32, c_extra]);
-            sum
-        };
-        let c_oob = self.b.const_u32(sentinel);
-        let safe_idx = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_SELECT,
-            &[ty_u32, safe_idx, fits, idx32, c_oob],
-        );
-        safe_idx
-    }
-
-    /// Compute `(fits_opt, safe_base_idx32)` once for a contiguous `count`-element Push-SSBO load.
-    /// Contiguous `safe_base + 0..count-1` access chains allow Mesa NIR to vectorize loads into
-    /// wide 64-bit/128-bit global loads while staying safe under `robustBufferAccess2`.
-    fn emit_push_ssbo_vec_load_base(
-        &mut self,
-        offset_u64: Id,
-        kind: PushSsboKind,
-        count: u32,
-    ) -> (Option<Id>, Id) {
-        let (shift, sentinel) = push_ssbo_shift_and_sentinel(kind);
-        let Some(max_base_idx) = sentinel.checked_sub(count.saturating_sub(1)).map(u64::from)
-        else {
-            return (Some(self.b.const_bool(false)), self.b.const_u32(0));
-        };
-        let fallback_base = sentinel.saturating_sub(count);
-        if let Some(off) = self.b.lookup_const_u64(offset_u64) {
-            let base_idx = off >> shift;
-            if base_idx <= max_base_idx {
-                return (None, self.b.const_u32(base_idx as u32));
-            }
-            return (
-                Some(self.b.const_bool(false)),
-                self.b.const_u32(fallback_base),
-            );
-        }
-        let ty_u64 = self.b.ty_u64();
-        let ty_u32 = self.b.ty_u32();
-        let ty_bool = self.b.ty_bool();
-        let idx64 = if shift == 0 {
-            offset_u64
-        } else {
-            let c_shift = self.b.const_u64(shift);
-            let shifted = self.b.alloc_id();
-            push_inst(
-                &mut self.body,
-                OP_SHIFT_RIGHT_LOGICAL,
-                &[ty_u64, shifted, offset_u64, c_shift],
-            );
-            shifted
-        };
-        let c_max = self.b.const_u64(max_base_idx);
-        let fits = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_U_LESS_THAN_EQUAL,
-            &[ty_bool, fits, idx64, c_max],
-        );
-        let idx32 = self.b.alloc_id();
-        push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, idx32, idx64]);
-        let c_oob = self.b.const_u32(fallback_base);
-        let safe_base = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_SELECT,
-            &[ty_u32, safe_base, fits, idx32, c_oob],
-        );
-        (Some(fits), safe_base)
-    }
-
     fn emit_push_ssbo_ptr_indexed(
         &mut self,
         var_id: Id,
@@ -235,10 +103,10 @@ impl<'a> FuncEmitCtx<'a> {
         &mut self,
         var_id: Id,
         kind: PushSsboKind,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         extra_elems: u32,
     ) -> (Id, Id) {
-        let idx = self.emit_push_ssbo_elem_idx(offset_u64, kind, extra_elems);
+        let idx = self.emit_push_ssbo_elem_idx(offset, kind, extra_elems);
         self.emit_push_ssbo_ptr_indexed(var_id, kind, idx, 0)
     }
 
@@ -259,7 +127,7 @@ impl<'a> FuncEmitCtx<'a> {
         &mut self,
         var_id: Id,
         kind: PushSsboKind,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
         spv_ty: Id,
         atomic: bool,
@@ -272,7 +140,7 @@ impl<'a> FuncEmitCtx<'a> {
                     "unsupported Push-SSBO atomic load width {byte_size}B"
                 )));
             }
-            let (ptr, ty_u32) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset_u64, 0);
+            let (ptr, ty_u32) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset, 0);
             let c_scope = self.b.const_u32(SCOPE_DEVICE);
             let c_sem = self
                 .b
@@ -287,34 +155,34 @@ impl<'a> FuncEmitCtx<'a> {
         }
 
         match kind {
-            PushSsboKind::F16 => self.emit_push_ssbo_f16_load(var_id, offset_u64, ty, spv_ty),
-            PushSsboKind::U16 => self.emit_push_ssbo_u16_load(var_id, offset_u64, ty, spv_ty),
-            PushSsboKind::U8 => self.emit_push_ssbo_u8_load(var_id, offset_u64, ty),
+            PushSsboKind::F16 => self.emit_push_ssbo_f16_load(var_id, offset, ty, spv_ty),
+            PushSsboKind::U16 => self.emit_push_ssbo_u16_load(var_id, offset, ty, spv_ty),
+            PushSsboKind::U8 => self.emit_push_ssbo_u8_load(var_id, offset, ty),
             PushSsboKind::ByteInU32 => {
-                self.emit_push_ssbo_byte_in_u32_load(var_id, offset_u64, ty, spv_ty)
+                self.emit_push_ssbo_byte_in_u32_load(var_id, offset, ty, spv_ty)
             }
-            PushSsboKind::U32 => self.emit_push_ssbo_u32_load(var_id, offset_u64, ty, spv_ty),
+            PushSsboKind::U32 => self.emit_push_ssbo_u32_load(var_id, offset, ty, spv_ty),
         }
     }
 
     fn emit_push_ssbo_f16_load(
         &mut self,
         var_id: Id,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
         spv_ty: Id,
     ) -> Result<Id, AirError> {
         match ty {
             LirType::F16 => {
                 let (ptr, ty_f16) =
-                    self.emit_push_ssbo_ptr(var_id, PushSsboKind::F16, offset_u64, 0);
+                    self.emit_push_ssbo_ptr(var_id, PushSsboKind::F16, offset, 0);
                 let v = self.b.alloc_id();
                 push_inst(&mut self.body, OP_LOAD, &[ty_f16, v, ptr]);
                 Ok(v)
             }
             LirType::Vec { elem, len } if matches!(elem.as_ref(), LirType::F16) => {
                 let (fits_opt, safe_base) = self.emit_push_ssbo_vec_load_base(
-                    offset_u64,
+                    offset,
                     PushSsboKind::F16,
                     u32::from(*len),
                 );
@@ -341,21 +209,21 @@ impl<'a> FuncEmitCtx<'a> {
     fn emit_push_ssbo_u16_load(
         &mut self,
         var_id: Id,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
         spv_ty: Id,
     ) -> Result<Id, AirError> {
         match ty {
             LirType::Int { bits: 16, .. } => {
                 let (ptr, ty_u16) =
-                    self.emit_push_ssbo_ptr(var_id, PushSsboKind::U16, offset_u64, 0);
+                    self.emit_push_ssbo_ptr(var_id, PushSsboKind::U16, offset, 0);
                 let v = self.b.alloc_id();
                 push_inst(&mut self.body, OP_LOAD, &[ty_u16, v, ptr]);
                 Ok(v)
             }
             LirType::Vec { elem, len } if matches!(elem.as_ref(), LirType::Int { bits: 16, .. }) => {
                 let (fits_opt, safe_base) = self.emit_push_ssbo_vec_load_base(
-                    offset_u64,
+                    offset,
                     PushSsboKind::U16,
                     u32::from(*len),
                 );
@@ -382,10 +250,10 @@ impl<'a> FuncEmitCtx<'a> {
     fn emit_push_ssbo_u8_load(
         &mut self,
         var_id: Id,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
     ) -> Result<Id, AirError> {
-        let (ptr, ty_u8) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U8, offset_u64, 0);
+        let (ptr, ty_u8) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U8, offset, 0);
         let b = self.b.alloc_id();
         push_inst(&mut self.body, OP_LOAD, &[ty_u8, b, ptr]);
         match ty {
@@ -567,21 +435,20 @@ impl<'a> FuncEmitCtx<'a> {
     fn emit_push_ssbo_byte_in_u32_load(
         &mut self,
         var_id: Id,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
         spv_ty: Id,
     ) -> Result<Id, AirError> {
         if !Self::is_subword_byte_in_u32_type(ty) {
-            return self.emit_push_ssbo_u32_load(var_id, offset_u64, ty, spv_ty);
+            return self.emit_push_ssbo_u32_load(var_id, offset, ty, spv_ty);
         }
         let ty_u32 = self.b.ty_u32();
-        let (ptr, _) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::ByteInU32, offset_u64, 0);
+        let (ptr, _) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::ByteInU32, offset, 0);
         let word = self.b.alloc_id();
         push_inst(&mut self.body, OP_LOAD, &[ty_u32, word, ptr]);
         match ty {
             LirType::Int { bits: 8, .. } | LirType::Bool => {
-                let off32 = self.b.alloc_id();
-                push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, off32, offset_u64]);
+                let off32 = self.push_ssbo_offset_low_u32(offset, PushSsboKind::ByteInU32);
                 let c3 = self.b.const_u32(3);
                 let lane = self.b.alloc_id();
                 push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, lane, off32, c3]);
@@ -616,8 +483,7 @@ impl<'a> FuncEmitCtx<'a> {
                 }
             }
             LirType::Int { bits: 16, .. } | LirType::F16 => {
-                let off32 = self.b.alloc_id();
-                push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, off32, offset_u64]);
+                let off32 = self.push_ssbo_offset_low_u32(offset, PushSsboKind::ByteInU32);
                 let c2 = self.b.const_u32(2);
                 let c3 = self.b.const_u32(3);
                 let half_byte = self.b.alloc_id();
@@ -653,8 +519,7 @@ impl<'a> FuncEmitCtx<'a> {
                 }
             }
             LirType::Vec { elem, len: 2 } if matches!(elem.as_ref(), LirType::Int { bits: 8, .. }) => {
-                let off32 = self.b.alloc_id();
-                push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, off32, offset_u64]);
+                let off32 = self.push_ssbo_offset_low_u32(offset, PushSsboKind::ByteInU32);
                 let c2 = self.b.const_u32(2);
                 let c3 = self.b.const_u32(3);
                 let c8 = self.b.const_u32(8);
@@ -702,21 +567,21 @@ impl<'a> FuncEmitCtx<'a> {
     fn emit_push_ssbo_u32_load(
         &mut self,
         var_id: Id,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
         spv_ty: Id,
     ) -> Result<Id, AirError> {
         match ty {
             LirType::Int { bits: 32, .. } | LirType::F32 => {
                 let (ptr, ty_u32) =
-                    self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset_u64, 0);
+                    self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset, 0);
                 let w = self.b.alloc_id();
                 push_inst(&mut self.body, OP_LOAD, &[ty_u32, w, ptr]);
                 self.bitcast_from_u32(ty, spv_ty, w)
             }
             LirType::Int { bits: 64, .. } | LirType::F64 => {
                 let (fits_opt, safe_base) =
-                    self.emit_push_ssbo_vec_load_base(offset_u64, PushSsboKind::U32, 2);
+                    self.emit_push_ssbo_vec_load_base(offset, PushSsboKind::U32, 2);
                 let (p0, ty_u32) =
                     self.emit_push_ssbo_ptr_indexed(var_id, PushSsboKind::U32, safe_base, 0);
                 let (p1, _) =
@@ -751,7 +616,7 @@ impl<'a> FuncEmitCtx<'a> {
             LirType::Vec { elem, len } => {
                 if matches!(elem.as_ref(), LirType::Int { bits: 8, .. }) && *len == 4 {
                     let (ptr, ty_u32) =
-                        self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset_u64, 0);
+                        self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset, 0);
                     let w = self.b.alloc_id();
                     push_inst(&mut self.body, OP_LOAD, &[ty_u32, w, ptr]);
                     return Ok(self.unpack_u32_to_v4i8(w, spv_ty));
@@ -760,7 +625,7 @@ impl<'a> FuncEmitCtx<'a> {
                     && *len == 2
                 {
                     let (ptr, ty_u32) =
-                        self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset_u64, 0);
+                        self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset, 0);
                     let w = self.b.alloc_id();
                     push_inst(&mut self.body, OP_LOAD, &[ty_u32, w, ptr]);
                     let (l0, l1) = self.unpack_u32_to_2x16(w, elem)?;
@@ -772,7 +637,7 @@ impl<'a> FuncEmitCtx<'a> {
                     && *len == 4
                 {
                     let (fits_opt, safe_base) =
-                        self.emit_push_ssbo_vec_load_base(offset_u64, PushSsboKind::U32, 2);
+                        self.emit_push_ssbo_vec_load_base(offset, PushSsboKind::U32, 2);
                     let (p0, ty_u32) =
                         self.emit_push_ssbo_ptr_indexed(var_id, PushSsboKind::U32, safe_base, 0);
                     let (p1, _) =
@@ -793,7 +658,7 @@ impl<'a> FuncEmitCtx<'a> {
                 }
                 if matches!(elem.as_ref(), LirType::Int { bits: 32, .. } | LirType::F32) {
                     let (fits_opt, safe_base) = self.emit_push_ssbo_vec_load_base(
-                        offset_u64,
+                        offset,
                         PushSsboKind::U32,
                         u32::from(*len),
                     );
@@ -820,7 +685,7 @@ impl<'a> FuncEmitCtx<'a> {
                 let elem_spv = self.lower_type(elem)?;
                 let mut lanes = Vec::with_capacity(*len as usize);
                 for i in 0..u32::from(*len) {
-                    let off_i = self.emit_add_u64_const(offset_u64, u64::from(i * es));
+                    let off_i = self.emit_push_ssbo_add_const(offset, PushSsboKind::U32, u64::from(i * es));
                     lanes.push(self.emit_push_ssbo_u32_load(var_id, off_i, elem, elem_spv)?);
                 }
                 let out = self.b.alloc_id();
@@ -834,7 +699,11 @@ impl<'a> FuncEmitCtx<'a> {
                 let elem_spv = self.lower_type(elem)?;
                 let mut elems = Vec::with_capacity(*len as usize);
                 for i in 0..*len {
-                    let off_i = self.emit_add_u64_const(offset_u64, u64::from(i) * u64::from(es));
+                    let off_i = self.emit_push_ssbo_add_const(
+                        offset,
+                        PushSsboKind::U32,
+                        u64::from(i) * u64::from(es),
+                    );
                     elems.push(self.emit_push_ssbo_u32_load(var_id, off_i, elem, elem_spv)?);
                 }
                 let out = self.b.alloc_id();
@@ -855,7 +724,7 @@ impl<'a> FuncEmitCtx<'a> {
                         }
                     }
                     let fspv = self.lower_type(fty)?;
-                    let off_i = self.emit_add_u64_const(offset_u64, u64::from(off));
+                    let off_i = self.emit_push_ssbo_add_const(offset, PushSsboKind::U32, u64::from(off));
                     fvals.push(self.emit_push_ssbo_u32_load(var_id, off_i, fty, fspv)?);
                     off += fsz;
                 }
@@ -878,7 +747,7 @@ impl<'a> FuncEmitCtx<'a> {
         var_id: Id,
         read_only: bool,
         kind: PushSsboKind,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
         val: Id,
         atomic: bool,
@@ -895,7 +764,7 @@ impl<'a> FuncEmitCtx<'a> {
                 )));
             }
             let u32_val = self.bitcast_to_u32(ty, val)?;
-            let (ptr, _) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset_u64, 0);
+            let (ptr, _) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset, 0);
             let c_scope = self.b.const_u32(SCOPE_DEVICE);
             let c_sem = self
                 .b
@@ -909,10 +778,10 @@ impl<'a> FuncEmitCtx<'a> {
         }
 
         if kind == PushSsboKind::U8 {
-            return self.emit_push_ssbo_u8_store(var_id, offset_u64, ty, val);
+            return self.emit_push_ssbo_u8_store(var_id, offset, ty, val);
         }
         if kind == PushSsboKind::ByteInU32 {
-            return self.emit_push_ssbo_byte_in_u32_store(var_id, offset_u64, ty, val);
+            return self.emit_push_ssbo_byte_in_u32_store(var_id, offset, ty, val);
         }
 
         // Guard multi-element stores (u64/f64/vectors/aggregates) upfront via OpArrayLength
@@ -925,7 +794,7 @@ impl<'a> FuncEmitCtx<'a> {
         let elem_count = byte_size.div_ceil(elem_stride);
         if elem_count > 1 {
             let (in_bounds, base_idx32) =
-                self.emit_push_ssbo_span_check(var_id, kind, offset_u64, u64::from(elem_count));
+                self.emit_push_ssbo_span_check(var_id, kind, offset, u64::from(elem_count));
             let lbl_then = self.b.alloc_id();
             let lbl_merge = self.b.alloc_id();
             push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
@@ -949,7 +818,7 @@ impl<'a> FuncEmitCtx<'a> {
             return Ok(());
         }
 
-        let idx32 = self.emit_push_ssbo_elem_idx(offset_u64, kind, 0);
+        let idx32 = self.emit_push_ssbo_elem_idx(offset, kind, 0);
         match kind {
             PushSsboKind::F16 => self.emit_push_ssbo_f16_store_indexed(var_id, idx32, 0, ty, val),
             PushSsboKind::U16 => self.emit_push_ssbo_u16_store_indexed(var_id, idx32, 0, ty, val),
@@ -960,11 +829,11 @@ impl<'a> FuncEmitCtx<'a> {
     fn emit_push_ssbo_u8_store(
         &mut self,
         var_id: Id,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
         val: Id,
     ) -> Result<(), AirError> {
-        let (ptr, ty_u8) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U8, offset_u64, 0);
+        let (ptr, ty_u8) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U8, offset, 0);
         let b8 = match ty {
             LirType::Int { bits: 8, .. } => val,
             LirType::Bool => {
@@ -1021,7 +890,7 @@ impl<'a> FuncEmitCtx<'a> {
     fn emit_push_ssbo_byte_in_u32_store(
         &mut self,
         var_id: Id,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
         val: Id,
     ) -> Result<(), AirError> {
@@ -1030,7 +899,7 @@ impl<'a> FuncEmitCtx<'a> {
                 var_id,
                 false,
                 PushSsboKind::U32,
-                offset_u64,
+                offset,
                 ty,
                 val,
                 false,
@@ -1038,7 +907,7 @@ impl<'a> FuncEmitCtx<'a> {
             );
         }
         let ty_u32 = self.b.ty_u32();
-        let word_idx = self.emit_push_ssbo_elem_idx(offset_u64, PushSsboKind::ByteInU32, 0);
+        let word_idx = self.emit_push_ssbo_elem_idx(offset, PushSsboKind::ByteInU32, 0);
         let (ptr, _) =
             self.emit_push_ssbo_ptr_indexed(var_id, PushSsboKind::ByteInU32, word_idx, 0);
         match ty {
@@ -1059,8 +928,7 @@ impl<'a> FuncEmitCtx<'a> {
                     push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, m, val, c_ff]);
                     m
                 };
-                let off32 = self.b.alloc_id();
-                push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, off32, offset_u64]);
+                let off32 = self.push_ssbo_offset_low_u32(offset, PushSsboKind::ByteInU32);
                 let c3 = self.b.const_u32(3);
                 let c_ff = self.b.const_u32(0xFF);
                 let lane = self.b.alloc_id();
@@ -1087,8 +955,7 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_NOT, &[ty_u32, inv_mask, mask]);
                 if self.can_coalesce_subgroup_u8_stores() {
                     self.emit_quad_coalesced_u8_store(
-                        word_idx,
-                        None,
+                        QuadCoalesceKey::WordIdx30(word_idx),
                         mask,
                         ins,
                         |this, cluster_val| {
@@ -1155,8 +1022,7 @@ impl<'a> FuncEmitCtx<'a> {
                         )));
                     }
                 };
-                let off32 = self.b.alloc_id();
-                push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, off32, offset_u64]);
+                let off32 = self.push_ssbo_offset_low_u32(offset, PushSsboKind::ByteInU32);
                 let c2 = self.b.const_u32(2);
                 let c3 = self.b.const_u32(3);
                 let half_byte = self.b.alloc_id();
@@ -1188,72 +1054,6 @@ impl<'a> FuncEmitCtx<'a> {
                 "unsupported ByteInU32 Push-SSBO store type {ty:?}"
             ))),
         }
-    }
-
-    fn emit_push_ssbo_span_check(
-        &mut self,
-        var_id: Id,
-        kind: PushSsboKind,
-        offset_u64: Id,
-        elem_count: u64,
-    ) -> (Id, Id) {
-        let ty_u32 = self.b.ty_u32();
-        let ty_u64 = self.b.ty_u64();
-        let ty_bool = self.b.ty_bool();
-        let (shift, _) = push_ssbo_shift_and_sentinel(kind);
-        let (elem_idx64, base_idx32) = if let Some(off) = self.b.lookup_const_u64(offset_u64) {
-            let e64 = off >> shift;
-            (self.b.const_u64(e64), self.b.const_u32(e64 as u32))
-        } else {
-            let c_shift = self.b.const_u64(shift);
-            let e64 = self.b.alloc_id();
-            push_inst(
-                &mut self.body,
-                OP_SHIFT_RIGHT_LOGICAL,
-                &[ty_u64, e64, offset_u64, c_shift],
-            );
-            let e32 = self.b.alloc_id();
-            push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, e32, e64]);
-            (e64, e32)
-        };
-        let arr_len32 = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_ARRAY_LENGTH,
-            &[ty_u32, arr_len32, var_id, 0],
-        );
-        let arr_len64 = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_U_CONVERT,
-            &[ty_u64, arr_len64, arr_len32],
-        );
-        let c_cnt = self.b.const_u64(elem_count);
-        let ok_len = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_U_LESS_THAN_EQUAL,
-            &[ty_bool, ok_len, c_cnt, arr_len64],
-        );
-        let max_idx = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_I_SUB,
-            &[ty_u64, max_idx, arr_len64, c_cnt],
-        );
-        let ok_idx = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_U_LESS_THAN_EQUAL,
-            &[ty_bool, ok_idx, elem_idx64, max_idx],
-        );
-        let both = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_LOGICAL_AND,
-            &[ty_bool, both, ok_len, ok_idx],
-        );
-        (both, base_idx32)
     }
 
     fn emit_push_ssbo_f16_store_indexed(
@@ -1531,7 +1331,7 @@ impl<'a> FuncEmitCtx<'a> {
         &mut self,
         var_id: Id,
         read_only: bool,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         ty: &LirType,
         spv_ty: Id,
         op: AtomicRmwOp,
@@ -1543,7 +1343,7 @@ impl<'a> FuncEmitCtx<'a> {
         }
         let is_float = matches!(ty, LirType::F32);
         let u32_val = self.bitcast_to_u32(ty, val)?;
-        let (ptr, _) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset_u64, 0);
+        let (ptr, _) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset, 0);
         let spv_sem = atomic_spirv_mem_semantics(sem, false, true, true);
         let old = if is_float && op != AtomicRmwOp::Xchg {
             self.emit_float_atomic_cas_loop(ptr, op, val, SCOPE_DEVICE, sem)?
@@ -1558,7 +1358,7 @@ impl<'a> FuncEmitCtx<'a> {
         &mut self,
         var_id: Id,
         read_only: bool,
-        offset_u64: Id,
+        offset: PushSsboOffset,
         expected_ptr: &SpvPtrVal,
         ty: &LirType,
         desired: Id,
@@ -1572,7 +1372,7 @@ impl<'a> FuncEmitCtx<'a> {
         let exp_val = self.emit_load(expected_ptr, ty, 4, 4, false, LirAtomicSem::RELAXED)?;
         let exp_u32 = self.bitcast_to_u32(ty, exp_val)?;
         let des_u32 = self.bitcast_to_u32(ty, desired)?;
-        let (ptr, _) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset_u64, 0);
+        let (ptr, _) = self.emit_push_ssbo_ptr(var_id, PushSsboKind::U32, offset, 0);
         let c_scope = self.b.const_u32(SCOPE_DEVICE);
         let (eq_sem, neq_sem) = atomic_cas_spirv_mem_semantics(succ_sem, fail_sem, false);
         let c_sem_eq = self.b.const_u32(eq_sem);
@@ -1606,12 +1406,31 @@ impl<'a> FuncEmitCtx<'a> {
         Ok(rc)
     }
 
-    fn emit_add_u64_const(&mut self, base: Id, delta: u64) -> Id {
+    fn emit_push_ssbo_add_const(
+        &mut self,
+        offset: PushSsboOffset,
+        kind: PushSsboKind,
+        delta: u64,
+    ) -> PushSsboOffset {
         if delta == 0 {
-            return base;
+            return offset;
         }
-        let c = self.b.const_u64(delta);
-        self.emit_add_u64(base, c)
+        match offset {
+            PushSsboOffset::SatBytesU32(b) if delta <= u64::from(u32::MAX) => {
+                let c = self.b.const_u32(delta as u32);
+                PushSsboOffset::SatBytesU32(self.emit_sat_add_u32_u32(b, c))
+            }
+            PushSsboOffset::SatElemsU32(_) if delta <= u64::from(u32::MAX) => {
+                let b = self.push_ssbo_offset_to_sat_bytes_u32(offset, kind);
+                let c = self.b.const_u32(delta as u32);
+                PushSsboOffset::SatBytesU32(self.emit_sat_add_u32_u32(b, c))
+            }
+            _ => {
+                let base64 = self.push_ssbo_offset_to_u64(offset, kind);
+                let c = self.b.const_u64(delta);
+                PushSsboOffset::BytesU64(self.emit_add_u64(base64, c))
+            }
+        }
     }
 
     /// Identify pointer `Phi` nodes whose incoming values all derive from a single

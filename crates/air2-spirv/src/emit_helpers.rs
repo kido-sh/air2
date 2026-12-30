@@ -45,8 +45,7 @@ impl<'a> FuncEmitCtx<'a> {
                     ..
                 },
             ) if vt == vf => {
-                let off = self.b.alloc_id();
-                push_inst(&mut self.body, OP_SELECT, &[ty_u64, off, cond, ot, of]);
+                let off = self.emit_push_ssbo_offset_select(cond, kt, ot, of);
                 Ok(SpvPtrVal::PushSsbo {
                     var_id: vt,
                     read_only: rt,
@@ -645,7 +644,7 @@ impl<'a> FuncEmitCtx<'a> {
         Ok(id)
     }
 
-    fn cached_struct_field_offset(
+    pub(crate) fn cached_struct_field_offset(
         &mut self,
         fields: &Arc<[LirType]>,
         packed: bool,
@@ -750,7 +749,7 @@ impl<'a> FuncEmitCtx<'a> {
         }
     }
 
-    fn const_i64_val(&self, vid: LirValId) -> Option<i64> {
+    pub(crate) fn const_i64_val(&self, vid: LirValId) -> Option<i64> {
         let (_, c) = self.func.consts.get(&vid)?;
         match c {
             LirConst::Int { bits, value } => match *bits {
@@ -834,7 +833,7 @@ impl<'a> FuncEmitCtx<'a> {
         }
     }
 
-    fn resolve_gep_idx_u32(&self, idx_val: LirValId) -> Option<(LirValId, bool)> {
+    pub(crate) fn resolve_gep_idx_u32(&self, idx_val: LirValId) -> Option<(LirValId, bool)> {
         let (src, is_signed) = match self.ext32_src.get(&idx_val) {
             Some(&(src, is_signed)) if self.val_dominates_current(src) => (src, is_signed),
             Some(_) => return None,
@@ -1123,12 +1122,17 @@ impl<'a> FuncEmitCtx<'a> {
                 read_only,
                 kind,
                 offset,
-            } => SpvPtrVal::PushSsbo {
-                var_id,
-                read_only,
-                kind,
-                offset: self.emit_add_u64(offset, delta_u64),
-            },
+            } => {
+                let off64 = self.push_ssbo_offset_to_u64(offset, kind);
+                SpvPtrVal::PushSsbo {
+                    var_id,
+                    read_only,
+                    kind,
+                    offset: crate::push_ssbo_gep::PushSsboOffset::BytesU64(
+                        self.emit_add_u64(off64, delta_u64),
+                    ),
+                }
+            }
             SpvPtrVal::Buffer {
                 base_va,
                 byte_len,
@@ -1495,7 +1499,12 @@ impl<'a> FuncEmitCtx<'a> {
                 let idx = self.register_tagged_candidate(p);
                 (self.b.const_u32(idx), offset)
             }
-            SpvPtrVal::Buffer { offset, .. } | SpvPtrVal::PushSsbo { offset, .. } => {
+            SpvPtrVal::PushSsbo { offset, kind, .. } => {
+                let idx = self.register_tagged_candidate(p);
+                let sat = self.push_ssbo_offset_to_sat_bytes_u32(offset, kind);
+                (self.b.const_u32(idx), sat)
+            }
+            SpvPtrVal::Buffer { offset, .. } => {
                 let idx = self.register_tagged_candidate(p);
                 let ty_u32 = self.b.ty_u32();
                 let ty_bool = self.b.ty_bool();

@@ -17,6 +17,7 @@ use air2_lower::{
 use crate::emit::{FuncEmitCtx, PhiSlot, SpvPtrVal};
 use crate::graphics::StageOutputPlan;
 use crate::guest_va::func_uses_guest_va;
+use crate::push_ssbo_gep::{collect_push_ssbo_gep_uses, PushSsboOffset};
 use crate::root_block::{LoadedPushRoot, RootPushBlock};
 use crate::spv::{
     push_inst, Id, SpvBuilder, OP_FUNCTION, OP_FUNCTION_CALL, OP_FUNCTION_END,
@@ -116,6 +117,7 @@ impl<'a> FuncEmitCtx<'a> {
             val_map,
             val_types,
             ext32_src: HashMap::new(),
+            push_ssbo_gep_uses: collect_push_ssbo_gep_uses(&func.blocks, &func.consts),
             ptr_map,
             agg_ptr_map: HashMap::new(),
             tagged_ptr_sets: vec![Vec::new()],
@@ -338,10 +340,10 @@ impl<'a> FuncEmitCtx<'a> {
                     let sv = self.eval_val(src)?;
                     pending.push(Pending::Val(var_id, sv));
                 }
-                PhiSlot::PushSsboPtr { v_off, .. } => {
+                PhiSlot::PushSsboPtr { v_off, kind, .. } => {
                     let p = self.resolve_ptr_val(src)?;
                     let off = if let SpvPtrVal::PushSsbo { offset, .. } = p {
-                        offset
+                        self.push_ssbo_offset_to_u64(offset, kind)
                     } else {
                         self.b.const_u64(0)
                     };
@@ -530,7 +532,8 @@ impl<'a> FuncEmitCtx<'a> {
                             read_only,
                             kind,
                         });
-                        call_args.push(offset);
+                        let off64 = self.push_ssbo_offset_to_u64(offset, kind);
+                        call_args.push(off64);
                     }
                     SpvPtrVal::Buffer {
                         base_va,
@@ -712,7 +715,7 @@ impl<'a> FuncEmitCtx<'a> {
                             var_id,
                             read_only,
                             kind,
-                            offset: off,
+                            offset: PushSsboOffset::BytesU64(off),
                         },
                     );
                 }

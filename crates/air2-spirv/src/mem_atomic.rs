@@ -84,6 +84,15 @@ pub(crate) fn atomic_cas_spirv_mem_semantics(
     (eq_sem, neq_sem)
 }
 
+/// Key identifying the 32-bit destination word for 4-lane subgroup quad-coalesced byte stores.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum QuadCoalesceKey {
+    /// 30-bit Push-SSBO word index (`<= 0x3FFF_FFFF`, bit 31 always clear).
+    WordIdx30(Id),
+    /// 64-bit physical device address split into `(lo32, hi32)`.
+    Addr64(Id, Id),
+}
+
 impl<'a> FuncEmitCtx<'a> {
     pub(crate) fn emit_atomic_rmw(
         &mut self,
@@ -636,8 +645,7 @@ impl<'a> FuncEmitCtx<'a> {
     /// lanes in the 4-lane quad are active and write a bijection onto bytes 0..3 of the same word.
     pub(crate) fn emit_subgroup_coalesce_u8_word(
         &mut self,
-        key_lo: Id,
-        key_hi: Option<Id>,
+        key: QuadCoalesceKey,
         mask: Id,
         ins: Id,
     ) -> (Id, Id, Id) {
@@ -736,35 +744,62 @@ impl<'a> FuncEmitCtx<'a> {
         let cluster_val = self.b.alloc_id();
         push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, cluster_val, v1, v_x2]);
 
-        let lo_x1 = self.emit_shfl_xor_u32(key_lo, 1);
-        let lo_d1 = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_XOR, &[ty_u32, lo_d1, key_lo, lo_x1]);
-        let lo_x2 = self.emit_shfl_xor_u32(key_lo, 2);
-        let lo_d2 = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_XOR, &[ty_u32, lo_d2, key_lo, lo_x2]);
-        let d_lo = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, d_lo, lo_d1, lo_d2]);
+        let same_key = match key {
+            QuadCoalesceKey::WordIdx30(key_lo) => {
+                // For 30-bit Push-SSBO word indices (bit 31 always 0), encode pair equality
+                // in bit 31 so all-4 quad equality completes in 2 shuffles instead of 3.
+                let lo_x1 = self.emit_shfl_xor_u32(key_lo, 1);
+                let pair_eq = self.b.alloc_id();
+                push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, pair_eq, key_lo, lo_x1]);
+                let c_msb = self.b.const_u32(0x8000_0000);
+                let bad_key = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, bad_key, key_lo, c_msb]);
+                let tagged = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_SELECT,
+                    &[ty_u32, tagged, pair_eq, key_lo, bad_key],
+                );
+                let tag_x2 = self.emit_shfl_xor_u32(tagged, 2);
+                let cross_eq = self.b.alloc_id();
+                push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, cross_eq, tagged, tag_x2]);
+                let both = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_LOGICAL_AND,
+                    &[ty_bool, both, pair_eq, cross_eq],
+                );
+                both
+            }
+            QuadCoalesceKey::Addr64(key_lo, kh) => {
+                let lo_x1 = self.emit_shfl_xor_u32(key_lo, 1);
+                let lo_d1 = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITWISE_XOR, &[ty_u32, lo_d1, key_lo, lo_x1]);
+                let lo_x2 = self.emit_shfl_xor_u32(key_lo, 2);
+                let lo_d2 = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITWISE_XOR, &[ty_u32, lo_d2, key_lo, lo_x2]);
+                let d_lo = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, d_lo, lo_d1, lo_d2]);
 
-        let d0 = if let Some(kh) = key_hi {
-            let hi_x1 = self.emit_shfl_xor_u32(kh, 1);
-            let hi_d1 = self.b.alloc_id();
-            push_inst(&mut self.body, OP_BITWISE_XOR, &[ty_u32, hi_d1, kh, hi_x1]);
-            let hi_x2 = self.emit_shfl_xor_u32(kh, 2);
-            let hi_d2 = self.b.alloc_id();
-            push_inst(&mut self.body, OP_BITWISE_XOR, &[ty_u32, hi_d2, kh, hi_x2]);
-            let d_hi = self.b.alloc_id();
-            push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, d_hi, hi_d1, hi_d2]);
-            let combined = self.b.alloc_id();
-            push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, combined, d_lo, d_hi]);
-            combined
-        } else {
-            d_lo
+                let hi_x1 = self.emit_shfl_xor_u32(kh, 1);
+                let hi_d1 = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITWISE_XOR, &[ty_u32, hi_d1, kh, hi_x1]);
+                let hi_x2 = self.emit_shfl_xor_u32(kh, 2);
+                let hi_d2 = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITWISE_XOR, &[ty_u32, hi_d2, kh, hi_x2]);
+                let d_hi = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, d_hi, hi_d1, hi_d2]);
+                let d0 = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, d0, d_lo, d_hi]);
+
+                let d0_x2 = self.emit_shfl_xor_u32(d0, 2);
+                let d_all = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, d_all, d0, d0_x2]);
+                let eq = self.b.alloc_id();
+                push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, eq, d_all, c0]);
+                eq
+            }
         };
-        let d0_x2 = self.emit_shfl_xor_u32(d0, 2);
-        let d_all = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, d_all, d0, d0_x2]);
-        let same_key = self.b.alloc_id();
-        push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, same_key, d_all, c0]);
 
         let full_mask = self.b.alloc_id();
         push_inst(
@@ -803,15 +838,14 @@ impl<'a> FuncEmitCtx<'a> {
     /// Emit the structured branch scaffolding for 4-lane subgroup quad-coalesced 1-byte stores.
     pub(crate) fn emit_quad_coalesced_u8_store(
         &mut self,
-        key_lo: Id,
-        key_hi: Option<Id>,
+        key: QuadCoalesceKey,
         mask: Id,
         ins: Id,
         emit_leader_store: impl FnOnce(&mut Self, Id),
         emit_slow_rmw: impl FnOnce(&mut Self),
     ) {
         let (can_coalesce, is_leader, cluster_val) =
-            self.emit_subgroup_coalesce_u8_word(key_lo, key_hi, mask, ins);
+            self.emit_subgroup_coalesce_u8_word(key, mask, ins);
         let lbl_fast = self.b.alloc_id();
         let lbl_lead = self.b.alloc_id();
         let lbl_lead_end = self.b.alloc_id();
@@ -918,8 +952,7 @@ impl<'a> FuncEmitCtx<'a> {
                     let va_hi = self.b.alloc_id();
                     push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, va_hi, eff_hi64]);
                     self.emit_quad_coalesced_u8_store(
-                        va_lo,
-                        Some(va_hi),
+                        QuadCoalesceKey::Addr64(va_lo, va_hi),
                         mask,
                         ins,
                         |this, cluster_val| {
@@ -1320,21 +1353,12 @@ impl<'a> FuncEmitCtx<'a> {
                 read_only,
                 kind,
                 ..
-            } => {
-                let ty_u64 = self.b.ty_u64();
-                let off64 = self.b.alloc_id();
-                push_inst(
-                    &mut self.body,
-                    crate::spv::OP_U_CONVERT,
-                    &[ty_u64, off64, offset],
-                );
-                SpvPtrVal::PushSsbo {
-                    var_id,
-                    read_only,
-                    kind,
-                    offset: off64,
-                }
-            }
+            } => SpvPtrVal::PushSsbo {
+                var_id,
+                read_only,
+                kind,
+                offset: crate::push_ssbo_gep::PushSsboOffset::SatBytesU32(offset),
+            },
             other => other,
         }
     }

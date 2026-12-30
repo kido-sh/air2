@@ -188,6 +188,7 @@ pub fn classify_push_ssbo_and_flags(module: &mut LirModule, options: &AirLowerOp
             break;
         }
     }
+    audit_phi_and_select_roots(&entry.blocks, &val_root, &mut disqualified);
 
     // Collect value types across entry params, constants, and instructions for Store type checks.
     let mut val_types: HashMap<LirValId, LirType> = HashMap::new();
@@ -477,22 +478,23 @@ fn propagate_entry_roots(
                     false_val,
                     ..
                 } => {
-                    let rt = val_root.get(true_val).copied().flatten();
-                    let rf = val_root.get(false_val).copied().flatten();
-                    match (rt, rf) {
-                        (Some(a), Some(b)) if a == b => {
+                    match (
+                        val_root.get(true_val).copied(),
+                        val_root.get(false_val).copied(),
+                    ) {
+                        (Some(Some(a)), Some(Some(b))) if a == b => {
                             mark_root(val_root, *result, Some(a), disqualified, changed);
                         }
-                        (Some(a), None) | (None, Some(a)) => {
-                            disqualified.insert(a);
-                            mark_root(val_root, *result, None, disqualified, changed);
-                        }
-                        (Some(a), Some(b)) => {
+                        (Some(Some(a)), Some(Some(b))) => {
                             disqualified.insert(a);
                             disqualified.insert(b);
                             mark_root(val_root, *result, None, disqualified, changed);
                         }
-                        (None, None) => {}
+                        (Some(Some(a)), Some(None)) | (Some(None), Some(Some(a))) => {
+                            disqualified.insert(a);
+                            mark_root(val_root, *result, None, disqualified, changed);
+                        }
+                        _ => {}
                     }
                 }
                 LirInst::Phi {
@@ -503,7 +505,6 @@ fn propagate_entry_roots(
                     let mut found: Option<RootId> = None;
                     let mut mixed = false;
                     let mut saw_any_candidate = false;
-                    let mut saw_non_self_unknown = false;
                     for &(v, _) in incoming {
                         if v == *result {
                             continue;
@@ -525,12 +526,12 @@ fn propagate_entry_roots(
                                 mixed = true;
                             }
                             None => {
-                                saw_non_self_unknown = true;
+                                // Unvisited backedge or non-candidate arm; verified post-convergence.
                             }
                         }
                     }
                     if saw_any_candidate {
-                        if mixed || saw_non_self_unknown {
+                        if mixed {
                             if let Some(r) = found {
                                 disqualified.insert(r);
                             }
@@ -560,6 +561,103 @@ fn propagate_entry_roots(
                 }
                 LirInst::Loop { body, .. } => {
                     propagate_entry_roots(body, val_root, disqualified, changed);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Post-convergence audit for optimistic pointer `Phi` and `Select` nodes: if any arm is a
+/// candidate root while another arm remained unresolved (`None`, e.g. null or non-candidate)
+/// or poisoned (`Some(None)`), disqualify every candidate root involved.
+fn audit_phi_and_select_roots(
+    blocks: &[LirBlock],
+    val_root: &HashMap<LirValId, Option<RootId>>,
+    disqualified: &mut BTreeSet<RootId>,
+) {
+    for bb in blocks {
+        for inst in &bb.insts {
+            match inst {
+                LirInst::Select {
+                    result,
+                    ty: LirType::Ptr { .. },
+                    true_val,
+                    false_val,
+                    ..
+                } => {
+                    let rt = val_root.get(true_val).copied().flatten();
+                    let rf = val_root.get(false_val).copied().flatten();
+                    let rr = val_root.get(result).copied().flatten();
+                    if rt.is_some() || rf.is_some() || rr.is_some() {
+                        let ok = matches!((rt, rf), (Some(a), Some(b)) if a == b);
+                        if !ok {
+                            if let Some(r) = rt {
+                                disqualified.insert(r);
+                            }
+                            if let Some(r) = rf {
+                                disqualified.insert(r);
+                            }
+                            if let Some(r) = rr {
+                                disqualified.insert(r);
+                            }
+                        }
+                    }
+                }
+                LirInst::Phi {
+                    result,
+                    ty: LirType::Ptr { .. },
+                    incoming,
+                } => {
+                    let res_root = val_root.get(result).copied().flatten();
+                    let mut any_root = res_root;
+                    for &(v, _) in incoming {
+                        if v == *result {
+                            continue;
+                        }
+                        if let Some(r) = val_root.get(&v).copied().flatten() {
+                            any_root.get_or_insert(r);
+                        }
+                    }
+                    if let Some(expected) = any_root {
+                        let has_non_self = incoming.iter().any(|&(v, _)| v != *result);
+                        let all_match = has_non_self
+                            && res_root == Some(expected)
+                            && incoming.iter().all(|&(v, _)| {
+                                v == *result || val_root.get(&v).copied() == Some(Some(expected))
+                            });
+                        if !all_match {
+                            if let Some(r) = res_root {
+                                disqualified.insert(r);
+                            }
+                            for &(v, _) in incoming {
+                                if let Some(r) = val_root.get(&v).copied().flatten() {
+                                    disqualified.insert(r);
+                                }
+                            }
+                        }
+                    }
+                }
+                LirInst::If {
+                    then_blocks,
+                    else_blocks,
+                    ..
+                } => {
+                    audit_phi_and_select_roots(then_blocks, val_root, disqualified);
+                    audit_phi_and_select_roots(else_blocks, val_root, disqualified);
+                }
+                LirInst::Switch {
+                    cases,
+                    default_blocks,
+                    ..
+                } => {
+                    for (_, cb) in cases {
+                        audit_phi_and_select_roots(cb, val_root, disqualified);
+                    }
+                    audit_phi_and_select_roots(default_blocks, val_root, disqualified);
+                }
+                LirInst::Loop { body, .. } => {
+                    audit_phi_and_select_roots(body, val_root, disqualified);
                 }
                 _ => {}
             }
