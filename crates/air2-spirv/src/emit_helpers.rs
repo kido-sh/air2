@@ -22,6 +22,8 @@ use crate::spv::{
     OP_U_CONVERT, OP_U_GREATER_THAN, SC_INPUT,
 };
 
+pub(crate) type U32GepTerms = (i64, Vec<(LirValId, bool, u32)>);
+
 impl<'a> FuncEmitCtx<'a> {
     pub(crate) fn emit_ptr_select(
         &mut self,
@@ -874,6 +876,86 @@ impl<'a> FuncEmitCtx<'a> {
         out
     }
 
+    /// Walk a GEP's index list into a constant byte offset plus 32-bit dynamic `(src_vid, is_signed, stride)` terms.
+    /// Returns `None` if any term overflows `i64` or cannot be represented in 32-bit integer math.
+    pub(crate) fn collect_u32_gep_terms(
+        &mut self,
+        source_elem_ty: &LirType,
+        source_elem_size: u32,
+        indices: &[LirValId],
+    ) -> Option<U32GepTerms> {
+        let mut const_acc: i64 = 0;
+        let mut dyn_terms: Vec<(LirValId, bool, u32)> = Vec::new();
+        let mut cur_ty = source_elem_ty.clone();
+
+        for (pos, &idx_val) in indices.iter().enumerate() {
+            if pos == 0 {
+                let stride = source_elem_size;
+                if stride == 0 {
+                    continue;
+                }
+                if let Some(ci) = self.const_i64_val(idx_val) {
+                    let term = ci.checked_mul(i64::from(stride))?;
+                    const_acc = const_acc.checked_add(term)?;
+                    continue;
+                }
+                let (src_vid, is_signed) = self.resolve_gep_idx_u32(idx_val)?;
+                dyn_terms.push((src_vid, is_signed, stride));
+            } else {
+                match cur_ty.clone() {
+                    LirType::Array { elem, .. } | LirType::Vec { elem, .. } => {
+                        let (stride, _) = lir_type_layout(&elem);
+                        if stride != 0 {
+                            if let Some(ci) = self.const_i64_val(idx_val) {
+                                let term = ci.checked_mul(i64::from(stride))?;
+                                const_acc = const_acc.checked_add(term)?;
+                            } else {
+                                let (src_vid, is_signed) = self.resolve_gep_idx_u32(idx_val)?;
+                                dyn_terms.push((src_vid, is_signed, stride));
+                            }
+                        }
+                        cur_ty = elem.as_ref().clone();
+                    }
+                    LirType::Struct { fields, packed } => {
+                        let fi = self.const_u32_val(idx_val).unwrap_or(0) as usize;
+                        if let Some(target_fty) = fields.get(fi) {
+                            let foff = self.cached_struct_field_offset(&fields, packed, fi);
+                            const_acc = const_acc.checked_add(i64::from(foff))?;
+                            cur_ty = target_fty.clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some((const_acc, dyn_terms))
+    }
+
+    /// Evaluate a dynamic GEP index previously validated by [`Self::resolve_gep_idx_u32`] as `u32`.
+    pub(crate) fn eval_gep_idx_u32(
+        &mut self,
+        src_vid: LirValId,
+        is_signed: bool,
+    ) -> Result<Id, AirError> {
+        let raw = self.eval_val(src_vid)?;
+        let src_ty = self.type_of_val(src_vid);
+        let ty_u32 = self.b.ty_u32();
+        match src_ty {
+            LirType::Int { bits: 32, .. } => Ok(raw),
+            LirType::Int { bits: 8 | 16, .. } => {
+                let cv = self.b.alloc_id();
+                let op = if is_signed {
+                    OP_S_CONVERT
+                } else {
+                    OP_U_CONVERT
+                };
+                push_inst(&mut self.body, op, &[ty_u32, cv, raw]);
+                Ok(cv)
+            }
+            _ => unreachable!("filtered by resolve_gep_idx_u32"),
+        }
+    }
+
     /// 32-bit saturating GEP for 32-bit-addressed spaces (`StaticWg`, `Local`,
     /// `PrivateConst`, `DynTg`). Keeping offsets out of `u64` lets drivers that lower 64-bit
     /// integers fold bounds checks and vectorize shared-memory loads. Returns `None` when
@@ -894,68 +976,11 @@ impl<'a> FuncEmitCtx<'a> {
             _ => return Ok(None),
         };
 
-        let mut const_acc: i64 = 0;
-        let mut dyn_terms: Vec<(LirValId, bool, u32)> = Vec::new();
-        let mut cur_ty = source_elem_ty.clone();
-
-        for (pos, &idx_val) in indices.iter().enumerate() {
-            if pos == 0 {
-                let stride = source_elem_size;
-                if stride == 0 {
-                    continue;
-                }
-                if let Some(ci) = self.const_i64_val(idx_val) {
-                    let Some(term) = ci.checked_mul(i64::from(stride)) else {
-                        return Ok(None);
-                    };
-                    let Some(next) = const_acc.checked_add(term) else {
-                        return Ok(None);
-                    };
-                    const_acc = next;
-                    continue;
-                }
-                let Some((src_vid, is_signed)) = self.resolve_gep_idx_u32(idx_val) else {
-                    return Ok(None);
-                };
-                dyn_terms.push((src_vid, is_signed, stride));
-            } else {
-                match cur_ty.clone() {
-                    LirType::Array { elem, .. } | LirType::Vec { elem, .. } => {
-                        let (stride, _) = lir_type_layout(&elem);
-                        if stride != 0 {
-                            if let Some(ci) = self.const_i64_val(idx_val) {
-                                let Some(term) = ci.checked_mul(i64::from(stride)) else {
-                                    return Ok(None);
-                                };
-                                let Some(next) = const_acc.checked_add(term) else {
-                                    return Ok(None);
-                                };
-                                const_acc = next;
-                            } else {
-                                let Some((src_vid, is_signed)) = self.resolve_gep_idx_u32(idx_val)
-                                else {
-                                    return Ok(None);
-                                };
-                                dyn_terms.push((src_vid, is_signed, stride));
-                            }
-                        }
-                        cur_ty = elem.as_ref().clone();
-                    }
-                    LirType::Struct { fields, packed } => {
-                        let fi = self.const_u32_val(idx_val).unwrap_or(0) as usize;
-                        if let Some(target_fty) = fields.get(fi) {
-                            let foff = self.cached_struct_field_offset(&fields, packed, fi);
-                            let Some(next) = const_acc.checked_add(i64::from(foff)) else {
-                                return Ok(None);
-                            };
-                            const_acc = next;
-                            cur_ty = target_fty.clone();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let Some((const_acc, dyn_terms)) =
+            self.collect_u32_gep_terms(source_elem_ty, source_elem_size, indices)
+        else {
+            return Ok(None);
+        };
 
         if const_acc < 0 || const_acc > i64::from(u32::MAX) {
             return Ok(None);
@@ -974,22 +999,7 @@ impl<'a> FuncEmitCtx<'a> {
         let mut acc = base_off;
 
         for (src_vid, is_signed, stride) in dyn_terms {
-            let raw = self.eval_val(src_vid)?;
-            let src_ty = self.type_of_val(src_vid);
-            let idx32 = match src_ty {
-                LirType::Int { bits: 32, .. } => raw,
-                LirType::Int { bits: 8 | 16, .. } => {
-                    let cv = self.b.alloc_id();
-                    let op = if is_signed {
-                        OP_S_CONVERT
-                    } else {
-                        OP_U_CONVERT
-                    };
-                    push_inst(&mut self.body, op, &[ty_u32, cv, raw]);
-                    cv
-                }
-                _ => unreachable!("filtered by resolve_gep_idx_u32"),
-            };
+            let idx32 = self.eval_gep_idx_u32(src_vid, is_signed)?;
             let max_idx = if is_signed {
                 (u32::MAX / stride).min(i32::MAX as u32)
             } else {

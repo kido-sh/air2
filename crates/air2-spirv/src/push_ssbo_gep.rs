@@ -9,15 +9,13 @@
 use std::collections::{BTreeMap, HashSet};
 
 use air2_core::error::AirError;
-use air2_lower::{
-    lir_type_layout, LirBlock, LirCastOp, LirConst, LirInst, LirType, LirValId, PushSsboKind,
-};
+use air2_lower::{LirBlock, LirCastOp, LirConst, LirInst, LirType, LirValId, PushSsboKind};
 
 use crate::emit::{FuncEmitCtx, SpvPtrVal};
 use crate::spv::{
     push_inst, Id, GLSL_UMIN, OP_ARRAY_LENGTH, OP_EXT_INST, OP_I_ADD, OP_I_MUL, OP_I_SUB,
-    OP_LOGICAL_AND, OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_S_CONVERT,
-    OP_U_CONVERT, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL,
+    OP_LOGICAL_AND, OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_U_CONVERT,
+    OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL,
 };
 
 /// OOB sentinels whose `idx * stride` stays below 4 GiB and exceeds every valid Push-SSBO range
@@ -25,6 +23,11 @@ use crate::spv::{
 pub(crate) const OOB_SENTINEL_U32_IDX: u32 = 0x3FFF_FFFF;
 pub(crate) const OOB_SENTINEL_16B_IDX: u32 = 0x7FFF_FFFF;
 pub(crate) const OOB_SENTINEL_U8_IDX: u32 = 0xFFFF_FFFF;
+
+/// Wide 64-bit OOB byte sentinel used when promoting a saturated 32-bit offset back to `BytesU64`.
+/// Placed mid-range (`1 << 62`, well above 4 GiB and well below `2^64`) so subsequent positive or
+/// negative 32-bit-derived byte deltas never wrap modulo `2^64` back into valid `[0, 4 GiB)` offsets.
+pub(crate) const OOB_BYTES_U64: u64 = 1u64 << 62;
 
 pub(crate) fn push_ssbo_shift_and_sentinel(kind: PushSsboKind) -> (u64, u32) {
     match kind {
@@ -49,10 +52,10 @@ pub(crate) enum PushSsboOffset {
 /// Pre-scan analysis of pointer values whose downstream uses require exact 64-bit byte offsets.
 #[derive(Debug, Default)]
 pub(crate) struct PushSsboGepUses {
-    /// Values that flow into any child `Gep`, `PhiCopy`, `Call`, `MemCopy`, or `MemSet`.
+    /// Values that transitively flow into any child `Gep`, `PhiCopy`, `Call`, `MemCopy`, or `MemSet`.
     /// Signed dynamic GEPs must stay 64-bit for these so a later positive GEP can cancel `< 0`.
     pub(crate) used_in_any_child_gep: HashSet<LirValId>,
-    /// Values that flow into a child `Gep` with negative/signed indices, `PhiCopy`, or `Call`.
+    /// Values that transitively flow into a child `Gep` with negative/signed indices, `PhiCopy`, or `Call`.
     /// Unsigned dynamic GEPs must stay 64-bit for these so a later negative GEP can cancel `>= 4 GiB`.
     pub(crate) used_in_neg_child_gep: HashSet<LirValId>,
 }
@@ -180,6 +183,38 @@ fn propagate_gep_uses_back(blocks: &[LirBlock], uses: &mut PushSsboGepUses, chan
     for bb in blocks {
         for inst in &bb.insts {
             match inst {
+                LirInst::Gep { result, base, .. } => {
+                    if uses.used_in_any_child_gep.contains(result)
+                        && uses.used_in_any_child_gep.insert(base.val)
+                    {
+                        *changed = true;
+                    }
+                    if uses.used_in_neg_child_gep.contains(result)
+                        && uses.used_in_neg_child_gep.insert(base.val)
+                    {
+                        *changed = true;
+                    }
+                }
+                LirInst::Phi {
+                    result,
+                    ty: LirType::Ptr { .. },
+                    incoming,
+                } => {
+                    if uses.used_in_any_child_gep.contains(result) {
+                        for &(v, _) in incoming {
+                            if uses.used_in_any_child_gep.insert(v) {
+                                *changed = true;
+                            }
+                        }
+                    }
+                    if uses.used_in_neg_child_gep.contains(result) {
+                        for &(v, _) in incoming {
+                            if uses.used_in_neg_child_gep.insert(v) {
+                                *changed = true;
+                            }
+                        }
+                    }
+                }
                 LirInst::Cast {
                     result,
                     op: LirCastOp::BitCast | LirCastOp::AddrSpaceCast,
@@ -272,7 +307,7 @@ pub(crate) fn collect_push_ssbo_gep_uses(
     collect_ext32_unsigned(blocks, &mut zext32);
     let mut uses = PushSsboGepUses::default();
     scan_direct_gep_uses(blocks, consts, &zext32, &mut uses);
-    for _ in 0..16 {
+    loop {
         let mut changed = false;
         propagate_gep_uses_back(blocks, &mut uses, &mut changed);
         if !changed {
@@ -294,16 +329,18 @@ impl<'a> FuncEmitCtx<'a> {
             PushSsboOffset::BytesU64(id) => id,
             PushSsboOffset::SatBytesU32(off32) => {
                 if let Some(c) = self.b.lookup_const_u32(off32) {
-                    return self
-                        .b
-                        .const_u64(if c == u32::MAX { u64::MAX } else { u64::from(c) });
+                    return self.b.const_u64(if c == u32::MAX {
+                        OOB_BYTES_U64
+                    } else {
+                        u64::from(c)
+                    });
                 }
                 let ext = self.b.alloc_id();
                 push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, ext, off32]);
                 let c_sat32 = self.b.const_u32(u32::MAX);
                 let ok = self.b.alloc_id();
                 push_inst(&mut self.body, OP_U_LESS_THAN, &[ty_bool, ok, off32, c_sat32]);
-                let c_oob64 = self.b.const_u64(u64::MAX);
+                let c_oob64 = self.b.const_u64(OOB_BYTES_U64);
                 let out = self.b.alloc_id();
                 push_inst(&mut self.body, OP_SELECT, &[ty_u64, out, ok, ext, c_oob64]);
                 out
@@ -312,7 +349,7 @@ impl<'a> FuncEmitCtx<'a> {
                 let (shift, sentinel) = push_ssbo_shift_and_sentinel(kind);
                 if let Some(e) = self.b.lookup_const_u32(elem32) {
                     return self.b.const_u64(if e >= sentinel {
-                        u64::MAX
+                        OOB_BYTES_U64
                     } else {
                         u64::from(e) << shift
                     });
@@ -338,7 +375,7 @@ impl<'a> FuncEmitCtx<'a> {
                     OP_U_LESS_THAN,
                     &[ty_bool, ok, elem32, c_sent],
                 );
-                let c_oob64 = self.b.const_u64(u64::MAX);
+                let c_oob64 = self.b.const_u64(OOB_BYTES_U64);
                 let out = self.b.alloc_id();
                 push_inst(
                     &mut self.body,
@@ -537,68 +574,11 @@ impl<'a> FuncEmitCtx<'a> {
             return Ok(None);
         };
 
-        let mut const_acc: i64 = 0;
-        let mut dyn_terms: Vec<(LirValId, bool, u32)> = Vec::new();
-        let mut cur_ty = source_elem_ty.clone();
-
-        for (pos, &idx_val) in indices.iter().enumerate() {
-            if pos == 0 {
-                let stride = source_elem_size;
-                if stride == 0 {
-                    continue;
-                }
-                if let Some(ci) = self.const_i64_val(idx_val) {
-                    let Some(term) = ci.checked_mul(i64::from(stride)) else {
-                        return Ok(None);
-                    };
-                    let Some(next) = const_acc.checked_add(term) else {
-                        return Ok(None);
-                    };
-                    const_acc = next;
-                    continue;
-                }
-                let Some((src_vid, is_signed)) = self.resolve_gep_idx_u32(idx_val) else {
-                    return Ok(None);
-                };
-                dyn_terms.push((src_vid, is_signed, stride));
-            } else {
-                match cur_ty.clone() {
-                    LirType::Array { elem, .. } | LirType::Vec { elem, .. } => {
-                        let (stride, _) = lir_type_layout(&elem);
-                        if stride != 0 {
-                            if let Some(ci) = self.const_i64_val(idx_val) {
-                                let Some(term) = ci.checked_mul(i64::from(stride)) else {
-                                    return Ok(None);
-                                };
-                                let Some(next) = const_acc.checked_add(term) else {
-                                    return Ok(None);
-                                };
-                                const_acc = next;
-                            } else {
-                                let Some((src_vid, is_signed)) = self.resolve_gep_idx_u32(idx_val)
-                                else {
-                                    return Ok(None);
-                                };
-                                dyn_terms.push((src_vid, is_signed, stride));
-                            }
-                        }
-                        cur_ty = elem.as_ref().clone();
-                    }
-                    LirType::Struct { fields, packed } => {
-                        let fi = self.const_u32_val(idx_val).unwrap_or(0) as usize;
-                        if let Some(target_fty) = fields.get(fi) {
-                            let foff = self.cached_struct_field_offset(&fields, packed, fi);
-                            let Some(next) = const_acc.checked_add(i64::from(foff)) else {
-                                return Ok(None);
-                            };
-                            const_acc = next;
-                            cur_ty = target_fty.clone();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let Some((const_acc, dyn_terms)) =
+            self.collect_u32_gep_terms(source_elem_ty, source_elem_size, indices)
+        else {
+            return Ok(None);
+        };
 
         if const_acc < 0 || const_acc > i64::from(u32::MAX) {
             return Ok(None);
@@ -719,6 +699,8 @@ impl<'a> FuncEmitCtx<'a> {
         }
 
         // General 32-bit saturating byte GEP (covers ByteInU32, multi-term unsigned, struct fields).
+        // Negative or >= u32::MAX constant 64-bit bases must stay 64-bit so a later positive index
+        // can cancel a negative base (for example `p = a - 1; p[zext(i + 1)]`).
         let base_u32 = match base_offset {
             PushSsboOffset::SatBytesU32(id) => id,
             PushSsboOffset::SatElemsU32(_) => {
@@ -726,7 +708,11 @@ impl<'a> FuncEmitCtx<'a> {
             }
             PushSsboOffset::BytesU64(id) => {
                 if let Some(c) = self.b.lookup_const_u64(id) {
-                    self.b.const_u32(c.min(u64::from(u32::MAX)) as u32)
+                    if c < u64::from(u32::MAX) {
+                        self.b.const_u32(c as u32)
+                    } else {
+                        return Ok(None);
+                    }
                 } else {
                     return Ok(None);
                 }
@@ -785,22 +771,6 @@ impl<'a> FuncEmitCtx<'a> {
             kind,
             offset: PushSsboOffset::SatBytesU32(acc),
         }))
-    }
-
-    fn eval_gep_idx_u32(&mut self, src_vid: LirValId, is_signed: bool) -> Result<Id, AirError> {
-        let raw = self.eval_val(src_vid)?;
-        let src_ty = self.type_of_val(src_vid);
-        let ty_u32 = self.b.ty_u32();
-        match src_ty {
-            LirType::Int { bits: 32, .. } => Ok(raw),
-            LirType::Int { bits: 8 | 16, .. } => {
-                let cv = self.b.alloc_id();
-                let op = if is_signed { OP_S_CONVERT } else { OP_U_CONVERT };
-                push_inst(&mut self.body, op, &[ty_u32, cv, raw]);
-                Ok(cv)
-            }
-            _ => Ok(self.b.const_u32(0)),
-        }
     }
 
     /// Compute a branchless, wrap-safe element index (`u32`) into a Push-SSBO runtime array.

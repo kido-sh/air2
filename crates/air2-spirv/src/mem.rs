@@ -20,6 +20,18 @@ use crate::spv::{
     SC_PHYSICAL_STORAGE_BUFFER, SC_PRIVATE, SC_WORKGROUP,
 };
 
+enum WgVecAccess<'t> {
+    AlwaysOob,
+    Ready {
+        wg_var: Id,
+        in_bounds: Id,
+        word_idx: Id,
+        word_count: u32,
+        elem_ty_opt: Option<&'t LirType>,
+        can_branchless: bool,
+    },
+}
+
 fn prev_pow2_u32(v: u32) -> u32 {
     if v <= 1 {
         1
@@ -1070,15 +1082,14 @@ impl<'a> FuncEmitCtx<'a> {
         Ok(true)
     }
 
-    fn try_emit_wg_vec_load(
+    fn prepare_wg_vec_access<'t>(
         &mut self,
         ptr: &SpvPtrVal,
-        ty: &LirType,
-        spv_ty: Id,
+        ty: &'t LirType,
         align: u32,
-    ) -> Result<Option<Id>, AirError> {
+    ) -> Option<WgVecAccess<'t>> {
         if align < 4 {
-            return Ok(None);
+            return None;
         }
         let (word_count, elem_ty_opt) = match ty {
             LirType::Vec { elem, len }
@@ -1088,24 +1099,27 @@ impl<'a> FuncEmitCtx<'a> {
                 (u32::from(*len), Some(elem.as_ref()))
             }
             LirType::Int { bits: 64, .. } | LirType::F64 => (2u32, None),
-            _ => return Ok(None),
+            _ => return None,
         };
         let byte_size = word_count * 4;
-        let ty_u32 = self.b.ty_u32();
-        let ptr_wg = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
-        let c0 = self.b.const_u32(0);
-
-        let (wg_var, in_bounds, word_idx, can_branchless) = match *ptr {
+        match *ptr {
             SpvPtrVal::StaticWg {
                 var_id,
                 byte_size: sz,
                 offset,
             } => {
                 if sz < byte_size {
-                    return Ok(Some(self.b.const_null(spv_ty)));
+                    return Some(WgVecAccess::AlwaysOob);
                 }
-                let (ib, wi) = self.emit_static_bounds_and_word(offset, byte_size, sz);
-                (var_id, ib, wi, true)
+                let (in_bounds, word_idx) = self.emit_static_bounds_and_word(offset, byte_size, sz);
+                Some(WgVecAccess::Ready {
+                    wg_var: var_id,
+                    in_bounds,
+                    word_idx,
+                    word_count,
+                    elem_ty_opt,
+                    can_branchless: true,
+                })
             }
             SpvPtrVal::DynTg {
                 tg_base,
@@ -1113,13 +1127,53 @@ impl<'a> FuncEmitCtx<'a> {
                 offset,
             } => {
                 let Some(wg_var) = self.dyn_tg_var else {
-                    return Ok(Some(self.b.const_null(spv_ty)));
+                    return Some(WgVecAccess::AlwaysOob);
                 };
-                let (ib, wi) = self.emit_dyn_tg_bounds_and_word(tg_base, tg_len, offset, byte_size);
-                (wg_var, ib, wi, false)
+                let (in_bounds, word_idx) =
+                    self.emit_dyn_tg_bounds_and_word(tg_base, tg_len, offset, byte_size);
+                Some(WgVecAccess::Ready {
+                    wg_var,
+                    in_bounds,
+                    word_idx,
+                    word_count,
+                    elem_ty_opt,
+                    can_branchless: false,
+                })
             }
-            _ => return Ok(None),
-        };
+            _ => None,
+        }
+    }
+
+    fn try_emit_wg_vec_load(
+        &mut self,
+        ptr: &SpvPtrVal,
+        ty: &LirType,
+        spv_ty: Id,
+        align: u32,
+    ) -> Result<Option<Id>, AirError> {
+        let (wg_var, in_bounds, word_idx, word_count, elem_ty_opt, can_branchless) =
+            match self.prepare_wg_vec_access(ptr, ty, align) {
+                None => return Ok(None),
+                Some(WgVecAccess::AlwaysOob) => return Ok(Some(self.b.const_null(spv_ty))),
+                Some(WgVecAccess::Ready {
+                    wg_var,
+                    in_bounds,
+                    word_idx,
+                    word_count,
+                    elem_ty_opt,
+                    can_branchless,
+                }) => (
+                    wg_var,
+                    in_bounds,
+                    word_idx,
+                    word_count,
+                    elem_ty_opt,
+                    can_branchless,
+                ),
+            };
+        let ty_u32 = self.b.ty_u32();
+        let ptr_wg = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
+        let c0 = self.b.const_u32(0);
 
         let mut words = Vec::with_capacity(word_count as usize);
         if can_branchless {
@@ -1234,46 +1288,20 @@ impl<'a> FuncEmitCtx<'a> {
         val: Id,
         align: u32,
     ) -> Result<bool, AirError> {
-        if align < 4 {
-            return Ok(false);
-        }
-        let (word_count, elem_ty_opt) = match ty {
-            LirType::Vec { elem, len }
-                if matches!(elem.as_ref(), LirType::F32 | LirType::Int { bits: 32, .. })
-                    && matches!(*len, 2..=4) =>
-            {
-                (u32::from(*len), Some(elem.as_ref()))
-            }
-            LirType::Int { bits: 64, .. } | LirType::F64 => (2u32, None),
-            _ => return Ok(false),
-        };
-        let byte_size = word_count * 4;
+        let (wg_var, in_bounds, word_idx, word_count, elem_ty_opt) =
+            match self.prepare_wg_vec_access(ptr, ty, align) {
+                None => return Ok(false),
+                Some(WgVecAccess::AlwaysOob) => return Ok(true),
+                Some(WgVecAccess::Ready {
+                    wg_var,
+                    in_bounds,
+                    word_idx,
+                    word_count,
+                    elem_ty_opt,
+                    ..
+                }) => (wg_var, in_bounds, word_idx, word_count, elem_ty_opt),
+            };
         let ty_u32 = self.b.ty_u32();
-        let (wg_var, in_bounds, word_idx) = match *ptr {
-            SpvPtrVal::StaticWg {
-                var_id,
-                byte_size: sz,
-                offset,
-            } => {
-                if sz < byte_size {
-                    return Ok(true);
-                }
-                let (ib, wi) = self.emit_static_bounds_and_word(offset, byte_size, sz);
-                (var_id, ib, wi)
-            }
-            SpvPtrVal::DynTg {
-                tg_base,
-                tg_len,
-                offset,
-            } => {
-                let Some(wg_var) = self.dyn_tg_var else {
-                    return Ok(true);
-                };
-                let (ib, wi) = self.emit_dyn_tg_bounds_and_word(tg_base, tg_len, offset, byte_size);
-                (wg_var, ib, wi)
-            }
-            _ => return Ok(false),
-        };
 
         let mut words = Vec::with_capacity(word_count as usize);
         if let Some(elem) = elem_ty_opt {

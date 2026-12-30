@@ -1517,19 +1517,20 @@ impl<'a> FuncEmitCtx<'a> {
                             true_val,
                             false_val,
                             ..
-                        } => {
-                            let kt = origins.get(true_val).copied().flatten();
-                            let kf = origins.get(false_val).copied().flatten();
-                            match (kt, kf) {
-                                (Some(a), Some(b)) if a == b => {
-                                    set_orig(origins, *result, Some(a), changed)
-                                }
-                                (Some(_), _) | (_, Some(_)) => {
-                                    set_orig(origins, *result, None, changed)
-                                }
-                                _ => {}
+                        } => match (
+                            origins.get(true_val).copied(),
+                            origins.get(false_val).copied(),
+                        ) {
+                            (Some(Some(a)), Some(Some(b))) if a == b => {
+                                set_orig(origins, *result, Some(a), changed)
                             }
-                        }
+                            (Some(Some(_)), Some(Some(_)))
+                            | (Some(Some(_)), Some(None))
+                            | (Some(None), Some(Some(_))) => {
+                                set_orig(origins, *result, None, changed)
+                            }
+                            _ => {}
+                        },
                         LirInst::Phi {
                             result,
                             ty: LirType::Ptr { .. },

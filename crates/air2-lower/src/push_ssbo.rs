@@ -1042,8 +1042,13 @@ fn audit_uses_in_blocks(
                     }
                 }
                 LirInst::PhiCopy { dst, src } => {
-                    if let Some(r) = val_root.get(src).copied().flatten() {
-                        if val_root.get(dst).copied().flatten() != Some(r) {
+                    let sr = val_root.get(src).copied().flatten();
+                    let dr = val_root.get(dst).copied().flatten();
+                    if sr != dr {
+                        if let Some(r) = sr {
+                            disqualified.insert(r);
+                        }
+                        if let Some(r) = dr {
                             disqualified.insert(r);
                         }
                     }

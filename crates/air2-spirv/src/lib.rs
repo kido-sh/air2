@@ -27,6 +27,10 @@ pub mod validator;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_push_ssbo_gep;
+#[cfg(test)]
+mod tests_push_ssbo_phi;
 
 use air2_core::caps::TargetCaps;
 use air2_core::error::AirError;
