@@ -101,7 +101,8 @@ impl LirEmitter for SpirvBdaEmitter {
             ));
         }
         let words = emit_spirv_bda_module(module, &self.caps, options)?;
-        validate_spirv_bda(&words).map_err(|e| AirError::Lower(format!("SPIR-V BDA validation failed: {e}")))?;
+        validate_spirv_bda(&words)
+            .map_err(|e| AirError::Lower(format!("SPIR-V BDA validation failed: {e}")))?;
         let mut binding_mask = 0u32;
         let mut readonly_mask = 0u32;
         for b in &module.bindings {
@@ -177,7 +178,7 @@ pub fn compile_metallib_shader_to_spirv_bda(
     let raw = unwrap_bitcode_slice(mf.bitcode)?;
     let mut air = air2_core::bitcode::parse_bitcode(raw)?;
     if !air2_core::parse_visible_function_refs_for_entry(&air, Some(shader_name)).is_empty() {
-        air2_core::link_visible_functions_strict(&mut air, &archive, Some(shader_name))?;
+        air2_core::link_visible_functions(&mut air, &archive)?;
     }
     let lir = lower_air_to_lir(&air, shader_name, eff_stage, options)?;
     emit_spirv_bda(&lir, caps, options)

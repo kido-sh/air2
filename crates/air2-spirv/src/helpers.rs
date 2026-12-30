@@ -115,6 +115,7 @@ impl<'a> FuncEmitCtx<'a> {
             func,
             val_map,
             val_types,
+            ext32_src: HashMap::new(),
             ptr_map,
             agg_ptr_map: HashMap::new(),
             tagged_ptr_sets: vec![Vec::new()],

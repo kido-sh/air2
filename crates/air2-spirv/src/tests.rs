@@ -16,8 +16,8 @@ use air2_lower::{
 };
 
 use crate::spv::{
-    CAP_STORAGE_BUFFER_8BIT, OP_ATOMIC_COMPARE_EXCHANGE, OP_CAPABILITY, OP_CONTROL_BARRIER,
-    OP_GROUP_NON_UNIFORM_F_ADD,
+    CAP_STORAGE_BUFFER_8BIT, OP_ATOMIC_AND, OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_OR,
+    OP_CAPABILITY, OP_CONTROL_BARRIER, OP_GROUP_NON_UNIFORM_F_ADD,
 };
 use crate::validator::{try_run_spirv_val, validate_spirv_bda};
 use crate::{compile_metallib_to_spirv_bda, emit_spirv_bda};
@@ -94,7 +94,7 @@ fn real_apple_kernels_compile_and_validate_under_spirv_bda() {
 }
 
 #[test]
-fn subword_store_uses_cas_fallback_when_no_8bit_storage() {
+fn subword_store_uses_atomic_and_or_fallback_when_no_8bit_storage() {
     let u8_ty = LirType::Int {
         bits: 8,
         signed: false,
@@ -200,7 +200,7 @@ fn subword_store_uses_cas_fallback_when_no_8bit_storage() {
         }],
     };
 
-    // With has_storage_8bit = false -> must emit 32-bit CAS fallback and zero StorageBuffer8BitAccess.
+    // With has_storage_8bit = false -> must emit 32-bit atomic AND/OR RMW fallback and zero StorageBuffer8BitAccess.
     let mut no8 = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
     no8.has_storage_8bit = false;
     no8.has_int8 = false;
@@ -208,8 +208,13 @@ fn subword_store_uses_cas_fallback_when_no_8bit_storage() {
     let out_no8 = emit_spirv_bda(&prog, &no8, &opts_no8).expect("emit no8");
     check_spv_valid(&out_no8.words, "subword_no8");
     assert!(
-        contains_opcode(&out_no8.words, OP_ATOMIC_COMPARE_EXCHANGE),
-        "expected 32-bit CAS RMW fallback when !has_storage_8bit"
+        contains_opcode(&out_no8.words, OP_ATOMIC_AND)
+            && contains_opcode(&out_no8.words, OP_ATOMIC_OR),
+        "expected 32-bit atomic AND/OR RMW fallback when !has_storage_8bit"
+    );
+    assert!(
+        !contains_opcode(&out_no8.words, OP_ATOMIC_COMPARE_EXCHANGE),
+        "must not emit OpAtomicCompareExchange CAS loop for sub-word store fallback"
     );
     assert!(
         !contains_capability(&out_no8.words, CAP_STORAGE_BUFFER_8BIT),
@@ -221,7 +226,10 @@ fn subword_store_uses_cas_fallback_when_no_8bit_storage() {
     let opts_yes8 = AirLowerOptions::from_caps(&yes8, PointerModel::Physical64);
     let out_yes8 = emit_spirv_bda(&prog, &yes8, &opts_yes8).expect("emit yes8");
     check_spv_valid(&out_yes8.words, "subword_yes8");
-    assert!(contains_capability(&out_yes8.words, CAP_STORAGE_BUFFER_8BIT));
+    assert!(contains_capability(
+        &out_yes8.words,
+        CAP_STORAGE_BUFFER_8BIT
+    ));
 }
 
 #[test]
@@ -240,23 +248,11 @@ fn ptr_select_dyn_tg_barrier_subgroup_and_atomics_validate() {
     let mut consts = BTreeMap::new();
     consts.insert(
         LirValId(50),
-        (
-            u32_ty.clone(),
-            LirConst::Int {
-                bits: 32,
-                value: 1,
-            },
-        ),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 1 }),
     );
     consts.insert(
         LirValId(51),
-        (
-            u32_ty.clone(),
-            LirConst::Int {
-                bits: 32,
-                value: 0,
-            },
-        ),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 0 }),
     );
     let prog = LirProgram {
         entry_point: "ptr_sel_tg_sg".to_string(),
@@ -454,13 +450,7 @@ fn spirv_bda_handles_64bit_switch_bitops_workgroup_size_struct_select_quad_and_f
     let mut consts = BTreeMap::new();
     consts.insert(
         LirValId(90),
-        (
-            u32_ty.clone(),
-            LirConst::Int {
-                bits: 32,
-                value: 1,
-            },
-        ),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 1 }),
     );
     consts.insert(LirValId(91), (st_ty.clone(), LirConst::Null));
     consts.insert(LirValId(92), (f32_ty.clone(), LirConst::F32(2.5)));
@@ -688,13 +678,7 @@ fn spirv_bda_handles_bool_fc_pingpong_phi_i33_const_and_bf16_bitcast() {
     );
     consts.insert(
         LirValId(102),
-        (
-            u32_ty.clone(),
-            LirConst::Int {
-                bits: 32,
-                value: 0,
-            },
-        ),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 0 }),
     );
     let synth = LirProgram {
         entry_point: "pingpong_i33_bf16".to_string(),
@@ -982,7 +966,11 @@ fn validator_handles_12500_blocks_in_linear_memory_and_catches_dominance_bug() {
 
             push_inst(&mut fn_words, OP_LABEL, &[lbl_then]);
             last_then_val = b.alloc_id();
-            push_inst(&mut fn_words, OP_I_ADD, &[ty_u32, last_then_val, root_val, c1]);
+            push_inst(
+                &mut fn_words,
+                OP_I_ADD,
+                &[ty_u32, last_then_val, root_val, c1],
+            );
             push_inst(&mut fn_words, OP_BRANCH, &[lbl_merge]);
 
             push_inst(&mut fn_words, OP_LABEL, &[lbl_else]);
@@ -1146,7 +1134,10 @@ fn quartzcore_system_metallib_compiles_and_validates_under_spirv_bda() {
         "unexpected non-imageblock compile errors on QuartzCore shaders: {}",
         non_imgblk_errs.len()
     );
-    assert!(passed >= 190, "expected >= 190 QuartzCore shaders to pass, got {passed}");
+    assert!(
+        passed >= 190,
+        "expected >= 190 QuartzCore shaders to pass, got {passed}"
+    );
 }
 
 #[test]
@@ -1160,9 +1151,18 @@ fn guest_va_arg_buffer_binary_search_hoisting_and_spirv_val() {
         space: PtrSpace::Device,
     };
     let mut consts = BTreeMap::new();
-    consts.insert(LirValId(90), (u32_ty.clone(), LirConst::Int { bits: 32, value: 0 }));
-    consts.insert(LirValId(91), (u32_ty.clone(), LirConst::Int { bits: 32, value: 1 }));
-    consts.insert(LirValId(92), (u32_ty.clone(), LirConst::Int { bits: 32, value: 4 }));
+    consts.insert(
+        LirValId(90),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 0 }),
+    );
+    consts.insert(
+        LirValId(91),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 1 }),
+    );
+    consts.insert(
+        LirValId(92),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 4 }),
+    );
     consts.insert(LirValId(93), (f32_ty.clone(), LirConst::F32(1.0)));
 
     let mut prog = LirProgram {
@@ -1329,7 +1329,10 @@ fn guest_va_arg_buffer_binary_search_hoisting_and_spirv_val() {
     let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
     let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
     air2_lower::classify_push_ssbo_and_flags(&mut prog, &opts);
-    assert_ne!(prog.shader_flags & air2_core::SHADER_FLAG_USES_GUEST_VA_TABLE, 0);
+    assert_ne!(
+        prog.shader_flags & air2_core::SHADER_FLAG_USES_GUEST_VA_TABLE,
+        0
+    );
 
     let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit argbuf_loop_kernel");
     check_spv_valid(&out.words, "argbuf_loop_kernel");
@@ -1345,7 +1348,10 @@ fn guest_va_arg_buffer_binary_search_hoisting_and_spirv_val() {
         }
         i += wc;
     }
-    assert_eq!(call_count, 1, "expected 1 hoisted Guest-VA lookup call, got {call_count}");
+    assert_eq!(
+        call_count, 1,
+        "expected 1 hoisted Guest-VA lookup call, got {call_count}"
+    );
 
     // PtrToInt on a direct host buffer parameter must fail closed (never leak device_base).
     let mut leak_prog = prog.clone();
@@ -1508,11 +1514,7 @@ fn closed_vft_if_and_switch_inline_expansion_validates_and_enforces_caps() {
     let mut prog_if = build_vft_prog(3);
     assert!(air2_lower::expand_closed_vft_dispatches(&mut prog_if).expect("expand 3-target VFT"));
     assert_ne!(prog_if.shader_flags & air2_core::SHADER_FLAG_USES_VFT, 0);
-    assert!(prog_if
-        .funcs
-        .last()
-        .unwrap()
-        .blocks[0]
+    assert!(prog_if.funcs.last().unwrap().blocks[0]
         .insts
         .iter()
         .any(|i| matches!(i, LirInst::If { .. })));
@@ -1523,11 +1525,7 @@ fn closed_vft_if_and_switch_inline_expansion_validates_and_enforces_caps() {
     let mut prog_sw = build_vft_prog(6);
     assert!(air2_lower::expand_closed_vft_dispatches(&mut prog_sw).expect("expand 6-target VFT"));
     assert_ne!(prog_sw.shader_flags & air2_core::SHADER_FLAG_USES_VFT, 0);
-    assert!(prog_sw
-        .funcs
-        .last()
-        .unwrap()
-        .blocks[0]
+    assert!(prog_sw.funcs.last().unwrap().blocks[0]
         .insts
         .iter()
         .any(|i| matches!(i, LirInst::Switch { .. })));
@@ -1569,8 +1567,10 @@ fn closed_vft_if_and_switch_inline_expansion_validates_and_enforces_caps() {
 
 #[test]
 fn real_metal32_and_metal40_raytracing_validate_with_spirv_val() {
-    let m32: &[u8] = include_bytes!("../../air2-naga/tests/fixtures/real_metal32_raytracing.metallib");
-    let m40: &[u8] = include_bytes!("../../air2-naga/tests/fixtures/real_metal40_raytracing.metallib");
+    let m32: &[u8] =
+        include_bytes!("../../air2-naga/tests/fixtures/real_metal32_raytracing.metallib");
+    let m40: &[u8] =
+        include_bytes!("../../air2-naga/tests/fixtures/real_metal40_raytracing.metallib");
 
     let mut caps_rt = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
     caps_rt.has_robust_buffer_access2 = true;
@@ -1675,7 +1675,10 @@ fn all_47_real_apple_fixture_shaders_compile_and_validate_under_spirv_bda() {
             validated_bda += 1;
         }
     }
-    assert_eq!(total_shaders, 47, "expected all 47 real Apple fixture shaders");
+    assert_eq!(
+        total_shaders, 47,
+        "expected all 47 real Apple fixture shaders"
+    );
     assert_eq!(validated_push, 47);
     assert_eq!(validated_bda, 47);
 
@@ -1706,8 +1709,20 @@ fn vft_early_return_in_loop_and_push_ssbo_64bit_span_guard_validate() {
 
     // VFT target with an early return inside a loop, plus a 64-bit Push-SSBO store in entry.
     let mut t_consts = BTreeMap::new();
-    t_consts.insert(LirValId(50), (u32_ty.clone(), LirConst::Int { bits: 32, value: 7 }));
-    t_consts.insert(LirValId(51), (u32_ty.clone(), LirConst::Int { bits: 32, value: 99 }));
+    t_consts.insert(
+        LirValId(50),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 7 }),
+    );
+    t_consts.insert(
+        LirValId(51),
+        (
+            u32_ty.clone(),
+            LirConst::Int {
+                bits: 32,
+                value: 99,
+            },
+        ),
+    );
     let target = LirFunc {
         name: "early_ret_loop".to_string(),
         stage: None,
@@ -1859,5 +1874,990 @@ fn vft_early_return_in_loop_and_push_ssbo_64bit_span_guard_validate() {
         }
         i += wc;
     }
-    assert!(has_arr_len, "multi-word Push-SSBO store must guard full span with OpArrayLength");
+    assert!(
+        has_arr_len,
+        "multi-word Push-SSBO store must guard full span with OpArrayLength"
+    );
+}
+
+#[test]
+fn sg64_partitioned_subgroup_ops_and_matrix_validate() {
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let f32_ty = LirType::F32;
+    let bool_ty = LirType::Bool;
+    let dev_ptr = LirType::Ptr {
+        space: PtrSpace::Device,
+    };
+
+    let mut consts = BTreeMap::new();
+    consts.insert(
+        LirValId(100),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 0 }),
+    );
+    consts.insert(
+        LirValId(101),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 1 }),
+    );
+    consts.insert(
+        LirValId(102),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 3 }),
+    );
+    consts.insert(
+        LirValId(103),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 4 }),
+    );
+    consts.insert(LirValId(104), (f32_ty.clone(), LirConst::F32(1.5)));
+    consts.insert(LirValId(105), (bool_ty.clone(), LirConst::Bool(true)));
+
+    let prog = LirProgram {
+        entry_point: "sg64_partition_kernel".to_string(),
+        stage: ShaderStageKind::Compute,
+        pointer_model: PointerModel::Physical64,
+        workgroup_size: [64, 1, 1],
+        bindings: vec![LirBinding {
+            root: RootId(0),
+            group: 0,
+            binding: 0,
+            space: PtrSpace::Device,
+            read_only: false,
+            atomic: false,
+            elem_kind: StorageElemKind::U32,
+            immediate_bytes: None,
+            push_ssbo_eligible: true,
+        }],
+        tg_slots: Vec::new(),
+        stage_outputs: Vec::new(),
+        graphics: Default::default(),
+        globals: Vec::new(),
+        select_roots: Vec::new(),
+        immediate_slot: None,
+        function_constants: Vec::new(),
+        push_ssbo_mask: 1,
+        shader_flags: 0,
+        uses_subgroups: true,
+        funcs: vec![LirFunc {
+            name: "sg64_partition_kernel".to_string(),
+            stage: Some(ShaderStageKind::Compute),
+            is_entry: true,
+            params: vec![
+                LirParam {
+                    value: LirValId(1),
+                    ty: dev_ptr,
+                    kind: LirParamKind::Binding(RootId(0)),
+                },
+                LirParam {
+                    value: LirValId(2),
+                    ty: u32_ty.clone(),
+                    kind: LirParamKind::Builtin(AirBuiltin::SubgroupSize),
+                },
+                LirParam {
+                    value: LirValId(3),
+                    ty: u32_ty.clone(),
+                    kind: LirParamKind::Builtin(AirBuiltin::SubgroupLocalInvocationId),
+                },
+                LirParam {
+                    value: LirValId(4),
+                    ty: u32_ty.clone(),
+                    kind: LirParamKind::Builtin(AirBuiltin::SubgroupId),
+                },
+                LirParam {
+                    value: LirValId(5),
+                    ty: u32_ty.clone(),
+                    kind: LirParamKind::Builtin(AirBuiltin::NumSubgroups),
+                },
+            ],
+            ret_ty: LirType::Void,
+            consts,
+            blocks: vec![LirBlock {
+                id: 0,
+                insts: vec![
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(10)),
+                        ty: u32_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::Ballot,
+                        args: vec![LirValId(105)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(11)),
+                        ty: bool_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::All,
+                        args: vec![LirValId(105)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(12)),
+                        ty: bool_ty,
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::Any,
+                        args: vec![LirValId(11)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(13)),
+                        ty: u32_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::Broadcast,
+                        args: vec![LirValId(3), LirValId(102)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(14)),
+                        ty: u32_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::BroadcastFirst,
+                        args: vec![LirValId(4)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(15)),
+                        ty: u32_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::ShuffleXor,
+                        args: vec![LirValId(13), LirValId(101)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(16)),
+                        ty: u32_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::ShuffleUp,
+                        args: vec![LirValId(15), LirValId(101)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(17)),
+                        ty: u32_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::ShuffleDown,
+                        args: vec![LirValId(16), LirValId(101)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(18)),
+                        ty: f32_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::ReduceAdd,
+                        args: vec![LirValId(104)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(19)),
+                        ty: f32_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::PrefixInclusiveAdd,
+                        args: vec![LirValId(18)],
+                    },
+                    LirInst::SubgroupOp {
+                        result: Some(LirValId(20)),
+                        ty: f32_ty.clone(),
+                        scope: LirSubgroupScope::Simd,
+                        kind: LirSubgroupKind::PrefixExclusiveAdd,
+                        args: vec![LirValId(19)],
+                    },
+                    LirInst::Cast {
+                        result: LirValId(21),
+                        ty: u32_ty.clone(),
+                        op: air2_lower::LirCastOp::FpToUi,
+                        operand: LirValId(20),
+                    },
+                    LirInst::BinOp {
+                        result: LirValId(22),
+                        ty: u32_ty.clone(),
+                        op: air2_lower::LirBinOp::Add,
+                        lhs: LirValId(10),
+                        rhs: LirValId(14),
+                    },
+                    LirInst::BinOp {
+                        result: LirValId(23),
+                        ty: u32_ty.clone(),
+                        op: air2_lower::LirBinOp::Add,
+                        lhs: LirValId(22),
+                        rhs: LirValId(17),
+                    },
+                    LirInst::BinOp {
+                        result: LirValId(24),
+                        ty: u32_ty.clone(),
+                        op: air2_lower::LirBinOp::Add,
+                        lhs: LirValId(23),
+                        rhs: LirValId(21),
+                    },
+                    LirInst::Select {
+                        result: LirValId(25),
+                        ty: u32_ty.clone(),
+                        cond: LirValId(12),
+                        true_val: LirValId(24),
+                        false_val: LirValId(5),
+                    },
+                    LirInst::BinOp {
+                        result: LirValId(26),
+                        ty: u32_ty,
+                        op: air2_lower::LirBinOp::Add,
+                        lhs: LirValId(25),
+                        rhs: LirValId(2),
+                    },
+                    LirInst::Store {
+                        ptr: LirPtr {
+                            val: LirValId(1),
+                            space: PtrSpace::Device,
+                            root: PtrRoot::Arg(RootId(0)),
+                            const_offset: Some(0),
+                            align_mul: 4,
+                            align_off: 0,
+                            access: PtrAccess::ReadWrite,
+                        },
+                        val: LirValId(26),
+                        align: 4,
+                        atomic: false,
+                    },
+                    LirInst::Return { val: None },
+                ],
+            }],
+            workgroup_size: [64, 1, 1],
+        }],
+    };
+
+    // 1. 64-lane subgroup with SUBGROUP_CLUSTERED: ClusteredReduce(32) + per-half scan.
+    let mut caps_clustered = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps_clustered.subgroup_size = 64;
+    caps_clustered.subgroup_ops = air2_core::SUBGROUP_ALL | air2_core::SUBGROUP_CLUSTERED;
+    caps_clustered.has_robust_buffer_access2 = true;
+    let opts_c = AirLowerOptions::from_caps(&caps_clustered, PointerModel::Physical64);
+    let out_c = emit_spirv_bda(&prog, &caps_clustered, &opts_c).expect("emit sg64 clustered");
+    check_spv_valid(&out_c.words, "sg64_partition_clustered");
+    assert!(
+        contains_capability(&out_c.words, crate::spv::CAP_GROUP_NON_UNIFORM_CLUSTERED),
+        "64-lane subgroup ReduceAdd with SUBGROUP_CLUSTERED must use GroupNonUniformClustered"
+    );
+
+    // 2. 64-lane subgroup without SUBGROUP_CLUSTERED: branchless partitioned reduce + scan must validate.
+    let mut caps_no_cluster = caps_clustered;
+    caps_no_cluster.subgroup_ops = air2_core::SUBGROUP_ALL;
+    let opts_nc = AirLowerOptions::from_caps(&caps_no_cluster, PointerModel::Physical64);
+    let out_nc = emit_spirv_bda(&prog, &caps_no_cluster, &opts_nc).expect("emit sg64 fallback");
+    check_spv_valid(&out_nc.words, "sg64_partition_fallback");
+    assert!(
+        !contains_capability(&out_nc.words, crate::spv::CAP_GROUP_NON_UNIFORM_CLUSTERED),
+        "64-lane subgroup without SUBGROUP_CLUSTERED must not declare GroupNonUniformClustered"
+    );
+    let mut sel_merges = 0usize;
+    let mut p = 5;
+    while p < out_nc.words.len() {
+        let wc = (out_nc.words[p] >> 16) as usize;
+        if (out_nc.words[p] & 0xFFFF) as u16 == crate::spv::OP_SELECTION_MERGE {
+            sel_merges += 1;
+        }
+        p += wc.max(1);
+    }
+    assert_eq!(
+        sel_merges, 0,
+        "branchless partitioned subgroup ops must not split basic blocks"
+    );
+
+    // 3. Missing required subgroup_ops bit on 64-lane GPU fails closed.
+    let mut caps_no_ballot = caps_no_cluster;
+    caps_no_ballot.subgroup_ops &= !air2_core::SUBGROUP_BALLOT;
+    let opts_nb = AirLowerOptions::from_caps(&caps_no_ballot, PointerModel::Physical64);
+    assert!(
+        emit_spirv_bda(&prog, &caps_no_ballot, &opts_nb).is_err(),
+        "64-lane partitioned Ballot/Any/All must fail closed without SUBGROUP_BALLOT"
+    );
+
+    // 4. Real Apple Metal 4.0 simdgroup_matmul_f16_f32acc validates under 64-lane subgroup caps.
+    let m40: &[u8] = include_bytes!("../../air2-naga/tests/fixtures/real_metal40_shaders.metallib");
+    let out_mm =
+        crate::compile_metallib_to_spirv_bda(m40, "simdgroup_matmul_f16_f32acc", &caps_clustered)
+            .expect("compile simdgroup_matmul_f16_f32acc for sg64");
+    check_spv_valid(&out_mm.words, "simdgroup_matmul_f16_f32acc_sg64");
+}
+
+#[test]
+fn vectorized_push_ssbo_coalesced_uchar4_bda_and_branchless_wg_validate() {
+    let u8_ty = LirType::Int {
+        bits: 8,
+        signed: false,
+    };
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let f32_ty = LirType::F32;
+    let v4_u8 = LirType::Vec {
+        elem: std::sync::Arc::new(u8_ty),
+        len: 4,
+    };
+    let v4_f32 = LirType::Vec {
+        elem: std::sync::Arc::new(f32_ty),
+        len: 4,
+    };
+    let v3_u32 = LirType::Vec {
+        elem: std::sync::Arc::new(u32_ty.clone()),
+        len: 3,
+    };
+    let dev_ptr = LirType::Ptr {
+        space: PtrSpace::Device,
+    };
+
+    let mut consts = BTreeMap::new();
+    consts.insert(
+        LirValId(50),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 0 }),
+    );
+
+    let prog = LirProgram {
+        entry_point: "vec4_and_uchar4_kernel".to_string(),
+        stage: ShaderStageKind::Compute,
+        pointer_model: PointerModel::Physical64,
+        workgroup_size: [64, 1, 1],
+        bindings: vec![
+            LirBinding {
+                root: RootId(0),
+                group: 0,
+                binding: 0,
+                space: PtrSpace::Device,
+                read_only: false,
+                atomic: false,
+                elem_kind: StorageElemKind::U32,
+                immediate_bytes: None,
+                push_ssbo_eligible: true,
+            },
+            LirBinding {
+                root: RootId(1),
+                group: 0,
+                binding: 1,
+                space: PtrSpace::Device,
+                read_only: false,
+                atomic: false,
+                elem_kind: StorageElemKind::U32,
+                immediate_bytes: None,
+                push_ssbo_eligible: false,
+            },
+        ],
+        tg_slots: Vec::new(),
+        stage_outputs: Vec::new(),
+        graphics: Default::default(),
+        globals: Vec::new(),
+        select_roots: Vec::new(),
+        immediate_slot: None,
+        function_constants: Vec::new(),
+        push_ssbo_mask: 1,
+        shader_flags: 0,
+        uses_subgroups: false,
+        funcs: vec![LirFunc {
+            name: "vec4_and_uchar4_kernel".to_string(),
+            stage: Some(ShaderStageKind::Compute),
+            is_entry: true,
+            params: vec![
+                LirParam {
+                    value: LirValId(1),
+                    ty: dev_ptr.clone(),
+                    kind: LirParamKind::Binding(RootId(0)),
+                },
+                LirParam {
+                    value: LirValId(2),
+                    ty: dev_ptr,
+                    kind: LirParamKind::Binding(RootId(1)),
+                },
+                LirParam {
+                    value: LirValId(3),
+                    ty: u32_ty.clone(),
+                    kind: LirParamKind::Builtin(AirBuiltin::LocalInvocationIndex),
+                },
+                LirParam {
+                    value: LirValId(4),
+                    ty: v3_u32,
+                    kind: LirParamKind::Builtin(AirBuiltin::GridSize),
+                },
+            ],
+            ret_ty: LirType::Void,
+            consts,
+            blocks: vec![LirBlock {
+                id: 0,
+                insts: vec![
+                    LirInst::Gep {
+                        result: LirValId(10),
+                        base: LirPtr {
+                            val: LirValId(1),
+                            space: PtrSpace::Device,
+                            root: PtrRoot::Arg(RootId(0)),
+                            const_offset: Some(0),
+                            align_mul: 16,
+                            align_off: 0,
+                            access: PtrAccess::ReadWrite,
+                        },
+                        source_elem_ty: v4_f32.clone(),
+                        source_elem_size: 16,
+                        indices: vec![LirValId(3)],
+                    },
+                    LirInst::Load {
+                        result: LirValId(11),
+                        ty: v4_f32.clone(),
+                        ptr: LirPtr {
+                            val: LirValId(10),
+                            space: PtrSpace::Device,
+                            root: PtrRoot::Arg(RootId(0)),
+                            const_offset: None,
+                            align_mul: 16,
+                            align_off: 0,
+                            access: PtrAccess::ReadWrite,
+                        },
+                        align: 16,
+                        atomic: false,
+                    },
+                    LirInst::Store {
+                        ptr: LirPtr {
+                            val: LirValId(10),
+                            space: PtrSpace::Device,
+                            root: PtrRoot::Arg(RootId(0)),
+                            const_offset: None,
+                            align_mul: 16,
+                            align_off: 0,
+                            access: PtrAccess::ReadWrite,
+                        },
+                        val: LirValId(11),
+                        align: 16,
+                        atomic: false,
+                    },
+                    LirInst::Gep {
+                        result: LirValId(12),
+                        base: LirPtr {
+                            val: LirValId(2),
+                            space: PtrSpace::Device,
+                            root: PtrRoot::Arg(RootId(1)),
+                            const_offset: Some(0),
+                            align_mul: 4,
+                            align_off: 0,
+                            access: PtrAccess::ReadWrite,
+                        },
+                        source_elem_ty: v4_u8.clone(),
+                        source_elem_size: 4,
+                        indices: vec![LirValId(3)],
+                    },
+                    LirInst::Load {
+                        result: LirValId(13),
+                        ty: v4_u8.clone(),
+                        ptr: LirPtr {
+                            val: LirValId(12),
+                            space: PtrSpace::Device,
+                            root: PtrRoot::Arg(RootId(1)),
+                            const_offset: None,
+                            align_mul: 4,
+                            align_off: 0,
+                            access: PtrAccess::ReadWrite,
+                        },
+                        align: 4,
+                        atomic: false,
+                    },
+                    LirInst::Store {
+                        ptr: LirPtr {
+                            val: LirValId(12),
+                            space: PtrSpace::Device,
+                            root: PtrRoot::Arg(RootId(1)),
+                            const_offset: None,
+                            align_mul: 4,
+                            align_off: 0,
+                            access: PtrAccess::ReadWrite,
+                        },
+                        val: LirValId(13),
+                        align: 4,
+                        atomic: false,
+                    },
+                    LirInst::Return { val: None },
+                ],
+            }],
+            workgroup_size: [64, 1, 1],
+        }],
+    };
+
+    // Turnip-like caps: no storageBuffer8BitAccess, has storageBuffer16BitAccess + int8 + robustness2.
+    let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps.has_storage_8bit = false;
+    caps.has_storage_16bit = true;
+    caps.has_int8 = true;
+    caps.has_int16 = true;
+    caps.has_robust_buffer_access2 = true;
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit vec4 push-ssbo + uchar4 BDA");
+    check_spv_valid(&out.words, "vec4_push_ssbo_and_uchar4_bda");
+    assert!(
+        !contains_capability(&out.words, CAP_STORAGE_BUFFER_8BIT),
+        "must not emit StorageBuffer8BitAccess when caps.has_storage_8bit is false"
+    );
+
+    // Coalesced 4B-aligned uchar4 load/store must NOT emit sub-word atomic RMW ops.
+    let mut subword_atomic_count = 0usize;
+    let mut i = 5;
+    while i < out.words.len() {
+        let wc = (out.words[i] >> 16) as usize;
+        let op = (out.words[i] & 0xFFFF) as u16;
+        if op == OP_ATOMIC_COMPARE_EXCHANGE || op == OP_ATOMIC_AND || op == OP_ATOMIC_OR {
+            subword_atomic_count += 1;
+        }
+        i += wc.max(1);
+    }
+    assert_eq!(
+        subword_atomic_count, 0,
+        "4B-aligned uchar4 BDA store must coalesce without sub-word atomic RMW"
+    );
+
+    // Verify matmul_tiled static workgroup loads emit cleanly with branchless reads.
+    let mm = compile_metallib_to_spirv_bda(REAL_APPLE_KERNELS, "matmul_tiled", &caps)
+        .expect("compile matmul_tiled");
+    check_spv_valid(&mm.words, "matmul_tiled_branchless_wg");
+    let mut sel_merges = 0usize;
+    let mut p = 5;
+    while p < mm.words.len() {
+        let wc = (mm.words[p] >> 16) as usize;
+        let op = (mm.words[p] & 0xFFFF) as u16;
+        if op == crate::spv::OP_SELECTION_MERGE {
+            sel_merges += 1;
+        }
+        p += wc.max(1);
+    }
+    assert!(
+        sel_merges <= 8,
+        "matmul_tiled should have branchless StaticWg loads (got {sel_merges} OpSelectionMerge)"
+    );
+}
+
+fn make_minimal_compute_prog(
+    name: &str,
+    bindings: Vec<LirBinding>,
+    graphics: air2_lower::LirGraphicsMeta,
+    params: Vec<LirParam>,
+    consts: BTreeMap<LirValId, (LirType, LirConst)>,
+    insts: Vec<LirInst>,
+) -> LirProgram {
+    LirProgram {
+        entry_point: name.to_string(),
+        stage: ShaderStageKind::Compute,
+        pointer_model: PointerModel::Physical64,
+        workgroup_size: [32, 1, 1],
+        bindings,
+        tg_slots: Vec::new(),
+        stage_outputs: Vec::new(),
+        graphics,
+        globals: Vec::new(),
+        select_roots: Vec::new(),
+        immediate_slot: None,
+        function_constants: Vec::new(),
+        push_ssbo_mask: 0,
+        shader_flags: 0,
+        uses_subgroups: false,
+        funcs: vec![LirFunc {
+            name: name.to_string(),
+            stage: Some(ShaderStageKind::Compute),
+            is_entry: true,
+            params,
+            ret_ty: LirType::Void,
+            consts,
+            blocks: vec![LirBlock { id: 0, insts }],
+            workgroup_size: [32, 1, 1],
+        }],
+    }
+}
+
+fn default_test_dev_bindings() -> (Vec<LirBinding>, Vec<LirParam>) {
+    let dev_ptr = LirType::Ptr {
+        space: PtrSpace::Device,
+    };
+    let bindings = vec![
+        LirBinding {
+            root: RootId(0),
+            group: 0,
+            binding: 0,
+            space: PtrSpace::Device,
+            read_only: true,
+            atomic: false,
+            elem_kind: StorageElemKind::U32,
+            immediate_bytes: None,
+            push_ssbo_eligible: false,
+        },
+        LirBinding {
+            root: RootId(1),
+            group: 0,
+            binding: 1,
+            space: PtrSpace::Device,
+            read_only: false,
+            atomic: false,
+            elem_kind: StorageElemKind::U32,
+            immediate_bytes: None,
+            push_ssbo_eligible: false,
+        },
+    ];
+    let params = vec![
+        LirParam {
+            value: LirValId(1),
+            ty: dev_ptr.clone(),
+            kind: LirParamKind::Binding(RootId(0)),
+        },
+        LirParam {
+            value: LirValId(2),
+            ty: dev_ptr,
+            kind: LirParamKind::Binding(RootId(1)),
+        },
+    ];
+    (bindings, params)
+}
+
+#[test]
+fn ldexp_uses_glsl_opcode_53_and_chunked_dispatch_adds_push_constant_bases() {
+    use crate::spv::{GLSL_LDEXP, OP_EXT_INST, OP_I_ADD, OP_SELECT};
+    use std::sync::Arc;
+
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let i32_ty = LirType::Int {
+        bits: 32,
+        signed: true,
+    };
+    let vec3_u32 = LirType::Vec {
+        elem: Arc::new(u32_ty),
+        len: 3,
+    };
+    let mut consts = BTreeMap::new();
+    consts.insert(LirValId(10), (LirType::F32, LirConst::F32(1.5f32)));
+    consts.insert(LirValId(11), (i32_ty, LirConst::Int { bits: 32, value: 3 }));
+    let (bindings, params) = default_test_dev_bindings();
+    let prog = make_minimal_compute_prog(
+        "ldexp_and_chunked",
+        bindings,
+        air2_lower::LirGraphicsMeta::default(),
+        params,
+        consts,
+        vec![
+            LirInst::ReadBuiltin {
+                result: LirValId(20),
+                ty: vec3_u32.clone(),
+                builtin: AirBuiltin::GlobalInvocationId,
+            },
+            LirInst::ReadBuiltin {
+                result: LirValId(21),
+                ty: vec3_u32.clone(),
+                builtin: AirBuiltin::WorkgroupId,
+            },
+            LirInst::ReadBuiltin {
+                result: LirValId(22),
+                ty: vec3_u32,
+                builtin: AirBuiltin::NumWorkgroups,
+            },
+            LirInst::MathOp {
+                result: LirValId(23),
+                ty: LirType::F32,
+                op: LirMathOp::Ldexp,
+                args: vec![LirValId(10), LirValId(11)],
+            },
+            LirInst::Store {
+                ptr: LirPtr {
+                    val: LirValId(2),
+                    space: PtrSpace::Device,
+                    root: PtrRoot::Arg(RootId(1)),
+                    const_offset: Some(0),
+                    align_mul: 4,
+                    align_off: 0,
+                    access: PtrAccess::ReadWrite,
+                },
+                val: LirValId(23),
+                align: 4,
+                atomic: false,
+            },
+            LirInst::Return { val: None },
+        ],
+    );
+
+    let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps.has_robust_buffer_access2 = false;
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit ldexp_and_chunked");
+    check_spv_valid(&out.words, "ldexp_and_chunked");
+
+    let mut found_ldexp_53 = false;
+    let mut vec3_iadd_count = 0u32;
+    let mut select_count = 0u32;
+    let mut vec3_u32_ty_ids = std::collections::BTreeSet::new();
+    let mut u32_ty_id = 0u32;
+    let mut i = 5;
+    while i < out.words.len() {
+        let wc = (out.words[i] >> 16) as usize;
+        let op = (out.words[i] & 0xFFFF) as u16;
+        if op == crate::spv::OP_TYPE_INT
+            && wc == 4
+            && out.words[i + 2] == 32
+            && out.words[i + 3] == 0
+        {
+            u32_ty_id = out.words[i + 1];
+        } else if op == crate::spv::OP_TYPE_VECTOR
+            && wc == 4
+            && out.words[i + 2] == u32_ty_id
+            && out.words[i + 3] == 3
+        {
+            vec3_u32_ty_ids.insert(out.words[i + 1]);
+        } else if op == OP_EXT_INST && wc >= 5 && out.words[i + 4] == GLSL_LDEXP {
+            found_ldexp_53 = true;
+        } else if op == OP_I_ADD && wc == 5 && vec3_u32_ty_ids.contains(&out.words[i + 1]) {
+            vec3_iadd_count += 1;
+        } else if op == OP_SELECT && wc == 6 && vec3_u32_ty_ids.contains(&out.words[i + 1]) {
+            select_count += 1;
+        }
+        i += wc.max(1);
+    }
+    assert!(found_ldexp_53, "expected GLSL.std.450 Ldexp opcode 53");
+    assert!(
+        vec3_iadd_count >= 2,
+        "chunked dispatch must add push-constant wg_base & gid_base to vec3 builtins (got {vec3_iadd_count})"
+    );
+    assert!(
+        select_count >= 1,
+        "chunked dispatch must select push-constant num_workgroups when chunk flag is set"
+    );
+}
+
+#[test]
+fn workgroup_barrier_promotes_device_mem_without_tg_but_keeps_mem_none_execution_only() {
+    let (bindings, params) = default_test_dev_bindings();
+    let prog = make_minimal_compute_prog(
+        "barrier_promotion",
+        bindings,
+        air2_lower::LirGraphicsMeta::default(),
+        params,
+        BTreeMap::new(),
+        vec![
+            LirInst::Barrier {
+                scope: LirBarrierScope::Workgroup,
+                flags: LirBarrierFlags::Const(0),
+            },
+            LirInst::Barrier {
+                scope: LirBarrierScope::Workgroup,
+                flags: LirBarrierFlags::Const(2),
+            },
+            LirInst::Return { val: None },
+        ],
+    );
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit barrier_promotion");
+    check_spv_valid(&out.words, "barrier_promotion");
+
+    let mut const_u32_map = BTreeMap::new();
+    let mut barriers = Vec::new();
+    let mut i = 5;
+    while i < out.words.len() {
+        let wc = (out.words[i] >> 16) as usize;
+        let op = (out.words[i] & 0xFFFF) as u16;
+        if op == crate::spv::OP_CONSTANT && wc == 4 {
+            const_u32_map.insert(out.words[i + 2], out.words[i + 3]);
+        } else if op == OP_CONTROL_BARRIER && wc == 4 {
+            barriers.push((
+                const_u32_map.get(&out.words[i + 2]).copied(),
+                const_u32_map.get(&out.words[i + 3]).copied(),
+            ));
+        }
+        i += wc.max(1);
+    }
+    assert_eq!(barriers.len(), 2);
+    assert_eq!(
+        barriers[0],
+        (
+            Some(crate::spv::SCOPE_WORKGROUP),
+            Some(crate::spv::MEM_SEM_NONE)
+        ),
+        "mem_none barrier must stay execution-only"
+    );
+    let expected_sem = crate::spv::MEM_SEM_ACQUIRE_RELEASE
+        | crate::spv::MEM_SEM_UNIFORM_MEM
+        | crate::spv::MEM_SEM_WORKGROUP_MEM;
+    assert_eq!(
+        barriers[1],
+        (Some(crate::spv::SCOPE_DEVICE), Some(expected_sem)),
+        "mem_threadgroup barrier without threadgroup storage must promote to Device+UniformMemory"
+    );
+}
+
+#[test]
+fn integer_texture_constexpr_uses_fetch_and_runtime_sampler_falls_back_to_sample() {
+    use crate::spv::{OP_IMAGE_FETCH, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD};
+    use air2_core::graphics_ir::{
+        ConstexprSamplerState, SamplerAddressMode, SamplerBorderColor, SamplerMipFilter,
+        TextureAccess, TextureDim, TextureSampleKind,
+    };
+    use air2_lower::{LirGraphicsMeta, LirSampleLod, LirSamplerMeta, LirTextureMeta};
+    use std::sync::Arc;
+
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let vec2_f32 = LirType::Vec {
+        elem: Arc::new(LirType::F32),
+        len: 2,
+    };
+    let vec4_u32 = LirType::Vec {
+        elem: Arc::new(u32_ty),
+        len: 4,
+    };
+    let run_case = |state: Option<ConstexprSamplerState>, name: &str| {
+        let mut consts = BTreeMap::new();
+        consts.insert(
+            LirValId(12),
+            (
+                vec2_f32.clone(),
+                LirConst::Aggregate(vec![LirConst::F32(0.25f32), LirConst::F32(0.75f32)]),
+            ),
+        );
+        let mut gfx = LirGraphicsMeta::default();
+        gfx.textures.push(LirTextureMeta {
+            root: RootId(2),
+            group: 0,
+            binding: 32,
+            metal_slot: 0,
+            dim: TextureDim::D2,
+            sample_kind: TextureSampleKind::Uint,
+            access: TextureAccess::Sample,
+            is_storage: false,
+            name: "tex_u32".to_string(),
+        });
+        gfx.samplers.push(LirSamplerMeta {
+            root: RootId(3),
+            group: 0,
+            binding: 48,
+            metal_slot: 0,
+            comparison: false,
+            is_constexpr: state.is_some(),
+            state,
+            name: "samp".to_string(),
+        });
+        let (bindings, mut params) = default_test_dev_bindings();
+        params.push(LirParam {
+            value: LirValId(3),
+            ty: LirType::Ptr {
+                space: PtrSpace::Image,
+            },
+            kind: LirParamKind::Binding(RootId(2)),
+        });
+        params.push(LirParam {
+            value: LirValId(4),
+            ty: LirType::Ptr {
+                space: PtrSpace::Sampler,
+            },
+            kind: LirParamKind::Binding(RootId(3)),
+        });
+        let prog = make_minimal_compute_prog(
+            name,
+            bindings,
+            gfx,
+            params,
+            consts,
+            vec![
+                LirInst::TexSample {
+                    result: Some(LirValId(24)),
+                    ty: vec4_u32.clone(),
+                    tex: LirPtr {
+                        val: LirValId(3),
+                        space: PtrSpace::Image,
+                        root: PtrRoot::Arg(RootId(2)),
+                        const_offset: Some(0),
+                        align_mul: 1,
+                        align_off: 0,
+                        access: PtrAccess::ReadOnly,
+                    },
+                    sampler: LirPtr {
+                        val: LirValId(4),
+                        space: PtrSpace::Sampler,
+                        root: PtrRoot::Arg(RootId(3)),
+                        const_offset: Some(0),
+                        align_mul: 1,
+                        align_off: 0,
+                        access: PtrAccess::ReadOnly,
+                    },
+                    coord: LirValId(12),
+                    array_index: None,
+                    depth_ref: None,
+                    const_offset: None,
+                    lod: LirSampleLod::Zero,
+                    gather_comp: None,
+                    is_depth: false,
+                },
+                LirInst::Return { val: None },
+            ],
+        );
+        let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+        let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+        let out = emit_spirv_bda(&prog, &caps, &opts).expect(name);
+        check_spv_valid(&out.words, name);
+        out.words
+    };
+
+    let constexpr_words = run_case(
+        Some(ConstexprSamplerState {
+            address: [
+                SamplerAddressMode::Repeat,
+                SamplerAddressMode::ClampToBorder,
+                SamplerAddressMode::ClampToEdge,
+            ],
+            mip_filter: SamplerMipFilter::None,
+            pixel_coords: false,
+            border_color: SamplerBorderColor::TransparentBlack,
+        }),
+        "int_tex_constexpr",
+    );
+    assert!(
+        contains_opcode(&constexpr_words, OP_IMAGE_FETCH)
+            && contains_opcode(&constexpr_words, OP_IMAGE_QUERY_SIZE_LOD),
+        "constexpr integer texture sample must lower to OpImageFetch + OpImageQuerySizeLod"
+    );
+
+    let runtime_words = run_case(None, "int_tex_runtime");
+    assert!(
+        contains_opcode(&runtime_words, OP_IMAGE_SAMPLE_EXPLICIT_LOD)
+            && !contains_opcode(&runtime_words, OP_IMAGE_FETCH),
+        "runtime sampler integer texture sample must fall back to OpImageSampleExplicitLod"
+    );
+}
+
+#[test]
+fn aligned_device_memcopy_avoids_subword_atomics() {
+    let (bindings, params) = default_test_dev_bindings();
+    let prog = make_minimal_compute_prog(
+        "aligned_memcopy",
+        bindings,
+        air2_lower::LirGraphicsMeta::default(),
+        params,
+        BTreeMap::new(),
+        vec![
+            LirInst::MemCopy {
+                dst: LirPtr {
+                    val: LirValId(2),
+                    space: PtrSpace::Device,
+                    root: PtrRoot::Arg(RootId(1)),
+                    const_offset: Some(0),
+                    align_mul: 4,
+                    align_off: 0,
+                    access: PtrAccess::ReadWrite,
+                },
+                src: LirPtr {
+                    val: LirValId(1),
+                    space: PtrSpace::Device,
+                    root: PtrRoot::Arg(RootId(0)),
+                    const_offset: Some(0),
+                    align_mul: 4,
+                    align_off: 0,
+                    access: PtrAccess::ReadOnly,
+                },
+                len: 16,
+                is_memmove: false,
+            },
+            LirInst::Return { val: None },
+        ],
+    );
+    let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps.has_storage_8bit = false;
+    caps.has_int8 = true;
+    caps.has_robust_buffer_access2 = false;
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit aligned_memcopy");
+    check_spv_valid(&out.words, "aligned_memcopy");
+    assert!(
+        !contains_opcode(&out.words, OP_ATOMIC_AND)
+            && !contains_opcode(&out.words, OP_ATOMIC_OR)
+            && !contains_opcode(&out.words, OP_ATOMIC_COMPARE_EXCHANGE),
+        "4-byte aligned MemCopy must not emit sub-word atomic RMW instructions"
+    );
 }

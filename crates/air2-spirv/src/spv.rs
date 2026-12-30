@@ -37,6 +37,7 @@ pub const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 pub const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 pub const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 pub const CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE: u32 = 66;
+pub const CAP_GROUP_NON_UNIFORM_CLUSTERED: u32 = 67;
 pub const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 pub const CAP_SHADER_LAYER: u32 = 69;
 pub const CAP_DRAW_PARAMETERS: u32 = 4427;
@@ -156,6 +157,7 @@ pub const MEM_ACCESS_ALIGNED: u32 = 0x2;
 pub const GROUP_OP_REDUCE: u32 = 0;
 pub const GROUP_OP_INCLUSIVE_SCAN: u32 = 1;
 pub const GROUP_OP_EXCLUSIVE_SCAN: u32 = 2;
+pub const GROUP_OP_CLUSTERED_REDUCE: u32 = 3;
 
 // SPIR-V Opcodes
 pub const OP_NAME: u16 = 5;
@@ -405,6 +407,7 @@ pub const GLSL_FMIX: u32 = 46;
 pub const GLSL_STEP: u32 = 48;
 pub const GLSL_SMOOTHSTEP: u32 = 49;
 pub const GLSL_FMA: u32 = 50;
+pub const GLSL_LDEXP: u32 = 53;
 pub const GLSL_PACK_SNORM_4X8: u32 = 54;
 pub const GLSL_PACK_UNORM_4X8: u32 = 55;
 pub const GLSL_PACK_SNORM_2X16: u32 = 56;
@@ -423,7 +426,7 @@ pub const GLSL_REFLECT: u32 = 71;
 pub const GLSL_REFRACT: u32 = 72;
 pub const GLSL_FIND_ILSB: u32 = 73;
 pub const GLSL_FIND_UMSB: u32 = 75;
-pub const GLSL_LDEXP: u32 = 77;
+pub const GLSL_NCLAMP: u32 = 81;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TypeKey {
@@ -489,6 +492,8 @@ pub struct SpvBuilder {
 
     type_cache: HashMap<TypeKey, Id>,
     const_cache: HashMap<ConstKey, Id>,
+    const_u32_rev: HashMap<Id, u32>,
+    const_u64_rev: HashMap<Id, u64>,
     struct_tag: u32,
 }
 
@@ -510,6 +515,8 @@ impl SpvBuilder {
             functions: Vec::new(),
             type_cache: HashMap::new(),
             const_cache: HashMap::new(),
+            const_u32_rev: HashMap::new(),
+            const_u64_rev: HashMap::new(),
             struct_tag: 1,
         };
         b.add_capability(CAP_SHADER);
@@ -893,6 +900,14 @@ impl SpvBuilder {
         self.const_scalar64(ty, val)
     }
 
+    pub fn lookup_const_u32(&self, id: Id) -> Option<u32> {
+        self.const_u32_rev.get(&id).copied()
+    }
+
+    pub fn lookup_const_u64(&self, id: Id) -> Option<u64> {
+        self.const_u64_rev.get(&id).copied()
+    }
+
     pub fn const_f32(&mut self, val: f32) -> Id {
         let ty = self.ty_f32();
         self.const_scalar32(ty, val.to_bits())
@@ -911,6 +926,9 @@ impl SpvBuilder {
         let id = self.alloc_id();
         push_inst(&mut self.types_consts_globals, OP_CONSTANT, &[ty, id, bits]);
         self.const_cache.insert(key, id);
+        if self.type_cache.get(&TypeKey::Int(32, 0)) == Some(&ty) {
+            self.const_u32_rev.insert(id, bits);
+        }
         id
     }
 
@@ -928,6 +946,9 @@ impl SpvBuilder {
             &[ty, id, lo, hi],
         );
         self.const_cache.insert(key, id);
+        if self.type_cache.get(&TypeKey::Int(64, 0)) == Some(&ty) {
+            self.const_u64_rev.insert(id, bits);
+        }
         id
     }
 

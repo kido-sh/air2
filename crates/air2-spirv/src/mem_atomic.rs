@@ -11,11 +11,11 @@ use air2_lower::{lir_type_layout, LirType, LirValId};
 use crate::emit::{FuncEmitCtx, SpvPtrVal};
 use crate::spv::{
     push_inst, Id, CAP_INT64_ATOMICS, GLSL_FMAX, GLSL_FMIN, MEM_SEM_ACQUIRE,
-    MEM_SEM_ACQUIRE_RELEASE, MEM_SEM_RELEASE, MEM_SEM_UNIFORM_MEM, MEM_SEM_WORKGROUP_MEM,
-    OP_ACCESS_CHAIN, OP_ATOMIC_AND, OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_EXCHANGE,
-    OP_ATOMIC_I_ADD, OP_ATOMIC_I_SUB, OP_ATOMIC_LOAD, OP_ATOMIC_OR, OP_ATOMIC_STORE,
-    OP_ATOMIC_S_MAX, OP_ATOMIC_S_MIN, OP_ATOMIC_U_MAX, OP_ATOMIC_U_MIN, OP_ATOMIC_XOR,
-    OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BRANCH, OP_BRANCH_CONDITIONAL,
+    MEM_SEM_ACQUIRE_RELEASE, MEM_SEM_NONE, MEM_SEM_RELEASE, MEM_SEM_UNIFORM_MEM,
+    MEM_SEM_WORKGROUP_MEM, OP_ACCESS_CHAIN, OP_ATOMIC_AND, OP_ATOMIC_COMPARE_EXCHANGE,
+    OP_ATOMIC_EXCHANGE, OP_ATOMIC_I_ADD, OP_ATOMIC_I_SUB, OP_ATOMIC_LOAD, OP_ATOMIC_OR,
+    OP_ATOMIC_STORE, OP_ATOMIC_S_MAX, OP_ATOMIC_S_MIN, OP_ATOMIC_U_MAX, OP_ATOMIC_U_MIN,
+    OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BRANCH, OP_BRANCH_CONDITIONAL,
     OP_CONVERT_U_TO_PTR, OP_EXT_INST, OP_F_ADD, OP_F_SUB, OP_I_EQUAL, OP_LABEL, OP_LOAD,
     OP_LOOP_MERGE, OP_NOT, OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_STORE,
     OP_U_CONVERT, OP_VARIABLE, SCOPE_DEVICE, SCOPE_WORKGROUP, SC_FUNCTION,
@@ -60,7 +60,11 @@ impl<'a> FuncEmitCtx<'a> {
         let ptr_fn_u32 = self.b.ty_ptr(SC_FUNCTION, ty_u32);
         let c0 = self.b.const_u32(0);
         let res_var = self.b.alloc_id();
-        push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn_u32, res_var, SC_FUNCTION]);
+        push_inst(
+            &mut self.vars,
+            OP_VARIABLE,
+            &[ptr_fn_u32, res_var, SC_FUNCTION],
+        );
         push_inst(&mut self.body, OP_STORE, &[res_var, c0]);
 
         match *ptr {
@@ -92,13 +96,7 @@ impl<'a> FuncEmitCtx<'a> {
                 let p = self.b.alloc_id();
                 push_inst(&mut self.body, OP_CONVERT_U_TO_PTR, &[ptr_phys, p, eff_va]);
                 let old = if is_float && op != AtomicRmwOp::Xchg {
-                    self.emit_float_atomic_cas_loop(
-                        p,
-                        op,
-                        val,
-                        SCOPE_DEVICE,
-                        MEM_SEM_UNIFORM_MEM,
-                    )?
+                    self.emit_float_atomic_cas_loop(p, op, val, SCOPE_DEVICE, MEM_SEM_UNIFORM_MEM)?
                 } else {
                     self.emit_spv_atomic_op(
                         p,
@@ -133,7 +131,11 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
                 let ptr_wg_u32 = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
                 let p = self.b.alloc_id();
-                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_wg_u32, p, wg_var, word_idx]);
+                push_inst(
+                    &mut self.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_wg_u32, p, wg_var, word_idx],
+                );
                 let old = if is_float && op != AtomicRmwOp::Xchg {
                     self.emit_float_atomic_cas_loop(
                         p,
@@ -172,7 +174,11 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
                 let ptr_wg_u32 = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
                 let p = self.b.alloc_id();
-                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_wg_u32, p, var_id, word_idx]);
+                push_inst(
+                    &mut self.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_wg_u32, p, var_id, word_idx],
+                );
                 let old = if is_float && op != AtomicRmwOp::Xchg {
                     self.emit_float_atomic_cas_loop(
                         p,
@@ -247,7 +253,14 @@ impl<'a> FuncEmitCtx<'a> {
             candidates_idx,
         } = *ptr
         {
-            return self.emit_tagged_atomic_cas(tag, offset, candidates_idx, expected_ptr, ty, desired);
+            return self.emit_tagged_atomic_cas(
+                tag,
+                offset,
+                candidates_idx,
+                expected_ptr,
+                ty,
+                desired,
+            );
         }
         let exp_val = self.emit_load(expected_ptr, ty, 4, 4, false)?;
         let exp_u32 = self.bitcast_to_u32(ty, exp_val)?;
@@ -261,8 +274,16 @@ impl<'a> FuncEmitCtx<'a> {
 
         let v_ok = self.b.alloc_id();
         let v_old = self.b.alloc_id();
-        push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn_bool, v_ok, SC_FUNCTION]);
-        push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn_u32, v_old, SC_FUNCTION]);
+        push_inst(
+            &mut self.vars,
+            OP_VARIABLE,
+            &[ptr_fn_bool, v_ok, SC_FUNCTION],
+        );
+        push_inst(
+            &mut self.vars,
+            OP_VARIABLE,
+            &[ptr_fn_u32, v_old, SC_FUNCTION],
+        );
         push_inst(&mut self.body, OP_STORE, &[v_ok, c_false]);
         push_inst(&mut self.body, OP_STORE, &[v_old, exp_u32]);
 
@@ -295,13 +316,17 @@ impl<'a> FuncEmitCtx<'a> {
                 let p = self.b.alloc_id();
                 push_inst(&mut self.body, OP_CONVERT_U_TO_PTR, &[ptr_phys, p, eff_va]);
                 let c_scope = self.b.const_u32(SCOPE_DEVICE);
-                let c_sem_eq = self.b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_UNIFORM_MEM);
+                let c_sem_eq = self
+                    .b
+                    .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_UNIFORM_MEM);
                 let c_sem_neq = self.b.const_u32(MEM_SEM_ACQUIRE | MEM_SEM_UNIFORM_MEM);
                 let prev = self.b.alloc_id();
                 push_inst(
                     &mut self.body,
                     OP_ATOMIC_COMPARE_EXCHANGE,
-                    &[ty_u32, prev, p, c_scope, c_sem_eq, c_sem_neq, des_u32, exp_u32],
+                    &[
+                        ty_u32, prev, p, c_scope, c_sem_eq, c_sem_neq, des_u32, exp_u32,
+                    ],
                 );
                 let eq = self.b.alloc_id();
                 push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, eq, prev, exp_u32]);
@@ -329,15 +354,23 @@ impl<'a> FuncEmitCtx<'a> {
                     push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
                     let ptr_wg = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
                     let p = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_wg, p, wg_var, word_idx]);
+                    push_inst(
+                        &mut self.body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_wg, p, wg_var, word_idx],
+                    );
                     let c_scope = self.b.const_u32(SCOPE_WORKGROUP);
-                    let c_sem_eq = self.b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEM);
+                    let c_sem_eq = self
+                        .b
+                        .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEM);
                     let c_sem_neq = self.b.const_u32(MEM_SEM_ACQUIRE | MEM_SEM_WORKGROUP_MEM);
                     let prev = self.b.alloc_id();
                     push_inst(
                         &mut self.body,
                         OP_ATOMIC_COMPARE_EXCHANGE,
-                        &[ty_u32, prev, p, c_scope, c_sem_eq, c_sem_neq, des_u32, exp_u32],
+                        &[
+                            ty_u32, prev, p, c_scope, c_sem_eq, c_sem_neq, des_u32, exp_u32,
+                        ],
                     );
                     let eq = self.b.alloc_id();
                     push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, eq, prev, exp_u32]);
@@ -364,15 +397,23 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
                 let ptr_wg = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
                 let p = self.b.alloc_id();
-                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_wg, p, var_id, word_idx]);
+                push_inst(
+                    &mut self.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_wg, p, var_id, word_idx],
+                );
                 let c_scope = self.b.const_u32(SCOPE_WORKGROUP);
-                let c_sem_eq = self.b.const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEM);
+                let c_sem_eq = self
+                    .b
+                    .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEM);
                 let c_sem_neq = self.b.const_u32(MEM_SEM_ACQUIRE | MEM_SEM_WORKGROUP_MEM);
                 let prev = self.b.alloc_id();
                 push_inst(
                     &mut self.body,
                     OP_ATOMIC_COMPARE_EXCHANGE,
-                    &[ty_u32, prev, p, c_scope, c_sem_eq, c_sem_neq, des_u32, exp_u32],
+                    &[
+                        ty_u32, prev, p, c_scope, c_sem_eq, c_sem_neq, des_u32, exp_u32,
+                    ],
                 );
                 let eq = self.b.alloc_id();
                 push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, eq, prev, exp_u32]);
@@ -405,6 +446,8 @@ impl<'a> FuncEmitCtx<'a> {
         src: &SpvPtrVal,
         len: u32,
         is_memmove: bool,
+        dst_align4: bool,
+        src_align4: bool,
     ) -> Result<(), AirError> {
         let u32_ty = LirType::Int {
             bits: 32,
@@ -414,12 +457,14 @@ impl<'a> FuncEmitCtx<'a> {
             bits: 8,
             signed: false,
         };
+        let dst_wa = if dst_align4 { 4 } else { 1 };
+        let src_wa = if src_align4 { 4 } else { 1 };
         let words = len / 4;
         if is_memmove {
             let mut word_buf = Vec::with_capacity(words as usize);
             for wi in 0..words {
                 let sp = self.offset_ptr_const(src, (wi * 4) as i64);
-                word_buf.push(self.emit_load(&sp, &u32_ty, 1, 1, false)?);
+                word_buf.push(self.emit_load(&sp, &u32_ty, src_wa, src_wa, false)?);
             }
             let mut tail_buf = Vec::new();
             for bi in (words * 4)..len {
@@ -428,7 +473,7 @@ impl<'a> FuncEmitCtx<'a> {
             }
             for (wi, w) in word_buf.into_iter().enumerate() {
                 let dp = self.offset_ptr_const(dst, (wi as i64) * 4);
-                self.emit_store(&dp, &u32_ty, w, 1, 1, false)?;
+                self.emit_store(&dp, &u32_ty, w, dst_wa, dst_wa, false)?;
             }
             for (ti, b) in tail_buf.into_iter().enumerate() {
                 let dp = self.offset_ptr_const(dst, (words * 4) as i64 + ti as i64);
@@ -439,8 +484,8 @@ impl<'a> FuncEmitCtx<'a> {
                 let off = (wi * 4) as i64;
                 let sp = self.offset_ptr_const(src, off);
                 let dp = self.offset_ptr_const(dst, off);
-                let w = self.emit_load(&sp, &u32_ty, 1, 1, false)?;
-                self.emit_store(&dp, &u32_ty, w, 1, 1, false)?;
+                let w = self.emit_load(&sp, &u32_ty, src_wa, src_wa, false)?;
+                self.emit_store(&dp, &u32_ty, w, dst_wa, dst_wa, false)?;
             }
             for bi in (words * 4)..len {
                 let off = bi as i64;
@@ -458,6 +503,7 @@ impl<'a> FuncEmitCtx<'a> {
         dst: &SpvPtrVal,
         byte_val_id: LirValId,
         len: u32,
+        dst_align4: bool,
     ) -> Result<(), AirError> {
         let bv = self.eval_val(byte_val_id)?;
         let ty_u32 = self.b.ty_u32();
@@ -473,6 +519,7 @@ impl<'a> FuncEmitCtx<'a> {
             bits: 8,
             signed: false,
         };
+        let dst_wa = if dst_align4 { 4 } else { 1 };
         let words = len / 4;
         if words > 0 {
             let c8 = self.b.const_u32(8);
@@ -482,12 +529,16 @@ impl<'a> FuncEmitCtx<'a> {
             let b16 = self.b.alloc_id();
             push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, b16, b8, s8]);
             let s16 = self.b.alloc_id();
-            push_inst(&mut self.body, OP_SHIFT_LEFT_LOGICAL, &[ty_u32, s16, b16, c16]);
+            push_inst(
+                &mut self.body,
+                OP_SHIFT_LEFT_LOGICAL,
+                &[ty_u32, s16, b16, c16],
+            );
             let w32 = self.b.alloc_id();
             push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, w32, b16, s16]);
             for wi in 0..words {
                 let dp = self.offset_ptr_const(dst, (wi * 4) as i64);
-                self.emit_store(&dp, &u32_ty, w32, 1, 1, false)?;
+                self.emit_store(&dp, &u32_ty, w32, dst_wa, dst_wa, false)?;
             }
         }
         for bi in (words * 4)..len {
@@ -505,6 +556,21 @@ impl<'a> FuncEmitCtx<'a> {
         Ok(())
     }
 
+    /// Perform a relaxed masked sub-word read-modify-write via `OpAtomicOr` followed by
+    /// `OpAtomicAnd(inv_mask | ins)` so adjacent bytes are untouched and idempotent writes
+    /// never expose a transient zero state (concurrent racing writes to the same byte may
+    /// still interleave bits, which is UB in Metal anyway).
+    fn emit_masked_word_rmw(&mut self, p: Id, inv_mask: Id, ins: Id, scope: u32) {
+        let ty_u32 = self.b.ty_u32();
+        let keep = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_BITWISE_OR,
+            &[ty_u32, keep, inv_mask, ins],
+        );
+        self.emit_spv_atomic_op(p, AtomicRmwOp::Or, ins, scope, MEM_SEM_NONE);
+        self.emit_spv_atomic_op(p, AtomicRmwOp::And, keep, scope, MEM_SEM_NONE);
+    }
 
     pub(crate) fn emit_rmw_masked_u32_word(
         &mut self,
@@ -527,7 +593,11 @@ impl<'a> FuncEmitCtx<'a> {
                 let ty_u64 = self.b.ty_u64();
                 let c_mask = self.b.const_u64(!3u64);
                 let aligned_off = self.b.alloc_id();
-                push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u64, aligned_off, offset, c_mask]);
+                push_inst(
+                    &mut self.body,
+                    OP_BITWISE_AND,
+                    &[ty_u64, aligned_off, offset, c_mask],
+                );
                 let in_bounds = self.emit_buf_bounds_check(
                     base_va,
                     byte_len,
@@ -549,13 +619,7 @@ impl<'a> FuncEmitCtx<'a> {
                 let ptr_phys = self.b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty_u32);
                 let p = self.b.alloc_id();
                 push_inst(&mut self.body, OP_CONVERT_U_TO_PTR, &[ptr_phys, p, eff_va]);
-                self.emit_cas_rmw_loop(
-                    p,
-                    inv_mask,
-                    ins,
-                    SCOPE_DEVICE,
-                    MEM_SEM_UNIFORM_MEM,
-                );
+                self.emit_masked_word_rmw(p, inv_mask, ins, SCOPE_DEVICE);
                 push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
                 push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
             }
@@ -578,14 +642,12 @@ impl<'a> FuncEmitCtx<'a> {
                     push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
                     let ptr_wg = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
                     let p = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_wg, p, wg_var, word_idx]);
-                    self.emit_cas_rmw_loop(
-                        p,
-                        inv_mask,
-                        ins,
-                        SCOPE_WORKGROUP,
-                        MEM_SEM_WORKGROUP_MEM,
+                    push_inst(
+                        &mut self.body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_wg, p, wg_var, word_idx],
                     );
+                    self.emit_masked_word_rmw(p, inv_mask, ins, SCOPE_WORKGROUP);
                     push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
                     push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
                 }
@@ -607,14 +669,12 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
                 let ptr_wg = self.b.ty_ptr(SC_WORKGROUP, ty_u32);
                 let p = self.b.alloc_id();
-                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_wg, p, var_id, word_idx]);
-                self.emit_cas_rmw_loop(
-                    p,
-                    inv_mask,
-                    ins,
-                    SCOPE_WORKGROUP,
-                    MEM_SEM_WORKGROUP_MEM,
+                push_inst(
+                    &mut self.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_wg, p, var_id, word_idx],
                 );
+                self.emit_masked_word_rmw(p, inv_mask, ins, SCOPE_WORKGROUP);
                 push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
                 push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
             }
@@ -635,11 +695,19 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
                 let ptr_fn = self.b.ty_ptr(SC_FUNCTION, ty_u32);
                 let p = self.b.alloc_id();
-                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_fn, p, var_id, word_idx]);
+                push_inst(
+                    &mut self.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_fn, p, var_id, word_idx],
+                );
                 let old = self.b.alloc_id();
                 push_inst(&mut self.body, OP_LOAD, &[ty_u32, old, p]);
                 let cleared = self.b.alloc_id();
-                push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, cleared, old, inv_mask]);
+                push_inst(
+                    &mut self.body,
+                    OP_BITWISE_AND,
+                    &[ty_u32, cleared, old, inv_mask],
+                );
                 let next = self.b.alloc_id();
                 push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, next, cleared, ins]);
                 push_inst(&mut self.body, OP_STORE, &[p, next]);
@@ -692,7 +760,11 @@ impl<'a> FuncEmitCtx<'a> {
         let c_scope = self.b.const_u32(SCOPE_DEVICE);
         let c_sem = self.b.const_u32(MEM_SEM_ACQUIRE | MEM_SEM_UNIFORM_MEM);
         let w = self.b.alloc_id();
-        push_inst(&mut self.body, OP_ATOMIC_LOAD, &[ty_u64, w, p, c_scope, c_sem]);
+        push_inst(
+            &mut self.body,
+            OP_ATOMIC_LOAD,
+            &[ty_u64, w, p, c_scope, c_sem],
+        );
         push_inst(&mut self.body, OP_STORE, &[res_var, w]);
         push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
         push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
@@ -743,7 +815,11 @@ impl<'a> FuncEmitCtx<'a> {
         push_inst(&mut self.body, OP_CONVERT_U_TO_PTR, &[ptr_phys, p, eff_va]);
         let c_scope = self.b.const_u32(SCOPE_DEVICE);
         let c_sem = self.b.const_u32(MEM_SEM_RELEASE | MEM_SEM_UNIFORM_MEM);
-        push_inst(&mut self.body, OP_ATOMIC_STORE, &[p, c_scope, c_sem, val_u64]);
+        push_inst(
+            &mut self.body,
+            OP_ATOMIC_STORE,
+            &[p, c_scope, c_sem, val_u64],
+        );
         push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
         push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
         Ok(())
@@ -766,9 +842,17 @@ impl<'a> FuncEmitCtx<'a> {
         let c_sem_acq = self.b.const_u32(MEM_SEM_ACQUIRE | mem_mask);
 
         let cur_var = self.b.alloc_id();
-        push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn_u32, cur_var, SC_FUNCTION]);
+        push_inst(
+            &mut self.vars,
+            OP_VARIABLE,
+            &[ptr_fn_u32, cur_var, SC_FUNCTION],
+        );
         let init_old = self.b.alloc_id();
-        push_inst(&mut self.body, OP_ATOMIC_LOAD, &[ty_u32, init_old, ptr_u32, c_scope, c_sem_acq]);
+        push_inst(
+            &mut self.body,
+            OP_ATOMIC_LOAD,
+            &[ty_u32, init_old, ptr_u32, c_scope, c_sem_acq],
+        );
         push_inst(&mut self.body, OP_STORE, &[cur_var, init_old]);
 
         let lbl_hdr = self.b.alloc_id();
@@ -787,17 +871,39 @@ impl<'a> FuncEmitCtx<'a> {
         push_inst(&mut self.body, OP_BITCAST, &[ty_f32, old_f32, old_u32]);
         let next_f32 = self.b.alloc_id();
         match op {
-            AtomicRmwOp::Add => push_inst(&mut self.body, OP_F_ADD, &[ty_f32, next_f32, old_f32, val_f32]),
-            AtomicRmwOp::Sub => push_inst(&mut self.body, OP_F_SUB, &[ty_f32, next_f32, old_f32, val_f32]),
+            AtomicRmwOp::Add => push_inst(
+                &mut self.body,
+                OP_F_ADD,
+                &[ty_f32, next_f32, old_f32, val_f32],
+            ),
+            AtomicRmwOp::Sub => push_inst(
+                &mut self.body,
+                OP_F_SUB,
+                &[ty_f32, next_f32, old_f32, val_f32],
+            ),
             AtomicRmwOp::Min | AtomicRmwOp::UMin => push_inst(
                 &mut self.body,
                 OP_EXT_INST,
-                &[ty_f32, next_f32, self.b.glsl_ext_id, GLSL_FMIN, old_f32, val_f32],
+                &[
+                    ty_f32,
+                    next_f32,
+                    self.b.glsl_ext_id,
+                    GLSL_FMIN,
+                    old_f32,
+                    val_f32,
+                ],
             ),
             AtomicRmwOp::Max | AtomicRmwOp::UMax => push_inst(
                 &mut self.body,
                 OP_EXT_INST,
-                &[ty_f32, next_f32, self.b.glsl_ext_id, GLSL_FMAX, old_f32, val_f32],
+                &[
+                    ty_f32,
+                    next_f32,
+                    self.b.glsl_ext_id,
+                    GLSL_FMAX,
+                    old_f32,
+                    val_f32,
+                ],
             ),
             _ => {
                 return Err(AirError::Unsupported(format!(
@@ -811,12 +917,18 @@ impl<'a> FuncEmitCtx<'a> {
         push_inst(
             &mut self.body,
             OP_ATOMIC_COMPARE_EXCHANGE,
-            &[ty_u32, prev, ptr_u32, c_scope, c_sem_eq, c_sem_acq, des_u32, old_u32],
+            &[
+                ty_u32, prev, ptr_u32, c_scope, c_sem_eq, c_sem_acq, des_u32, old_u32,
+            ],
         );
         push_inst(&mut self.body, OP_STORE, &[cur_var, prev]);
         let done = self.b.alloc_id();
         push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, done, prev, old_u32]);
-        push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[done, lbl_merge, lbl_cont]);
+        push_inst(
+            &mut self.body,
+            OP_BRANCH_CONDITIONAL,
+            &[done, lbl_merge, lbl_cont],
+        );
 
         push_inst(&mut self.body, OP_LABEL, &[lbl_cont]);
         push_inst(&mut self.body, OP_BRANCH, &[lbl_hdr]);
@@ -828,21 +940,73 @@ impl<'a> FuncEmitCtx<'a> {
 
     pub(crate) fn with_ptr_offset(&mut self, cand: SpvPtrVal, offset: Id) -> SpvPtrVal {
         match cand {
-            SpvPtrVal::StaticWg { var_id, byte_size, .. } => SpvPtrVal::StaticWg { var_id, byte_size, offset },
-            SpvPtrVal::PrivateConst { var_id, byte_size, .. } => SpvPtrVal::PrivateConst { var_id, byte_size, offset },
-            SpvPtrVal::Local { var_id, byte_size, .. } => SpvPtrVal::Local { var_id, byte_size, offset },
-            SpvPtrVal::DynTg { tg_base, tg_len, .. } => SpvPtrVal::DynTg { tg_base, tg_len, offset },
-            SpvPtrVal::Buffer { base_va, byte_len, access, .. } => {
+            SpvPtrVal::StaticWg {
+                var_id, byte_size, ..
+            } => SpvPtrVal::StaticWg {
+                var_id,
+                byte_size,
+                offset,
+            },
+            SpvPtrVal::PrivateConst {
+                var_id, byte_size, ..
+            } => SpvPtrVal::PrivateConst {
+                var_id,
+                byte_size,
+                offset,
+            },
+            SpvPtrVal::Local {
+                var_id, byte_size, ..
+            } => SpvPtrVal::Local {
+                var_id,
+                byte_size,
+                offset,
+            },
+            SpvPtrVal::DynTg {
+                tg_base, tg_len, ..
+            } => SpvPtrVal::DynTg {
+                tg_base,
+                tg_len,
+                offset,
+            },
+            SpvPtrVal::Buffer {
+                base_va,
+                byte_len,
+                access,
+                ..
+            } => {
                 let ty_u64 = self.b.ty_u64();
                 let off64 = self.b.alloc_id();
-                push_inst(&mut self.body, crate::spv::OP_U_CONVERT, &[ty_u64, off64, offset]);
-                SpvPtrVal::Buffer { base_va, byte_len, access, offset: off64 }
+                push_inst(
+                    &mut self.body,
+                    crate::spv::OP_U_CONVERT,
+                    &[ty_u64, off64, offset],
+                );
+                SpvPtrVal::Buffer {
+                    base_va,
+                    byte_len,
+                    access,
+                    offset: off64,
+                }
             }
-            SpvPtrVal::PushSsbo { var_id, read_only, elem_kind, .. } => {
+            SpvPtrVal::PushSsbo {
+                var_id,
+                read_only,
+                elem_kind,
+                ..
+            } => {
                 let ty_u64 = self.b.ty_u64();
                 let off64 = self.b.alloc_id();
-                push_inst(&mut self.body, crate::spv::OP_U_CONVERT, &[ty_u64, off64, offset]);
-                SpvPtrVal::PushSsbo { var_id, read_only, elem_kind, offset: off64 }
+                push_inst(
+                    &mut self.body,
+                    crate::spv::OP_U_CONVERT,
+                    &[ty_u64, off64, offset],
+                );
+                SpvPtrVal::PushSsbo {
+                    var_id,
+                    read_only,
+                    elem_kind,
+                    offset: off64,
+                }
             }
             other => other,
         }
@@ -874,7 +1038,11 @@ impl<'a> FuncEmitCtx<'a> {
             let lbl_then = self.b.alloc_id();
             let lbl_merge = self.b.alloc_id();
             push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
-            push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[is_arm, lbl_then, lbl_merge]);
+            push_inst(
+                &mut self.body,
+                OP_BRANCH_CONDITIONAL,
+                &[is_arm, lbl_then, lbl_merge],
+            );
             push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
             let arm_ptr = self.with_ptr_offset(cand, offset);
             let v = self.emit_load(&arm_ptr, ty, align, align_mul, atomic)?;
@@ -908,7 +1076,11 @@ impl<'a> FuncEmitCtx<'a> {
             let lbl_then = self.b.alloc_id();
             let lbl_merge = self.b.alloc_id();
             push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
-            push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[is_arm, lbl_then, lbl_merge]);
+            push_inst(
+                &mut self.body,
+                OP_BRANCH_CONDITIONAL,
+                &[is_arm, lbl_then, lbl_merge],
+            );
             push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
             let arm_ptr = self.with_ptr_offset(cand, offset);
             self.emit_store(&arm_ptr, ty, val, align, align_mul, atomic)?;
@@ -943,7 +1115,11 @@ impl<'a> FuncEmitCtx<'a> {
             let lbl_then = self.b.alloc_id();
             let lbl_merge = self.b.alloc_id();
             push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
-            push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[is_arm, lbl_then, lbl_merge]);
+            push_inst(
+                &mut self.body,
+                OP_BRANCH_CONDITIONAL,
+                &[is_arm, lbl_then, lbl_merge],
+            );
             push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
             let arm_ptr = self.with_ptr_offset(cand, offset);
             let v = self.emit_atomic_rmw(&arm_ptr, ty, op, val)?;
@@ -980,7 +1156,11 @@ impl<'a> FuncEmitCtx<'a> {
             let lbl_then = self.b.alloc_id();
             let lbl_merge = self.b.alloc_id();
             push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
-            push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[is_arm, lbl_then, lbl_merge]);
+            push_inst(
+                &mut self.body,
+                OP_BRANCH_CONDITIONAL,
+                &[is_arm, lbl_then, lbl_merge],
+            );
             push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
             let arm_ptr = self.with_ptr_offset(cand, offset);
             let v = self.emit_atomic_cas(&arm_ptr, expected_ptr, ty, desired)?;
@@ -992,58 +1172,6 @@ impl<'a> FuncEmitCtx<'a> {
         push_inst(&mut self.body, OP_LOAD, &[ty_u32, out, res_var]);
         Ok(out)
     }
-
-    fn emit_cas_rmw_loop(&mut self, ptr_u32: Id, inv_mask: Id, ins: Id, scope: u32, mem_mask: u32) {
-        let ty_u32 = self.b.ty_u32();
-        let ty_bool = self.b.ty_bool();
-        let ptr_fn_u32 = self.b.ty_ptr(SC_FUNCTION, ty_u32);
-        let c_scope = self.b.const_u32(scope);
-        let c_sem_eq = self.b.const_u32(MEM_SEM_ACQUIRE_RELEASE | mem_mask);
-        let c_sem_acq = self.b.const_u32(MEM_SEM_ACQUIRE | mem_mask);
-
-        let cur_var = self.b.alloc_id();
-        push_inst(&mut self.vars, OP_VARIABLE, &[ptr_fn_u32, cur_var, SC_FUNCTION]);
-        let init_old = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            crate::spv::OP_ATOMIC_LOAD,
-            &[ty_u32, init_old, ptr_u32, c_scope, c_sem_acq],
-        );
-        push_inst(&mut self.body, OP_STORE, &[cur_var, init_old]);
-
-        let lbl_hdr = self.b.alloc_id();
-        let lbl_body = self.b.alloc_id();
-        let lbl_cont = self.b.alloc_id();
-        let lbl_merge = self.b.alloc_id();
-
-        push_inst(&mut self.body, OP_BRANCH, &[lbl_hdr]);
-        push_inst(&mut self.body, OP_LABEL, &[lbl_hdr]);
-        push_inst(&mut self.body, OP_LOOP_MERGE, &[lbl_merge, lbl_cont, 0]);
-        push_inst(&mut self.body, OP_BRANCH, &[lbl_body]);
-
-        push_inst(&mut self.body, OP_LABEL, &[lbl_body]);
-        let old = self.b.alloc_id();
-        push_inst(&mut self.body, OP_LOAD, &[ty_u32, old, cur_var]);
-        let cleared = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, cleared, old, inv_mask]);
-        let desired = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, desired, cleared, ins]);
-        let prev = self.b.alloc_id();
-        push_inst(
-            &mut self.body,
-            OP_ATOMIC_COMPARE_EXCHANGE,
-            &[ty_u32, prev, ptr_u32, c_scope, c_sem_eq, c_sem_acq, desired, old],
-        );
-        push_inst(&mut self.body, OP_STORE, &[cur_var, prev]);
-        let done = self.b.alloc_id();
-        push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, done, prev, old]);
-        push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[done, lbl_merge, lbl_cont]);
-
-        push_inst(&mut self.body, OP_LABEL, &[lbl_cont]);
-        push_inst(&mut self.body, OP_BRANCH, &[lbl_hdr]);
-        push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
-    }
-
 
     pub(crate) fn emit_spv_atomic_op(
         &mut self,
@@ -1069,8 +1197,11 @@ impl<'a> FuncEmitCtx<'a> {
             AtomicRmwOp::UMax => OP_ATOMIC_U_MAX,
         };
         let old = self.b.alloc_id();
-        push_inst(&mut self.body, opcode, &[ty_u32, old, ptr, c_scope, c_sem, val_u32]);
+        push_inst(
+            &mut self.body,
+            opcode,
+            &[ty_u32, old, ptr, c_scope, c_sem, val_u32],
+        );
         old
     }
-
 }

@@ -12,23 +12,24 @@ use air2_lower::{
 use crate::emit::FuncEmitCtx;
 use crate::spv::{
     push_inst, Id, CAP_GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM_ARITHMETIC,
-    CAP_GROUP_NON_UNIFORM_BALLOT, CAP_GROUP_NON_UNIFORM_QUAD, CAP_GROUP_NON_UNIFORM_SHUFFLE,
-    CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE, CAP_GROUP_NON_UNIFORM_VOTE, GLSL_ACOS, GLSL_ACOSH,
-    GLSL_ASIN, GLSL_ASINH, GLSL_ATAN, GLSL_ATAN2, GLSL_ATANH, GLSL_CEIL, GLSL_COS, GLSL_COSH,
-    GLSL_CROSS, GLSL_DISTANCE, GLSL_EXP, GLSL_EXP2, GLSL_FABS, GLSL_FCLAMP, GLSL_FIND_ILSB,
-    GLSL_FIND_UMSB, GLSL_FLOOR, GLSL_FMA, GLSL_FMAX, GLSL_FMIN, GLSL_FMIX, GLSL_FRACT, GLSL_FSIGN,
-    GLSL_INVERSE_SQRT, GLSL_LENGTH, GLSL_LOG, GLSL_LOG2, GLSL_NORMALIZE, GLSL_POW, GLSL_REFLECT,
-    GLSL_REFRACT, GLSL_ROUND_EVEN, GLSL_SABS, GLSL_SCLAMP, GLSL_SIN, GLSL_SINH,
-    GLSL_SMAX, GLSL_SMIN, GLSL_SMOOTHSTEP, GLSL_SQRT, GLSL_SSIGN, GLSL_STEP, GLSL_TAN, GLSL_TANH,
-    GLSL_TRUNC, GLSL_UCLAMP, GLSL_UMAX, GLSL_UMIN, GROUP_OP_EXCLUSIVE_SCAN,
-    GROUP_OP_INCLUSIVE_SCAN, GROUP_OP_REDUCE, MEM_SEM_ACQUIRE_RELEASE, MEM_SEM_IMAGE_MEM,
-    MEM_SEM_NONE, MEM_SEM_UNIFORM_MEM, MEM_SEM_WORKGROUP_MEM, OP_BITCAST, OP_BITWISE_AND,
-    OP_BITWISE_OR, OP_BITWISE_XOR, OP_BIT_COUNT, OP_BIT_REVERSE,
-    OP_COMPOSITE_EXTRACT, OP_CONTROL_BARRIER, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U,
-    OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DOT, OP_EXT_INST, OP_F_ADD, OP_F_CONVERT, OP_F_DIV,
-    OP_F_MUL, OP_F_NEGATE, OP_F_ORD_EQUAL, OP_F_ORD_GREATER_THAN, OP_F_ORD_GREATER_THAN_EQUAL,
-    OP_F_ORD_LESS_THAN, OP_F_ORD_LESS_THAN_EQUAL, OP_F_ORD_NOT_EQUAL, OP_F_REM, OP_F_SUB,
-    OP_F_UNORD_EQUAL, OP_F_UNORD_GREATER_THAN, OP_F_UNORD_GREATER_THAN_EQUAL, OP_F_UNORD_LESS_THAN,
+    CAP_GROUP_NON_UNIFORM_BALLOT, CAP_GROUP_NON_UNIFORM_CLUSTERED, CAP_GROUP_NON_UNIFORM_QUAD,
+    CAP_GROUP_NON_UNIFORM_SHUFFLE, CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE,
+    CAP_GROUP_NON_UNIFORM_VOTE, GLSL_ACOS, GLSL_ACOSH, GLSL_ASIN, GLSL_ASINH, GLSL_ATAN,
+    GLSL_ATAN2, GLSL_ATANH, GLSL_CEIL, GLSL_COS, GLSL_COSH, GLSL_CROSS, GLSL_DISTANCE, GLSL_EXP,
+    GLSL_EXP2, GLSL_FABS, GLSL_FCLAMP, GLSL_FIND_ILSB, GLSL_FIND_UMSB, GLSL_FLOOR, GLSL_FMA,
+    GLSL_FMAX, GLSL_FMIN, GLSL_FMIX, GLSL_FRACT, GLSL_FSIGN, GLSL_INVERSE_SQRT, GLSL_LENGTH,
+    GLSL_LOG, GLSL_LOG2, GLSL_NORMALIZE, GLSL_POW, GLSL_REFLECT, GLSL_REFRACT, GLSL_ROUND_EVEN,
+    GLSL_SABS, GLSL_SCLAMP, GLSL_SIN, GLSL_SINH, GLSL_SMAX, GLSL_SMIN, GLSL_SMOOTHSTEP, GLSL_SQRT,
+    GLSL_SSIGN, GLSL_STEP, GLSL_TAN, GLSL_TANH, GLSL_TRUNC, GLSL_UCLAMP, GLSL_UMAX, GLSL_UMIN,
+    GROUP_OP_CLUSTERED_REDUCE, GROUP_OP_EXCLUSIVE_SCAN, GROUP_OP_INCLUSIVE_SCAN, GROUP_OP_REDUCE,
+    MEM_SEM_ACQUIRE_RELEASE, MEM_SEM_IMAGE_MEM, MEM_SEM_NONE, MEM_SEM_UNIFORM_MEM,
+    MEM_SEM_WORKGROUP_MEM, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR, OP_BIT_COUNT,
+    OP_BIT_REVERSE, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONTROL_BARRIER,
+    OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DOT,
+    OP_EXT_INST, OP_F_ADD, OP_F_CONVERT, OP_F_DIV, OP_F_MUL, OP_F_NEGATE, OP_F_ORD_EQUAL,
+    OP_F_ORD_GREATER_THAN, OP_F_ORD_GREATER_THAN_EQUAL, OP_F_ORD_LESS_THAN,
+    OP_F_ORD_LESS_THAN_EQUAL, OP_F_ORD_NOT_EQUAL, OP_F_REM, OP_F_SUB, OP_F_UNORD_EQUAL,
+    OP_F_UNORD_GREATER_THAN, OP_F_UNORD_GREATER_THAN_EQUAL, OP_F_UNORD_LESS_THAN,
     OP_F_UNORD_LESS_THAN_EQUAL, OP_F_UNORD_NOT_EQUAL, OP_GROUP_NON_UNIFORM_ALL,
     OP_GROUP_NON_UNIFORM_ANY, OP_GROUP_NON_UNIFORM_BALLOT, OP_GROUP_NON_UNIFORM_BITWISE_AND,
     OP_GROUP_NON_UNIFORM_BITWISE_OR, OP_GROUP_NON_UNIFORM_BITWISE_XOR,
@@ -45,7 +46,7 @@ use crate::spv::{
     OP_S_CONVERT, OP_S_DIV, OP_S_GREATER_THAN, OP_S_GREATER_THAN_EQUAL, OP_S_LESS_THAN,
     OP_S_LESS_THAN_EQUAL, OP_S_MUL_EXTENDED, OP_S_REM, OP_U_CONVERT, OP_U_DIV, OP_U_GREATER_THAN,
     OP_U_GREATER_THAN_EQUAL, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL, OP_U_MOD, OP_U_MUL_EXTENDED,
-    SCOPE_DEVICE, SCOPE_SUBGROUP, SCOPE_WORKGROUP,
+    OP_VECTOR_EXTRACT_DYNAMIC, SCOPE_DEVICE, SCOPE_SUBGROUP, SCOPE_WORKGROUP,
 };
 
 fn is_bool_ty(ty: &LirType) -> bool {
@@ -94,9 +95,17 @@ impl<'a> FuncEmitCtx<'a> {
     fn sext_emulated_narrow(&mut self, ty: &LirType, spv_ty: Id, val: Id, bits: u8) -> Id {
         let sh_c = self.splat_const_u32_like(ty, 32u32 - u32::from(bits));
         let shl = self.b.alloc_id();
-        push_inst(&mut self.body, OP_SHIFT_LEFT_LOGICAL, &[spv_ty, shl, val, sh_c]);
+        push_inst(
+            &mut self.body,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[spv_ty, shl, val, sh_c],
+        );
         let res = self.b.alloc_id();
-        push_inst(&mut self.body, OP_SHIFT_RIGHT_ARITHMETIC, &[spv_ty, res, shl, sh_c]);
+        push_inst(
+            &mut self.body,
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            &[spv_ty, res, shl, sh_c],
+        );
         res
     }
 
@@ -129,8 +138,16 @@ impl<'a> FuncEmitCtx<'a> {
                 for idx in 0..u32::from(*len) {
                     let li = self.b.alloc_id();
                     let ri = self.b.alloc_id();
-                    push_inst(&mut self.body, crate::spv::OP_COMPOSITE_EXTRACT, &[elem_spv, li, lhs, idx]);
-                    push_inst(&mut self.body, crate::spv::OP_COMPOSITE_EXTRACT, &[elem_spv, ri, rhs, idx]);
+                    push_inst(
+                        &mut self.body,
+                        crate::spv::OP_COMPOSITE_EXTRACT,
+                        &[elem_spv, li, lhs, idx],
+                    );
+                    push_inst(
+                        &mut self.body,
+                        crate::spv::OP_COMPOSITE_EXTRACT,
+                        &[elem_spv, ri, rhs, idx],
+                    );
                     lanes.push(self.emit_binop(elem, op, li, ri)?);
                 }
                 let out = self.b.alloc_id();
@@ -208,7 +225,11 @@ impl<'a> FuncEmitCtx<'a> {
                 let mut lanes = Vec::with_capacity(usize::from(*len));
                 for idx in 0..u32::from(*len) {
                     let oi = self.b.alloc_id();
-                    push_inst(&mut self.body, crate::spv::OP_COMPOSITE_EXTRACT, &[elem_spv, oi, operand, idx]);
+                    push_inst(
+                        &mut self.body,
+                        crate::spv::OP_COMPOSITE_EXTRACT,
+                        &[elem_spv, oi, operand, idx],
+                    );
                     lanes.push(self.emit_fneg(elem, oi)?);
                 }
                 let out = self.b.alloc_id();
@@ -255,16 +276,28 @@ impl<'a> FuncEmitCtx<'a> {
                 if let Some(b @ (8 | 16)) = eff_bits {
                     let mask = self.splat_const_scalar(dst_ty, dst_spv, (1u64 << b) - 1)?;
                     let res = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_BITWISE_AND, &[dst_spv, res, operand, mask]);
+                    push_inst(
+                        &mut self.body,
+                        OP_BITWISE_AND,
+                        &[dst_spv, res, operand, mask],
+                    );
                     return Ok(res);
                 }
             } else if op == LirCastOp::SExt {
                 if let Some(b @ (8 | 16)) = scalar_int_bits(src_ty) {
                     let sh = self.splat_const_scalar(dst_ty, dst_spv, u64::from(32 - b))?;
                     let left = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_SHIFT_LEFT_LOGICAL, &[dst_spv, left, operand, sh]);
+                    push_inst(
+                        &mut self.body,
+                        OP_SHIFT_LEFT_LOGICAL,
+                        &[dst_spv, left, operand, sh],
+                    );
                     let res = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_SHIFT_RIGHT_ARITHMETIC, &[dst_spv, res, left, sh]);
+                    push_inst(
+                        &mut self.body,
+                        OP_SHIFT_RIGHT_ARITHMETIC,
+                        &[dst_spv, res, left, sh],
+                    );
                     return Ok(res);
                 }
             }
@@ -276,22 +309,42 @@ impl<'a> FuncEmitCtx<'a> {
             let zero = self.b.const_null(src_spv);
             let res = self.b.alloc_id();
             if is_float_ty(src_ty) {
-                push_inst(&mut self.body, OP_F_ORD_NOT_EQUAL, &[dst_spv, res, operand, zero]);
+                push_inst(
+                    &mut self.body,
+                    OP_F_ORD_NOT_EQUAL,
+                    &[dst_spv, res, operand, zero],
+                );
             } else if op == LirCastOp::Trunc {
                 let one = self.splat_const_scalar(src_ty, src_spv, 1)?;
                 let bit0 = self.b.alloc_id();
-                push_inst(&mut self.body, OP_BITWISE_AND, &[src_spv, bit0, operand, one]);
+                push_inst(
+                    &mut self.body,
+                    OP_BITWISE_AND,
+                    &[src_spv, bit0, operand, one],
+                );
                 push_inst(&mut self.body, OP_I_NOT_EQUAL, &[dst_spv, res, bit0, zero]);
             } else {
-                push_inst(&mut self.body, OP_I_NOT_EQUAL, &[dst_spv, res, operand, zero]);
+                push_inst(
+                    &mut self.body,
+                    OP_I_NOT_EQUAL,
+                    &[dst_spv, res, operand, zero],
+                );
             }
             return Ok(res);
         }
         if is_bool_ty(src_ty) && !is_bool_ty(dst_ty) {
-            let one = self.splat_const_scalar(dst_ty, dst_spv, if op == LirCastOp::SExt { u64::MAX } else { 1 })?;
+            let one = self.splat_const_scalar(
+                dst_ty,
+                dst_spv,
+                if op == LirCastOp::SExt { u64::MAX } else { 1 },
+            )?;
             let zero = self.b.const_null(dst_spv);
             let res = self.b.alloc_id();
-            push_inst(&mut self.body, OP_SELECT, &[dst_spv, res, operand, one, zero]);
+            push_inst(
+                &mut self.body,
+                OP_SELECT,
+                &[dst_spv, res, operand, one, zero],
+            );
             return Ok(res);
         }
 
@@ -372,7 +425,11 @@ impl<'a> FuncEmitCtx<'a> {
                 }
                 LirCmpPred::INe => {
                     let r = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_LOGICAL_NOT_EQUAL, &[bool_ty, r, lhs, rhs]);
+                    push_inst(
+                        &mut self.body,
+                        OP_LOGICAL_NOT_EQUAL,
+                        &[bool_ty, r, lhs, rhs],
+                    );
                     r
                 }
                 // Unsigned i1: true=1 > false=0; Signed i1: true=-1 < false=0.
@@ -402,7 +459,11 @@ impl<'a> FuncEmitCtx<'a> {
                 }
                 _ => {
                     let r = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_LOGICAL_NOT_EQUAL, &[bool_ty, r, lhs, rhs]);
+                    push_inst(
+                        &mut self.body,
+                        OP_LOGICAL_NOT_EQUAL,
+                        &[bool_ty, r, lhs, rhs],
+                    );
                     r
                 }
             };
@@ -540,37 +601,85 @@ impl<'a> FuncEmitCtx<'a> {
                 let chalf = self.splat_const_float(ty, spv_ty, 0.5)?;
                 let c2 = self.splat_const_float(ty, spv_ty, 2.0)?;
                 let abs_x = self.b.alloc_id();
-                push_inst(&mut self.body, OP_EXT_INST, &[spv_ty, abs_x, self.b.glsl_ext_id, GLSL_FABS, x]);
+                push_inst(
+                    &mut self.body,
+                    OP_EXT_INST,
+                    &[spv_ty, abs_x, self.b.glsl_ext_id, GLSL_FABS, x],
+                );
                 let raw_pow = self.b.alloc_id();
-                push_inst(&mut self.body, OP_EXT_INST, &[spv_ty, raw_pow, self.b.glsl_ext_id, GLSL_POW, abs_x, y]);
+                push_inst(
+                    &mut self.body,
+                    OP_EXT_INST,
+                    &[spv_ty, raw_pow, self.b.glsl_ext_id, GLSL_POW, abs_x, y],
+                );
                 let y_is_zero = self.b.alloc_id();
                 push_inst(&mut self.body, OP_F_ORD_EQUAL, &[bool_ty, y_is_zero, y, c0]);
                 let x_is_zero = self.b.alloc_id();
-                push_inst(&mut self.body, OP_F_ORD_EQUAL, &[bool_ty, x_is_zero, abs_x, c0]);
+                push_inst(
+                    &mut self.body,
+                    OP_F_ORD_EQUAL,
+                    &[bool_ty, x_is_zero, abs_x, c0],
+                );
                 let y_gt_zero = self.b.alloc_id();
-                push_inst(&mut self.body, OP_F_ORD_GREATER_THAN, &[bool_ty, y_gt_zero, y, c0]);
+                push_inst(
+                    &mut self.body,
+                    OP_F_ORD_GREATER_THAN,
+                    &[bool_ty, y_gt_zero, y, c0],
+                );
                 let zero_pos = self.b.alloc_id();
-                push_inst(&mut self.body, OP_LOGICAL_AND, &[bool_ty, zero_pos, x_is_zero, y_gt_zero]);
+                push_inst(
+                    &mut self.body,
+                    OP_LOGICAL_AND,
+                    &[bool_ty, zero_pos, x_is_zero, y_gt_zero],
+                );
                 let mag0 = self.b.alloc_id();
-                push_inst(&mut self.body, OP_SELECT, &[spv_ty, mag0, zero_pos, c0, raw_pow]);
+                push_inst(
+                    &mut self.body,
+                    OP_SELECT,
+                    &[spv_ty, mag0, zero_pos, c0, raw_pow],
+                );
                 let mag = self.b.alloc_id();
-                push_inst(&mut self.body, OP_SELECT, &[spv_ty, mag, y_is_zero, c1, mag0]);
+                push_inst(
+                    &mut self.body,
+                    OP_SELECT,
+                    &[spv_ty, mag, y_is_zero, c1, mag0],
+                );
                 let is_neg_x = self.b.alloc_id();
-                push_inst(&mut self.body, OP_F_ORD_LESS_THAN, &[bool_ty, is_neg_x, x, c0]);
+                push_inst(
+                    &mut self.body,
+                    OP_F_ORD_LESS_THAN,
+                    &[bool_ty, is_neg_x, x, c0],
+                );
                 let y_half = self.b.alloc_id();
                 push_inst(&mut self.body, OP_F_MUL, &[spv_ty, y_half, y, chalf]);
                 let floor_h = self.b.alloc_id();
-                push_inst(&mut self.body, OP_EXT_INST, &[spv_ty, floor_h, self.b.glsl_ext_id, GLSL_FLOOR, y_half]);
+                push_inst(
+                    &mut self.body,
+                    OP_EXT_INST,
+                    &[spv_ty, floor_h, self.b.glsl_ext_id, GLSL_FLOOR, y_half],
+                );
                 let even_y = self.b.alloc_id();
                 push_inst(&mut self.body, OP_F_MUL, &[spv_ty, even_y, floor_h, c2]);
                 let is_odd = self.b.alloc_id();
-                push_inst(&mut self.body, OP_F_ORD_NOT_EQUAL, &[bool_ty, is_odd, y, even_y]);
+                push_inst(
+                    &mut self.body,
+                    OP_F_ORD_NOT_EQUAL,
+                    &[bool_ty, is_odd, y, even_y],
+                );
                 let neg_res = self.b.alloc_id();
-                push_inst(&mut self.body, OP_LOGICAL_AND, &[bool_ty, neg_res, is_neg_x, is_odd]);
+                push_inst(
+                    &mut self.body,
+                    OP_LOGICAL_AND,
+                    &[bool_ty, neg_res, is_neg_x, is_odd],
+                );
                 let neg_mag = self.b.alloc_id();
                 push_inst(&mut self.body, OP_F_NEGATE, &[spv_ty, neg_mag, mag]);
                 let res = self.b.alloc_id();
-                push_inst(&mut self.body, OP_SELECT, &[spv_ty, res, neg_res, neg_mag, mag]);
+                push_inst(
+                    &mut self.body,
+                    OP_SELECT,
+                    &[spv_ty, res, neg_res, neg_mag, mag],
+                );
                 Ok(res)
             }
             LirMathOp::Dot => {
@@ -585,7 +694,15 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(
                     &mut self.body,
                     OP_EXT_INST,
-                    &[spv_ty, res, self.b.glsl_ext_id, GLSL_FCLAMP, args[0], c0, c1],
+                    &[
+                        spv_ty,
+                        res,
+                        self.b.glsl_ext_id,
+                        GLSL_FCLAMP,
+                        args[0],
+                        c0,
+                        c1,
+                    ],
                 );
                 Ok(res)
             }
@@ -619,18 +736,18 @@ impl<'a> FuncEmitCtx<'a> {
                     LirType::F64 => (self.b.ty_u64(), 0x8000_0000_0000_0000),
                     _ => (self.b.ty_u32(), 0x8000_0000),
                 };
-                if matches!(ty, LirType::F16 | LirType::BF16 | LirType::F32 | LirType::F64)
-                    && (int_ty != self.b.ty_u32() || spv_ty == self.b.ty_f32())
+                if matches!(
+                    ty,
+                    LirType::F16 | LirType::BF16 | LirType::F32 | LirType::F64
+                ) && (int_ty != self.b.ty_u32() || spv_ty == self.b.ty_f32())
                 {
                     let (smask, mmask) = if int_ty == self.b.ty_u64() {
-                        (
-                            self.b.const_u64(sign_bits),
-                            self.b.const_u64(!sign_bits),
-                        )
+                        (self.b.const_u64(sign_bits), self.b.const_u64(!sign_bits))
                     } else if int_ty == self.b.ty_u16() {
                         (
                             self.b.const_scalar32(int_ty, (sign_bits & 0xFFFF) as u32),
-                            self.b.const_scalar32(int_ty, ((!sign_bits) & 0xFFFF) as u32),
+                            self.b
+                                .const_scalar32(int_ty, ((!sign_bits) & 0xFFFF) as u32),
                         )
                     } else {
                         (
@@ -663,9 +780,17 @@ impl<'a> FuncEmitCtx<'a> {
                 let c0 = self.splat_const_float(ty, spv_ty, 0.0)?;
                 let bool_ty = self.bool_ty_like(ty);
                 let is_neg = self.b.alloc_id();
-                push_inst(&mut self.body, OP_F_ORD_LESS_THAN, &[bool_ty, is_neg, args[1], c0]);
+                push_inst(
+                    &mut self.body,
+                    OP_F_ORD_LESS_THAN,
+                    &[bool_ty, is_neg, args[1], c0],
+                );
                 let res = self.b.alloc_id();
-                push_inst(&mut self.body, OP_SELECT, &[spv_ty, res, is_neg, neg_x, abs_x]);
+                push_inst(
+                    &mut self.body,
+                    OP_SELECT,
+                    &[spv_ty, res, is_neg, neg_x, abs_x],
+                );
                 Ok(res)
             }
             LirMathOp::PopCount | LirMathOp::BitReverse | LirMathOp::Clz | LirMathOp::Ctz => {
@@ -681,7 +806,11 @@ impl<'a> FuncEmitCtx<'a> {
                     _ => GLSL_TAN,
                 };
                 let res = self.b.alloc_id();
-                push_inst(&mut self.body, OP_EXT_INST, &[spv_ty, res, self.b.glsl_ext_id, ext, scaled]);
+                push_inst(
+                    &mut self.body,
+                    OP_EXT_INST,
+                    &[spv_ty, res, self.b.glsl_ext_id, ext, scaled],
+                );
                 Ok(res)
             }
             LirMathOp::AsinPi | LirMathOp::AcosPi | LirMathOp::AtanPi | LirMathOp::Atan2Pi => {
@@ -706,7 +835,14 @@ impl<'a> FuncEmitCtx<'a> {
                     _ => push_inst(
                         &mut self.body,
                         OP_EXT_INST,
-                        &[spv_ty, raw, self.b.glsl_ext_id, GLSL_ATAN2, args[0], args[1]],
+                        &[
+                            spv_ty,
+                            raw,
+                            self.b.glsl_ext_id,
+                            GLSL_ATAN2,
+                            args[0],
+                            args[1],
+                        ],
                     ),
                 }
                 let res = self.b.alloc_id();
@@ -751,8 +887,14 @@ impl<'a> FuncEmitCtx<'a> {
         let mem_scope = match flags {
             LirBarrierFlags::Const(0) => exec_scope,
             LirBarrierFlags::Const(f) => {
+                let has_wg_mem = self.dyn_tg_var.is_some()
+                    || self
+                        .global_ptrs
+                        .values()
+                        .any(|p| matches!(p, crate::emit::SpvPtrVal::StaticWg { .. }));
                 mem_sem |= MEM_SEM_ACQUIRE_RELEASE;
-                if (f & 1) != 0 {
+                let need_device = (f & 1) != 0 || ((f & 2) != 0 && !has_wg_mem);
+                if need_device {
                     mem_sem |= MEM_SEM_UNIFORM_MEM;
                 }
                 if (f & 2) != 0 {
@@ -761,7 +903,7 @@ impl<'a> FuncEmitCtx<'a> {
                 if (f & 4) != 0 {
                     mem_sem |= MEM_SEM_IMAGE_MEM;
                 }
-                if (f & 1) != 0 {
+                if need_device {
                     SCOPE_DEVICE
                 } else {
                     exec_scope
@@ -780,9 +922,9 @@ impl<'a> FuncEmitCtx<'a> {
 
     pub(crate) fn emit_fence(&mut self) {
         let c_scope = self.b.const_u32(SCOPE_DEVICE);
-        let c_sem =
-            self.b
-                .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_UNIFORM_MEM | MEM_SEM_WORKGROUP_MEM);
+        let c_sem = self
+            .b
+            .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_UNIFORM_MEM | MEM_SEM_WORKGROUP_MEM);
         push_inst(&mut self.body, OP_MEMORY_BARRIER, &[c_scope, c_sem]);
     }
 
@@ -803,6 +945,10 @@ impl<'a> FuncEmitCtx<'a> {
 
         if scope == LirSubgroupScope::Quad {
             return self.emit_quad_op(ty, spv_ty, kind, arg_ids, &args);
+        }
+
+        if self.needs_sg32_partition() {
+            return self.emit_sg32_partitioned_op(ty, spv_ty, kind, arg_ids, &args);
         }
 
         let res = self.b.alloc_id();
@@ -829,7 +975,11 @@ impl<'a> FuncEmitCtx<'a> {
                     push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, hi64, hi]);
                     let c32 = self.b.const_u64(32);
                     let sh = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, sh, hi64, c32]);
+                    push_inst(
+                        &mut self.body,
+                        OP_SHIFT_LEFT_LOGICAL,
+                        &[ty_u64, sh, hi64, c32],
+                    );
                     push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u64, res, lo64, sh]);
                     return Ok(res);
                 }
@@ -837,11 +987,19 @@ impl<'a> FuncEmitCtx<'a> {
             }
             LirSubgroupKind::All => {
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM_VOTE);
-                push_inst(&mut self.body, OP_GROUP_NON_UNIFORM_ALL, &[spv_ty, res, c_sg, args[0]]);
+                push_inst(
+                    &mut self.body,
+                    OP_GROUP_NON_UNIFORM_ALL,
+                    &[spv_ty, res, c_sg, args[0]],
+                );
             }
             LirSubgroupKind::Any => {
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM_VOTE);
-                push_inst(&mut self.body, OP_GROUP_NON_UNIFORM_ANY, &[spv_ty, res, c_sg, args[0]]);
+                push_inst(
+                    &mut self.body,
+                    OP_GROUP_NON_UNIFORM_ANY,
+                    &[spv_ty, res, c_sg, args[0]],
+                );
             }
             LirSubgroupKind::Broadcast => {
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
@@ -876,7 +1034,8 @@ impl<'a> FuncEmitCtx<'a> {
                 );
             }
             LirSubgroupKind::ShuffleUp => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE);
+                self.b
+                    .add_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE);
                 push_inst(
                     &mut self.body,
                     OP_GROUP_NON_UNIFORM_SHUFFLE_UP,
@@ -884,7 +1043,8 @@ impl<'a> FuncEmitCtx<'a> {
                 );
             }
             LirSubgroupKind::ShuffleDown => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE);
+                self.b
+                    .add_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE);
                 push_inst(
                     &mut self.body,
                     OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN,
@@ -892,111 +1052,497 @@ impl<'a> FuncEmitCtx<'a> {
                 );
             }
             LirSubgroupKind::ReduceAdd
+            | LirSubgroupKind::ReduceMul
+            | LirSubgroupKind::ReduceSMin
+            | LirSubgroupKind::ReduceUMin
+            | LirSubgroupKind::ReduceFMin
+            | LirSubgroupKind::ReduceSMax
+            | LirSubgroupKind::ReduceUMax
+            | LirSubgroupKind::ReduceFMax
+            | LirSubgroupKind::ReduceAnd
+            | LirSubgroupKind::ReduceOr
+            | LirSubgroupKind::ReduceXor
             | LirSubgroupKind::PrefixInclusiveAdd
-            | LirSubgroupKind::PrefixExclusiveAdd => {
+            | LirSubgroupKind::PrefixExclusiveAdd
+            | LirSubgroupKind::PrefixInclusiveMul
+            | LirSubgroupKind::PrefixExclusiveMul => {
                 self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+                let gop =
+                    match kind {
+                        LirSubgroupKind::PrefixInclusiveAdd
+                        | LirSubgroupKind::PrefixInclusiveMul => GROUP_OP_INCLUSIVE_SCAN,
+                        LirSubgroupKind::PrefixExclusiveAdd
+                        | LirSubgroupKind::PrefixExclusiveMul => GROUP_OP_EXCLUSIVE_SCAN,
+                        _ => GROUP_OP_REDUCE,
+                    };
+                let op = self.subgroup_arith_opcode(ty, kind);
+                push_inst(&mut self.body, op, &[spv_ty, res, c_sg, gop, args[0]]);
+            }
+        }
+        Ok(res)
+    }
+
+    /// Partition Apple 32-lane SIMDgroup operations onto a wider hardware subgroup (64/128 lanes).
+    fn emit_sg32_partitioned_op(
+        &mut self,
+        ty: &LirType,
+        spv_ty: Id,
+        kind: LirSubgroupKind,
+        arg_ids: &[LirValId],
+        args: &[Id],
+    ) -> Result<Id, AirError> {
+        let need_ops = match kind {
+            LirSubgroupKind::Ballot | LirSubgroupKind::Any | LirSubgroupKind::All => {
+                air2_core::SUBGROUP_BALLOT
+            }
+            LirSubgroupKind::Broadcast
+            | LirSubgroupKind::Shuffle
+            | LirSubgroupKind::ShuffleXor
+            | LirSubgroupKind::ShuffleUp
+            | LirSubgroupKind::ShuffleDown => air2_core::SUBGROUP_SHUFFLE,
+            LirSubgroupKind::BroadcastFirst => {
+                air2_core::SUBGROUP_BALLOT | air2_core::SUBGROUP_SHUFFLE
+            }
+            LirSubgroupKind::PrefixInclusiveAdd
+            | LirSubgroupKind::PrefixExclusiveAdd
+            | LirSubgroupKind::PrefixInclusiveMul
+            | LirSubgroupKind::PrefixExclusiveMul => air2_core::SUBGROUP_ARITHMETIC,
+            LirSubgroupKind::ReduceAdd
+            | LirSubgroupKind::ReduceMul
+            | LirSubgroupKind::ReduceSMin
+            | LirSubgroupKind::ReduceUMin
+            | LirSubgroupKind::ReduceFMin
+            | LirSubgroupKind::ReduceSMax
+            | LirSubgroupKind::ReduceUMax
+            | LirSubgroupKind::ReduceFMax
+            | LirSubgroupKind::ReduceAnd
+            | LirSubgroupKind::ReduceOr
+            | LirSubgroupKind::ReduceXor => {
+                if (self.caps.subgroup_ops & air2_core::SUBGROUP_CLUSTERED) != 0 {
+                    air2_core::SUBGROUP_CLUSTERED
+                } else {
+                    air2_core::SUBGROUP_ARITHMETIC
+                }
+            }
+        };
+        if (self.caps.subgroup_ops & need_ops) != need_ops {
+            return Err(AirError::Unsupported(format!(
+                "32-lane partitioned subgroup op {kind:?} on {}-lane GPU requires subgroup_ops mask 0x{need_ops:x} (got 0x{:x})",
+                self.caps.subgroup_size, self.caps.subgroup_ops
+            )));
+        }
+
+        let ty_u32 = self.b.ty_u32();
+        let ty_bool = self.b.ty_bool();
+        let c_sg = self.b.const_u32(SCOPE_SUBGROUP);
+
+        let emit_part_idx = |this: &mut Self, raw_id: Id| -> Id {
+            let c5 = this.b.const_u32(5);
+            let pid = this.b.alloc_id();
+            push_inst(
+                &mut this.body,
+                OP_SHIFT_RIGHT_LOGICAL,
+                &[ty_u32, pid, raw_id, c5],
+            );
+            pid
+        };
+
+        let emit_part_ballot = |this: &mut Self, part_idx: Id, pred: Id| -> Id {
+            this.b.add_capability(CAP_GROUP_NON_UNIFORM_BALLOT);
+            let ty_uv4 = this.b.ty_vec(ty_u32, 4);
+            let raw = this.b.alloc_id();
+            push_inst(
+                &mut this.body,
+                OP_GROUP_NON_UNIFORM_BALLOT,
+                &[ty_uv4, raw, c_sg, pred],
+            );
+            let word = this.b.alloc_id();
+            push_inst(
+                &mut this.body,
+                OP_VECTOR_EXTRACT_DYNAMIC,
+                &[ty_u32, word, raw, part_idx],
+            );
+            word
+        };
+
+        let coerce_arg1_u32 = |this: &mut Self| -> Result<Id, AirError> {
+            let aid = arg_ids[1];
+            let aty = this.type_of_val(aid);
+            let aspv = this.lower_type(&aty)?;
+            if aspv == ty_u32 {
+                Ok(args[1])
+            } else {
+                let u = this.b.alloc_id();
+                push_inst(&mut this.body, OP_U_CONVERT, &[ty_u32, u, args[1]]);
+                Ok(u)
+            }
+        };
+
+        match kind {
+            LirSubgroupKind::Ballot => {
+                let raw_id = self.emit_raw_subgroup_local_id();
+                let part_idx = emit_part_idx(self, raw_id);
+                let word = emit_part_ballot(self, part_idx, args[0]);
+                if matches!(ty, LirType::Int { bits: 64, .. }) {
+                    let ty_u64 = self.b.ty_u64();
+                    let out = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, out, word]);
+                    Ok(out)
+                } else {
+                    Ok(word)
+                }
+            }
+            LirSubgroupKind::Any => {
+                let raw_id = self.emit_raw_subgroup_local_id();
+                let part_idx = emit_part_idx(self, raw_id);
+                let word = emit_part_ballot(self, part_idx, args[0]);
+                let c0 = self.b.const_u32(0);
+                let out = self.b.alloc_id();
+                push_inst(&mut self.body, OP_I_NOT_EQUAL, &[ty_bool, out, word, c0]);
+                Ok(out)
+            }
+            LirSubgroupKind::All => {
+                let raw_id = self.emit_raw_subgroup_local_id();
+                let part_idx = emit_part_idx(self, raw_id);
+                let c_true = self.b.const_bool(true);
+                let active = emit_part_ballot(self, part_idx, c_true);
+                let pred_w = emit_part_ballot(self, part_idx, args[0]);
+                let out = self.b.alloc_id();
+                push_inst(&mut self.body, OP_I_EQUAL, &[ty_bool, out, pred_w, active]);
+                Ok(out)
+            }
+            LirSubgroupKind::Broadcast | LirSubgroupKind::Shuffle => {
+                self.b.add_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE);
+                let (_, sg_base, _) = self.emit_sg32_lane_parts();
+                let c31 = self.b.const_u32(31);
+                let idx_u32 = coerce_arg1_u32(self)?;
+                let idx31 = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_BITWISE_AND,
+                    &[ty_u32, idx31, idx_u32, c31],
+                );
+                let target = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_BITWISE_OR,
+                    &[ty_u32, target, sg_base, idx31],
+                );
+                let res = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                    &[spv_ty, res, c_sg, args[0], target],
+                );
+                Ok(res)
+            }
+            LirSubgroupKind::BroadcastFirst => {
+                self.b.add_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE);
+                let (raw_id, sg_base, _) = self.emit_sg32_lane_parts();
+                let part_idx = emit_part_idx(self, raw_id);
+                let c_true = self.b.const_bool(true);
+                let active = emit_part_ballot(self, part_idx, c_true);
+                let first32 = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_EXT_INST,
+                    &[ty_u32, first32, self.b.glsl_ext_id, GLSL_FIND_ILSB, active],
+                );
+                let target = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_BITWISE_OR,
+                    &[ty_u32, target, sg_base, first32],
+                );
+                let res = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                    &[spv_ty, res, c_sg, args[0], target],
+                );
+                Ok(res)
+            }
+            LirSubgroupKind::ShuffleXor => {
+                self.b.add_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE);
+                let c31 = self.b.const_u32(31);
+                let mask_u32 = coerce_arg1_u32(self)?;
+                let m31 = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_BITWISE_AND,
+                    &[ty_u32, m31, mask_u32, c31],
+                );
+                let res = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_GROUP_NON_UNIFORM_SHUFFLE_XOR,
+                    &[spv_ty, res, c_sg, args[0], m31],
+                );
+                Ok(res)
+            }
+            LirSubgroupKind::ShuffleUp | LirSubgroupKind::ShuffleDown => {
+                self.b.add_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE);
+                let (raw_id, sg_base, lane32) = self.emit_sg32_lane_parts();
+                let delta = coerce_arg1_u32(self)?;
+                let target = if kind == LirSubgroupKind::ShuffleUp {
+                    let ok = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_U_GREATER_THAN_EQUAL,
+                        &[ty_bool, ok, lane32, delta],
+                    );
+                    let sub = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_I_SUB, &[ty_u32, sub, lane32, delta]);
+                    let cand = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, cand, sg_base, sub]);
+                    let sel = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_SELECT, &[ty_u32, sel, ok, cand, raw_id]);
+                    sel
+                } else {
+                    let c32 = self.b.const_u32(32);
+                    let sum = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_I_ADD, &[ty_u32, sum, lane32, delta]);
+                    let ok_sum = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_U_LESS_THAN, &[ty_bool, ok_sum, sum, c32]);
+                    let ok_d = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_U_LESS_THAN, &[ty_bool, ok_d, delta, c32]);
+                    let ok = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_LOGICAL_AND, &[ty_bool, ok, ok_sum, ok_d]);
+                    let cand = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, cand, sg_base, sum]);
+                    let sel = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_SELECT, &[ty_u32, sel, ok, cand, raw_id]);
+                    sel
+                };
+                let res = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                    &[spv_ty, res, c_sg, args[0], target],
+                );
+                Ok(res)
+            }
+            LirSubgroupKind::ReduceAdd
+            | LirSubgroupKind::ReduceMul
+            | LirSubgroupKind::ReduceSMin
+            | LirSubgroupKind::ReduceUMin
+            | LirSubgroupKind::ReduceFMin
+            | LirSubgroupKind::ReduceSMax
+            | LirSubgroupKind::ReduceUMax
+            | LirSubgroupKind::ReduceFMax
+            | LirSubgroupKind::ReduceAnd
+            | LirSubgroupKind::ReduceOr
+            | LirSubgroupKind::ReduceXor => {
+                let op = self.subgroup_arith_opcode(ty, kind);
+                if (self.caps.subgroup_ops & air2_core::SUBGROUP_CLUSTERED) != 0 {
+                    self.b.add_capability(CAP_GROUP_NON_UNIFORM_CLUSTERED);
+                    let c32 = self.b.const_u32(32);
+                    let res = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        op,
+                        &[spv_ty, res, c_sg, GROUP_OP_CLUSTERED_REDUCE, args[0], c32],
+                    );
+                    Ok(res)
+                } else {
+                    let raw_id = self.emit_raw_subgroup_local_id();
+                    let part_idx = emit_part_idx(self, raw_id);
+                    self.emit_sg32_partitioned_group_op(
+                        ty,
+                        spv_ty,
+                        part_idx,
+                        op,
+                        GROUP_OP_REDUCE,
+                        args[0],
+                    )
+                }
+            }
+            LirSubgroupKind::PrefixInclusiveAdd
+            | LirSubgroupKind::PrefixExclusiveAdd
+            | LirSubgroupKind::PrefixInclusiveMul
+            | LirSubgroupKind::PrefixExclusiveMul => {
                 let gop = match kind {
-                    LirSubgroupKind::ReduceAdd => GROUP_OP_REDUCE,
-                    LirSubgroupKind::PrefixInclusiveAdd => GROUP_OP_INCLUSIVE_SCAN,
+                    LirSubgroupKind::PrefixInclusiveAdd | LirSubgroupKind::PrefixInclusiveMul => {
+                        GROUP_OP_INCLUSIVE_SCAN
+                    }
                     _ => GROUP_OP_EXCLUSIVE_SCAN,
                 };
-                let op = if is_float_ty(ty) {
+                let op = self.subgroup_arith_opcode(ty, kind);
+                let raw_id = self.emit_raw_subgroup_local_id();
+                let part_idx = emit_part_idx(self, raw_id);
+                self.emit_sg32_partitioned_group_op(ty, spv_ty, part_idx, op, gop, args[0])
+            }
+        }
+    }
+
+    fn subgroup_arith_opcode(&self, ty: &LirType, kind: LirSubgroupKind) -> u16 {
+        match kind {
+            LirSubgroupKind::ReduceAdd
+            | LirSubgroupKind::PrefixInclusiveAdd
+            | LirSubgroupKind::PrefixExclusiveAdd => {
+                if is_float_ty(ty) {
                     OP_GROUP_NON_UNIFORM_F_ADD
                 } else {
                     OP_GROUP_NON_UNIFORM_I_ADD
-                };
-                push_inst(&mut self.body, op, &[spv_ty, res, c_sg, gop, args[0]]);
+                }
             }
             LirSubgroupKind::ReduceMul
             | LirSubgroupKind::PrefixInclusiveMul
             | LirSubgroupKind::PrefixExclusiveMul => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                let gop = match kind {
-                    LirSubgroupKind::ReduceMul => GROUP_OP_REDUCE,
-                    LirSubgroupKind::PrefixInclusiveMul => GROUP_OP_INCLUSIVE_SCAN,
-                    _ => GROUP_OP_EXCLUSIVE_SCAN,
-                };
-                let op = if is_float_ty(ty) {
+                if is_float_ty(ty) {
                     OP_GROUP_NON_UNIFORM_F_MUL
                 } else {
                     OP_GROUP_NON_UNIFORM_I_MUL
-                };
-                push_inst(&mut self.body, op, &[spv_ty, res, c_sg, gop, args[0]]);
+                }
             }
-            LirSubgroupKind::ReduceSMin => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                push_inst(
-                    &mut self.body,
-                    OP_GROUP_NON_UNIFORM_S_MIN,
-                    &[spv_ty, res, c_sg, GROUP_OP_REDUCE, args[0]],
-                );
-            }
-            LirSubgroupKind::ReduceUMin => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                push_inst(
-                    &mut self.body,
-                    OP_GROUP_NON_UNIFORM_U_MIN,
-                    &[spv_ty, res, c_sg, GROUP_OP_REDUCE, args[0]],
-                );
-            }
-            LirSubgroupKind::ReduceFMin => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                push_inst(
-                    &mut self.body,
-                    OP_GROUP_NON_UNIFORM_F_MIN,
-                    &[spv_ty, res, c_sg, GROUP_OP_REDUCE, args[0]],
-                );
-            }
-            LirSubgroupKind::ReduceSMax => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                push_inst(
-                    &mut self.body,
-                    OP_GROUP_NON_UNIFORM_S_MAX,
-                    &[spv_ty, res, c_sg, GROUP_OP_REDUCE, args[0]],
-                );
-            }
-            LirSubgroupKind::ReduceUMax => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                push_inst(
-                    &mut self.body,
-                    OP_GROUP_NON_UNIFORM_U_MAX,
-                    &[spv_ty, res, c_sg, GROUP_OP_REDUCE, args[0]],
-                );
-            }
-            LirSubgroupKind::ReduceFMax => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                push_inst(
-                    &mut self.body,
-                    OP_GROUP_NON_UNIFORM_F_MAX,
-                    &[spv_ty, res, c_sg, GROUP_OP_REDUCE, args[0]],
-                );
-            }
-            LirSubgroupKind::ReduceAnd => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                push_inst(
-                    &mut self.body,
-                    OP_GROUP_NON_UNIFORM_BITWISE_AND,
-                    &[spv_ty, res, c_sg, GROUP_OP_REDUCE, args[0]],
-                );
-            }
-            LirSubgroupKind::ReduceOr => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                push_inst(
-                    &mut self.body,
-                    OP_GROUP_NON_UNIFORM_BITWISE_OR,
-                    &[spv_ty, res, c_sg, GROUP_OP_REDUCE, args[0]],
-                );
-            }
-            LirSubgroupKind::ReduceXor => {
-                self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                push_inst(
-                    &mut self.body,
-                    OP_GROUP_NON_UNIFORM_BITWISE_XOR,
-                    &[spv_ty, res, c_sg, GROUP_OP_REDUCE, args[0]],
-                );
-            }
+            LirSubgroupKind::ReduceSMin => OP_GROUP_NON_UNIFORM_S_MIN,
+            LirSubgroupKind::ReduceUMin => OP_GROUP_NON_UNIFORM_U_MIN,
+            LirSubgroupKind::ReduceFMin => OP_GROUP_NON_UNIFORM_F_MIN,
+            LirSubgroupKind::ReduceSMax => OP_GROUP_NON_UNIFORM_S_MAX,
+            LirSubgroupKind::ReduceUMax => OP_GROUP_NON_UNIFORM_U_MAX,
+            LirSubgroupKind::ReduceFMax => OP_GROUP_NON_UNIFORM_F_MAX,
+            LirSubgroupKind::ReduceAnd => OP_GROUP_NON_UNIFORM_BITWISE_AND,
+            LirSubgroupKind::ReduceOr => OP_GROUP_NON_UNIFORM_BITWISE_OR,
+            LirSubgroupKind::ReduceXor => OP_GROUP_NON_UNIFORM_BITWISE_XOR,
+            _ => unreachable!(),
         }
-        Ok(res)
+    }
+
+    fn subgroup_arith_identity(
+        &mut self,
+        ty: &LirType,
+        spv_ty: Id,
+        opcode: u16,
+        group_op: u32,
+    ) -> Result<Id, AirError> {
+        if let LirType::Vec { elem, len } = ty {
+            let e_spv = self.lower_type(elem)?;
+            let sc = self.subgroup_arith_identity(elem, e_spv, opcode, group_op)?;
+            let elems = vec![sc; usize::from(*len)];
+            return Ok(self.b.const_composite(spv_ty, &elems));
+        }
+        let int_const =
+            |this: &mut Self, ty: &LirType, v64: u64, v32: u32, v16: u16, v8: u8| match ty {
+                LirType::Int { bits: 64, .. } => this.b.const_u64(v64),
+                LirType::Int { bits: 16, .. } if this.caps.has_int16 => {
+                    let t = this.b.ty_u16();
+                    this.b.const_scalar32(t, u32::from(v16))
+                }
+                LirType::Int { bits: 8, .. } if this.caps.has_int8 => {
+                    let t = this.b.ty_u8();
+                    this.b.const_scalar32(t, u32::from(v8))
+                }
+                _ => this.b.const_u32(v32),
+            };
+        match opcode {
+            OP_GROUP_NON_UNIFORM_I_ADD
+            | OP_GROUP_NON_UNIFORM_U_MAX
+            | OP_GROUP_NON_UNIFORM_BITWISE_OR
+            | OP_GROUP_NON_UNIFORM_BITWISE_XOR => Ok(self.b.const_null(spv_ty)),
+            OP_GROUP_NON_UNIFORM_F_ADD => {
+                let z = if group_op == GROUP_OP_EXCLUSIVE_SCAN {
+                    0.0f32
+                } else {
+                    -0.0f32
+                };
+                self.splat_const_float(ty, spv_ty, z)
+            }
+            OP_GROUP_NON_UNIFORM_I_MUL => self.splat_const_scalar(ty, spv_ty, 1),
+            OP_GROUP_NON_UNIFORM_F_MUL => self.splat_const_float(ty, spv_ty, 1.0),
+            OP_GROUP_NON_UNIFORM_F_MIN => match ty {
+                LirType::F16 if self.caps.has_float16 => Ok(self.b.const_f16(0x7C00)),
+                _ => self.splat_const_float(ty, spv_ty, f32::INFINITY),
+            },
+            OP_GROUP_NON_UNIFORM_F_MAX => match ty {
+                LirType::F16 if self.caps.has_float16 => Ok(self.b.const_f16(0xFC00)),
+                _ => self.splat_const_float(ty, spv_ty, f32::NEG_INFINITY),
+            },
+            OP_GROUP_NON_UNIFORM_U_MIN | OP_GROUP_NON_UNIFORM_BITWISE_AND => {
+                Ok(int_const(self, ty, u64::MAX, u32::MAX, u16::MAX, u8::MAX))
+            }
+            OP_GROUP_NON_UNIFORM_S_MIN => Ok(int_const(
+                self,
+                ty,
+                i64::MAX as u64,
+                i32::MAX as u32,
+                i16::MAX as u16,
+                i8::MAX as u8,
+            )),
+            OP_GROUP_NON_UNIFORM_S_MAX => Ok(int_const(
+                self,
+                ty,
+                i64::MIN as u64,
+                i32::MIN as u32,
+                i16::MIN as u16,
+                i8::MIN as u8,
+            )),
+            _ => Ok(self.b.const_null(spv_ty)),
+        }
+    }
+
+    /// Execute a non-uniform subgroup arithmetic op isolated to each 32-lane partition
+    /// (`0 .. subgroup_size / 32`) branchlessly using per-partition identity masking so
+    /// control-flow structure (`OpPhi` predecessors and single-block `OpLoopMerge`) stays intact.
+    fn emit_sg32_partitioned_group_op(
+        &mut self,
+        ty: &LirType,
+        spv_ty: Id,
+        part_idx: Id,
+        opcode: u16,
+        group_op: u32,
+        val: Id,
+    ) -> Result<Id, AirError> {
+        self.b.add_capability(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+        let ty_bool = self.b.ty_bool();
+        let sel_bool_ty = self.bool_ty_like(ty);
+        let c_sg = self.b.const_u32(SCOPE_SUBGROUP);
+        let identity = self.subgroup_arith_identity(ty, spv_ty, opcode, group_op)?;
+
+        let num_parts = (self.caps.subgroup_size / 32).max(2);
+        let mut out = self.b.const_null(spv_ty);
+        for part in 0..num_parts {
+            let c_part = self.b.const_u32(part);
+            let is_part = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_I_EQUAL,
+                &[ty_bool, is_part, part_idx, c_part],
+            );
+            let cond = match ty {
+                LirType::Vec { len, .. } => {
+                    let v = self.b.alloc_id();
+                    let mut ops = vec![sel_bool_ty, v];
+                    ops.extend(std::iter::repeat_n(is_part, usize::from(*len)));
+                    push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &ops);
+                    v
+                }
+                _ => is_part,
+            };
+            let masked = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_SELECT,
+                &[spv_ty, masked, cond, val, identity],
+            );
+            let part_res = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                opcode,
+                &[spv_ty, part_res, c_sg, group_op, masked],
+            );
+            out = if part == 0 {
+                part_res
+            } else {
+                let next = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_SELECT,
+                    &[spv_ty, next, cond, part_res, out],
+                );
+                next
+            };
+        }
+        Ok(out)
     }
 
     fn emit_bit_math_op(
@@ -1076,7 +1622,11 @@ impl<'a> FuncEmitCtx<'a> {
                     GLSL_FIND_ILSB
                 };
                 let f = self.b.alloc_id();
-                push_inst(&mut self.body, OP_EXT_INST, &[spv_ty, f, self.b.glsl_ext_id, ext, x]);
+                push_inst(
+                    &mut self.body,
+                    OP_EXT_INST,
+                    &[spv_ty, f, self.b.glsl_ext_id, ext, x],
+                );
                 let is_z = self.b.alloc_id();
                 push_inst(&mut self.body, OP_I_EQUAL, &[b_ty, is_z, x, c0]);
                 let val = if op == LirMathOp::Clz {
@@ -1111,7 +1661,11 @@ impl<'a> FuncEmitCtx<'a> {
                 LirMathOp::BitReverse => {
                     let c_sh = self.b.const_u32(32 - u32::from(bits));
                     let s = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, s, raw, c_sh]);
+                    push_inst(
+                        &mut self.body,
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[ty_u32, s, raw, c_sh],
+                    );
                     s
                 }
                 LirMathOp::Clz => {
@@ -1123,7 +1677,11 @@ impl<'a> FuncEmitCtx<'a> {
                 _ => {
                     let c_b = self.b.const_u32(u32::from(bits));
                     let m = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_EXT_INST, &[ty_u32, m, self.b.glsl_ext_id, GLSL_UMIN, raw, c_b]);
+                    push_inst(
+                        &mut self.body,
+                        OP_EXT_INST,
+                        &[ty_u32, m, self.b.glsl_ext_id, GLSL_UMIN, raw, c_b],
+                    );
                     m
                 }
             };
@@ -1141,7 +1699,11 @@ impl<'a> FuncEmitCtx<'a> {
         let lo = self.b.alloc_id();
         push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, lo, x]);
         let hi64 = self.b.alloc_id();
-        push_inst(&mut self.body, OP_SHIFT_RIGHT_LOGICAL, &[ty_u64, hi64, x, c32_64]);
+        push_inst(
+            &mut self.body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[ty_u64, hi64, x, c32_64],
+        );
         let hi = self.b.alloc_id();
         push_inst(&mut self.body, OP_U_CONVERT, &[ty_u32, hi, hi64]);
         let r_lo = emit_32(self, lo, ty_u32, ty_bool);
@@ -1162,7 +1724,11 @@ impl<'a> FuncEmitCtx<'a> {
                 push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, lo_w, r_lo]);
                 push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, hi_w, r_hi]);
                 let sh = self.b.alloc_id();
-                push_inst(&mut self.body, OP_SHIFT_LEFT_LOGICAL, &[ty_u64, sh, lo_w, c32_64]);
+                push_inst(
+                    &mut self.body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[ty_u64, sh, lo_w, c32_64],
+                );
                 let out = self.b.alloc_id();
                 push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u64, out, sh, hi_w]);
                 Ok(out)
@@ -1173,7 +1739,11 @@ impl<'a> FuncEmitCtx<'a> {
                 let lo_plus = self.b.alloc_id();
                 push_inst(&mut self.body, OP_I_ADD, &[ty_u32, lo_plus, r_lo, c32]);
                 let sel = self.b.alloc_id();
-                push_inst(&mut self.body, OP_SELECT, &[ty_u32, sel, hi_z, lo_plus, r_hi]);
+                push_inst(
+                    &mut self.body,
+                    OP_SELECT,
+                    &[ty_u32, sel, hi_z, lo_plus, r_hi],
+                );
                 let out = self.b.alloc_id();
                 push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, out, sel]);
                 Ok(out)
@@ -1184,7 +1754,11 @@ impl<'a> FuncEmitCtx<'a> {
                 let hi_plus = self.b.alloc_id();
                 push_inst(&mut self.body, OP_I_ADD, &[ty_u32, hi_plus, r_hi, c32]);
                 let sel = self.b.alloc_id();
-                push_inst(&mut self.body, OP_SELECT, &[ty_u32, sel, lo_z, hi_plus, r_lo]);
+                push_inst(
+                    &mut self.body,
+                    OP_SELECT,
+                    &[ty_u32, sel, lo_z, hi_plus, r_lo],
+                );
                 let out = self.b.alloc_id();
                 push_inst(&mut self.body, OP_U_CONVERT, &[ty_u64, out, sel]);
                 Ok(out)
@@ -1381,7 +1955,12 @@ impl<'a> FuncEmitCtx<'a> {
         }
     }
 
-    pub(crate) fn splat_const_float(&mut self, ty: &LirType, spv_ty: Id, val: f32) -> Result<Id, AirError> {
+    pub(crate) fn splat_const_float(
+        &mut self,
+        ty: &LirType,
+        spv_ty: Id,
+        val: f32,
+    ) -> Result<Id, AirError> {
         match ty {
             LirType::F32 | LirType::BF16 => Ok(self.b.const_f32(val)),
             LirType::F16 => {

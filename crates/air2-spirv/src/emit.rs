@@ -24,14 +24,20 @@ use crate::push_ssbo::declare_push_ssbo_var;
 use crate::ray_query::{declare_accel_structs, RayQuerySlot};
 use crate::root_block::{LoadedPushRoot, LoadedVaDir, RootPushBlock};
 use crate::spv::{
-    push_inst, Id, SpvBuilder, BI_WORKGROUP_SIZE, DEC_BUILTIN, EXEC_MODE_EARLY_FRAGMENT_TESTS,
-    EXEC_MODE_ORIGIN_UPPER_LEFT, EXEC_MODEL_FRAGMENT, EXEC_MODEL_GLCOMPUTE, EXEC_MODEL_VERTEX,
-    OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_EXTRACT, OP_COMPOSITE_INSERT, OP_FUNCTION,
-    OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_LOOP_MERGE, OP_RETURN, OP_RETURN_VALUE, OP_SELECT,
-    OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_UNREACHABLE, OP_VECTOR_EXTRACT_DYNAMIC,
-    OP_VECTOR_INSERT_DYNAMIC, OP_VECTOR_SHUFFLE, SC_PRIVATE, SC_WORKGROUP,
+    push_inst, Id, SpvBuilder, BI_WORKGROUP_SIZE, DEC_BUILTIN, EXEC_MODEL_FRAGMENT,
+    EXEC_MODEL_GLCOMPUTE, EXEC_MODEL_VERTEX, EXEC_MODE_EARLY_FRAGMENT_TESTS,
+    EXEC_MODE_ORIGIN_UPPER_LEFT, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_EXTRACT,
+    OP_COMPOSITE_INSERT, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_LOOP_MERGE, OP_RETURN,
+    OP_RETURN_VALUE, OP_SELECT, OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_UNREACHABLE,
+    OP_VECTOR_EXTRACT_DYNAMIC, OP_VECTOR_INSERT_DYNAMIC, OP_VECTOR_SHUFFLE, SC_PRIVATE,
+    SC_WORKGROUP,
 };
 use crate::textures::{declare_textures_and_samplers, DeclaredSampler, DeclaredTexture};
+
+#[inline]
+fn is_word_aligned(align_mul: u32, align_off: u32) -> bool {
+    align_mul != 0 && align_mul.is_multiple_of(4) && align_off.is_multiple_of(4)
+}
 
 /// Tracked pointer value in `air2-spirv`.
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +170,9 @@ pub(crate) struct FuncEmitCtx<'a> {
     pub(crate) func: &'a LirFunc,
     pub(crate) val_map: HashMap<LirValId, Id>,
     pub(crate) val_types: HashMap<LirValId, LirType>,
+    /// Tracks 64-bit integer values produced by `ZExt` (is_signed=false) or `SExt` (is_signed=true)
+    /// from a scalar <=32-bit integer operand so small-space GEPs can stay in pure 32-bit math.
+    pub(crate) ext32_src: HashMap<LirValId, (LirValId, bool)>,
     pub(crate) ptr_map: HashMap<LirValId, SpvPtrVal>,
     pub(crate) agg_ptr_map: HashMap<(LirValId, Vec<u32>), SpvPtrVal>,
     pub(crate) tagged_ptr_sets: Vec<Vec<SpvPtrVal>>,
@@ -248,7 +257,8 @@ pub fn emit_spirv_bda_module(
     let root_push = RootPushBlock::declare_for_stage(&mut b, program.stage);
 
     // Declare Set 2 textures/samplers and Set 3 acceleration structures.
-    let (textures, samplers, mut root_resource_ptrs) = declare_textures_and_samplers(&mut b, program, caps);
+    let (textures, samplers, mut root_resource_ptrs) =
+        declare_textures_and_samplers(&mut b, program, caps);
     if !program.graphics.accel_structs.is_empty() && !caps.has_ray_query {
         return Err(AirError::Unsupported(
             "acceleration_structure bindings require caps.has_ray_query".to_string(),
@@ -335,12 +345,45 @@ pub fn emit_spirv_bda_module(
     let mut vars = Vec::new();
     let mut body = Vec::new();
     let loaded_root = root_push.emit_load_push_root(&mut b, &mut body);
-    let dyn_tg_total_bytes = match dyn_tg_default_bytes {
-        Some(def_b) => {
+    let dyn_tg_total_bytes = match (dyn_tg_default_bytes, dyn_tg_total_words) {
+        (Some(def_b), Some(spec_words)) => {
             let c_def = b.const_u32(def_b);
-            Some(root_push.emit_load_tg_total_bytes(&mut b, &mut vars, &mut body, loaded_root, c_def))
+            let raw_tot = root_push.emit_load_tg_total_bytes(
+                &mut b,
+                &mut vars,
+                &mut body,
+                loaded_root,
+                c_def,
+            );
+            // Clamp total dynamic TG bytes against declared workgroup pool capacity once at entry.
+            let c2 = b.const_u32(2);
+            let pool_bytes = b.alloc_id();
+            push_inst(
+                &mut body,
+                crate::spv::OP_SHIFT_LEFT_LOGICAL,
+                &[ty_u32, pool_bytes, spec_words, c2],
+            );
+            let eff_tot = b.alloc_id();
+            push_inst(
+                &mut body,
+                crate::spv::OP_EXT_INST,
+                &[
+                    ty_u32,
+                    eff_tot,
+                    b.glsl_ext_id,
+                    crate::spv::GLSL_UMIN,
+                    raw_tot,
+                    pool_bytes,
+                ],
+            );
+            Some(eff_tot)
         }
-        None => None,
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err(AirError::Lower(
+                "dynamic threadgroup default bytes without pool words".to_string(),
+            ));
+        }
     };
 
     // Map binding RootId -> LirBinding metadata.
@@ -376,6 +419,7 @@ pub fn emit_spirv_bda_module(
         func: entry_func,
         val_map: HashMap::new(),
         val_types: HashMap::new(),
+        ext32_src: HashMap::new(),
         ptr_map: global_val_ptrs,
         agg_ptr_map: HashMap::new(),
         tagged_ptr_sets: vec![Vec::new()],
@@ -518,12 +562,56 @@ pub fn emit_spirv_bda_module(
                     fb_base,
                     fb_len,
                 );
+                // Pre-clamp slot length against `eff_total - tg_base` once at entry so per-access
+                // dynamic TG bounds checks reduce to `width <= eff_len && offset <= eff_len - width`.
+                let eff_len = if let Some(eff_tot) = ctx.dyn_tg_total_bytes {
+                    let ty_u32 = ctx.b.ty_u32();
+                    let ty_bool = ctx.b.ty_bool();
+                    let c0_u32 = ctx.b.const_u32(0);
+                    let base_ok = ctx.b.alloc_id();
+                    push_inst(
+                        &mut ctx.body,
+                        crate::spv::OP_U_LESS_THAN_EQUAL,
+                        &[ty_bool, base_ok, desc.tg_base, eff_tot],
+                    );
+                    let rem = ctx.b.alloc_id();
+                    push_inst(
+                        &mut ctx.body,
+                        crate::spv::OP_I_SUB,
+                        &[ty_u32, rem, eff_tot, desc.tg_base],
+                    );
+                    let avail = ctx.b.alloc_id();
+                    push_inst(
+                        &mut ctx.body,
+                        OP_SELECT,
+                        &[ty_u32, avail, base_ok, rem, c0_u32],
+                    );
+                    let clamped = ctx.b.alloc_id();
+                    push_inst(
+                        &mut ctx.body,
+                        crate::spv::OP_EXT_INST,
+                        &[
+                            ty_u32,
+                            clamped,
+                            ctx.b.glsl_ext_id,
+                            crate::spv::GLSL_UMIN,
+                            desc.tg_len,
+                            avail,
+                        ],
+                    );
+                    clamped
+                } else {
+                    return Err(AirError::Lower(
+                        "dynamic threadgroup parameter without a threadgroup pool total"
+                            .to_string(),
+                    ));
+                };
                 let c0 = ctx.b.const_u32(0);
                 ctx.ptr_map.insert(
                     param.value,
                     SpvPtrVal::DynTg {
                         tg_base: desc.tg_base,
-                        tg_len: desc.tg_len,
+                        tg_len: eff_len,
                         offset: c0,
                     },
                 );
@@ -561,7 +649,11 @@ pub fn emit_spirv_bda_module(
     // Assemble function words: OpFunction + entry label + OpVariables + body + OpFunctionEnd.
     let entry_lbl = ctx.b.alloc_id();
     let mut fn_words = Vec::with_capacity(8 + ctx.vars.len() + ctx.body.len());
-    push_inst(&mut fn_words, OP_FUNCTION, &[ty_void, entry_fn_id, 0, fn_ty]);
+    push_inst(
+        &mut fn_words,
+        OP_FUNCTION,
+        &[ty_void, entry_fn_id, 0, fn_ty],
+    );
     push_inst(&mut fn_words, OP_LABEL, &[entry_lbl]);
     fn_words.extend_from_slice(&ctx.vars);
     fn_words.extend_from_slice(&ctx.body);
@@ -665,7 +757,10 @@ impl<'a> FuncEmitCtx<'a> {
             }
             // Handle parallel PhiCopy blocks cleanly so cyclic swaps never clobber sources.
             if !bb.insts.is_empty()
-                && bb.insts.iter().all(|i| matches!(i, LirInst::PhiCopy { .. }))
+                && bb
+                    .insts
+                    .iter()
+                    .all(|i| matches!(i, LirInst::PhiCopy { .. }))
             {
                 self.emit_phi_copies(&bb.insts)?;
                 continue;
@@ -748,7 +843,10 @@ impl<'a> FuncEmitCtx<'a> {
             } => {
                 self.val_types.insert(*result, ty.clone());
                 if matches!(ty, LirType::Ptr { .. })
-                    && matches!(op, air2_lower::LirCastOp::BitCast | air2_lower::LirCastOp::AddrSpaceCast)
+                    && matches!(
+                        op,
+                        air2_lower::LirCastOp::BitCast | air2_lower::LirCastOp::AddrSpaceCast
+                    )
                 {
                     let p = self.resolve_ptr_val(*operand)?;
                     self.ptr_map.insert(*result, p);
@@ -764,6 +862,19 @@ impl<'a> FuncEmitCtx<'a> {
                 let o = self.eval_val(*operand)?;
                 let v = self.emit_cast(ty, &src_ty, *op, o)?;
                 self.val_map.insert(*result, v);
+                if matches!(ty, LirType::Int { bits: 64, .. })
+                    && matches!(src_ty, LirType::Int { bits, .. } if bits <= 32)
+                {
+                    match op {
+                        air2_lower::LirCastOp::ZExt => {
+                            self.ext32_src.insert(*result, (*operand, false));
+                        }
+                        air2_lower::LirCastOp::SExt => {
+                            self.ext32_src.insert(*result, (*operand, true));
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(())
             }
             LirInst::SaturatingCast {
@@ -901,11 +1012,14 @@ impl<'a> FuncEmitCtx<'a> {
             } => {
                 let dp = self.resolve_lir_ptr(dst)?;
                 let sp = self.resolve_lir_ptr(src)?;
-                self.emit_memcopy(&dp, &sp, *len, *is_memmove)
+                let dst_align4 = is_word_aligned(dst.align_mul, dst.align_off);
+                let src_align4 = is_word_aligned(src.align_mul, src.align_off);
+                self.emit_memcopy(&dp, &sp, *len, *is_memmove, dst_align4, src_align4)
             }
             LirInst::MemSet { dst, byte_val, len } => {
                 let dp = self.resolve_lir_ptr(dst)?;
-                self.emit_memset(&dp, *byte_val, *len)
+                let dst_align4 = is_word_aligned(dst.align_mul, dst.align_off);
+                self.emit_memset(&dp, *byte_val, *len, dst_align4)
             }
             LirInst::MathOp {
                 result,
@@ -949,10 +1063,18 @@ impl<'a> FuncEmitCtx<'a> {
                 source_elem_size,
                 indices,
             } => {
-                self.val_types.insert(*result, LirType::Ptr { space: base.space });
+                self.val_types
+                    .insert(*result, LirType::Ptr { space: base.space });
                 let bp = self.resolve_lir_ptr(base)?;
-                let delta = self.compute_gep_byte_delta(source_elem_ty, *source_elem_size, indices)?;
-                let np = self.offset_ptr_dynamic(&bp, delta);
+                let np = if let Some(small) =
+                    self.try_emit_small_space_gep(&bp, source_elem_ty, *source_elem_size, indices)?
+                {
+                    small
+                } else {
+                    let delta =
+                        self.compute_gep_byte_delta(source_elem_ty, *source_elem_size, indices)?;
+                    self.offset_ptr_dynamic(&bp, delta)
+                };
                 self.ptr_map.insert(*result, np);
                 Ok(())
             }
@@ -992,7 +1114,11 @@ impl<'a> FuncEmitCtx<'a> {
                 let ev = self.eval_val(*elem)?;
                 let res = self.b.alloc_id();
                 if let Some(ci) = self.const_u32_val(*index) {
-                    push_inst(&mut self.body, OP_COMPOSITE_INSERT, &[spv_ty, res, ev, vv, ci]);
+                    push_inst(
+                        &mut self.body,
+                        OP_COMPOSITE_INSERT,
+                        &[spv_ty, res, ev, vv, ci],
+                    );
                 } else {
                     let iv = self.eval_val(*index)?;
                     push_inst(
@@ -1206,10 +1332,18 @@ impl<'a> FuncEmitCtx<'a> {
                 let lbl_then = self.b.alloc_id();
                 let lbl_merge = self.b.alloc_id();
                 let has_else = !else_blocks.is_empty();
-                let lbl_else = if has_else { self.b.alloc_id() } else { lbl_merge };
+                let lbl_else = if has_else {
+                    self.b.alloc_id()
+                } else {
+                    lbl_merge
+                };
 
                 push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
-                push_inst(&mut self.body, OP_BRANCH_CONDITIONAL, &[c, lbl_then, lbl_else]);
+                push_inst(
+                    &mut self.body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[c, lbl_then, lbl_else],
+                );
 
                 push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
                 let ts = self.next_scope_id;

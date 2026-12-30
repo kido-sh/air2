@@ -15,10 +15,10 @@
 
 use air2_core::graphics_ir::ShaderStageKind;
 use air2_core::{
-    ROOT_BLOCK_BUF_STRIDE, ROOT_BLOCK_GRID_SIZE_OFF, ROOT_BLOCK_TG_BASE_OFF,
-    ROOT_BLOCK_TG_LEN_OFF, ROOT_BLOCK_TG_TOTAL_OFF, ROOT_PUSH_FLAG_HAS_TG_BASES,
-    ROOT_PUSH_FRAGMENT_OFF, ROOT_PUSH_VERTEX_OFF, ROOT_VA_DIR_COMPUTE_OFF,
-    ROOT_VA_DIR_FRAGMENT_OFF, ROOT_VA_DIR_VERTEX_OFF,
+    ROOT_BLOCK_BUF_STRIDE, ROOT_BLOCK_GRID_SIZE_OFF, ROOT_BLOCK_TG_BASE_OFF, ROOT_BLOCK_TG_LEN_OFF,
+    ROOT_BLOCK_TG_TOTAL_OFF, ROOT_PUSH_FLAG_HAS_TG_BASES, ROOT_PUSH_FRAGMENT_OFF,
+    ROOT_PUSH_VERTEX_OFF, ROOT_VA_DIR_COMPUTE_OFF, ROOT_VA_DIR_FRAGMENT_OFF,
+    ROOT_VA_DIR_VERTEX_OFF,
 };
 
 use crate::spv::{
@@ -29,15 +29,25 @@ use crate::spv::{
     SC_PHYSICAL_STORAGE_BUFFER, SC_PUSH_CONSTANT,
 };
 
+/// Compute push-constant `flags` bit indicating a chunked dispatch (`num_workgroups` at
+/// push offset 32 overrides hardware `NumWorkgroups`; `wg_base`/`gid_base` at 16/48 must
+/// always be populated with 0 on non-chunked dispatches).
+pub const ROOT_FLAG_CHUNKED_DISPATCH: u32 = 1 << 1;
+
+const _: () = assert!(ROOT_BLOCK_GRID_SIZE_OFF.is_multiple_of(16));
+
 #[derive(Debug, Clone, Copy)]
 pub struct RootPushBlock {
     pub var_id: Id,
+    pub is_compute: bool,
     pub ty_u64: Id,
     pub ty_u32: Id,
     pub ty_uvec2: Id,
+    pub ty_uvec3: Id,
     pub ty_uvec4: Id,
     pub ptr_pc_u64: Id,
     pub ptr_pc_u32: Id,
+    pub ptr_pc_uvec3: Id,
     pub ptr_phys_u64: Id,
     pub ptr_phys_u32: Id,
     pub ptr_phys_uvec4: Id,
@@ -75,46 +85,98 @@ impl RootPushBlock {
     }
 
     pub fn declare_for_stage(b: &mut SpvBuilder, stage: ShaderStageKind) -> Self {
+        let is_compute = stage == ShaderStageKind::Compute;
         let base_off = match stage {
             ShaderStageKind::Compute | ShaderStageKind::Vertex => ROOT_PUSH_VERTEX_OFF,
             ShaderStageKind::Fragment => ROOT_PUSH_FRAGMENT_OFF,
         };
         let ty_u64 = b.ty_u64();
         let ty_u32 = b.ty_u32();
-        let st_ty = b.ty_struct_unique(&[ty_u64, ty_u32, ty_u32]);
-        b.decorate(st_ty, DEC_BLOCK, &[]);
-        b.member_decorate(st_ty, 0, DEC_OFFSET, &[base_off]);
-        b.member_decorate(st_ty, 1, DEC_OFFSET, &[base_off + 8]);
-        b.member_decorate(st_ty, 2, DEC_OFFSET, &[base_off + 12]);
-        b.name(st_ty, "RootPushBlock");
-        b.member_name(st_ty, 0, "root_va");
-        b.member_name(st_ty, 1, "num_buffers");
-        b.member_name(st_ty, 2, "flags");
+        let ty_uvec2 = b.ty_vec(ty_u32, 2);
+        let ty_uvec3 = b.ty_vec(ty_u32, 3);
+        let ty_uvec4 = b.ty_vec(ty_u32, 4);
+        let st_ty = if is_compute {
+            let st = b.ty_struct_unique(&[ty_u64, ty_u32, ty_u32, ty_uvec3, ty_uvec3, ty_uvec3]);
+            b.decorate(st, DEC_BLOCK, &[]);
+            b.member_decorate(st, 0, DEC_OFFSET, &[base_off]);
+            b.member_decorate(st, 1, DEC_OFFSET, &[base_off + 8]);
+            b.member_decorate(st, 2, DEC_OFFSET, &[base_off + 12]);
+            b.member_decorate(st, 3, DEC_OFFSET, &[base_off + 16]);
+            b.member_decorate(st, 4, DEC_OFFSET, &[base_off + 32]);
+            b.member_decorate(st, 5, DEC_OFFSET, &[base_off + 48]);
+            b.name(st, "RootPushBlock");
+            b.member_name(st, 0, "root_va");
+            b.member_name(st, 1, "num_buffers");
+            b.member_name(st, 2, "flags");
+            b.member_name(st, 3, "wg_base");
+            b.member_name(st, 4, "num_workgroups");
+            b.member_name(st, 5, "gid_base");
+            st
+        } else {
+            let st = b.ty_struct_unique(&[ty_u64, ty_u32, ty_u32]);
+            b.decorate(st, DEC_BLOCK, &[]);
+            b.member_decorate(st, 0, DEC_OFFSET, &[base_off]);
+            b.member_decorate(st, 1, DEC_OFFSET, &[base_off + 8]);
+            b.member_decorate(st, 2, DEC_OFFSET, &[base_off + 12]);
+            b.name(st, "RootPushBlock");
+            b.member_name(st, 0, "root_va");
+            b.member_name(st, 1, "num_buffers");
+            b.member_name(st, 2, "flags");
+            st
+        };
 
         let ptr_st = b.ty_ptr(SC_PUSH_CONSTANT, st_ty);
         let var_id = b.global_var(ptr_st, SC_PUSH_CONSTANT, None);
         b.name(var_id, "root_push");
 
-        let ty_uvec2 = b.ty_vec(ty_u32, 2);
-        let ty_uvec4 = b.ty_vec(ty_u32, 4);
         let ptr_pc_u64 = b.ty_ptr(SC_PUSH_CONSTANT, ty_u64);
         let ptr_pc_u32 = b.ty_ptr(SC_PUSH_CONSTANT, ty_u32);
+        let ptr_pc_uvec3 = b.ty_ptr(SC_PUSH_CONSTANT, ty_uvec3);
         let ptr_phys_u64 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty_u64);
         let ptr_phys_u32 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty_u32);
         let ptr_phys_uvec4 = b.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, ty_uvec4);
 
         Self {
             var_id,
+            is_compute,
             ty_u64,
             ty_u32,
             ty_uvec2,
+            ty_uvec3,
             ty_uvec4,
             ptr_pc_u64,
             ptr_pc_u32,
+            ptr_pc_uvec3,
             ptr_phys_u64,
             ptr_phys_u32,
             ptr_phys_uvec4,
         }
+    }
+
+    fn load_pc_uvec3(&self, b: &mut SpvBuilder, body: &mut Vec<u32>, member: u32) -> Id {
+        debug_assert!(self.is_compute);
+        let c_mem = b.const_u32(member);
+        let ptr = b.alloc_id();
+        push_inst(
+            body,
+            OP_ACCESS_CHAIN,
+            &[self.ptr_pc_uvec3, ptr, self.var_id, c_mem],
+        );
+        let val = b.alloc_id();
+        push_inst(body, OP_LOAD, &[self.ty_uvec3, val, ptr]);
+        val
+    }
+
+    pub fn emit_load_wg_base(&self, b: &mut SpvBuilder, body: &mut Vec<u32>) -> Id {
+        self.load_pc_uvec3(b, body, 3)
+    }
+
+    pub fn emit_load_num_workgroups(&self, b: &mut SpvBuilder, body: &mut Vec<u32>) -> Id {
+        self.load_pc_uvec3(b, body, 4)
+    }
+
+    pub fn emit_load_gid_base(&self, b: &mut SpvBuilder, body: &mut Vec<u32>) -> Id {
+        self.load_pc_uvec3(b, body, 5)
     }
 
     pub fn emit_load_push_root(&self, b: &mut SpvBuilder, body: &mut Vec<u32>) -> LoadedPushRoot {
@@ -123,17 +185,29 @@ impl RootPushBlock {
         let c2 = b.const_u32(2);
 
         let p_va = b.alloc_id();
-        push_inst(body, OP_ACCESS_CHAIN, &[self.ptr_pc_u64, p_va, self.var_id, c0]);
+        push_inst(
+            body,
+            OP_ACCESS_CHAIN,
+            &[self.ptr_pc_u64, p_va, self.var_id, c0],
+        );
         let root_va = b.alloc_id();
         push_inst(body, OP_LOAD, &[self.ty_u64, root_va, p_va]);
 
         let p_nb = b.alloc_id();
-        push_inst(body, OP_ACCESS_CHAIN, &[self.ptr_pc_u32, p_nb, self.var_id, c1]);
+        push_inst(
+            body,
+            OP_ACCESS_CHAIN,
+            &[self.ptr_pc_u32, p_nb, self.var_id, c1],
+        );
         let num_buffers = b.alloc_id();
         push_inst(body, OP_LOAD, &[self.ty_u32, num_buffers, p_nb]);
 
         let p_fl = b.alloc_id();
-        push_inst(body, OP_ACCESS_CHAIN, &[self.ptr_pc_u32, p_fl, self.var_id, c2]);
+        push_inst(
+            body,
+            OP_ACCESS_CHAIN,
+            &[self.ptr_pc_u32, p_fl, self.var_id, c2],
+        );
         let flags = b.alloc_id();
         push_inst(body, OP_LOAD, &[self.ty_u32, flags, p_fl]);
 
@@ -173,9 +247,17 @@ impl RootPushBlock {
 
         let c_slot = b.const_u32(slot);
         let ok_slot = b.alloc_id();
-        push_inst(body, OP_U_LESS_THAN, &[ty_bool, ok_slot, c_slot, root.num_buffers]);
+        push_inst(
+            body,
+            OP_U_LESS_THAN,
+            &[ty_bool, ok_slot, c_slot, root.num_buffers],
+        );
         let ok_root = b.alloc_id();
-        push_inst(body, OP_I_NOT_EQUAL, &[ty_bool, ok_root, root.root_va, c0_u64]);
+        push_inst(
+            body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, ok_root, root.root_va, c0_u64],
+        );
         let cond = b.alloc_id();
         push_inst(body, OP_LOGICAL_AND, &[ty_bool, cond, ok_slot, ok_root]);
 
@@ -238,11 +320,19 @@ impl RootPushBlock {
 
         let c_flag = b.const_u32(ROOT_PUSH_FLAG_HAS_TG_BASES);
         let masked = b.alloc_id();
-        push_inst(body, OP_BITWISE_AND, &[self.ty_u32, masked, root.flags, c_flag]);
+        push_inst(
+            body,
+            OP_BITWISE_AND,
+            &[self.ty_u32, masked, root.flags, c_flag],
+        );
         let has_tg = b.alloc_id();
         push_inst(body, OP_I_NOT_EQUAL, &[ty_bool, has_tg, masked, c0_u32]);
         let ok_root = b.alloc_id();
-        push_inst(body, OP_I_NOT_EQUAL, &[ty_bool, ok_root, root.root_va, c0_u64]);
+        push_inst(
+            body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, ok_root, root.root_va, c0_u64],
+        );
         let cond = b.alloc_id();
         push_inst(body, OP_LOGICAL_AND, &[ty_bool, cond, has_tg, ok_root]);
 
@@ -288,11 +378,19 @@ impl RootPushBlock {
 
         let c_flag = b.const_u32(ROOT_PUSH_FLAG_HAS_TG_BASES);
         let masked = b.alloc_id();
-        push_inst(body, OP_BITWISE_AND, &[self.ty_u32, masked, root.flags, c_flag]);
+        push_inst(
+            body,
+            OP_BITWISE_AND,
+            &[self.ty_u32, masked, root.flags, c_flag],
+        );
         let has_tg = b.alloc_id();
         push_inst(body, OP_I_NOT_EQUAL, &[ty_bool, has_tg, masked, c0_u32]);
         let ok_root = b.alloc_id();
-        push_inst(body, OP_I_NOT_EQUAL, &[ty_bool, ok_root, root.root_va, c0_u64]);
+        push_inst(
+            body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, ok_root, root.root_va, c0_u64],
+        );
         let cond = b.alloc_id();
         push_inst(body, OP_LOGICAL_AND, &[ty_bool, cond, has_tg, ok_root]);
 
@@ -331,7 +429,11 @@ impl RootPushBlock {
         push_inst(body, OP_STORE, &[v_gs, c0_v3]);
 
         let ok_root = b.alloc_id();
-        push_inst(body, OP_I_NOT_EQUAL, &[ty_bool, ok_root, root.root_va, c0_u64]);
+        push_inst(
+            body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, ok_root, root.root_va, c0_u64],
+        );
 
         let lbl_then = b.alloc_id();
         let lbl_merge = b.alloc_id();
@@ -339,21 +441,25 @@ impl RootPushBlock {
         push_inst(body, OP_BRANCH_CONDITIONAL, &[ok_root, lbl_then, lbl_merge]);
 
         push_inst(body, OP_LABEL, &[lbl_then]);
-        let gx = self.load_phys_u32(b, body, root.root_va, u64::from(ROOT_BLOCK_GRID_SIZE_OFF));
-        let gy = self.load_phys_u32(
+        // grid_size shares a 16B-aligned slot with tg_total_bytes (lane 3, unused here).
+        let v4 = self.load_phys_uvec4_aligned16(
             b,
             body,
             root.root_va,
-            u64::from(ROOT_BLOCK_GRID_SIZE_OFF) + 4,
+            u64::from(ROOT_BLOCK_GRID_SIZE_OFF),
         );
-        let gz = self.load_phys_u32(
-            b,
-            body,
-            root.root_va,
-            u64::from(ROOT_BLOCK_GRID_SIZE_OFF) + 8,
-        );
+        let gx = b.alloc_id();
+        let gy = b.alloc_id();
+        let gz = b.alloc_id();
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, gx, v4, 0]);
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, gy, v4, 1]);
+        push_inst(body, OP_COMPOSITE_EXTRACT, &[self.ty_u32, gz, v4, 2]);
         let vec_id = b.alloc_id();
-        push_inst(body, OP_COMPOSITE_CONSTRUCT, &[ty_uvec3, vec_id, gx, gy, gz]);
+        push_inst(
+            body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_uvec3, vec_id, gx, gy, gz],
+        );
         push_inst(body, OP_STORE, &[v_gs, vec_id]);
         push_inst(body, OP_BRANCH, &[lbl_merge]);
 
@@ -393,7 +499,11 @@ impl RootPushBlock {
         push_inst(body, OP_STORE, &[v_cnt, c0_u32]);
 
         let ok_root = b.alloc_id();
-        push_inst(body, OP_I_NOT_EQUAL, &[ty_bool, ok_root, root.root_va, c0_u64]);
+        push_inst(
+            body,
+            OP_I_NOT_EQUAL,
+            &[ty_bool, ok_root, root.root_va, c0_u64],
+        );
 
         let lbl_then = b.alloc_id();
         let lbl_merge = b.alloc_id();
@@ -401,7 +511,8 @@ impl RootPushBlock {
         push_inst(body, OP_BRANCH_CONDITIONAL, &[ok_root, lbl_then, lbl_merge]);
 
         push_inst(body, OP_LABEL, &[lbl_then]);
-        let (base_val, count_val) = self.load_phys_u64_u32_aligned16(b, body, root.root_va, dir_off);
+        let (base_val, count_val) =
+            self.load_phys_u64_u32_aligned16(b, body, root.root_va, dir_off);
         push_inst(body, OP_STORE, &[v_base, base_val]);
         push_inst(body, OP_STORE, &[v_cnt, count_val]);
         push_inst(body, OP_BRANCH, &[lbl_merge]);
@@ -414,13 +525,14 @@ impl RootPushBlock {
         LoadedVaDir { table_base, count }
     }
 
-    fn load_phys_u64_u32_aligned16(
+    fn load_phys_uvec4_aligned16(
         &self,
         b: &mut SpvBuilder,
         body: &mut Vec<u32>,
         base_va: Id,
         byte_off: u64,
-    ) -> (Id, Id) {
+    ) -> Id {
+        debug_assert_eq!(byte_off % 16, 0);
         let addr = if byte_off == 0 {
             base_va
         } else {
@@ -437,6 +549,17 @@ impl RootPushBlock {
             OP_LOAD,
             &[self.ty_uvec4, v4, ptr, MEM_ACCESS_ALIGNED, 16],
         );
+        v4
+    }
+
+    fn load_phys_u64_u32_aligned16(
+        &self,
+        b: &mut SpvBuilder,
+        body: &mut Vec<u32>,
+        base_va: Id,
+        byte_off: u64,
+    ) -> (Id, Id) {
+        let v4 = self.load_phys_uvec4_aligned16(b, body, base_va, byte_off);
         let x = b.alloc_id();
         let y = b.alloc_id();
         let z = b.alloc_id();
@@ -457,22 +580,7 @@ impl RootPushBlock {
         base_va: Id,
         byte_off: u64,
     ) -> (Id, Id) {
-        let addr = if byte_off == 0 {
-            base_va
-        } else {
-            let c_off = b.const_u64(byte_off);
-            let res = b.alloc_id();
-            push_inst(body, OP_I_ADD, &[self.ty_u64, res, base_va, c_off]);
-            res
-        };
-        let ptr = b.alloc_id();
-        push_inst(body, OP_CONVERT_U_TO_PTR, &[self.ptr_phys_uvec4, ptr, addr]);
-        let v4 = b.alloc_id();
-        push_inst(
-            body,
-            OP_LOAD,
-            &[self.ty_uvec4, v4, ptr, MEM_ACCESS_ALIGNED, 16],
-        );
+        let v4 = self.load_phys_uvec4_aligned16(b, body, base_va, byte_off);
         let x = b.alloc_id();
         let y = b.alloc_id();
         let z = b.alloc_id();
@@ -511,11 +619,21 @@ impl RootPushBlock {
         let ptr = b.alloc_id();
         push_inst(body, OP_CONVERT_U_TO_PTR, &[self.ptr_phys_u64, ptr, addr]);
         let val = b.alloc_id();
-        push_inst(body, OP_LOAD, &[self.ty_u64, val, ptr, MEM_ACCESS_ALIGNED, 8]);
+        push_inst(
+            body,
+            OP_LOAD,
+            &[self.ty_u64, val, ptr, MEM_ACCESS_ALIGNED, 8],
+        );
         val
     }
 
-    fn load_phys_u32(&self, b: &mut SpvBuilder, body: &mut Vec<u32>, base_va: Id, byte_off: u64) -> Id {
+    fn load_phys_u32(
+        &self,
+        b: &mut SpvBuilder,
+        body: &mut Vec<u32>,
+        base_va: Id,
+        byte_off: u64,
+    ) -> Id {
         let addr = if byte_off == 0 {
             base_va
         } else {
@@ -527,7 +645,11 @@ impl RootPushBlock {
         let ptr = b.alloc_id();
         push_inst(body, OP_CONVERT_U_TO_PTR, &[self.ptr_phys_u32, ptr, addr]);
         let val = b.alloc_id();
-        push_inst(body, OP_LOAD, &[self.ty_u32, val, ptr, MEM_ACCESS_ALIGNED, 4]);
+        push_inst(
+            body,
+            OP_LOAD,
+            &[self.ty_u32, val, ptr, MEM_ACCESS_ALIGNED, 4],
+        );
         val
     }
 }

@@ -4,7 +4,6 @@
 //! 8x8 Apple `simdgroup_matrix` lowering in `air2-spirv` using exact 32-lane Morton layout
 //! and register-tiled `OpGroupNonUniformShuffle` + `Fma` (zero shared-memory overhead).
 
-use air2_core::air_ir::AirBuiltin;
 use air2_core::error::AirError;
 use air2_lower::{LirMatrixElem, LirMatrixLayout, LirPtr, LirType, LirValId};
 
@@ -16,12 +15,19 @@ use crate::spv::{
     OP_SHIFT_RIGHT_LOGICAL, OP_U_CONVERT, SCOPE_SUBGROUP,
 };
 
-const SG32_LANE_MASK: u32 = 31;
-const SG32_BASE_MASK: u32 = !31u32;
-
 /// Precomputed Morton column-pair bits (4 pairs -> 8 k-steps) and row bits for k = 0..8.
 const K_COL_PAIR_BITS: [u32; 4] = [0, 1, 8, 9];
 const K_ROW_BITS: [u32; 8] = [0, 2, 4, 6, 16, 18, 20, 22];
+
+fn is_coalesced_matrix_pair(elem: LirMatrixElem, layout: LirMatrixLayout) -> bool {
+    matches!(
+        layout,
+        LirMatrixLayout::Metal3 {
+            transpose: None,
+            ..
+        }
+    ) && matches!(elem, LirMatrixElem::F32 | LirMatrixElem::F16)
+}
 
 impl<'a> FuncEmitCtx<'a> {
     /// Emit `LirInst::MatrixFill`: splat scalar into per-lane `vec2<f32>`.
@@ -45,13 +51,34 @@ impl<'a> FuncEmitCtx<'a> {
     ) -> Result<Id, AirError> {
         let base_ptr = self.resolve_lir_ptr(ptr)?;
         let (_, _, row, col0) = self.emit_sg32_morton_coords()?;
+        let (elem_ty, elem_bytes) = matrix_elem_lir_type(elem);
+        let p0 = self.emit_matrix_elem_ptr(&base_ptr, elem_bytes, row, col0, layout)?;
+
+        // Fast coalesced pair load for non-transposed row-major Metal3 layouts: col0 is always even
+        // (0, 2, 4, 6) and col1 = col0 + 1 is strictly adjacent in memory.
+        if is_coalesced_matrix_pair(elem, layout) {
+            let vec2_ty = LirType::Vec {
+                elem: std::sync::Arc::new(elem_ty),
+                len: 2,
+            };
+            let pair = self.emit_load(&p0, &vec2_ty, elem_bytes, elem_bytes, false)?;
+            if elem == LirMatrixElem::F32 {
+                return Ok(pair);
+            }
+            if self.caps.has_float16 {
+                let ty_f32 = self.b.ty_f32();
+                let ty_v2 = self.b.ty_vec(ty_f32, 2);
+                let out = self.b.alloc_id();
+                push_inst(&mut self.body, OP_F_CONVERT, &[ty_v2, out, pair]);
+                return Ok(out);
+            }
+            return Ok(pair);
+        }
+
         let ty_u32 = self.b.ty_u32();
         let c1 = self.b.const_u32(1);
         let col1 = self.b.alloc_id();
         push_inst(&mut self.body, OP_I_ADD, &[ty_u32, col1, col0, c1]);
-
-        let (elem_ty, elem_bytes) = matrix_elem_lir_type(elem);
-        let p0 = self.emit_matrix_elem_ptr(&base_ptr, elem_bytes, row, col0, layout)?;
         let p1 = self.emit_matrix_elem_ptr(&base_ptr, elem_bytes, row, col1, layout)?;
 
         let r0 = self.emit_load(&p0, &elem_ty, elem_bytes, elem_bytes, false)?;
@@ -62,7 +89,11 @@ impl<'a> FuncEmitCtx<'a> {
         let ty_f32 = self.b.ty_f32();
         let ty_v2 = self.b.ty_vec(ty_f32, 2);
         let out = self.b.alloc_id();
-        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[ty_v2, out, v0, v1]);
+        push_inst(
+            &mut self.body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_v2, out, v0, v1],
+        );
         Ok(out)
     }
 
@@ -77,6 +108,26 @@ impl<'a> FuncEmitCtx<'a> {
         let mat_val = self.eval_val(mat)?;
         let base_ptr = self.resolve_lir_ptr(ptr)?;
         let (_, _, row, col0) = self.emit_sg32_morton_coords()?;
+        let (elem_ty, elem_bytes) = matrix_elem_lir_type(elem);
+        let p0 = self.emit_matrix_elem_ptr(&base_ptr, elem_bytes, row, col0, layout)?;
+
+        if is_coalesced_matrix_pair(elem, layout) {
+            let vec2_ty = LirType::Vec {
+                elem: std::sync::Arc::new(elem_ty),
+                len: 2,
+            };
+            let store_val = if elem == LirMatrixElem::F16 && self.caps.has_float16 {
+                let ty_f16 = self.b.ty_f16();
+                let ty_v2_f16 = self.b.ty_vec(ty_f16, 2);
+                let conv = self.b.alloc_id();
+                push_inst(&mut self.body, OP_F_CONVERT, &[ty_v2_f16, conv, mat_val]);
+                conv
+            } else {
+                mat_val
+            };
+            return self.emit_store(&p0, &vec2_ty, store_val, elem_bytes, elem_bytes, false);
+        }
+
         let ty_u32 = self.b.ty_u32();
         let ty_f32 = self.b.ty_f32();
         let c1 = self.b.const_u32(1);
@@ -85,14 +136,20 @@ impl<'a> FuncEmitCtx<'a> {
 
         let m0 = self.b.alloc_id();
         let m1 = self.b.alloc_id();
-        push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[ty_f32, m0, mat_val, 0]);
-        push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[ty_f32, m1, mat_val, 1]);
+        push_inst(
+            &mut self.body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_f32, m0, mat_val, 0],
+        );
+        push_inst(
+            &mut self.body,
+            OP_COMPOSITE_EXTRACT,
+            &[ty_f32, m1, mat_val, 1],
+        );
 
-        let (elem_ty, elem_bytes) = matrix_elem_lir_type(elem);
         let s0 = self.adapt_f32_to_matrix_elem(elem, m0);
         let s1 = self.adapt_f32_to_matrix_elem(elem, m1);
 
-        let p0 = self.emit_matrix_elem_ptr(&base_ptr, elem_bytes, row, col0, layout)?;
         let p1 = self.emit_matrix_elem_ptr(&base_ptr, elem_bytes, row, col1, layout)?;
         self.emit_store(&p0, &elem_ty, s0, elem_bytes, elem_bytes, false)?;
         self.emit_store(&p1, &elem_ty, s1, elem_bytes, elem_bytes, false)?;
@@ -120,14 +177,30 @@ impl<'a> FuncEmitCtx<'a> {
         let c9 = self.b.const_u32(9);
 
         let row_bits = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, row_bits, lane, c22]);
+        push_inst(
+            &mut self.body,
+            OP_BITWISE_AND,
+            &[ty_u32, row_bits, lane, c22],
+        );
         let row_base = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, row_base, sg_base, row_bits]);
+        push_inst(
+            &mut self.body,
+            OP_BITWISE_OR,
+            &[ty_u32, row_base, sg_base, row_bits],
+        );
 
         let col_bits = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, col_bits, lane, c9]);
+        push_inst(
+            &mut self.body,
+            OP_BITWISE_AND,
+            &[ty_u32, col_bits, lane, c9],
+        );
         let col_base = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, col_base, sg_base, col_bits]);
+        push_inst(
+            &mut self.body,
+            OP_BITWISE_OR,
+            &[ty_u32, col_base, sg_base, col_bits],
+        );
 
         let mut acc = match c {
             Some(cid) => self.eval_val(cid)?,
@@ -167,14 +240,30 @@ impl<'a> FuncEmitCtx<'a> {
                     &[ty_v2, bk, c_scope, b_mat, b_lane],
                 );
                 let ak = self.b.alloc_id();
-                push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[ty_f32, ak, a_pair, sub]);
+                push_inst(
+                    &mut self.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[ty_f32, ak, a_pair, sub],
+                );
                 let ak_vec = self.b.alloc_id();
-                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[ty_v2, ak_vec, ak, ak]);
+                push_inst(
+                    &mut self.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[ty_v2, ak_vec, ak, ak],
+                );
                 let next_acc = self.b.alloc_id();
                 push_inst(
                     &mut self.body,
                     OP_EXT_INST,
-                    &[ty_v2, next_acc, self.b.glsl_ext_id, GLSL_FMA, ak_vec, bk, acc],
+                    &[
+                        ty_v2,
+                        next_acc,
+                        self.b.glsl_ext_id,
+                        GLSL_FMA,
+                        ak_vec,
+                        bk,
+                        acc,
+                    ],
                 );
                 acc = next_acc;
             }
@@ -235,48 +324,61 @@ impl<'a> FuncEmitCtx<'a> {
 
     /// Compute `(sg_base, lane32, row, col0)` for Apple Silicon's 32-lane 8x8 Morton layout.
     fn emit_sg32_morton_coords(&mut self) -> Result<(Id, Id, Id, Id), AirError> {
-        let u32_lir = LirType::Int {
-            bits: 32,
-            signed: false,
-        };
-        let raw_id = self.emit_read_builtin(AirBuiltin::SubgroupLocalInvocationId, &u32_lir)?;
+        let (_, sg_base, lane) = self.emit_sg32_lane_parts();
         let ty_u32 = self.b.ty_u32();
-        let c31 = self.b.const_u32(SG32_LANE_MASK);
-        let c_base = self.b.const_u32(SG32_BASE_MASK);
         let c16 = self.b.const_u32(16);
         let c8 = self.b.const_u32(8);
         let c6 = self.b.const_u32(6);
         let c2 = self.b.const_u32(2);
         let c1 = self.b.const_u32(1);
 
-        let sg_base = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, sg_base, raw_id, c_base]);
-        let lane = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, lane, raw_id, c31]);
-
         // row = ((lane & 16u) >> 2u) | ((lane & 6u) >> 1u)
         let r_hi = self.b.alloc_id();
         push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, r_hi, lane, c16]);
         let r_hi_s = self.b.alloc_id();
-        push_inst(&mut self.body, OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, r_hi_s, r_hi, c2]);
+        push_inst(
+            &mut self.body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[ty_u32, r_hi_s, r_hi, c2],
+        );
         let r_lo = self.b.alloc_id();
         push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, r_lo, lane, c6]);
         let r_lo_s = self.b.alloc_id();
-        push_inst(&mut self.body, OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, r_lo_s, r_lo, c1]);
+        push_inst(
+            &mut self.body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[ty_u32, r_lo_s, r_lo, c1],
+        );
         let row = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, row, r_hi_s, r_lo_s]);
+        push_inst(
+            &mut self.body,
+            OP_BITWISE_OR,
+            &[ty_u32, row, r_hi_s, r_lo_s],
+        );
 
         // col0 = ((lane & 8u) >> 1u) | ((lane & 1u) << 1u)
         let c_hi = self.b.alloc_id();
         push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, c_hi, lane, c8]);
         let c_hi_s = self.b.alloc_id();
-        push_inst(&mut self.body, OP_SHIFT_RIGHT_LOGICAL, &[ty_u32, c_hi_s, c_hi, c1]);
+        push_inst(
+            &mut self.body,
+            OP_SHIFT_RIGHT_LOGICAL,
+            &[ty_u32, c_hi_s, c_hi, c1],
+        );
         let c_lo = self.b.alloc_id();
         push_inst(&mut self.body, OP_BITWISE_AND, &[ty_u32, c_lo, lane, c1]);
         let c_lo_s = self.b.alloc_id();
-        push_inst(&mut self.body, OP_SHIFT_LEFT_LOGICAL, &[ty_u32, c_lo_s, c_lo, c1]);
+        push_inst(
+            &mut self.body,
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ty_u32, c_lo_s, c_lo, c1],
+        );
         let col0 = self.b.alloc_id();
-        push_inst(&mut self.body, OP_BITWISE_OR, &[ty_u32, col0, c_hi_s, c_lo_s]);
+        push_inst(
+            &mut self.body,
+            OP_BITWISE_OR,
+            &[ty_u32, col0, c_hi_s, c_lo_s],
+        );
 
         Ok((sg_base, lane, row, col0))
     }
@@ -294,8 +396,16 @@ impl<'a> FuncEmitCtx<'a> {
         let vec = self.eval_val(vid)?;
         let x_raw = self.b.alloc_id();
         let y_raw = self.b.alloc_id();
-        push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[elem_spv, x_raw, vec, 0]);
-        push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[elem_spv, y_raw, vec, 1]);
+        push_inst(
+            &mut self.body,
+            OP_COMPOSITE_EXTRACT,
+            &[elem_spv, x_raw, vec, 0],
+        );
+        push_inst(
+            &mut self.body,
+            OP_COMPOSITE_EXTRACT,
+            &[elem_spv, y_raw, vec, 1],
+        );
         let u64_lir = LirType::Int {
             bits: 64,
             signed: false,

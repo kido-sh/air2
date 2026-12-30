@@ -8,7 +8,10 @@ use std::collections::HashMap;
 
 use air2_core::caps::TargetCaps;
 use air2_core::error::AirError;
-use air2_core::graphics_ir::{TextureAccess, TextureDim, TextureSampleKind};
+use air2_core::graphics_ir::{
+    ConstexprSamplerState, SamplerAddressMode, SamplerBorderColor, SamplerMipFilter, TextureAccess,
+    TextureDim, TextureSampleKind,
+};
 use air2_core::BDA_SET_TEXTURES;
 use air2_lower::{
     LirProgram, LirPtr, LirSampleLod, LirSamplerMeta, LirTexQueryKind, LirTextureMeta, LirType,
@@ -20,15 +23,19 @@ use crate::spv::{
     push_inst, Id, SpvBuilder, CAP_IMAGE_1D, CAP_IMAGE_CUBE_ARRAY, CAP_IMAGE_QUERY, CAP_SAMPLED_1D,
     CAP_SAMPLED_CUBE_ARRAY, CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
     CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT, DEC_BINDING, DEC_DESCRIPTOR_SET, DEC_NON_READABLE,
-    DIM_1D, DIM_2D, DIM_3D, DIM_CUBE, IMG_FMT_RGBA16F, IMG_FMT_RGBA32F, IMG_FMT_RGBA32I,
-    IMG_FMT_RGBA32UI, IMG_FMT_UNKNOWN, IMG_OP_BIAS, IMG_OP_CONST_OFFSET, IMG_OP_GRAD, IMG_OP_LOD,
-    IMG_OP_SAMPLE, OP_BITCAST, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT,
-    OP_COMPOSITE_EXTRACT, OP_CONVERT_U_TO_F, OP_IMAGE_FETCH, OP_IMAGE_GATHER,
-    OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_SAMPLES, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
-    OP_IMAGE_READ, OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+    DIM_1D, DIM_2D, DIM_3D, DIM_CUBE, GLSL_FLOOR, GLSL_FMAX, GLSL_NCLAMP, GLSL_ROUND_EVEN,
+    GLSL_SCLAMP, GLSL_SMAX, GLSL_UMAX, GLSL_UMIN, IMG_FMT_RGBA16F, IMG_FMT_RGBA32F,
+    IMG_FMT_RGBA32I, IMG_FMT_RGBA32UI, IMG_FMT_UNKNOWN, IMG_OP_BIAS, IMG_OP_CONST_OFFSET,
+    IMG_OP_GRAD, IMG_OP_LOD, IMG_OP_SAMPLE, OP_BITCAST, OP_BRANCH, OP_BRANCH_CONDITIONAL,
+    OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U,
+    OP_CONVERT_U_TO_F, OP_EXT_INST, OP_F_ADD, OP_F_DIV, OP_F_MUL, OP_F_ORD_GREATER_THAN_EQUAL,
+    OP_F_ORD_LESS_THAN, OP_F_SUB, OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS,
+    OP_IMAGE_QUERY_SAMPLES, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_READ,
+    OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
     OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMAGE_WRITE, OP_I_EQUAL,
-    OP_LABEL, OP_LOAD, OP_SAMPLED_IMAGE, OP_SELECTION_MERGE, OP_STORE, OP_S_CONVERT, OP_U_CONVERT,
-    OP_VARIABLE, SC_FUNCTION, SC_UNIFORM_CONSTANT,
+    OP_I_SUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_SAMPLED_IMAGE,
+    OP_SELECT, OP_SELECTION_MERGE, OP_STORE, OP_S_CONVERT, OP_U_CONVERT, OP_VARIABLE, SC_FUNCTION,
+    SC_UNIFORM_CONSTANT,
 };
 
 #[derive(Debug, Clone)]
@@ -48,6 +55,7 @@ pub(crate) struct DeclaredTexture {
 pub(crate) struct DeclaredSampler {
     pub(crate) var_id: Id,
     pub(crate) samp_ty: Id,
+    pub(crate) state: Option<ConstexprSamplerState>,
 }
 
 /// Declare Set 2 `UniformConstant` texture and sampler globals for a `LirProgram`.
@@ -203,7 +211,11 @@ fn declare_one_sampler(b: &mut SpvBuilder, sm: &LirSamplerMeta) -> DeclaredSampl
     b.decorate(var_id, DEC_DESCRIPTOR_SET, &[BDA_SET_TEXTURES]);
     b.decorate(var_id, DEC_BINDING, &[sm.binding]);
     b.name(var_id, &format!("samp_{}", sm.metal_slot));
-    DeclaredSampler { var_id, samp_ty }
+    DeclaredSampler {
+        var_id,
+        samp_ty,
+        state: sm.state,
+    }
 }
 
 fn vec_len_of(ty: &LirType) -> u32 {
@@ -217,9 +229,7 @@ impl<'a> FuncEmitCtx<'a> {
     fn resolve_tex_decl(&mut self, ptr: &LirPtr) -> Result<Option<DeclaredTexture>, AirError> {
         let p = self.resolve_lir_ptr(ptr)?;
         match p {
-            SpvPtrVal::Texture { tex_idx, .. } => {
-                Ok(self.textures.get(tex_idx as usize).cloned())
-            }
+            SpvPtrVal::Texture { tex_idx, .. } => Ok(self.textures.get(tex_idx as usize).cloned()),
             SpvPtrVal::Null => Ok(None),
             other => Err(AirError::Lower(format!(
                 "expected texture pointer for texture op, got {other:?}"
@@ -344,7 +354,11 @@ impl<'a> FuncEmitCtx<'a> {
             for i in 0..base_n {
                 if i < src_n {
                     let ex = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[elem_spv, ex, raw, i]);
+                    push_inst(
+                        &mut self.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[elem_spv, ex, raw, i],
+                    );
                     lanes.push(self.coerce_scalar_to_i32(ex, &elem_ty)?);
                 } else {
                     lanes.push(self.b.const_i32(0));
@@ -405,7 +419,11 @@ impl<'a> FuncEmitCtx<'a> {
                 let z = self.b.const_null(z_spv);
                 let st_spv = self.lower_type(dst_ty)?;
                 let out = self.b.alloc_id();
-                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[st_spv, out, v0, z]);
+                push_inst(
+                    &mut self.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[st_spv, out, v0, z],
+                );
                 return Ok(out);
             }
         }
@@ -670,8 +688,35 @@ impl<'a> FuncEmitCtx<'a> {
         lod: LirSampleLod,
         gather_comp: Option<u32>,
     ) -> Result<Id, AirError> {
+        let int_state = sdecl.state.filter(|s| {
+            gather_comp.is_none()
+                && !tdecl.ms
+                && matches!(
+                    tdecl.sample_kind,
+                    TextureSampleKind::Uint | TextureSampleKind::Sint
+                )
+                && !matches!(tdecl.dim, TextureDim::Cube | TextureDim::CubeArray)
+                && (s.mip_filter == SamplerMipFilter::None
+                    || matches!(lod, LirSampleLod::Zero | LirSampleLod::Explicit(_)))
+        });
+        if let Some(samp_state) = int_state {
+            return self.emit_integer_texture_sample(
+                ty,
+                tdecl,
+                samp_state,
+                coord,
+                array_index,
+                const_offset,
+                lod,
+            );
+        }
+
         let img_val = self.b.alloc_id();
-        push_inst(&mut self.body, OP_LOAD, &[tdecl.img_ty, img_val, tdecl.var_id]);
+        push_inst(
+            &mut self.body,
+            OP_LOAD,
+            &[tdecl.img_ty, img_val, tdecl.var_id],
+        );
 
         let samp_val = self.b.alloc_id();
         push_inst(
@@ -814,6 +859,436 @@ impl<'a> FuncEmitCtx<'a> {
         self.adapt_tex_result(res, false, tdecl, ty)
     }
 
+    fn clamp_texel_index(&mut self, v: Id, max_f: Id, max_i: Id) -> Id {
+        let glsl = self.b.glsl_ext_id;
+        let ty_f32 = self.b.ty_f32();
+        let ty_i32 = self.b.ty_i32();
+        let zero_f = self.b.const_f32(0.0);
+        let zero_i = self.b.const_i32(0);
+        let clamped_f = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_EXT_INST,
+            &[ty_f32, clamped_f, glsl, GLSL_NCLAMP, v, zero_f, max_f],
+        );
+        let as_i = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_CONVERT_F_TO_S,
+            &[ty_i32, as_i, clamped_f],
+        );
+        let out_i = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_EXT_INST,
+            &[ty_i32, out_i, glsl, GLSL_SCLAMP, as_i, zero_i, max_i],
+        );
+        out_i
+    }
+
+    /// Lower non-cube integer texture `.sample()` with a constexpr sampler and known LOD
+    /// (`mip_filter == None`, `Zero`, or `Explicit`) to nearest-neighbor `OpImageFetch` with
+    /// exact constexpr sampler addressing/coordinates.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_integer_texture_sample(
+        &mut self,
+        ty: &LirType,
+        tdecl: &DeclaredTexture,
+        samp_state: ConstexprSamplerState,
+        coord: LirValId,
+        array_index: Option<LirValId>,
+        const_offset: Option<&[i32]>,
+        lod: LirSampleLod,
+    ) -> Result<Id, AirError> {
+        self.b.add_capability(CAP_IMAGE_QUERY);
+        let glsl = self.b.glsl_ext_id;
+        let ty_f32 = self.b.ty_f32();
+        let ty_i32 = self.b.ty_i32();
+        let ty_u32 = self.b.ty_u32();
+        let ty_bool = self.b.ty_bool();
+        let vec4_ty = self.b.ty_vec(tdecl.sampled_scalar_ty, 4);
+
+        let img_val = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_LOAD,
+            &[tdecl.img_ty, img_val, tdecl.var_id],
+        );
+
+        let zero_f = self.b.const_f32(0.0);
+        let one_f = self.b.const_f32(1.0);
+        let two_f = self.b.const_f32(2.0);
+        let zero_i = self.b.const_i32(0);
+        let one_i = self.b.const_i32(1);
+        let zero_u = self.b.const_u32(0);
+        let one_u = self.b.const_u32(1);
+
+        let lod_i = if samp_state.mip_filter == SamplerMipFilter::None {
+            zero_i
+        } else if let LirSampleLod::Explicit(lv) = lod {
+            let lty = self.type_of_val(lv);
+            let lval = self.eval_val(lv)?;
+            let (lod_f, _) = self.ensure_f32_val(lval, &lty)?;
+            let num_levels = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_IMAGE_QUERY_LEVELS,
+                &[ty_u32, num_levels, img_val],
+            );
+            let safe_levels = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_EXT_INST,
+                &[ty_u32, safe_levels, glsl, GLSL_UMAX, num_levels, one_u],
+            );
+            let max_lod = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_I_SUB,
+                &[ty_u32, max_lod, safe_levels, one_u],
+            );
+            let max_lod_f = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_CONVERT_U_TO_F,
+                &[ty_f32, max_lod_f, max_lod],
+            );
+            let rounded = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_EXT_INST,
+                &[ty_f32, rounded, glsl, GLSL_ROUND_EVEN, lod_f],
+            );
+            let clamped_f = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_EXT_INST,
+                &[
+                    ty_f32,
+                    clamped_f,
+                    glsl,
+                    GLSL_NCLAMP,
+                    rounded,
+                    zero_f,
+                    max_lod_f,
+                ],
+            );
+            let lod_raw = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_CONVERT_F_TO_U,
+                &[ty_u32, lod_raw, clamped_f],
+            );
+            let lod_u = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_EXT_INST,
+                &[ty_u32, lod_u, glsl, GLSL_UMIN, lod_raw, max_lod],
+            );
+            let lod_s = self.b.alloc_id();
+            push_inst(&mut self.body, OP_BITCAST, &[ty_i32, lod_s, lod_u]);
+            lod_s
+        } else {
+            zero_i
+        };
+
+        let num_axes: u32 = match tdecl.dim {
+            TextureDim::D1 | TextureDim::D1Array => 1,
+            TextureDim::D2 | TextureDim::D2Array => 2,
+            TextureDim::D3 => 3,
+            TextureDim::Cube | TextureDim::CubeArray | TextureDim::D2Ms => unreachable!(),
+        };
+        let size_n = num_axes + u32::from(tdecl.arrayed);
+        let size_ty = if size_n == 1 {
+            ty_u32
+        } else {
+            self.b.ty_vec(ty_u32, size_n)
+        };
+        let sz_u = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_IMAGE_QUERY_SIZE_LOD,
+            &[size_ty, sz_u, img_val, lod_i],
+        );
+
+        let raw_coord_ty = self.type_of_val(coord);
+        let raw_coord = self.eval_val(coord)?;
+        let (f_coord, _) = self.ensure_f32_val(raw_coord, &raw_coord_ty)?;
+        let src_n = vec_len_of(&raw_coord_ty);
+
+        let mut axis_coords = Vec::with_capacity((num_axes + 1) as usize);
+        let mut any_oob: Option<Id> = None;
+
+        for axis in 0..num_axes {
+            let coord_c = if src_n == 1 {
+                if axis == 0 {
+                    f_coord
+                } else {
+                    zero_f
+                }
+            } else if axis < src_n {
+                let ex = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[ty_f32, ex, f_coord, axis],
+                );
+                ex
+            } else {
+                zero_f
+            };
+            let dim_u_c = if size_n == 1 {
+                sz_u
+            } else {
+                let ex = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[ty_u32, ex, sz_u, axis],
+                );
+                ex
+            };
+            let dim_i_c = self.b.alloc_id();
+            push_inst(&mut self.body, OP_BITCAST, &[ty_i32, dim_i_c, dim_u_c]);
+            let dim_f_c = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_CONVERT_U_TO_F,
+                &[ty_f32, dim_f_c, dim_u_c],
+            );
+
+            let dim_f_m1 = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_F_SUB,
+                &[ty_f32, dim_f_m1, dim_f_c, one_f],
+            );
+            let max_f = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_EXT_INST,
+                &[ty_f32, max_f, glsl, GLSL_FMAX, dim_f_m1, zero_f],
+            );
+            let dim_i_m1 = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_I_SUB,
+                &[ty_i32, dim_i_m1, dim_i_c, one_i],
+            );
+            let max_i = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_EXT_INST,
+                &[ty_i32, max_i, glsl, GLSL_SMAX, dim_i_m1, zero_i],
+            );
+
+            let unnorm = if samp_state.pixel_coords {
+                coord_c
+            } else {
+                let m = self.b.alloc_id();
+                push_inst(&mut self.body, OP_F_MUL, &[ty_f32, m, coord_c, dim_f_c]);
+                m
+            };
+            let mut p = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_EXT_INST,
+                &[ty_f32, p, glsl, GLSL_FLOOR, unnorm],
+            );
+            let off_i = const_offset
+                .and_then(|s| s.get(axis as usize).copied())
+                .unwrap_or(0);
+            if off_i != 0 {
+                let off_lit = self.b.const_f32(off_i as f32);
+                let add = self.b.alloc_id();
+                push_inst(&mut self.body, OP_F_ADD, &[ty_f32, add, p, off_lit]);
+                p = add;
+            }
+
+            let wrapped = match samp_state.address[axis as usize] {
+                SamplerAddressMode::ClampToEdge => p,
+                SamplerAddressMode::ClampToBorder => {
+                    let ge_zero = self.b.alloc_id();
+                    let lt_dim = self.b.alloc_id();
+                    let in_b = self.b.alloc_id();
+                    let oob_c = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_F_ORD_GREATER_THAN_EQUAL,
+                        &[ty_bool, ge_zero, p, zero_f],
+                    );
+                    push_inst(
+                        &mut self.body,
+                        OP_F_ORD_LESS_THAN,
+                        &[ty_bool, lt_dim, p, dim_f_c],
+                    );
+                    push_inst(
+                        &mut self.body,
+                        OP_LOGICAL_AND,
+                        &[ty_bool, in_b, ge_zero, lt_dim],
+                    );
+                    push_inst(&mut self.body, OP_LOGICAL_NOT, &[ty_bool, oob_c, in_b]);
+                    any_oob = Some(match any_oob {
+                        Some(prev) => {
+                            let o = self.b.alloc_id();
+                            push_inst(&mut self.body, OP_LOGICAL_OR, &[ty_bool, o, prev, oob_c]);
+                            o
+                        }
+                        None => oob_c,
+                    });
+                    p
+                }
+                SamplerAddressMode::Repeat => {
+                    let safe_dim = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_EXT_INST,
+                        &[ty_f32, safe_dim, glsl, GLSL_FMAX, dim_f_c, one_f],
+                    );
+                    let p_over = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_F_DIV, &[ty_f32, p_over, p, safe_dim]);
+                    let q = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_EXT_INST,
+                        &[ty_f32, q, glsl, GLSL_FLOOR, p_over],
+                    );
+                    let q_dim = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_F_MUL, &[ty_f32, q_dim, q, safe_dim]);
+                    let t = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_F_SUB, &[ty_f32, t, p, q_dim]);
+                    t
+                }
+                SamplerAddressMode::MirroredRepeat => {
+                    let two_dim = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_F_MUL, &[ty_f32, two_dim, dim_f_c, two_f]);
+                    let period = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_EXT_INST,
+                        &[ty_f32, period, glsl, GLSL_FMAX, two_dim, two_f],
+                    );
+                    let p_over = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_F_DIV, &[ty_f32, p_over, p, period]);
+                    let q = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_EXT_INST,
+                        &[ty_f32, q, glsl, GLSL_FLOOR, p_over],
+                    );
+                    let q_per = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_F_MUL, &[ty_f32, q_per, q, period]);
+                    let t = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_F_SUB, &[ty_f32, t, p, q_per]);
+                    let ge_dim = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_F_ORD_GREATER_THAN_EQUAL,
+                        &[ty_bool, ge_dim, t, dim_f_c],
+                    );
+                    let per_m1 = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_F_SUB, &[ty_f32, per_m1, period, one_f]);
+                    let refl = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_F_SUB, &[ty_f32, refl, per_m1, t]);
+                    let sel = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_SELECT, &[ty_f32, sel, ge_dim, refl, t]);
+                    sel
+                }
+            };
+            axis_coords.push(self.clamp_texel_index(wrapped, max_f, max_i));
+        }
+
+        if tdecl.arrayed {
+            let num_layers = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_COMPOSITE_EXTRACT,
+                &[ty_u32, num_layers, sz_u, num_axes],
+            );
+            let safe_layers = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_EXT_INST,
+                &[ty_u32, safe_layers, glsl, GLSL_UMAX, num_layers, one_u],
+            );
+            let max_layer = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_I_SUB,
+                &[ty_u32, max_layer, safe_layers, one_u],
+            );
+            let layer_i = if let Some(ai) = array_index {
+                let ai_ty = self.type_of_val(ai);
+                let ai_v = self.eval_val(ai)?;
+                let ai_s = self.coerce_scalar_to_i32(ai_v, &ai_ty)?;
+                let ai_u = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITCAST, &[ty_u32, ai_u, ai_s]);
+                let cl_u = self.b.alloc_id();
+                push_inst(
+                    &mut self.body,
+                    OP_EXT_INST,
+                    &[ty_u32, cl_u, glsl, GLSL_UMIN, ai_u, max_layer],
+                );
+                let cl_i = self.b.alloc_id();
+                push_inst(&mut self.body, OP_BITCAST, &[ty_i32, cl_i, cl_u]);
+                cl_i
+            } else {
+                zero_i
+            };
+            axis_coords.push(layer_i);
+        }
+
+        let texel_coord = if axis_coords.len() == 1 {
+            axis_coords[0]
+        } else {
+            let coord_vty = self.b.ty_vec(ty_i32, axis_coords.len() as u32);
+            let c = self.b.alloc_id();
+            let mut ops = vec![coord_vty, c];
+            ops.extend(axis_coords);
+            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &ops);
+            c
+        };
+
+        let loaded = self.b.alloc_id();
+        push_inst(
+            &mut self.body,
+            OP_IMAGE_FETCH,
+            &[vec4_ty, loaded, img_val, texel_coord, IMG_OP_LOD, lod_i],
+        );
+
+        let final_val = if let Some(oob) = any_oob {
+            let (z, o) = if tdecl.sample_kind == TextureSampleKind::Sint {
+                (zero_i, one_i)
+            } else {
+                (zero_u, one_u)
+            };
+            let bcomps = match samp_state.border_color {
+                SamplerBorderColor::TransparentBlack => [z, z, z, z],
+                SamplerBorderColor::OpaqueBlack => [z, z, z, o],
+                SamplerBorderColor::OpaqueWhite => [o, o, o, o],
+            };
+            let border_vec = self.b.const_composite(vec4_ty, &bcomps);
+            let ty_v4b = self.b.ty_vec(ty_bool, 4);
+            let oob_v4 = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_COMPOSITE_CONSTRUCT,
+                &[ty_v4b, oob_v4, oob, oob, oob, oob],
+            );
+            let sel = self.b.alloc_id();
+            push_inst(
+                &mut self.body,
+                OP_SELECT,
+                &[vec4_ty, sel, oob_v4, border_vec, loaded],
+            );
+            sel
+        } else {
+            loaded
+        };
+
+        self.adapt_tex_result(final_val, false, tdecl, ty)
+    }
+
     /// Lower `LirInst::TexRead` (`OpImageRead` for storage images, `OpImageFetch` for sampled).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_tex_read(
@@ -855,7 +1330,8 @@ impl<'a> FuncEmitCtx<'a> {
                     );
                     push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
                     let tdecl = self.textures[tex_idx as usize].clone();
-                    let v = self.emit_tex_read_direct(ty, &tdecl, coord, array_index, lod, sample)?;
+                    let v =
+                        self.emit_tex_read_direct(ty, &tdecl, coord, array_index, lod, sample)?;
                     push_inst(&mut self.body, OP_STORE, &[res_var, v]);
                     push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
                     push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
@@ -883,7 +1359,11 @@ impl<'a> FuncEmitCtx<'a> {
         sample: Option<LirValId>,
     ) -> Result<Id, AirError> {
         let img_val = self.b.alloc_id();
-        push_inst(&mut self.body, OP_LOAD, &[tdecl.img_ty, img_val, tdecl.var_id]);
+        push_inst(
+            &mut self.body,
+            OP_LOAD,
+            &[tdecl.img_ty, img_val, tdecl.var_id],
+        );
         let coord_id = self.build_int_texel_coord(coord, array_index, tdecl)?;
         let vec4_ty = self.b.ty_vec(tdecl.sampled_scalar_ty, 4);
         let res = self.b.alloc_id();
@@ -986,7 +1466,11 @@ impl<'a> FuncEmitCtx<'a> {
         val_id: LirValId,
     ) -> Result<(), AirError> {
         let img_val = self.b.alloc_id();
-        push_inst(&mut self.body, OP_LOAD, &[tdecl.img_ty, img_val, tdecl.var_id]);
+        push_inst(
+            &mut self.body,
+            OP_LOAD,
+            &[tdecl.img_ty, img_val, tdecl.var_id],
+        );
         let coord_id = self.build_int_texel_coord(coord, array_index, tdecl)?;
         let val_ty = self.type_of_val(val_id);
         let raw_val = self.eval_val(val_id)?;
@@ -1047,7 +1531,12 @@ impl<'a> FuncEmitCtx<'a> {
         Ok(())
     }
 
-    fn pad_or_extract_vec4_int(&mut self, val: Id, val_ty: &LirType, n: u32) -> Result<Id, AirError> {
+    fn pad_or_extract_vec4_int(
+        &mut self,
+        val: Id,
+        val_ty: &LirType,
+        n: u32,
+    ) -> Result<Id, AirError> {
         let ty_u32 = self.b.ty_u32();
         let ty_v4u = self.b.ty_vec(ty_u32, 4);
         let elem_ty = match val_ty {
@@ -1065,7 +1554,11 @@ impl<'a> FuncEmitCtx<'a> {
                     val
                 } else {
                     let ex = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[elem_spv, ex, val, i]);
+                    push_inst(
+                        &mut self.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[elem_spv, ex, val, i],
+                    );
                     ex
                 };
                 if elem_spv == ty_u32 {
@@ -1157,7 +1650,11 @@ impl<'a> FuncEmitCtx<'a> {
         self.b.add_capability(CAP_IMAGE_QUERY);
         let ty_u32 = self.b.ty_u32();
         let img_val = self.b.alloc_id();
-        push_inst(&mut self.body, OP_LOAD, &[tdecl.img_ty, img_val, tdecl.var_id]);
+        push_inst(
+            &mut self.body,
+            OP_LOAD,
+            &[tdecl.img_ty, img_val, tdecl.var_id],
+        );
 
         let raw_u32 = match kind {
             LirTexQueryKind::NumMipLevels => {
@@ -1172,7 +1669,11 @@ impl<'a> FuncEmitCtx<'a> {
             LirTexQueryKind::NumSamples => {
                 if tdecl.ms {
                     let r = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_IMAGE_QUERY_SAMPLES, &[ty_u32, r, img_val]);
+                    push_inst(
+                        &mut self.body,
+                        OP_IMAGE_QUERY_SAMPLES,
+                        &[ty_u32, r, img_val],
+                    );
                     r
                 } else {
                     self.b.const_u32(1)
@@ -1221,7 +1722,11 @@ impl<'a> FuncEmitCtx<'a> {
                     sz
                 } else if comp < size_n {
                     let ex = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[ty_u32, ex, sz, comp]);
+                    push_inst(
+                        &mut self.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[ty_u32, ex, sz, comp],
+                    );
                     ex
                 } else {
                     self.b.const_u32(1)
