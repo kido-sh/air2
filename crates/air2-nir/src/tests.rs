@@ -233,8 +233,8 @@ fn validate_airn_rejects_bad_type_shape_and_cross_branch_ssa_use() {
 fn emit_airn_rejects_flat_pointer_and_preserves_global_offset() {
     use air2_core::graphics_ir::ShaderStageKind;
     use air2_lower::{
-        AirLowerOptions, LirBlock, LirConst, LirFunc, LirGlobal, LirInst, LirProgram, LirPtr,
-        LirType, LirValId, PointerModel, PtrAccess, PtrRoot, PtrSpace, RootId,
+        AirLowerOptions, LirAtomicSem, LirBlock, LirConst, LirFunc, LirGlobal, LirInst, LirProgram,
+        LirPtr, LirType, LirValId, PointerModel, PtrAccess, PtrRoot, PtrSpace, RootId,
     };
     use std::collections::BTreeMap;
 
@@ -284,6 +284,7 @@ fn emit_airn_rejects_flat_pointer_and_preserves_global_offset() {
                         },
                         align: 4,
                         atomic: false,
+                        atomic_sem: LirAtomicSem::RELAXED,
                     },
                     LirInst::Return { val: None },
                 ],
@@ -330,6 +331,7 @@ fn emit_airn_rejects_flat_pointer_and_preserves_global_offset() {
         },
         align: 4,
         atomic: false,
+        atomic_sem: LirAtomicSem::RELAXED,
     };
     let out = crate::emit_airn(&flat_prog, &caps, &opts).expect("global offset should emit");
     validate_airn(&out.bytes).expect("global offset AIRN blob must validate");

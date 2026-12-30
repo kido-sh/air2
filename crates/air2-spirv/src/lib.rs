@@ -67,6 +67,27 @@ impl SpirvBdaOutput {
     }
 }
 
+fn spirv_declares_subgroup_capability(words: &[u32]) -> bool {
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        if op == spv::OP_CAPABILITY && wc >= 2 {
+            let cap = words[i + 1];
+            if (spv::CAP_GROUP_NON_UNIFORM..=spv::CAP_GROUP_NON_UNIFORM_QUAD).contains(&cap) {
+                return true;
+            }
+        } else if op != spv::OP_CAPABILITY {
+            break;
+        }
+        i += wc;
+    }
+    false
+}
+
 /// Canonical [`LirEmitter`] emitting Vulkan 1.3 `PhysicalStorageBuffer64` SPIR-V.
 #[derive(Debug, Clone, Default)]
 pub struct SpirvBdaEmitter {
@@ -113,6 +134,10 @@ impl LirEmitter for SpirvBdaEmitter {
                 }
             }
         }
+        let mut shader_flags = module.shader_flags;
+        if spirv_declares_subgroup_capability(&words) {
+            shader_flags |= air2_core::SHADER_FLAG_USES_SUBGROUPS;
+        }
         Ok(SpirvBdaOutput {
             words,
             entry_point: module.entry_point.clone(),
@@ -120,7 +145,7 @@ impl LirEmitter for SpirvBdaEmitter {
             binding_mask,
             readonly_mask,
             push_ssbo_mask: module.push_ssbo_mask,
-            shader_flags: module.shader_flags,
+            shader_flags,
             workgroup_size: module.workgroup_size,
             tg_slots: module.tg_slots.clone(),
             graphics: module.graphics.clone(),

@@ -2145,6 +2145,7 @@ pub fn build_i64_llvm_atomic_inst_air(kind: &str) -> AirModule {
                     op: AtomicRmwOp::Add,
                     ptr: arg_base,
                     val: c_one,
+                    ordering: 2,
                 },
                 AirInst::Ret { val: None },
             ],

@@ -658,6 +658,7 @@ fn inline_callee_body(
                 val: rf.c0,
                 align: 4,
                 atomic: false,
+                atomic_sem: crate::lir::LirAtomicSem::RELAXED,
             });
         }
         wrap_insts.push(LirInst::Loop {

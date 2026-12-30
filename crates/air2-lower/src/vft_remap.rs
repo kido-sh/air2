@@ -124,6 +124,7 @@ pub(crate) fn remap_blocks(
                                 val: rf.c1,
                                 align: 4,
                                 atomic: false,
+                                atomic_sem: crate::lir::LirAtomicSem::RELAXED,
                             });
                         }
                     }
@@ -225,23 +226,27 @@ pub(crate) fn remap_blocks(
                     ptr,
                     align,
                     atomic,
+                    atomic_sem,
                 } => new_insts.push(LirInst::Load {
                     result: mv(*result),
                     ty: ty.clone(),
                     ptr: mp(ptr),
                     align: *align,
                     atomic: *atomic,
+                    atomic_sem: *atomic_sem,
                 }),
                 LirInst::Store {
                     ptr,
                     val,
                     align,
                     atomic,
+                    atomic_sem,
                 } => new_insts.push(LirInst::Store {
                     ptr: mp(ptr),
                     val: mv(*val),
                     align: *align,
                     atomic: *atomic,
+                    atomic_sem: *atomic_sem,
                 }),
                 LirInst::AtomicRmw {
                     result,
@@ -249,12 +254,14 @@ pub(crate) fn remap_blocks(
                     op,
                     ptr,
                     val,
+                    sem,
                 } => new_insts.push(LirInst::AtomicRmw {
                     result: mv(*result),
                     ty: ty.clone(),
                     op: *op,
                     ptr: mp(ptr),
                     val: mv(*val),
+                    sem: *sem,
                 }),
                 LirInst::AtomicCas {
                     result,
@@ -262,12 +269,16 @@ pub(crate) fn remap_blocks(
                     ptr,
                     expected_ptr,
                     desired,
+                    succ_sem,
+                    fail_sem,
                 } => new_insts.push(LirInst::AtomicCas {
                     result: mv(*result),
                     ty: ty.clone(),
                     ptr: mp(ptr),
                     expected_ptr: mp(expected_ptr),
                     desired: mv(*desired),
+                    succ_sem: *succ_sem,
+                    fail_sem: *fail_sem,
                 }),
                 LirInst::MemCopy {
                     dst,
@@ -637,6 +648,7 @@ pub(crate) fn remap_blocks(
                                 },
                                 align: 4,
                                 atomic: false,
+                                atomic_sem: crate::lir::LirAtomicSem::RELAXED,
                             });
                             new_insts.push(LirInst::Cmp {
                                 result: is_ret,

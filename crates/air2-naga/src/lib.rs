@@ -116,6 +116,7 @@ pub struct CompiledSpirv {
     pub immediate_buffer: Option<ImmediateBufferInfo>,
     pub graphics: GraphicsReflection,
     pub function_constants: Vec<u32>,
+    pub uses_subgroups: bool,
     pub uses_ray_query: bool,
     pub words: Vec<u32>,
 }
@@ -843,6 +844,7 @@ fn lowered_to_compiled_spirv(
         immediate_buffer: lowered.immediate_buffer,
         graphics: lowered.graphics,
         function_constants: lowered.function_constants,
+        uses_subgroups: lowered.uses_subgroups,
         uses_ray_query: lowered.uses_ray_query,
         words,
     })

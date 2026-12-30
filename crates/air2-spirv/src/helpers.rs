@@ -11,7 +11,7 @@ use air2_core::caps::TargetCaps;
 use air2_core::error::AirError;
 use air2_lower::{
     lir_type_layout, AirLowerOptions, LirBlock, LirFunc, LirInst, LirProgram, LirType, LirValId,
-    PtrSpace, RootId, StorageElemKind,
+    PtrSpace, PushSsboKind, RootId,
 };
 
 use crate::emit::{FuncEmitCtx, PhiSlot, SpvPtrVal};
@@ -32,7 +32,7 @@ pub(crate) enum HelperArgSpec {
     PushSsbo {
         var_id: Id,
         read_only: bool,
-        elem_kind: StorageElemKind,
+        kind: PushSsboKind,
     },
     Buffer,
     DynTg,
@@ -145,7 +145,7 @@ impl<'a> FuncEmitCtx<'a> {
     pub(crate) fn preallocate_allocas_and_phis(
         &mut self,
         blocks: &[LirBlock],
-        push_ssbo_phis: &HashMap<LirValId, (Id, bool, StorageElemKind)>,
+        push_ssbo_phis: &HashMap<LirValId, (Id, bool, PushSsboKind)>,
     ) -> Result<(), AirError> {
         for bb in blocks {
             for inst in &bb.insts {
@@ -198,7 +198,7 @@ impl<'a> FuncEmitCtx<'a> {
                                     PtrSpace::Constant => !self.phi_uses_private_const(*result),
                                     _ => false,
                                 };
-                            let slot = if let Some(&(var_id, read_only, elem_kind)) =
+                            let slot = if let Some(&(var_id, read_only, kind)) =
                                 push_ssbo_phis.get(result)
                             {
                                 let ty_u64 = self.b.ty_u64();
@@ -210,7 +210,7 @@ impl<'a> FuncEmitCtx<'a> {
                                 PhiSlot::PushSsboPtr {
                                     var_id,
                                     read_only,
-                                    elem_kind,
+                                    kind,
                                     v_off,
                                 }
                             } else if use_buf_ptr {
@@ -522,13 +522,13 @@ impl<'a> FuncEmitCtx<'a> {
                     SpvPtrVal::PushSsbo {
                         var_id,
                         read_only,
-                        elem_kind,
+                        kind,
                         offset,
                     } => {
                         arg_specs.push(HelperArgSpec::PushSsbo {
                             var_id,
                             read_only,
-                            elem_kind,
+                            kind,
                         });
                         call_args.push(offset);
                     }
@@ -701,7 +701,7 @@ impl<'a> FuncEmitCtx<'a> {
                 HelperArgSpec::PushSsbo {
                     var_id,
                     read_only,
-                    elem_kind,
+                    kind,
                 } => {
                     let off = self.b.alloc_id();
                     p_cursor += 1;
@@ -711,7 +711,7 @@ impl<'a> FuncEmitCtx<'a> {
                         SpvPtrVal::PushSsbo {
                             var_id,
                             read_only,
-                            elem_kind,
+                            kind,
                             offset: off,
                         },
                     );

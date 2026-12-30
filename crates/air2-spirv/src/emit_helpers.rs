@@ -36,7 +36,7 @@ impl<'a> FuncEmitCtx<'a> {
                 SpvPtrVal::PushSsbo {
                     var_id: vt,
                     read_only: rt,
-                    elem_kind: et,
+                    kind: kt,
                     offset: ot,
                 },
                 SpvPtrVal::PushSsbo {
@@ -50,7 +50,7 @@ impl<'a> FuncEmitCtx<'a> {
                 Ok(SpvPtrVal::PushSsbo {
                     var_id: vt,
                     read_only: rt,
-                    elem_kind: et,
+                    kind: kt,
                     offset: off,
                 })
             }
@@ -1121,12 +1121,12 @@ impl<'a> FuncEmitCtx<'a> {
             SpvPtrVal::PushSsbo {
                 var_id,
                 read_only,
-                elem_kind,
+                kind,
                 offset,
             } => SpvPtrVal::PushSsbo {
                 var_id,
                 read_only,
-                elem_kind,
+                kind,
                 offset: self.emit_add_u64(offset, delta_u64),
             },
             SpvPtrVal::Buffer {
@@ -1556,9 +1556,8 @@ impl<'a> FuncEmitCtx<'a> {
             .ptr_map
             .iter()
             .filter_map(|(vid, p)| match *p {
-                SpvPtrVal::DynTg { .. } | SpvPtrVal::Buffer { .. } | SpvPtrVal::PushSsbo { .. } => {
-                    Some((vid.0, *p))
-                }
+                // PushSsbo roots are proven single-root and never enter cross-root selects/phis.
+                SpvPtrVal::DynTg { .. } | SpvPtrVal::Buffer { .. } => Some((vid.0, *p)),
                 _ => None,
             })
             .collect();

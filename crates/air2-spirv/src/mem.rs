@@ -6,13 +6,13 @@
 
 use air2_core::error::AirError;
 use air2_core::{ROOT_BUF_ACCESS_READ, ROOT_BUF_ACCESS_WRITE};
-use air2_lower::{lir_type_layout, LirType};
+use air2_lower::{lir_type_layout, LirAtomicSem, LirType};
 
 use crate::emit::{FuncEmitCtx, SpvPtrVal};
+use crate::mem_atomic::atomic_spirv_mem_semantics;
 use crate::spv::{
     push_inst, Id, CAP_STORAGE_BUFFER_16BIT, CAP_STORAGE_BUFFER_8BIT, MEM_ACCESS_ALIGNED,
-    MEM_SEM_ACQUIRE, MEM_SEM_RELEASE, MEM_SEM_UNIFORM_MEM, MEM_SEM_WORKGROUP_MEM, OP_ACCESS_CHAIN,
-    OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BRANCH, OP_BRANCH_CONDITIONAL,
+    OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BRANCH, OP_BRANCH_CONDITIONAL,
     OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_U_TO_PTR, OP_F_CONVERT, OP_I_ADD,
     OP_I_EQUAL, OP_I_NOT_EQUAL, OP_I_SUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_SELECT,
     OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_U_CONVERT,
@@ -38,6 +38,7 @@ impl<'a> FuncEmitCtx<'a> {
         align: u32,
         align_mul: u32,
         atomic: bool,
+        atomic_sem: LirAtomicSem,
     ) -> Result<Id, AirError> {
         let spv_ty = self.lower_type(ty)?;
         let (byte_size, nat_align) = lir_type_layout(ty);
@@ -50,12 +51,12 @@ impl<'a> FuncEmitCtx<'a> {
 
         if let SpvPtrVal::PushSsbo {
             var_id,
-            elem_kind,
+            kind,
             offset,
             ..
         } = *ptr
         {
-            return self.emit_push_ssbo_load(var_id, elem_kind, offset, ty, spv_ty, atomic);
+            return self.emit_push_ssbo_load(var_id, kind, offset, ty, spv_ty, atomic, atomic_sem);
         }
 
         if let SpvPtrVal::Tagged {
@@ -73,6 +74,7 @@ impl<'a> FuncEmitCtx<'a> {
                 align,
                 align_mul,
                 atomic,
+                atomic_sem,
             );
         }
 
@@ -85,10 +87,13 @@ impl<'a> FuncEmitCtx<'a> {
                     offset,
                 } = *ptr
                 {
-                    return self
-                        .emit_buf_atomic_load_u32(base_va, byte_len, access, offset, ty, spv_ty);
+                    return self.emit_buf_atomic_load_u32(
+                        base_va, byte_len, access, offset, ty, spv_ty, atomic_sem,
+                    );
                 }
-                if let Some(loaded) = self.try_emit_wg_atomic_load_u32(ptr, ty, spv_ty)? {
+                if let Some(loaded) =
+                    self.try_emit_wg_atomic_load_u32(ptr, ty, spv_ty, atomic_sem)?
+                {
                     return Ok(loaded);
                 }
             } else if byte_size == 8 && self.caps.has_int64 {
@@ -99,8 +104,9 @@ impl<'a> FuncEmitCtx<'a> {
                     offset,
                 } = *ptr
                 {
-                    return self
-                        .emit_buf_atomic_load_u64(base_va, byte_len, access, offset, ty, spv_ty);
+                    return self.emit_buf_atomic_load_u64(
+                        base_va, byte_len, access, offset, ty, spv_ty, atomic_sem,
+                    );
                 }
             }
             return Err(AirError::Unsupported(format!(
@@ -148,6 +154,7 @@ impl<'a> FuncEmitCtx<'a> {
 
     /// Emit an overflow-safe bounds-checked store of `val` (of type `ty`) to `ptr`.
     /// Out-of-bounds or read-only stores are suppressed and NEVER clamp.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_store(
         &mut self,
         ptr: &SpvPtrVal,
@@ -156,6 +163,7 @@ impl<'a> FuncEmitCtx<'a> {
         align: u32,
         align_mul: u32,
         atomic: bool,
+        atomic_sem: LirAtomicSem,
     ) -> Result<(), AirError> {
         let (byte_size, nat_align) = lir_type_layout(ty);
         if byte_size == 0 {
@@ -166,12 +174,13 @@ impl<'a> FuncEmitCtx<'a> {
         if let SpvPtrVal::PushSsbo {
             var_id,
             read_only,
-            elem_kind,
+            kind,
             offset,
         } = *ptr
         {
-            return self
-                .emit_push_ssbo_store(var_id, read_only, elem_kind, offset, ty, val, atomic);
+            return self.emit_push_ssbo_store(
+                var_id, read_only, kind, offset, ty, val, atomic, atomic_sem,
+            );
         }
 
         if let SpvPtrVal::Tagged {
@@ -189,6 +198,7 @@ impl<'a> FuncEmitCtx<'a> {
                 align,
                 align_mul,
                 atomic,
+                atomic_sem,
             );
         }
 
@@ -201,10 +211,11 @@ impl<'a> FuncEmitCtx<'a> {
                     offset,
                 } = *ptr
                 {
-                    return self
-                        .emit_buf_atomic_store_u32(base_va, byte_len, access, offset, ty, val);
+                    return self.emit_buf_atomic_store_u32(
+                        base_va, byte_len, access, offset, ty, val, atomic_sem,
+                    );
                 }
-                if self.try_emit_wg_atomic_store_u32(ptr, ty, val)? {
+                if self.try_emit_wg_atomic_store_u32(ptr, ty, val, atomic_sem)? {
                     return Ok(());
                 }
             } else if byte_size == 8 && self.caps.has_int64 {
@@ -215,8 +226,9 @@ impl<'a> FuncEmitCtx<'a> {
                     offset,
                 } = *ptr
                 {
-                    return self
-                        .emit_buf_atomic_store_u64(base_va, byte_len, access, offset, ty, val);
+                    return self.emit_buf_atomic_store_u64(
+                        base_va, byte_len, access, offset, ty, val, atomic_sem,
+                    );
                 }
             }
             return Err(AirError::Unsupported(format!(
@@ -254,28 +266,33 @@ impl<'a> FuncEmitCtx<'a> {
             )? {
                 return Ok(());
             }
-            // Guard decomposed multi-word buffer store upfront so straddling stores never partially commit.
-            let in_bounds = self.emit_buf_bounds_check(
-                base_va,
-                byte_len,
-                access,
-                offset,
-                u64::from(byte_size),
-                ROOT_BUF_ACCESS_WRITE,
-            );
-            let lbl_then = self.b.alloc_id();
-            let lbl_merge = self.b.alloc_id();
-            push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
-            push_inst(
-                &mut self.body,
-                OP_BRANCH_CONDITIONAL,
-                &[in_bounds, lbl_then, lbl_merge],
-            );
-            push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
-            self.emit_generic_store(ptr, ty, val, proven_align)?;
-            push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
-            push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
-            return Ok(());
+            // Single-byte stores already perform their exact bounds check inside
+            // `emit_rmw_masked_u32_word`; only wrap multi-byte decomposed stores upfront
+            // so straddling writes never partially commit.
+            if byte_size > 1 {
+                let in_bounds = self.emit_buf_bounds_check(
+                    base_va,
+                    byte_len,
+                    access,
+                    offset,
+                    u64::from(byte_size),
+                    ROOT_BUF_ACCESS_WRITE,
+                );
+                let lbl_then = self.b.alloc_id();
+                let lbl_merge = self.b.alloc_id();
+                push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+                push_inst(
+                    &mut self.body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[in_bounds, lbl_then, lbl_merge],
+                );
+                push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
+                self.emit_generic_store(ptr, ty, val, proven_align)?;
+                push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
+                push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
+                return Ok(());
+            }
+            return self.emit_generic_store(ptr, ty, val, proven_align);
         }
 
         self.emit_generic_store(ptr, ty, val, proven_align)
@@ -818,6 +835,7 @@ impl<'a> FuncEmitCtx<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_buf_atomic_load_u32(
         &mut self,
         base_va: Id,
@@ -826,6 +844,7 @@ impl<'a> FuncEmitCtx<'a> {
         offset: Id,
         ty: &LirType,
         spv_ty: Id,
+        atomic_sem: LirAtomicSem,
     ) -> Result<Id, AirError> {
         let ty_u32 = self.b.ty_u32();
         let ptr_fn = self.b.ty_ptr(SC_FUNCTION, ty_u32);
@@ -850,7 +869,9 @@ impl<'a> FuncEmitCtx<'a> {
         let p = self.b.alloc_id();
         push_inst(&mut self.body, OP_CONVERT_U_TO_PTR, &[ptr_phys, p, eff_va]);
         let c_scope = self.b.const_u32(SCOPE_DEVICE);
-        let c_sem = self.b.const_u32(MEM_SEM_ACQUIRE | MEM_SEM_UNIFORM_MEM);
+        let c_sem = self
+            .b
+            .const_u32(atomic_spirv_mem_semantics(atomic_sem, false, true, false));
         let loaded = self.b.alloc_id();
         push_inst(
             &mut self.body,
@@ -866,6 +887,7 @@ impl<'a> FuncEmitCtx<'a> {
         self.bitcast_from_u32(ty, spv_ty, raw)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_buf_atomic_store_u32(
         &mut self,
         base_va: Id,
@@ -874,6 +896,7 @@ impl<'a> FuncEmitCtx<'a> {
         offset: Id,
         ty: &LirType,
         val: Id,
+        atomic_sem: LirAtomicSem,
     ) -> Result<(), AirError> {
         let ty_u32 = self.b.ty_u32();
         let u32_val = self.bitcast_to_u32(ty, val)?;
@@ -893,7 +916,9 @@ impl<'a> FuncEmitCtx<'a> {
         let p = self.b.alloc_id();
         push_inst(&mut self.body, OP_CONVERT_U_TO_PTR, &[ptr_phys, p, eff_va]);
         let c_scope = self.b.const_u32(SCOPE_DEVICE);
-        let c_sem = self.b.const_u32(MEM_SEM_RELEASE | MEM_SEM_UNIFORM_MEM);
+        let c_sem = self
+            .b
+            .const_u32(atomic_spirv_mem_semantics(atomic_sem, false, false, true));
         push_inst(
             &mut self.body,
             crate::spv::OP_ATOMIC_STORE,
@@ -909,6 +934,7 @@ impl<'a> FuncEmitCtx<'a> {
         ptr: &SpvPtrVal,
         ty: &LirType,
         spv_ty: Id,
+        atomic_sem: LirAtomicSem,
     ) -> Result<Option<Id>, AirError> {
         let ty_u32 = self.b.ty_u32();
         let (wg_var, in_bounds, word_idx) = match *ptr {
@@ -956,7 +982,9 @@ impl<'a> FuncEmitCtx<'a> {
             &[ptr_wg, p, wg_var, word_idx],
         );
         let c_scope = self.b.const_u32(SCOPE_WORKGROUP);
-        let c_sem = self.b.const_u32(MEM_SEM_ACQUIRE | MEM_SEM_WORKGROUP_MEM);
+        let c_sem = self
+            .b
+            .const_u32(atomic_spirv_mem_semantics(atomic_sem, true, true, false));
         let loaded = self.b.alloc_id();
         push_inst(
             &mut self.body,
@@ -977,6 +1005,7 @@ impl<'a> FuncEmitCtx<'a> {
         ptr: &SpvPtrVal,
         ty: &LirType,
         val: Id,
+        atomic_sem: LirAtomicSem,
     ) -> Result<bool, AirError> {
         let ty_u32 = self.b.ty_u32();
         let (wg_var, in_bounds, word_idx) = match *ptr {
@@ -1019,7 +1048,9 @@ impl<'a> FuncEmitCtx<'a> {
             &[ptr_wg, p, wg_var, word_idx],
         );
         let c_scope = self.b.const_u32(SCOPE_WORKGROUP);
-        let c_sem = self.b.const_u32(MEM_SEM_RELEASE | MEM_SEM_WORKGROUP_MEM);
+        let c_sem = self
+            .b
+            .const_u32(atomic_spirv_mem_semantics(atomic_sem, true, false, true));
         push_inst(
             &mut self.body,
             crate::spv::OP_ATOMIC_STORE,
@@ -1122,7 +1153,14 @@ impl<'a> FuncEmitCtx<'a> {
                 let mut elems = Vec::with_capacity(*len as usize);
                 for i in 0..(*len as u32) {
                     let ep = self.offset_ptr_const(ptr, (i * es) as i64);
-                    elems.push(self.emit_load(&ep, elem, align.min(es), 1, false)?);
+                    elems.push(self.emit_load(
+                        &ep,
+                        elem,
+                        align.min(es),
+                        1,
+                        false,
+                        LirAtomicSem::RELAXED,
+                    )?);
                 }
                 let out = self.b.alloc_id();
                 let mut ops = vec![spv_ty, out];
@@ -1135,7 +1173,14 @@ impl<'a> FuncEmitCtx<'a> {
                 let mut elems = Vec::with_capacity(*len as usize);
                 for i in 0..*len {
                     let ep = self.offset_ptr_const(ptr, (i * es) as i64);
-                    elems.push(self.emit_load(&ep, elem, align.min(es), 1, false)?);
+                    elems.push(self.emit_load(
+                        &ep,
+                        elem,
+                        align.min(es),
+                        1,
+                        false,
+                        LirAtomicSem::RELAXED,
+                    )?);
                 }
                 let out = self.b.alloc_id();
                 let mut ops = vec![spv_ty, out];
@@ -1155,7 +1200,14 @@ impl<'a> FuncEmitCtx<'a> {
                         }
                     }
                     let fp = self.offset_ptr_const(ptr, off as i64);
-                    fvals.push(self.emit_load(&fp, fty, align.min(fal), 1, false)?);
+                    fvals.push(self.emit_load(
+                        &fp,
+                        fty,
+                        align.min(fal),
+                        1,
+                        false,
+                        LirAtomicSem::RELAXED,
+                    )?);
                     off += fsz;
                 }
                 let out = self.b.alloc_id();
@@ -1186,7 +1238,7 @@ impl<'a> FuncEmitCtx<'a> {
                     crate::spv::OP_SELECT,
                     &[ty_u32, b, val, c1, c0],
                 );
-                self.emit_store_u8_raw(ptr, b)
+                self.emit_store_u8_raw(ptr, b, true)
             }
             LirType::Int { bits: 8, .. } => {
                 let v32 = if self.caps.has_int8 {
@@ -1197,7 +1249,7 @@ impl<'a> FuncEmitCtx<'a> {
                 } else {
                     val
                 };
-                self.emit_store_u8_raw(ptr, v32)
+                self.emit_store_u8_raw(ptr, v32, true)
             }
             LirType::Int { bits: 16, .. } => {
                 let v32 = if self.caps.has_int16 {
@@ -1254,7 +1306,15 @@ impl<'a> FuncEmitCtx<'a> {
                     let e = self.b.alloc_id();
                     push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[elem_spv, e, val, i]);
                     let ep = self.offset_ptr_const(ptr, (i * es) as i64);
-                    self.emit_store(&ep, elem, e, align.min(es), 1, false)?;
+                    self.emit_store(
+                        &ep,
+                        elem,
+                        e,
+                        align.min(es),
+                        1,
+                        false,
+                        LirAtomicSem::RELAXED,
+                    )?;
                 }
                 Ok(())
             }
@@ -1265,7 +1325,15 @@ impl<'a> FuncEmitCtx<'a> {
                     let e = self.b.alloc_id();
                     push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[elem_spv, e, val, i]);
                     let ep = self.offset_ptr_const(ptr, (i * es) as i64);
-                    self.emit_store(&ep, elem, e, align.min(es), 1, false)?;
+                    self.emit_store(
+                        &ep,
+                        elem,
+                        e,
+                        align.min(es),
+                        1,
+                        false,
+                        LirAtomicSem::RELAXED,
+                    )?;
                 }
                 Ok(())
             }
@@ -1287,7 +1355,15 @@ impl<'a> FuncEmitCtx<'a> {
                         &[fspv, e, val, i as u32],
                     );
                     let fp = self.offset_ptr_const(ptr, off as i64);
-                    self.emit_store(&fp, fty, e, align.min(fal), 1, false)?;
+                    self.emit_store(
+                        &fp,
+                        fty,
+                        e,
+                        align.min(fal),
+                        1,
+                        false,
+                        LirAtomicSem::RELAXED,
+                    )?;
                     off += fsz;
                 }
                 Ok(())
@@ -1322,7 +1398,6 @@ impl<'a> FuncEmitCtx<'a> {
             }
         }
         let c3 = self.b.const_u32(3);
-        let c8 = self.b.const_u32(8);
         let c_ff = self.b.const_u32(0xFF);
         let word = self.emit_load_aligned_word_at_byte_ptr(ptr, 1)?;
         let byte_off = self.ptr_byte_offset_u32(ptr);
@@ -1335,8 +1410,8 @@ impl<'a> FuncEmitCtx<'a> {
         let shift = self.b.alloc_id();
         push_inst(
             &mut self.body,
-            crate::spv::OP_I_MUL,
-            &[ty_u32, shift, lane, c8],
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ty_u32, shift, lane, c3],
         );
         let shifted = self.b.alloc_id();
         push_inst(
@@ -1388,7 +1463,12 @@ impl<'a> FuncEmitCtx<'a> {
 
     /// Store a single byte (`u32` low 8 bits) using direct 1B BDA store when `has_storage_8bit`,
     /// or 32-bit relaxed atomic AND/OR RMW fallback when `!has_storage_8bit` or on Workgroup memory.
-    fn emit_store_u8_raw(&mut self, ptr: &SpvPtrVal, val_u32: Id) -> Result<(), AirError> {
+    fn emit_store_u8_raw(
+        &mut self,
+        ptr: &SpvPtrVal,
+        val_u32: Id,
+        allow_coalesce: bool,
+    ) -> Result<(), AirError> {
         let ty_u32 = self.b.ty_u32();
         if self.caps.has_storage_8bit && self.caps.has_int8 {
             if let SpvPtrVal::Buffer {
@@ -1411,7 +1491,6 @@ impl<'a> FuncEmitCtx<'a> {
             }
         }
         let c3 = self.b.const_u32(3);
-        let c8 = self.b.const_u32(8);
         let c_ff = self.b.const_u32(0xFF);
         let byte_off = self.ptr_byte_offset_u32(ptr);
         let lane = self.b.alloc_id();
@@ -1423,8 +1502,8 @@ impl<'a> FuncEmitCtx<'a> {
         let shift = self.b.alloc_id();
         push_inst(
             &mut self.body,
-            crate::spv::OP_I_MUL,
-            &[ty_u32, shift, lane, c8],
+            OP_SHIFT_LEFT_LOGICAL,
+            &[ty_u32, shift, lane, c3],
         );
         let mask = self.b.alloc_id();
         push_inst(
@@ -1444,13 +1523,13 @@ impl<'a> FuncEmitCtx<'a> {
             OP_SHIFT_LEFT_LOGICAL,
             &[ty_u32, ins, masked_val, shift],
         );
-        self.emit_rmw_masked_u32_word(ptr, mask, ins, 1)
+        self.emit_rmw_masked_u32_word(ptr, mask, ins, 1, allow_coalesce)
     }
 
     fn emit_store_u16_raw(&mut self, ptr: &SpvPtrVal, val_u32: Id) -> Result<(), AirError> {
         let ty_u32 = self.b.ty_u32();
         let c8 = self.b.const_u32(8);
-        self.emit_store_u8_raw(ptr, val_u32)?;
+        self.emit_store_u8_raw(ptr, val_u32, false)?;
         let hi = self.b.alloc_id();
         push_inst(
             &mut self.body,
@@ -1458,7 +1537,7 @@ impl<'a> FuncEmitCtx<'a> {
             &[ty_u32, hi, val_u32, c8],
         );
         let p1 = self.offset_ptr_const(ptr, 1);
-        self.emit_store_u8_raw(&p1, hi)
+        self.emit_store_u8_raw(&p1, hi, false)
     }
 
     fn emit_store_u32_word_any(
@@ -1868,6 +1947,17 @@ impl<'a> FuncEmitCtx<'a> {
         val_u32: Id,
     ) {
         let ty_u32 = self.b.ty_u32();
+        if let Some(off_c) = self.b.lookup_const_u32(offset) {
+            if byte_size < 4 || off_c > byte_size - 4 {
+                return;
+            }
+            let ptr_sc = self.b.ty_ptr(storage_class, ty_u32);
+            let idx = self.b.const_u32(off_c >> 2);
+            let p = self.b.alloc_id();
+            push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_sc, p, var_id, idx]);
+            push_inst(&mut self.body, OP_STORE, &[p, val_u32]);
+            return;
+        }
         let (in_bounds, word_idx) = self.emit_static_bounds_and_word(offset, 4, byte_size);
         let lbl_then = self.b.alloc_id();
         let lbl_merge = self.b.alloc_id();
@@ -1961,7 +2051,7 @@ impl<'a> FuncEmitCtx<'a> {
         }
     }
 
-    fn unpack_f16_from_u32(&mut self, bits16_u32: Id) -> Result<Id, AirError> {
+    pub(crate) fn unpack_f16_from_u32(&mut self, bits16_u32: Id) -> Result<Id, AirError> {
         if self.caps.has_float16 && self.caps.has_int16 {
             let ty_u16 = self.b.ty_u16();
             let ty_f16 = self.b.ty_f16();
@@ -1992,7 +2082,7 @@ impl<'a> FuncEmitCtx<'a> {
         }
     }
 
-    fn pack_f16_to_u32(&mut self, val: Id) -> Result<Id, AirError> {
+    pub(crate) fn pack_f16_to_u32(&mut self, val: Id) -> Result<Id, AirError> {
         let ty_u32 = self.b.ty_u32();
         if self.caps.has_float16 && self.caps.has_int16 {
             let ty_u16 = self.b.ty_u16();

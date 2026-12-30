@@ -16,8 +16,30 @@ use air2_core::{
 
 use crate::lir::{
     lir_type_layout, AirLowerOptions, LirBarrierScope, LirBlock, LirCastOp, LirInst, LirModule,
-    LirParamKind, LirPtr, LirType, LirValId, PtrRoot, PtrSpace, RootId, StorageElemKind,
+    LirParamKind, LirPtr, LirType, LirValId, PtrRoot, PtrSpace, PushSsboKind, RootId,
 };
+
+const CAND_U32: u8 = 1 << 0;
+const CAND_F16: u8 = 1 << 1;
+const CAND_U16: u8 = 1 << 2;
+const CAND_U8: u8 = 1 << 3;
+const CAND_BYTE_IN_U32: u8 = 1 << 4;
+
+fn pick_push_ssbo_kind(mask: u8) -> Option<PushSsboKind> {
+    if (mask & CAND_U32) != 0 {
+        Some(PushSsboKind::U32)
+    } else if (mask & CAND_F16) != 0 {
+        Some(PushSsboKind::F16)
+    } else if (mask & CAND_U16) != 0 {
+        Some(PushSsboKind::U16)
+    } else if (mask & CAND_U8) != 0 {
+        Some(PushSsboKind::U8)
+    } else if (mask & CAND_BYTE_IN_U32) != 0 {
+        Some(PushSsboKind::ByteInU32)
+    } else {
+        None
+    }
+}
 
 /// Classify each buffer binding's `PUSH_SSBO` eligibility and compute exact `push_ssbo_mask`,
 /// `uses_subgroups`, and `shader_flags` across the entire lowered [`LirModule`].
@@ -49,12 +71,7 @@ pub fn classify_push_ssbo_and_flags(module: &mut LirModule, options: &AirLowerOp
     for func in &module.funcs {
         for p in &func.params {
             match &p.kind {
-                LirParamKind::Builtin(
-                    AirBuiltin::SubgroupLocalInvocationId
-                    | AirBuiltin::SubgroupSize
-                    | AirBuiltin::SubgroupId
-                    | AirBuiltin::NumSubgroups,
-                ) => {
+                LirParamKind::Builtin(b) if b.is_subgroup() => {
                     uses_subgroups = true;
                 }
                 LirParamKind::RenderTargetInput { .. } => {
@@ -99,6 +116,7 @@ pub fn classify_push_ssbo_and_flags(module: &mut LirModule, options: &AirLowerOp
     // Reset all bindings conservatively first.
     for b in &mut module.bindings {
         b.push_ssbo_eligible = false;
+        b.push_ssbo_kind = PushSsboKind::U32;
     }
     module.push_ssbo_mask = 0;
 
@@ -112,7 +130,7 @@ pub fn classify_push_ssbo_and_flags(module: &mut LirModule, options: &AirLowerOp
         ShaderStageKind::Vertex | ShaderStageKind::Fragment => BDA_GFX_MAX_STAGE_SSBOS,
     };
 
-    let mut eligible_roots: BTreeMap<RootId, (u32, StorageElemKind)> = BTreeMap::new();
+    let mut eligible_roots: BTreeMap<RootId, (u32, u8)> = BTreeMap::new();
     for b in &module.bindings {
         if !matches!(b.space, PtrSpace::Device | PtrSpace::Constant) {
             continue;
@@ -120,16 +138,17 @@ pub fn classify_push_ssbo_and_flags(module: &mut LirModule, options: &AirLowerOp
         if b.immediate_bytes.is_some() || b.binding >= max_push_slot {
             continue;
         }
-        let eff_kind = if b.elem_kind == StorageElemKind::F16 {
-            if options.has_float16 && options.has_storage_16bit && !b.atomic {
-                StorageElemKind::F16
-            } else {
-                continue;
-            }
-        } else {
-            StorageElemKind::U32
-        };
-        eligible_roots.insert(b.root, (b.binding, eff_kind));
+        let mut cand_mask = CAND_U32 | CAND_BYTE_IN_U32;
+        if options.has_float16 && options.has_storage_16bit {
+            cand_mask |= CAND_F16;
+        }
+        if options.has_int16 && options.has_storage_16bit {
+            cand_mask |= CAND_U16;
+        }
+        if options.has_int8 && options.has_storage_8bit {
+            cand_mask |= CAND_U8;
+        }
+        eligible_roots.insert(b.root, (b.binding, cand_mask));
     }
 
     if eligible_roots.is_empty() {
@@ -186,16 +205,21 @@ pub fn classify_push_ssbo_and_flags(module: &mut LirModule, options: &AirLowerOp
         &entry.blocks,
         &val_root,
         &val_types,
-        &eligible_roots,
+        &mut eligible_roots,
         &mut disqualified,
     );
 
     let mut mask = 0u32;
     for b in &mut module.bindings {
-        if eligible_roots.contains_key(&b.root) && !disqualified.contains(&b.root) {
-            b.push_ssbo_eligible = true;
-            if b.binding < 32 {
-                mask |= 1u32 << b.binding;
+        if !disqualified.contains(&b.root) {
+            if let Some(&(_, cand_mask)) = eligible_roots.get(&b.root) {
+                if let Some(chosen) = pick_push_ssbo_kind(cand_mask) {
+                    b.push_ssbo_eligible = true;
+                    b.push_ssbo_kind = chosen;
+                    if b.binding < 32 {
+                        mask |= 1u32 << b.binding;
+                    }
+                }
             }
         }
     }
@@ -546,7 +570,21 @@ fn propagate_entry_roots(
 fn type_ok_for_u32_push_ssbo(ty: &LirType) -> bool {
     match ty {
         LirType::Int { bits: 32 | 64, .. } | LirType::F32 | LirType::F64 => true,
-        LirType::Vec { elem, .. } | LirType::Array { elem, .. } => type_ok_for_u32_push_ssbo(elem),
+        LirType::Vec { elem, len } => {
+            if matches!(elem.as_ref(), LirType::Int { bits: 8, .. }) && *len == 4 {
+                return true;
+            }
+            if matches!(elem.as_ref(), LirType::Int { bits: 16, .. } | LirType::F16)
+                && (*len == 2 || *len == 4)
+            {
+                return true;
+            }
+            type_ok_for_u32_push_ssbo(elem)
+        }
+        LirType::Array { elem, .. } => {
+            let (es, _) = lir_type_layout(elem);
+            es > 0 && es.is_multiple_of(4) && type_ok_for_u32_push_ssbo(elem)
+        }
         LirType::Struct { fields, packed } => {
             if *packed {
                 return false;
@@ -580,8 +618,41 @@ fn type_ok_for_u32_push_ssbo(ty: &LirType) -> bool {
 fn type_ok_for_f16_push_ssbo(ty: &LirType) -> bool {
     match ty {
         LirType::F16 => true,
-        LirType::Vec { elem, .. } => matches!(elem.as_ref(), LirType::F16),
+        LirType::Vec { elem, len } => matches!(elem.as_ref(), LirType::F16) && matches!(*len, 2..=4),
         _ => false,
+    }
+}
+
+fn type_ok_for_u16_push_ssbo(ty: &LirType) -> bool {
+    match ty {
+        LirType::Int { bits: 16, .. } => true,
+        LirType::Vec { elem, len } => {
+            matches!(elem.as_ref(), LirType::Int { bits: 16, .. }) && matches!(*len, 2..=4)
+        }
+        _ => false,
+    }
+}
+
+fn type_ok_for_u8_push_ssbo(ty: &LirType) -> bool {
+    matches!(ty, LirType::Int { bits: 8, .. } | LirType::Bool)
+}
+
+fn type_ok_for_byte_in_u32_push_ssbo(ty: &LirType, proven_2b: bool, proven_4b: bool) -> bool {
+    match ty {
+        LirType::Int { bits: 8, .. } | LirType::Bool => true,
+        LirType::Int { bits: 16, .. } | LirType::F16 => proven_2b,
+        LirType::Vec { elem, len }
+            if matches!(elem.as_ref(), LirType::Int { bits: 8, .. }) && *len == 2 =>
+        {
+            proven_2b
+        }
+        _ => {
+            let (byte_size, _) = lir_type_layout(ty);
+            proven_4b
+                && byte_size > 0
+                && byte_size.is_multiple_of(4)
+                && type_ok_for_u32_push_ssbo(ty)
+        }
     }
 }
 
@@ -621,13 +692,13 @@ fn check_mem_access(
     align: u32,
     is_atomic: bool,
     val_root: &HashMap<LirValId, Option<RootId>>,
-    eligible_roots: &BTreeMap<RootId, (u32, StorageElemKind)>,
+    eligible_roots: &mut BTreeMap<RootId, (u32, u8)>,
     disqualified: &mut BTreeSet<RootId>,
 ) {
     let Some(r) = val_root.get(&ptr.val).copied().flatten() else {
         return;
     };
-    let Some(&(_, elem_kind)) = eligible_roots.get(&r) else {
+    let Some(&mut (_, ref mut cand_mask)) = eligible_roots.get_mut(&r) else {
         return;
     };
     if ptr.root != PtrRoot::Arg(r) {
@@ -638,29 +709,44 @@ fn check_mem_access(
     if byte_size == 0 {
         return;
     }
-    match elem_kind {
-        StorageElemKind::F16 => {
-            let off_ok = ptr.const_offset.is_none_or(|o| o >= 0 && (o & 1) == 0);
-            let proven_2b = (align.max(ptr.align_mul) >= 2 && (ptr.align_off & 1) == 0)
-                || ptr.const_offset.is_some_and(|o| o >= 0 && (o & 1) == 0);
-            if is_atomic || !type_ok_for_f16_push_ssbo(ty) || !proven_2b || !off_ok {
-                disqualified.insert(r);
-            }
+    let off_ok_2b = ptr.const_offset.is_none_or(|o| o >= 0 && (o & 1) == 0);
+    let off_ok_4b = ptr.const_offset.is_none_or(|o| o >= 0 && (o & 3) == 0);
+    let proven_2b = ((align.max(ptr.align_mul) >= 2 && (ptr.align_off & 1) == 0)
+        || ptr.const_offset.is_some_and(|o| o >= 0 && (o & 1) == 0))
+        && off_ok_2b;
+    let proven_2b_strict = ((ptr.align_mul >= 2 && (ptr.align_off & 1) == 0)
+        || ptr.const_offset.is_some_and(|o| o >= 0 && (o & 1) == 0))
+        && off_ok_2b;
+    let proven_4b = ((ptr.align_mul >= 4 && (ptr.align_off & 3) == 0)
+        || ptr.const_offset.is_some_and(|o| o >= 0 && (o & 3) == 0))
+        && off_ok_4b;
+
+    if (*cand_mask & CAND_U32) != 0 {
+        let atomic_ok = !is_atomic || byte_size == 4;
+        if !proven_4b
+            || !atomic_ok
+            || !type_ok_for_u32_push_ssbo(ty)
+            || !byte_size.is_multiple_of(4)
+        {
+            *cand_mask &= !CAND_U32;
         }
-        _ => {
-            // Require proven 4B alignment on the pointer (ptr.align_mul >= 4 with align_off % 4 == 0
-            // or const_offset % 4 == 0) so `offset >> 2` is guaranteed lossless without low-bit truncation.
-            let proven_4b = (ptr.align_mul >= 4 && (ptr.align_off & 3) == 0)
-                || ptr.const_offset.is_some_and(|o| o >= 0 && (o & 3) == 0);
-            let atomic_ok = !is_atomic || byte_size == 4;
-            if !proven_4b
-                || !atomic_ok
-                || !type_ok_for_u32_push_ssbo(ty)
-                || !byte_size.is_multiple_of(4)
-            {
-                disqualified.insert(r);
-            }
-        }
+    }
+    if (*cand_mask & CAND_F16) != 0 && (is_atomic || !type_ok_for_f16_push_ssbo(ty) || !proven_2b) {
+        *cand_mask &= !CAND_F16;
+    }
+    if (*cand_mask & CAND_U16) != 0 && (is_atomic || !type_ok_for_u16_push_ssbo(ty) || !proven_2b) {
+        *cand_mask &= !CAND_U16;
+    }
+    if (*cand_mask & CAND_U8) != 0 && (is_atomic || !type_ok_for_u8_push_ssbo(ty)) {
+        *cand_mask &= !CAND_U8;
+    }
+    if (*cand_mask & CAND_BYTE_IN_U32) != 0
+        && (is_atomic || !type_ok_for_byte_in_u32_push_ssbo(ty, proven_2b_strict, proven_4b))
+    {
+        *cand_mask &= !CAND_BYTE_IN_U32;
+    }
+    if *cand_mask == 0 {
+        disqualified.insert(r);
     }
 }
 
@@ -776,7 +862,7 @@ fn audit_uses_in_blocks(
     blocks: &[LirBlock],
     val_root: &HashMap<LirValId, Option<RootId>>,
     val_types: &HashMap<LirValId, LirType>,
-    eligible_roots: &BTreeMap<RootId, (u32, StorageElemKind)>,
+    eligible_roots: &mut BTreeMap<RootId, (u32, u8)>,
     disqualified: &mut BTreeSet<RootId>,
 ) {
     for bb in blocks {
@@ -793,13 +879,26 @@ fn audit_uses_in_blocks(
                         disqualify_if_derived(idx, val_root, disqualified);
                     }
                     if let Some(r) = val_root.get(&base.val).copied().flatten() {
-                        if let Some(&(_, elem_kind)) = eligible_roots.get(&r) {
-                            let stride = if elem_kind == StorageElemKind::F16 { 2 } else { 4 };
-                            if *source_elem_size == 0
-                                || !source_elem_size.is_multiple_of(stride)
-                                || !check_gep_stride(source_elem_ty, stride)
-                            {
+                        if let Some(&mut (_, ref mut cand_mask)) = eligible_roots.get_mut(&r) {
+                            if *source_elem_size == 0 {
+                                *cand_mask = 0;
                                 disqualified.insert(r);
+                            } else {
+                                if (*cand_mask & CAND_U32) != 0
+                                    && (!source_elem_size.is_multiple_of(4)
+                                        || !check_gep_stride(source_elem_ty, 4))
+                                {
+                                    *cand_mask &= !CAND_U32;
+                                }
+                                if (*cand_mask & (CAND_F16 | CAND_U16)) != 0
+                                    && (!source_elem_size.is_multiple_of(2)
+                                        || !check_gep_stride(source_elem_ty, 2))
+                                {
+                                    *cand_mask &= !(CAND_F16 | CAND_U16);
+                                }
+                                if *cand_mask == 0 {
+                                    disqualified.insert(r);
+                                }
                             }
                         }
                     }
@@ -826,6 +925,7 @@ fn audit_uses_in_blocks(
                     val,
                     align,
                     atomic,
+                    ..
                 } => {
                     // Pointer escape into memory disqualifies the stored pointer's root.
                     disqualify_if_derived(*val, val_root, disqualified);

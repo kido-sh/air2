@@ -14,8 +14,34 @@ use air2_core::refusal::{Air2Refusal, RefusalReason};
 
 use crate::air_util::{const_u32, MAX_MEMOP_UNROLL_BYTES};
 use crate::lir::{
-    LirCastOp, LirCmpPred, LirConst, LirInst, LirMathOp, LirType, LirValId,
+    LirAtomicOrder, LirAtomicSem, LirCastOp, LirCmpPred, LirConst, LirInst, LirMathOp, LirType,
+    LirValId,
 };
+
+fn decode_metal_atomic_sem(
+    state: &LirLowerState<'_>,
+    func: &AirFunction,
+    order_arg: Option<ValueId>,
+    flags_arg: Option<ValueId>,
+) -> LirAtomicSem {
+    let order = match order_arg {
+        None => LirAtomicOrder::Relaxed,
+        Some(vid) => match const_u32(state.air, func, vid) {
+            Some(0) => LirAtomicOrder::Relaxed,
+            Some(2) => LirAtomicOrder::Acquire,
+            Some(3) => LirAtomicOrder::Release,
+            _ => LirAtomicOrder::AcqRel,
+        },
+    };
+    let mem_flags = match flags_arg {
+        None => 0,
+        Some(vid) => match const_u32(state.air, func, vid) {
+            Some(f) => (f as u8) & 0x7,
+            None => 0x7,
+        },
+    };
+    LirAtomicSem { order, mem_flags }
+}
 use crate::lir_inst::build_lir_ptr;
 use crate::lir_lower::{LirLowerState, PtrMetaMap};
 
@@ -247,22 +273,28 @@ pub(crate) fn try_lower_intrinsic_call(
             };
             let lty = state.lower_type(ret_ty)?;
             let ptr = build_lir_ptr(state, func, args[0], ptr_align4, ptr_meta, false)?;
+            let atomic_sem =
+                decode_metal_atomic_sem(state, func, args.get(1).copied(), args.get(3).copied());
             return Ok(Some(LirInst::Load {
                 result: LirValId(r as u32),
                 ty: lty,
                 ptr,
                 align: 4,
                 atomic: true,
+                atomic_sem,
             }));
         }
         if op_part == "store" && args.len() >= 2 {
             state.record_operand_const(func, args[1], fn_consts)?;
             let ptr = build_lir_ptr(state, func, args[0], ptr_align4, ptr_meta, true)?;
+            let atomic_sem =
+                decode_metal_atomic_sem(state, func, args.get(2).copied(), args.get(4).copied());
             return Ok(Some(LirInst::Store {
                 ptr,
                 val: LirValId(args[1] as u32),
                 align: 4,
                 atomic: true,
+                atomic_sem,
             }));
         }
         if op_part == "cmpxchg" && args.len() >= 3 {
@@ -275,12 +307,17 @@ pub(crate) fn try_lower_intrinsic_call(
             let expected_ptr = build_lir_ptr(state, func, args[1], ptr_align4, ptr_meta, true)?;
             let desired_air_ty = state.air.resolve_value(func, args[2])?.ty;
             let desired_ty = state.lower_type(desired_air_ty)?;
+            let flags_arg = args.get(6).copied();
+            let succ_sem = decode_metal_atomic_sem(state, func, args.get(3).copied(), flags_arg);
+            let fail_sem = decode_metal_atomic_sem(state, func, args.get(4).copied(), flags_arg);
             return Ok(Some(LirInst::AtomicCas {
                 result: res_vid,
                 ty: desired_ty,
                 ptr,
                 expected_ptr,
                 desired: LirValId(args[2] as u32),
+                succ_sem,
+                fail_sem,
             }));
         }
         if args.len() >= 2 {
@@ -320,12 +357,15 @@ pub(crate) fn try_lower_intrinsic_call(
                 Some(r) => (LirValId(r as u32), state.lower_type(ret_ty)?),
                 None => (alloc_synthetic_val_id(fn_consts), val_ty),
             };
+            let sem =
+                decode_metal_atomic_sem(state, func, args.get(2).copied(), args.get(4).copied());
             return Ok(Some(LirInst::AtomicRmw {
                 result: res_vid,
                 ty: lty,
                 op: rmw_op,
                 ptr,
                 val: LirValId(args[1] as u32),
+                sem,
             }));
         }
     }

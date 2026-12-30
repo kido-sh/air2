@@ -463,8 +463,10 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 ShaderArgKind::Builtin(builtin) => {
-                    // Skip unreferenced fragment `[[position]]` / `[[front_facing]]` args to keep IR clean.
-                    if self.entry_meta.stage == ShaderStageKind::Fragment
+                    // Skip unreferenced fragment builtins and unreferenced subgroup builtins
+                    // (e.g., template-unused [[thread_index_in_simdgroup]] / [[simdgroup_index_*]])
+                    // so dead parameters do not introduce unused interface vars or Subgroup caps.
+                    if (self.entry_meta.stage == ShaderStageKind::Fragment || builtin.is_subgroup())
                         && !gscan.referenced_args.contains(&arg_val_id)
                     {
                         let nty = self.lower_value_type(param_ty)?;

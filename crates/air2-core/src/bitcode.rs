@@ -2081,6 +2081,7 @@ impl ModuleDecoder {
                                 .get(op_i)
                                 .ok_or_else(|| AirError::Bitcode("ATOMICRMW missing op".to_string()))?;
                             let op = decode_rmw_op(op_raw)?;
+                            let ordering = rec.ops.get(op_i + 2).copied().unwrap_or(0) as u8;
                             produced_ty = Some(ty);
                             AirInst::AtomicRmw {
                                 result: cur_id,
@@ -2088,6 +2089,7 @@ impl ModuleDecoder {
                                 op,
                                 ptr,
                                 val,
+                                ordering,
                             }
                         }
                         FUNC_CODE_INST_FENCE => AirInst::Fence,

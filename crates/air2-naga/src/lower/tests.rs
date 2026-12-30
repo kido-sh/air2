@@ -10170,6 +10170,7 @@ fn freeze_pointer_preserves_memory_usage_and_alignment() {
                     op: AtomicRmwOp::Add,
                     ptr: v_gep,
                     val: 2,
+                    ordering: 2,
                 },
                 AirInst::Ret { val: None },
             ],
@@ -10361,6 +10362,7 @@ fn multi_origin_atomic_cmpxchg_null_and_readonly_or_non_atomic_arms() {
                     op: AtomicRmwOp::Add,
                     ptr: v_sel,
                     val: 2,
+                    ordering: 2,
                 },
                 AirInst::Ret { val: None },
             ],
@@ -19181,4 +19183,174 @@ fn dynamic_threadgroup_args_emit_canonical_slot_opnames_out_of_order() {
             "second dynamic threadgroup var must be named tg_dyn_slot_0: {names:?}"
         );
     }
+}
+
+#[test]
+fn unused_subgroup_builtin_params_do_not_require_subgroup_capability() {
+    let mut m = empty_air_module();
+    let ty_void = push_ty(&mut m, AirType::Void);
+    let ty_i32 = push_ty(&mut m, AirType::Int(32));
+    let ty_ptr_dev = push_ty(
+        &mut m,
+        AirType::Pointer {
+            pointee: Some(ty_i32),
+            addr_space: 1,
+        },
+    );
+    let ty_fn = push_ty(
+        &mut m,
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_dev, ty_i32, ty_i32, ty_i32, ty_i32],
+            vararg: false,
+        },
+    );
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(1)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(2)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(3)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(4)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(42)),
+        },
+    ];
+    let (c0, c1, c2, c3, c4, c42) = (1, 2, 3, 4, 5, 6);
+    let base = m.module_values.len();
+    let (a_buf, a_tid, v_gep) = (base, base + 1, base + 5);
+    m.functions.push(AirFunction {
+        name: "unused_subgroup_params_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_dev, ty_i32, ty_i32, ty_i32, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue {
+                ty: ty_ptr_dev,
+                kind: AirValueKind::Arg(0),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Arg(1),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Arg(2),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Arg(3),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Arg(4),
+            },
+            AirValue {
+                ty: ty_ptr_dev,
+                kind: AirValueKind::Inst,
+            },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Gep {
+                    result: v_gep,
+                    ty: ty_ptr_dev,
+                    source_elem_ty: Some(ty_i32),
+                    base: a_buf,
+                    indices: vec![a_tid],
+                },
+                AirInst::Store {
+                    ptr: v_gep,
+                    val: c42,
+                    align: 4,
+                },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+
+    let mut md = Vec::new();
+    let mut add_md = |node: AirMd| -> MdId {
+        let id = md.len();
+        md.push(node);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value { ty: ty_i32, val: c0 });
+    let m_1 = add_md(AirMd::Value { ty: ty_i32, val: c1 });
+    let m_2 = add_md(AirMd::Value { ty: ty_i32, val: c2 });
+    let m_3 = add_md(AirMd::Value { ty: ty_i32, val: c3 });
+    let m_4 = add_md(AirMd::Value { ty: ty_i32, val: c4 });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let m_lane = add_md(AirMd::String("air.thread_index_in_simdgroup".to_string()));
+    let m_sid = add_md(AirMd::String("air.simdgroup_index_in_threadgroup".to_string()));
+    let m_nsg = add_md(AirMd::String("air.simdgroups_per_threadgroup".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0),
+        Some(m_buf),
+        Some(m_loc),
+        Some(m_0),
+        Some(m_rw),
+        Some(m_as),
+        Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_tid)]));
+    let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_lane)]));
+    let a3 = add_md(AirMd::Node(vec![Some(m_3), Some(m_sid)]));
+    let a4 = add_md(AirMd::Node(vec![Some(m_4), Some(m_nsg)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2), Some(a3), Some(a4)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let lowered = lower_kernel(
+        &m,
+        "unused_subgroup_params_kernel",
+        &CompileOptions::default(),
+    )
+    .expect("unused subgroup builtin params should lower cleanly");
+    assert!(
+        !lowered.uses_subgroups,
+        "unreferenced subgroup builtin params must not mark uses_subgroups"
+    );
+    let wgsl = assert_valid_wgsl_and_spirv(
+        &lowered,
+        naga::ShaderStage::Compute,
+        &lowered.entry_point,
+    );
+    assert!(
+        !wgsl.contains("subgroup_invocation_id")
+            && !wgsl.contains("subgroup_id")
+            && !wgsl.contains("num_subgroups"),
+        "unused subgroup params must not appear in WGSL:\n{wgsl}"
+    );
 }

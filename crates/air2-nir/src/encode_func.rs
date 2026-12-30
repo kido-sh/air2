@@ -728,6 +728,7 @@ impl<'a> FuncEncCtx<'a> {
                 ptr,
                 align,
                 atomic,
+                ..
             } => {
                 let p = self.lookup_ptr_ssa(ptr)?;
                 let (rk, rid) = encode_root(ptr.root, &self.local_id_map);
@@ -755,6 +756,7 @@ impl<'a> FuncEncCtx<'a> {
                 val,
                 align,
                 atomic,
+                ..
             } => {
                 let p = self.lookup_ptr_ssa(ptr)?;
                 let v = self.lookup_ssa(*val)?;
@@ -783,6 +785,7 @@ impl<'a> FuncEncCtx<'a> {
                 op,
                 ptr,
                 val,
+                ..
             } => {
                 let p = self.lookup_ptr_ssa(ptr)?;
                 let v = self.lookup_ssa(*val)?;
@@ -813,6 +816,7 @@ impl<'a> FuncEncCtx<'a> {
                 ptr,
                 expected_ptr,
                 desired,
+                ..
             } => {
                 let p = self.lookup_ptr_ssa(ptr)?;
                 let ep = self.lookup_ptr_ssa(expected_ptr)?;

@@ -61,7 +61,14 @@ impl<'a> FuncEmitCtx<'a> {
                 elem: std::sync::Arc::new(elem_ty),
                 len: 2,
             };
-            let pair = self.emit_load(&p0, &vec2_ty, elem_bytes, elem_bytes, false)?;
+            let pair = self.emit_load(
+                &p0,
+                &vec2_ty,
+                elem_bytes,
+                elem_bytes,
+                false,
+                air2_lower::LirAtomicSem::RELAXED,
+            )?;
             if elem == LirMatrixElem::F32 {
                 return Ok(pair);
             }
@@ -81,8 +88,22 @@ impl<'a> FuncEmitCtx<'a> {
         push_inst(&mut self.body, OP_I_ADD, &[ty_u32, col1, col0, c1]);
         let p1 = self.emit_matrix_elem_ptr(&base_ptr, elem_bytes, row, col1, layout)?;
 
-        let r0 = self.emit_load(&p0, &elem_ty, elem_bytes, elem_bytes, false)?;
-        let r1 = self.emit_load(&p1, &elem_ty, elem_bytes, elem_bytes, false)?;
+        let r0 = self.emit_load(
+            &p0,
+            &elem_ty,
+            elem_bytes,
+            elem_bytes,
+            false,
+            air2_lower::LirAtomicSem::RELAXED,
+        )?;
+        let r1 = self.emit_load(
+            &p1,
+            &elem_ty,
+            elem_bytes,
+            elem_bytes,
+            false,
+            air2_lower::LirAtomicSem::RELAXED,
+        )?;
         let v0 = self.adapt_scalar_to_f32(&elem_ty, r0)?;
         let v1 = self.adapt_scalar_to_f32(&elem_ty, r1)?;
 
@@ -125,7 +146,15 @@ impl<'a> FuncEmitCtx<'a> {
             } else {
                 mat_val
             };
-            return self.emit_store(&p0, &vec2_ty, store_val, elem_bytes, elem_bytes, false);
+            return self.emit_store(
+                &p0,
+                &vec2_ty,
+                store_val,
+                elem_bytes,
+                elem_bytes,
+                false,
+                air2_lower::LirAtomicSem::RELAXED,
+            );
         }
 
         let ty_u32 = self.b.ty_u32();
@@ -151,8 +180,24 @@ impl<'a> FuncEmitCtx<'a> {
         let s1 = self.adapt_f32_to_matrix_elem(elem, m1);
 
         let p1 = self.emit_matrix_elem_ptr(&base_ptr, elem_bytes, row, col1, layout)?;
-        self.emit_store(&p0, &elem_ty, s0, elem_bytes, elem_bytes, false)?;
-        self.emit_store(&p1, &elem_ty, s1, elem_bytes, elem_bytes, false)?;
+        self.emit_store(
+            &p0,
+            &elem_ty,
+            s0,
+            elem_bytes,
+            elem_bytes,
+            false,
+            air2_lower::LirAtomicSem::RELAXED,
+        )?;
+        self.emit_store(
+            &p1,
+            &elem_ty,
+            s1,
+            elem_bytes,
+            elem_bytes,
+            false,
+            air2_lower::LirAtomicSem::RELAXED,
+        )?;
         Ok(())
     }
 

@@ -272,6 +272,23 @@ pub struct LirTgSlot {
     pub atomic: bool,
 }
 
+/// Element layout of a Set 0 Push-Descriptor SSBO binding under `VK_EXT_robustness2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PushSsboKind {
+    /// Standard 4-byte word-addressed `array<u32>` (32/64-bit scalars, aligned structs/arrays,
+    /// and 4-byte-packed vectors such as `uchar4`, `ushort2`, `half2`, `ushort4`, `half4`).
+    #[default]
+    U32,
+    /// Native 2-byte `array<f16>` (requires `has_float16 && has_storage_16bit`).
+    F16,
+    /// Native 2-byte `array<u16>` (requires `has_int16 && has_storage_16bit`).
+    U16,
+    /// Native 1-byte `array<u8>` (requires `has_int8 && has_storage_8bit`).
+    U8,
+    /// Sub-word byte/halfword accesses lowered onto 4-byte `array<u32>` under `robustBufferAccess2`.
+    ByteInU32,
+}
+
 /// Canonical resource binding descriptor in a [`LirModule`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LirBinding {
@@ -287,6 +304,8 @@ pub struct LirBinding {
     /// True when full-use provenance proves this buffer can bind as a Set 0 Push-Descriptor SSBO
     /// under `VK_EXT_robustness2` (`robustBufferAccess2`).
     pub push_ssbo_eligible: bool,
+    /// Selected Set 0 Push-Descriptor SSBO element layout when `push_ssbo_eligible` is true.
+    pub push_ssbo_kind: PushSsboKind,
 }
 
 /// Canonical scalar, aggregate, or global-address constant in LIR.
@@ -458,6 +477,30 @@ pub enum LirCmpPred {
     FUle,
     FUne,
     FTrue,
+}
+
+/// Atomic memory ordering carried from Apple AIR / LLVM IR into backend emitters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LirAtomicOrder {
+    #[default]
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+}
+
+/// Atomic memory ordering and optional Metal `mem_flags` bitmask (`1=device, 2=threadgroup, 4=texture`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LirAtomicSem {
+    pub order: LirAtomicOrder,
+    pub mem_flags: u8,
+}
+
+impl LirAtomicSem {
+    pub const RELAXED: Self = Self {
+        order: LirAtomicOrder::Relaxed,
+        mem_flags: 0,
+    };
 }
 
 /// Synchronization barrier scope in LIR.
@@ -672,12 +715,14 @@ pub enum LirInst {
         ptr: LirPtr,
         align: u32,
         atomic: bool,
+        atomic_sem: LirAtomicSem,
     },
     Store {
         ptr: LirPtr,
         val: LirValId,
         align: u32,
         atomic: bool,
+        atomic_sem: LirAtomicSem,
     },
     AtomicRmw {
         result: LirValId,
@@ -685,6 +730,7 @@ pub enum LirInst {
         op: AtomicRmwOp,
         ptr: LirPtr,
         val: LirValId,
+        sem: LirAtomicSem,
     },
     AtomicCas {
         result: LirValId,
@@ -692,6 +738,8 @@ pub enum LirInst {
         ptr: LirPtr,
         expected_ptr: LirPtr,
         desired: LirValId,
+        succ_sem: LirAtomicSem,
+        fail_sem: LirAtomicSem,
     },
     MemCopy {
         dst: LirPtr,
@@ -984,6 +1032,8 @@ pub struct AirLowerOptions {
     pub fragment_bind_group: u32,
     pub pointer_model: PointerModel,
     pub has_int64: bool,
+    pub has_int16: bool,
+    pub has_int8: bool,
     pub has_float16: bool,
     pub has_storage_16bit: bool,
     pub has_storage_8bit: bool,
@@ -1018,6 +1068,8 @@ impl Default for AirLowerOptions {
             fragment_bind_group: 1,
             pointer_model: PointerModel::Bindful,
             has_int64: false,
+            has_int16: false,
+            has_int8: false,
             has_float16: false,
             has_storage_16bit: false,
             has_storage_8bit: false,
@@ -1063,6 +1115,8 @@ impl AirLowerOptions {
     /// Apply hardware capability flags from [`TargetCaps`].
     pub fn apply_target_caps(&mut self, caps: &TargetCaps) {
         self.has_int64 = caps.has_int64;
+        self.has_int16 = caps.has_int16;
+        self.has_int8 = caps.has_int8;
         self.has_float16 = caps.has_float16;
         self.has_storage_16bit = caps.has_storage_16bit;
         self.has_storage_8bit = caps.has_storage_8bit;

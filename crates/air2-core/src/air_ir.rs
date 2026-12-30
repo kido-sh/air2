@@ -369,6 +369,7 @@ pub enum AirInst {
         op: AtomicRmwOp,
         ptr: ValueId,
         val: ValueId,
+        ordering: u8,
     },
     Fence,
     Ret {
@@ -822,6 +823,19 @@ pub enum AirBuiltin {
     SampleId,
     PointCoord,
     RenderTargetArrayIndex,
+}
+
+impl AirBuiltin {
+    /// Returns true for SIMD-group / subgroup execution builtins.
+    pub const fn is_subgroup(self) -> bool {
+        matches!(
+            self,
+            Self::SubgroupLocalInvocationId
+                | Self::SubgroupSize
+                | Self::SubgroupId
+                | Self::NumSubgroups
+        )
+    }
 }
 
 /// Concrete specialization value for a Metal `[[function_constant(N)]]`.

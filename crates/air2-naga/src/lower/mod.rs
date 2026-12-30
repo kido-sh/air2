@@ -885,17 +885,22 @@ impl<'a> LowerCtx<'a> {
             // so early non-uniform grid bounds returns must be suppressed just like explicit barriers.
             has_barriers = true;
         }
+        let arg_base = func.arg_value_base;
+        let arg_end = arg_base + func.param_tys.len();
+        let mut ref_arg_ids = BTreeSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                inst.for_each_operand(&mut |v| {
+                    if v >= arg_base && v < arg_end {
+                        ref_arg_ids.insert(v);
+                    }
+                });
+            }
+        }
         let has_subgroup_builtins = !baseline
-            && entry_meta.args.iter().any(|a| {
-                matches!(
-                    a,
-                    ShaderArgKind::Builtin(
-                        AirBuiltin::SubgroupLocalInvocationId
-                            | AirBuiltin::SubgroupSize
-                            | AirBuiltin::SubgroupId
-                            | AirBuiltin::NumSubgroups
-                    )
-                )
+            && entry_meta.args.iter().enumerate().any(|(i, a)| {
+                ref_arg_ids.contains(&(arg_base + i))
+                    && matches!(a, ShaderArgKind::Builtin(b) if b.is_subgroup())
             });
         let will_use_subgroups = !baseline
             && (has_subgroup_calls || has_subgroup_builtins || has_simdgroup_matrix);

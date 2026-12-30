@@ -204,16 +204,24 @@ pub(crate) fn inspect_compute_routing(
                 .args
                 .iter()
                 .any(|a| matches!(a, ShaderArgKind::AccelerationStructure(_)));
-            hints.uses_subgroup_ops = entry.args.iter().any(|a| {
-                matches!(
-                    a,
-                    ShaderArgKind::Builtin(
-                        air2_core::air_ir::AirBuiltin::SubgroupLocalInvocationId
-                            | air2_core::air_ir::AirBuiltin::SubgroupSize
-                            | air2_core::air_ir::AirBuiltin::SubgroupId
-                            | air2_core::air_ir::AirBuiltin::NumSubgroups
-                    )
-                )
+            let ref_arg_ids = air.functions.get(entry.fn_idx).map(|f| {
+                let arg_base = f.arg_value_base;
+                let arg_end = arg_base + f.param_tys.len();
+                let mut refs = std::collections::BTreeSet::new();
+                for bb in &f.blocks {
+                    for inst in &bb.insts {
+                        inst.for_each_operand(&mut |v| {
+                            if v >= arg_base && v < arg_end {
+                                refs.insert(v - arg_base);
+                            }
+                        });
+                    }
+                }
+                refs
+            });
+            hints.uses_subgroup_ops = entry.args.iter().enumerate().any(|(i, a)| {
+                matches!(a, ShaderArgKind::Builtin(b) if b.is_subgroup())
+                    && ref_arg_ids.as_ref().is_none_or(|refs| refs.contains(&i))
             });
         }
         Err(err) if err.is_refusal() => return Err(err),
@@ -450,7 +458,7 @@ pub(crate) fn compile_spirv_impl(
                     &compiled.graphics,
                     compiled.immediate_buffer,
                     &compiled.tg_slots,
-                    hints.uses_subgroup_ops,
+                    compiled.uses_subgroups,
                     compiled.uses_ray_query,
                 );
                 let tg_slots = compiled.tg_slots.iter().map(tg_slot_info_from_lir).collect();
@@ -485,7 +493,7 @@ pub(crate) fn compile_spirv_impl(
                         &compiled.graphics,
                         compiled.immediate_buffer,
                         &compiled.tg_slots,
-                        hints.uses_subgroup_ops,
+                        compiled.uses_subgroups,
                         compiled.uses_ray_query,
                     );
                     let tg_slots = compiled.tg_slots.iter().map(tg_slot_info_from_lir).collect();

@@ -26,7 +26,8 @@ use crate::graphics_prescan::prescan_graphics_resources;
 use crate::inline::prepare_program;
 use crate::lir::{
     AirLowerOptions, LirBinding, LirConst, LirGlobal, LirModule, LirParamKind, LirStageOutput,
-    LirType, LirValId, PointerModel, PtrAccess, PtrRoot, PtrSpace, RootId, StorageElemKind,
+    LirType, LirValId, PointerModel, PtrAccess, PtrRoot, PtrSpace, PushSsboKind, RootId,
+    StorageElemKind,
 };
 use crate::lir_graphics::{
     assign_varying_locations, is_air_bool_scalar_or_vec, is_air_int_scalar_or_vec,
@@ -508,7 +509,7 @@ pub fn lower_air_to_lir(
                     graphics.uses_layer = true;
                 }
                 if i < entry_param_kinds.len() {
-                    if entry_meta.stage == ShaderStageKind::Fragment
+                    if (entry_meta.stage == ShaderStageKind::Fragment || b.is_subgroup())
                         && !gscan.referenced_args.contains(&arg_val_id)
                     {
                         entry_param_kinds[i] = LirParamKind::DisabledFc;
@@ -597,6 +598,7 @@ pub fn lower_air_to_lir(
                             elem_kind: StorageElemKind::U32,
                             immediate_bytes: Some(imm_bytes),
                             push_ssbo_eligible: false,
+                            push_ssbo_kind: PushSsboKind::U32,
                         })?;
                         if i < entry_param_kinds.len() {
                             entry_param_kinds[i] = LirParamKind::Binding(root);
@@ -662,6 +664,7 @@ pub fn lower_air_to_lir(
                     elem_kind,
                     immediate_bytes: None,
                     push_ssbo_eligible: false,
+                    push_ssbo_kind: PushSsboKind::U32,
                 })?;
                 if i < entry_param_kinds.len() {
                     entry_param_kinds[i] = LirParamKind::Binding(root);
@@ -746,6 +749,7 @@ pub fn lower_air_to_lir(
                     elem_kind: StorageElemKind::U32,
                     immediate_bytes: None,
                     push_ssbo_eligible: false,
+                    push_ssbo_kind: PushSsboKind::U32,
                 })?;
                 graphics.textures.push(LirTextureMeta {
                     root,
@@ -835,6 +839,7 @@ pub fn lower_air_to_lir(
                     elem_kind: StorageElemKind::U32,
                     immediate_bytes: None,
                     push_ssbo_eligible: false,
+                    push_ssbo_kind: PushSsboKind::U32,
                 })?;
                 graphics.samplers.push(LirSamplerMeta {
                     root,
@@ -905,6 +910,7 @@ pub fn lower_air_to_lir(
                     elem_kind: StorageElemKind::U32,
                     immediate_bytes: None,
                     push_ssbo_eligible: false,
+                    push_ssbo_kind: PushSsboKind::U32,
                 })?;
                 graphics.accel_structs.push(LirAccelStructMeta {
                     root,
@@ -1078,6 +1084,7 @@ pub fn lower_air_to_lir(
             elem_kind: StorageElemKind::U32,
             immediate_bytes: None,
             push_ssbo_eligible: false,
+            push_ssbo_kind: PushSsboKind::U32,
         })?;
         graphics.samplers.push(LirSamplerMeta {
             root,

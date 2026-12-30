@@ -17,9 +17,23 @@ use air2_core::graphics_ir::ShaderStageKind;
 use crate::air_util::{callee_name, const_u32, sanitize_ident, MAX_RECURSION_DEPTH};
 use crate::align::try_const_gep_byte_offset;
 use crate::lir::{
-    LirBarrierFlags, LirBarrierScope, LirBlock, LirConst, LirFunc, LirInst, LirParam, LirParamKind,
-    LirPtr, LirType, LirUnOp, LirValId, LocalId, PointerModel, PtrAccess, PtrRoot, PtrSpace,
+    LirAtomicOrder, LirAtomicSem, LirBarrierFlags, LirBarrierScope, LirBlock, LirConst, LirFunc,
+    LirInst, LirParam, LirParamKind, LirPtr, LirType, LirUnOp, LirValId, LocalId, PointerModel,
+    PtrAccess, PtrRoot, PtrSpace,
 };
+
+fn decode_llvm_atomic_sem(ordering: u8) -> LirAtomicSem {
+    let order = match ordering {
+        0..=2 => LirAtomicOrder::Relaxed,
+        3 => LirAtomicOrder::Acquire,
+        4 => LirAtomicOrder::Release,
+        _ => LirAtomicOrder::AcqRel,
+    };
+    LirAtomicSem {
+        order,
+        mem_flags: 0,
+    }
+}
 use crate::lir_lower::{LirLowerState, PtrMetaMap, TrackedPtrMeta};
 use crate::lir_ray::{try_lower_ray_call, try_lower_ray_extract, RayLowerState};
 use crate::lir_types::{map_binop, map_cast, map_cmp, parse_subgroup_op};
@@ -675,6 +689,7 @@ fn lower_block_insts(
                         ptr: lptr,
                         align: *align,
                         atomic: false,
+                        atomic_sem: LirAtomicSem::RELAXED,
                     }
                 }
             }
@@ -683,7 +698,7 @@ fn lower_block_insts(
                 ty,
                 ptr,
                 align,
-                ..
+                ordering,
             } => {
                 if !state.has_int64 && matches!(state.air.get_type(*ty)?, AirType::Int(64)) {
                     return Err(Air2Refusal::new(
@@ -700,6 +715,7 @@ fn lower_block_insts(
                     ptr: build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, false)?,
                     align: *align,
                     atomic: true,
+                    atomic_sem: decode_llvm_atomic_sem(*ordering),
                 }
             }
             AirInst::Store { ptr, val, align } => {
@@ -709,10 +725,14 @@ fn lower_block_insts(
                     val: LirValId(*val as u32),
                     align: *align,
                     atomic: false,
+                    atomic_sem: LirAtomicSem::RELAXED,
                 }
             }
             AirInst::AtomicStore {
-                ptr, val, align, ..
+                ptr,
+                val,
+                align,
+                ordering,
             } => {
                 let val_ty = state.air.resolve_value(func, *val)?.ty;
                 if !state.has_int64 && matches!(state.air.get_type(val_ty)?, AirType::Int(64)) {
@@ -730,6 +750,7 @@ fn lower_block_insts(
                     val: LirValId(*val as u32),
                     align: *align,
                     atomic: true,
+                    atomic_sem: decode_llvm_atomic_sem(*ordering),
                 }
             }
             AirInst::AtomicRmw {
@@ -738,6 +759,7 @@ fn lower_block_insts(
                 op,
                 ptr,
                 val,
+                ordering,
             } => {
                 if !state.has_int64 && matches!(state.air.get_type(*ty)?, AirType::Int(64)) {
                     return Err(Air2Refusal::new(
@@ -755,6 +777,7 @@ fn lower_block_insts(
                     op: *op,
                     ptr: build_lir_ptr(state, func, *ptr, ptr_align4, ptr_meta, true)?,
                     val: LirValId(*val as u32),
+                    sem: decode_llvm_atomic_sem(*ordering),
                 }
             }
             AirInst::Fence => LirInst::Fence,

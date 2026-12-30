@@ -13,7 +13,7 @@ use air2_core::graphics_ir::ShaderStageKind;
 use air2_core::{BDA_GFX_FRAG_SSBO_BASE, BDA_SET_PUSH_SSBO};
 use air2_lower::{
     AirLowerOptions, LirBinding, LirBlock, LirFunc, LirInst, LirParamKind, LirProgram, LirType,
-    LirValId, LocalId, PtrSpace, RootId, StorageElemKind,
+    LirValId, LocalId, PtrSpace, PushSsboKind, RootId,
 };
 
 use crate::graphics::StageOutputPlan;
@@ -45,7 +45,7 @@ pub(crate) enum SpvPtrVal {
     PushSsbo {
         var_id: Id,
         read_only: bool,
-        elem_kind: StorageElemKind,
+        kind: PushSsboKind,
         offset: Id,
     },
     Buffer {
@@ -102,7 +102,7 @@ pub(crate) enum PhiSlot {
     PushSsboPtr {
         var_id: Id,
         read_only: bool,
-        elem_kind: StorageElemKind,
+        kind: PushSsboKind,
         v_off: Id,
     },
     BufferPtr {
@@ -506,6 +506,20 @@ pub fn emit_spirv_bda_module(
                     ctx.ptr_map.insert(param.value, rp);
                 } else if let Some(bind) = root_to_binding.get(root).copied() {
                     if bind.push_ssbo_eligible && ctx.caps.has_robust_buffer_access2 {
+                        let kind_ok = match bind.push_ssbo_kind {
+                            PushSsboKind::U32 | PushSsboKind::ByteInU32 => true,
+                            PushSsboKind::F16 => {
+                                ctx.caps.has_float16 && ctx.caps.has_storage_16bit
+                            }
+                            PushSsboKind::U16 => ctx.caps.has_int16 && ctx.caps.has_storage_16bit,
+                            PushSsboKind::U8 => ctx.caps.has_int8 && ctx.caps.has_storage_8bit,
+                        };
+                        if !kind_ok {
+                            return Err(AirError::Unsupported(format!(
+                                "Push-SSBO kind {:?} on binding {} requires unsupported target capabilities",
+                                bind.push_ssbo_kind, bind.binding
+                            )));
+                        }
                         let set0_binding = if program.stage == ShaderStageKind::Fragment {
                             BDA_GFX_FRAG_SSBO_BASE + bind.binding
                         } else {
@@ -516,7 +530,7 @@ pub fn emit_spirv_bda_module(
                             BDA_SET_PUSH_SSBO,
                             set0_binding,
                             bind.read_only,
-                            bind.elem_kind,
+                            bind.push_ssbo_kind,
                         );
                         let c0 = ctx.b.const_u64(0);
                         ctx.ptr_map.insert(
@@ -524,7 +538,7 @@ pub fn emit_spirv_bda_module(
                             SpvPtrVal::PushSsbo {
                                 var_id,
                                 read_only: bind.read_only,
-                                elem_kind: bind.elem_kind,
+                                kind: bind.push_ssbo_kind,
                                 offset: c0,
                             },
                         );
@@ -942,10 +956,11 @@ impl<'a> FuncEmitCtx<'a> {
                 ptr,
                 align,
                 atomic,
+                atomic_sem,
             } => {
                 self.val_types.insert(*result, ty.clone());
                 let p = self.resolve_lir_ptr(ptr)?;
-                let v = self.emit_load(&p, ty, *align, ptr.align_mul, *atomic)?;
+                let v = self.emit_load(&p, ty, *align, ptr.align_mul, *atomic, *atomic_sem)?;
                 self.val_map.insert(*result, v);
                 if matches!(
                     ty,
@@ -963,11 +978,12 @@ impl<'a> FuncEmitCtx<'a> {
                 val,
                 align,
                 atomic,
+                atomic_sem,
             } => {
                 let p = self.resolve_lir_ptr(ptr)?;
                 let vty = self.type_of_val(*val);
                 let v = self.eval_val(*val)?;
-                self.emit_store(&p, &vty, v, *align, ptr.align_mul, *atomic)
+                self.emit_store(&p, &vty, v, *align, ptr.align_mul, *atomic, *atomic_sem)
             }
             LirInst::AtomicRmw {
                 result,
@@ -975,11 +991,12 @@ impl<'a> FuncEmitCtx<'a> {
                 op,
                 ptr,
                 val,
+                sem,
             } => {
                 self.val_types.insert(*result, ty.clone());
                 let p = self.resolve_lir_ptr(ptr)?;
                 let v = self.eval_val(*val)?;
-                let old = self.emit_atomic_rmw(&p, ty, *op, v)?;
+                let old = self.emit_atomic_rmw(&p, ty, *op, v, *sem)?;
                 self.val_map.insert(*result, old);
                 Ok(())
             }
@@ -989,6 +1006,8 @@ impl<'a> FuncEmitCtx<'a> {
                 ptr,
                 expected_ptr,
                 desired,
+                succ_sem,
+                fail_sem,
             } => {
                 self.val_types.insert(
                     *result,
@@ -1000,7 +1019,7 @@ impl<'a> FuncEmitCtx<'a> {
                 let p = self.resolve_lir_ptr(ptr)?;
                 let ep = self.resolve_lir_ptr(expected_ptr)?;
                 let des = self.eval_val(*desired)?;
-                let rc = self.emit_atomic_cas(&p, &ep, ty, des)?;
+                let rc = self.emit_atomic_cas(&p, &ep, ty, des, *succ_sem, *fail_sem)?;
                 self.val_map.insert(*result, rc);
                 Ok(())
             }
@@ -1237,7 +1256,7 @@ impl<'a> FuncEmitCtx<'a> {
                     PhiSlot::PushSsboPtr {
                         var_id,
                         read_only,
-                        elem_kind,
+                        kind,
                         v_off,
                     } => {
                         let ty_u64 = self.b.ty_u64();
@@ -1248,7 +1267,7 @@ impl<'a> FuncEmitCtx<'a> {
                             SpvPtrVal::PushSsbo {
                                 var_id,
                                 read_only,
-                                elem_kind,
+                                kind,
                                 offset,
                             },
                         );
