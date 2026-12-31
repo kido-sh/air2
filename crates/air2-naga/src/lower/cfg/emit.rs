@@ -76,6 +76,77 @@ impl<'a> LowerCtx<'a> {
                     default_body,
                 } => {
                     let cond_ty = self.air.resolve_value(self.func, *cond_val)?.ty;
+                    if matches!(self.air.get_type(cond_ty)?, AirType::Int(64)) {
+                        let sel64 = self.eval_switch_selector_i64(*cond_val, out)?;
+                        if let Some(const_sel) = self.try_eval_const_switch_selector_i64(sel64) {
+                            let mut matched: Option<&[StructuredNode]> = None;
+                            for (vals, body_nodes) in cases {
+                                if vals.contains(&const_sel) {
+                                    matched = Some(body_nodes.as_slice());
+                                    break;
+                                }
+                            }
+                            let chosen = matched.unwrap_or(default_body.as_slice());
+                            self.emit_nodes(chosen, out)?;
+                            continue;
+                        }
+                        self.const_spill_vals.clear();
+                        let mut seen_u64: BTreeSet<u64> = BTreeSet::new();
+                        let mut arm_vals: Vec<Vec<u64>> = Vec::new();
+                        let mut arm_bodies: Vec<&[StructuredNode]> = Vec::new();
+                        for (vals, body_nodes) in cases {
+                            let dedup_vals: Vec<u64> = vals
+                                .iter()
+                                .copied()
+                                .filter(|v| seen_u64.insert(*v))
+                                .collect();
+                            if dedup_vals.is_empty() {
+                                continue;
+                            }
+                            arm_vals.push(dedup_vals);
+                            arm_bodies.push(body_nodes.as_slice());
+                        }
+                        if arm_vals.is_empty() {
+                            self.push_scope();
+                            self.emit_nodes(default_body, out)?;
+                            self.pop_scope();
+                            self.const_spill_vals.clear();
+                            continue;
+                        }
+                        let selector = self.emit_i64_switch_arm_selector(sel64, &arm_vals, out)?;
+                        let mut naga_cases = Vec::with_capacity(arm_bodies.len() + 1);
+                        for (idx, body_nodes) in arm_bodies.iter().enumerate() {
+                            let mut cblk = naga::Block::new();
+                            self.const_spill_vals.clear();
+                            self.push_scope();
+                            self.emit_nodes(body_nodes, &mut cblk)?;
+                            self.pop_scope();
+                            naga_cases.push(naga::SwitchCase {
+                                value: naga::SwitchValue::U32(idx as u32),
+                                body: cblk,
+                                fall_through: false,
+                            });
+                        }
+                        let mut dblk = naga::Block::new();
+                        self.const_spill_vals.clear();
+                        self.push_scope();
+                        self.emit_nodes(default_body, &mut dblk)?;
+                        self.pop_scope();
+                        self.const_spill_vals.clear();
+                        naga_cases.push(naga::SwitchCase {
+                            value: naga::SwitchValue::Default,
+                            body: dblk,
+                            fall_through: false,
+                        });
+                        out.push(
+                            naga::Statement::Switch {
+                                selector,
+                                cases: naga_cases,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                        continue;
+                    }
                     let raw_sel = self.eval_value(*cond_val, out)?;
                     let selector = self.normalize_switch_selector(raw_sel, cond_ty, out)?;
                     let case_mask = self.switch_case_mask(cond_ty);
@@ -315,71 +386,150 @@ impl<'a> LowerCtx<'a> {
                     cases: sw_cases,
                 }) => {
                     let cond_ty = self.air.resolve_value(self.func, *cond)?.ty;
-                    let raw_sel = self.eval_value(*cond, &mut cblk)?;
-                    let sel = self.normalize_switch_selector(raw_sel, cond_ty, &mut cblk)?;
-                    let case_mask = self.switch_case_mask(cond_ty);
-                    let mut target_vals: BTreeMap<BlockId, Vec<u32>> = BTreeMap::new();
-                    let mut seen = BTreeSet::new();
-                    for &(val, dst) in sw_cases {
-                        let masked = (val as u32) & case_mask;
-                        if seen.insert(masked) {
-                            target_vals.entry(dst).or_default().push(masked);
+                    if matches!(self.air.get_type(cond_ty)?, AirType::Int(64)) {
+                        let sel64 = self.eval_switch_selector_i64(*cond, &mut cblk)?;
+                        let mut target_vals: BTreeMap<BlockId, Vec<u64>> = BTreeMap::new();
+                        let mut seen = BTreeSet::new();
+                        for &(val, dst) in sw_cases {
+                            if seen.insert(val) && dst != *default_dest {
+                                target_vals.entry(dst).or_default().push(val);
+                            }
                         }
-                    }
-                    let mut ncases = Vec::new();
-                    for (dst, vals) in target_vals {
-                        if dst == *default_dest || vals.is_empty() {
-                            continue;
-                        }
-                        for &v in &vals[..vals.len() - 1] {
+                        if target_vals.is_empty() {
+                            self.emit_phi_edge(bi, *default_dest, &mut cblk)?;
+                            let dv = self.add_pre_emit(naga::Expression::Literal(
+                                naga::Literal::U32(*default_dest as u32),
+                            ));
+                            cblk.push(
+                                naga::Statement::Store {
+                                    pointer: pc_ptr,
+                                    value: dv,
+                                },
+                                naga::Span::UNDEFINED,
+                            );
+                        } else {
+                            let mut arm_dsts = Vec::with_capacity(target_vals.len());
+                            let mut arm_vals = Vec::with_capacity(target_vals.len());
+                            for (dst, vals) in target_vals {
+                                if !vals.is_empty() {
+                                    arm_dsts.push(dst);
+                                    arm_vals.push(vals);
+                                }
+                            }
+                            let sel =
+                                self.emit_i64_switch_arm_selector(sel64, &arm_vals, &mut cblk)?;
+                            let mut ncases = Vec::with_capacity(arm_dsts.len() + 1);
+                            for (idx, dst) in arm_dsts.into_iter().enumerate() {
+                                let mut arm = naga::Block::new();
+                                self.emit_phi_edge(bi, dst, &mut arm)?;
+                                let nv = self.add_pre_emit(naga::Expression::Literal(
+                                    naga::Literal::U32(dst as u32),
+                                ));
+                                arm.push(
+                                    naga::Statement::Store {
+                                        pointer: pc_ptr,
+                                        value: nv,
+                                    },
+                                    naga::Span::UNDEFINED,
+                                );
+                                ncases.push(naga::SwitchCase {
+                                    value: naga::SwitchValue::U32(idx as u32),
+                                    body: arm,
+                                    fall_through: false,
+                                });
+                            }
+                            let mut darm = naga::Block::new();
+                            self.emit_phi_edge(bi, *default_dest, &mut darm)?;
+                            let dv = self.add_pre_emit(naga::Expression::Literal(
+                                naga::Literal::U32(*default_dest as u32),
+                            ));
+                            darm.push(
+                                naga::Statement::Store {
+                                    pointer: pc_ptr,
+                                    value: dv,
+                                },
+                                naga::Span::UNDEFINED,
+                            );
                             ncases.push(naga::SwitchCase {
-                                value: naga::SwitchValue::U32(v),
-                                body: naga::Block::new(),
-                                fall_through: true,
+                                value: naga::SwitchValue::Default,
+                                body: darm,
+                                fall_through: false,
+                            });
+                            cblk.push(
+                                naga::Statement::Switch {
+                                    selector: sel,
+                                    cases: ncases,
+                                },
+                                naga::Span::UNDEFINED,
+                            );
+                        }
+                    } else {
+                        let raw_sel = self.eval_value(*cond, &mut cblk)?;
+                        let sel = self.normalize_switch_selector(raw_sel, cond_ty, &mut cblk)?;
+                        let case_mask = self.switch_case_mask(cond_ty);
+                        let mut target_vals: BTreeMap<BlockId, Vec<u32>> = BTreeMap::new();
+                        let mut seen = BTreeSet::new();
+                        for &(val, dst) in sw_cases {
+                            let masked = (val as u32) & case_mask;
+                            if seen.insert(masked) {
+                                target_vals.entry(dst).or_default().push(masked);
+                            }
+                        }
+                        let mut ncases = Vec::new();
+                        for (dst, vals) in target_vals {
+                            if dst == *default_dest || vals.is_empty() {
+                                continue;
+                            }
+                            for &v in &vals[..vals.len() - 1] {
+                                ncases.push(naga::SwitchCase {
+                                    value: naga::SwitchValue::U32(v),
+                                    body: naga::Block::new(),
+                                    fall_through: true,
+                                });
+                            }
+                            let mut arm = naga::Block::new();
+                            self.emit_phi_edge(bi, dst, &mut arm)?;
+                            let nv = self.add_pre_emit(naga::Expression::Literal(
+                                naga::Literal::U32(dst as u32),
+                            ));
+                            arm.push(
+                                naga::Statement::Store {
+                                    pointer: pc_ptr,
+                                    value: nv,
+                                },
+                                naga::Span::UNDEFINED,
+                            );
+                            ncases.push(naga::SwitchCase {
+                                value: naga::SwitchValue::U32(vals[vals.len() - 1]),
+                                body: arm,
+                                fall_through: false,
                             });
                         }
-                        let mut arm = naga::Block::new();
-                        self.emit_phi_edge(bi, dst, &mut arm)?;
-                        let nv = self.add_pre_emit(naga::Expression::Literal(
-                            naga::Literal::U32(dst as u32),
+                        let mut darm = naga::Block::new();
+                        self.emit_phi_edge(bi, *default_dest, &mut darm)?;
+                        let dv = self.add_pre_emit(naga::Expression::Literal(
+                            naga::Literal::U32(*default_dest as u32),
                         ));
-                        arm.push(
+                        darm.push(
                             naga::Statement::Store {
                                 pointer: pc_ptr,
-                                value: nv,
+                                value: dv,
                             },
                             naga::Span::UNDEFINED,
                         );
                         ncases.push(naga::SwitchCase {
-                            value: naga::SwitchValue::U32(vals[vals.len() - 1]),
-                            body: arm,
+                            value: naga::SwitchValue::Default,
+                            body: darm,
                             fall_through: false,
                         });
+                        cblk.push(
+                            naga::Statement::Switch {
+                                selector: sel,
+                                cases: ncases,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
                     }
-                    let mut darm = naga::Block::new();
-                    self.emit_phi_edge(bi, *default_dest, &mut darm)?;
-                    let dv = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
-                        *default_dest as u32,
-                    )));
-                    darm.push(
-                        naga::Statement::Store {
-                            pointer: pc_ptr,
-                            value: dv,
-                        },
-                        naga::Span::UNDEFINED,
-                    );
-                    ncases.push(naga::SwitchCase {
-                        value: naga::SwitchValue::Default,
-                        body: darm,
-                        fall_through: false,
-                    });
-                    cblk.push(
-                        naga::Statement::Switch {
-                            selector: sel,
-                            cases: ncases,
-                        },
-                        naga::Span::UNDEFINED,
-                    );
                 }
                 Some(AirInst::Ret { val }) => {
                     if let Some(rp) = ret_ptr {

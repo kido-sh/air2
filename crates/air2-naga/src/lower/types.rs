@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
 use air2_core::air_ir::{
-    AirConst, AirType, AirValueKind, CastOp, FunctionConstantValue, TypeId, ValueId,
+    AirConst, AirType, AirValueKind, CastOp, CmpPred, FunctionConstantValue, TypeId, ValueId,
 };
 use air2_core::error::AirError;
 
@@ -17,6 +17,15 @@ use super::{
     F32_EXP_ALL1, F32_EXP_BIAS, F32_EXP_MASK, F32_EXP_SHIFT, MAX_ARRAY_LEN, MAX_NAGA_EXPRS,
     MAX_RECURSION_DEPTH, MAX_UNROLLED_AGG_ELEMS,
 };
+
+#[derive(Clone, Copy)]
+pub(super) enum SwitchSelector64 {
+    Native(naga::Handle<naga::Expression>),
+    Split {
+        lo: naga::Handle<naga::Expression>,
+        hi: naga::Handle<naga::Expression>,
+    },
+}
 
 impl<'a> LowerCtx<'a> {
     // -----------------------------------------------------------------------
@@ -207,6 +216,22 @@ impl<'a> LowerCtx<'a> {
         // Default zero value for unspecified function constant.
         let nty = self.lower_value_type(load_ty)?;
         Ok(self.add_pre_emit(naga::Expression::ZeroValue(nty)))
+    }
+
+    pub(super) fn eval_func_const_i64_hi(&mut self, spec_id: u32) -> naga::Handle<naga::Expression> {
+        let hi_bits = match self.options.function_constants.get(&spec_id) {
+            Some(&FunctionConstantValue::U64(u)) => (u >> 32) as u32,
+            Some(&FunctionConstantValue::I64(i)) => ((i as u64) >> 32) as u32,
+            Some(&FunctionConstantValue::I32(i)) => {
+                if i < 0 {
+                    u32::MAX
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(hi_bits)))
     }
 
     pub(super) fn naga_type_scalar_shape(
@@ -1364,11 +1389,137 @@ impl<'a> LowerCtx<'a> {
                     reject: zero,
                 },
             ))
-        } else if self.use_native_i64() && matches!(self.air.get_type(cond_ty)?, AirType::Int(64)) {
-            Ok(self.narrow_expr_to_u32(raw, out))
+        } else if matches!(self.air.get_type(cond_ty)?, AirType::Int(64)) {
+            Err(AirError::Lower(
+                "64-bit switch selector must use full-width 64-bit lowering".to_string(),
+            ))
         } else {
             self.mask_narrow_uint(raw, cond_ty, out)
         }
+    }
+
+    pub(super) fn eval_switch_selector_i64(
+        &mut self,
+        cond_val: ValueId,
+        out: &mut naga::Block,
+    ) -> Result<SwitchSelector64, AirError> {
+        if self.use_native_i64() {
+            let raw = self.eval_value(cond_val, out)?;
+            let sel = if matches!(self.expr_scalar_shape(raw, 0), Some((None, naga::Scalar::I64))) {
+                self.bitcast_kind(raw, naga::ScalarKind::Uint, out)
+            } else {
+                raw
+            };
+            Ok(SwitchSelector64::Native(sel))
+        } else {
+            let raw_lo = self.eval_value(cond_val, out)?;
+            let lo = if matches!(
+                self.expr_scalar_shape(raw_lo, 0),
+                Some((None, naga::Scalar::I32))
+            ) {
+                self.bitcast_kind(raw_lo, naga::ScalarKind::Uint, out)
+            } else {
+                raw_lo
+            };
+            let hi = match self.eval_i64_hi_opt(cond_val, out)? {
+                Some(h) => {
+                    if matches!(self.expr_scalar_shape(h, 0), Some((None, naga::Scalar::I32))) {
+                        self.bitcast_kind(h, naga::ScalarKind::Uint, out)
+                    } else {
+                        h
+                    }
+                }
+                None if self.is_i64_provably_zero_hi(cond_val) => {
+                    self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(0)))
+                }
+                None => {
+                    let ls = self.bitcast_kind(lo, naga::ScalarKind::Sint, out);
+                    self.emit_i32_sign_word(ls, out)
+                }
+            };
+            Ok(SwitchSelector64::Split { lo, hi })
+        }
+    }
+
+    pub(super) fn try_eval_const_switch_selector_i64(&self, sel: SwitchSelector64) -> Option<u64> {
+        match sel {
+            SwitchSelector64::Native(h) => self.try_eval_const_u64_expr(h),
+            SwitchSelector64::Split { lo, hi } => {
+                let clo = self.try_eval_const_u32_expr(lo)?;
+                let chi = self.try_eval_const_u32_expr(hi)?;
+                Some((u64::from(chi) << 32) | u64::from(clo))
+            }
+        }
+    }
+
+    pub(super) fn emit_switch_eq_i64(
+        &mut self,
+        sel: SwitchSelector64,
+        val: u64,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        match sel {
+            SwitchSelector64::Native(u64_expr) => {
+                self.used_capabilities |= naga::valid::Capabilities::SHADER_INT64;
+                let lit = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U64(val)));
+                Ok(self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::Equal,
+                        left: u64_expr,
+                        right: lit,
+                    },
+                ))
+            }
+            SwitchSelector64::Split { lo, hi } => {
+                let lit_lo = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                    val as u32,
+                )));
+                let lit_hi = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+                    (val >> 32) as u32,
+                )));
+                self.emit_i64_cmp(CmpPred::IEq, lo, hi, lit_lo, lit_hi, out)
+            }
+        }
+    }
+
+    pub(super) fn emit_i64_switch_arm_selector(
+        &mut self,
+        sel: SwitchSelector64,
+        arm_vals: &[Vec<u64>],
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, AirError> {
+        let mut arm_id = self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(
+            arm_vals.len() as u32,
+        )));
+        for (idx, vals) in arm_vals.iter().enumerate().rev() {
+            if vals.is_empty() {
+                continue;
+            }
+            let mut cond = self.emit_switch_eq_i64(sel, vals[0], out)?;
+            for &v in &vals[1..] {
+                let eq = self.emit_switch_eq_i64(sel, v, out)?;
+                cond = self.emit_expr(
+                    out,
+                    naga::Expression::Binary {
+                        op: naga::BinaryOperator::LogicalOr,
+                        left: cond,
+                        right: eq,
+                    },
+                );
+            }
+            let idx_lit =
+                self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(idx as u32)));
+            arm_id = self.emit_expr(
+                out,
+                naga::Expression::Select {
+                    condition: cond,
+                    accept: idx_lit,
+                    reject: arm_id,
+                },
+            );
+        }
+        Ok(arm_id)
     }
 
     pub(super) fn signed_naga_type_like(
@@ -1955,6 +2106,22 @@ impl<'a> LowerCtx<'a> {
                 if matches!(
                     self.module.types[ty].inner,
                     naga::TypeInner::Scalar(naga::Scalar::U32 | naga::Scalar::I32)
+                ) =>
+            {
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn try_eval_const_u64_expr(&self, h: naga::Handle<naga::Expression>) -> Option<u64> {
+        match self.naga_fn.expressions[h] {
+            naga::Expression::Literal(naga::Literal::U64(v)) => Some(v),
+            naga::Expression::Literal(naga::Literal::I64(v)) => Some(v as u64),
+            naga::Expression::ZeroValue(ty)
+                if matches!(
+                    self.module.types[ty].inner,
+                    naga::TypeInner::Scalar(naga::Scalar::U64 | naga::Scalar::I64)
                 ) =>
             {
                 Some(0)

@@ -162,6 +162,15 @@ where
                         i64_hi_consumers.insert(*rhs);
                     }
                 }
+                AirInst::Switch { cond, .. } => {
+                    if air
+                        .resolve_value(func, *cond)
+                        .ok()
+                        .is_some_and(|v| matches!(air.get_type(v.ty), Ok(AirType::Int(64))))
+                    {
+                        i64_hi_consumers.insert(*cond);
+                    }
+                }
                 AirInst::Call { callee, args, .. } => {
                     if let Some(cname) = callee_name(air, func, *callee) {
                         let is_intrinsic = !is_outlined_helper(*callee)

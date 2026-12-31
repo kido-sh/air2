@@ -578,11 +578,26 @@ fn lower_block_insts(
                 ..
             } => {
                 state.record_operand_const(func, *count, fn_consts)?;
+                let count_id = LirValId(*count as u32);
+                let cnt_u64 = match fn_consts.get(&count_id) {
+                    Some((_, LirConst::Int { value, .. })) => *value,
+                    Some((_, LirConst::Null)) => 0,
+                    _ => {
+                        return Err(AirError::Unsupported(
+                            "dynamic-size alloca is unsupported".to_string(),
+                        ));
+                    }
+                };
+                if cnt_u64 > u64::from(u32::MAX) {
+                    return Err(AirError::Unsupported(
+                        "alloca element count exceeds u32".to_string(),
+                    ));
+                }
                 LirInst::Alloca {
                     result: LirValId(*result as u32),
                     local: alloca_locals.get(result).copied().unwrap_or(LocalId(0)),
                     elem_ty: state.lower_type(*alloc_ty)?,
-                    count: LirValId(*count as u32),
+                    count: count_id,
                 }
             }
             AirInst::BinOp {

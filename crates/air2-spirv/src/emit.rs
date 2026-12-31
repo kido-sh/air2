@@ -27,11 +27,12 @@ use crate::root_block::{LoadedPushRoot, LoadedVaDir, RootPushBlock};
 use crate::spv::{
     push_inst, Id, SpvBuilder, BI_WORKGROUP_SIZE, DEC_BUILTIN, EXEC_MODEL_FRAGMENT,
     EXEC_MODEL_GLCOMPUTE, EXEC_MODEL_VERTEX, EXEC_MODE_EARLY_FRAGMENT_TESTS,
-    EXEC_MODE_ORIGIN_UPPER_LEFT, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_EXTRACT,
-    OP_COMPOSITE_INSERT, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_LOOP_MERGE, OP_RETURN,
-    OP_RETURN_VALUE, OP_SELECT, OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_UNREACHABLE,
-    OP_VECTOR_EXTRACT_DYNAMIC, OP_VECTOR_INSERT_DYNAMIC, OP_VECTOR_SHUFFLE, SC_PRIVATE,
-    SC_WORKGROUP,
+    EXEC_MODE_ORIGIN_UPPER_LEFT, OP_ACCESS_CHAIN, OP_BRANCH, OP_BRANCH_CONDITIONAL,
+    OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_COMPOSITE_INSERT, OP_FUNCTION,
+    OP_FUNCTION_END, OP_LABEL, OP_LOAD, OP_LOOP_MERGE, OP_RETURN, OP_RETURN_VALUE, OP_SELECT,
+    OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_UNREACHABLE, OP_U_LESS_THAN, OP_VARIABLE,
+    OP_VECTOR_EXTRACT_DYNAMIC, OP_VECTOR_INSERT_DYNAMIC, OP_VECTOR_SHUFFLE, SC_FUNCTION,
+    SC_PRIVATE, SC_WORKGROUP,
 };
 use crate::textures::{declare_textures_and_samplers, DeclaredSampler, DeclaredTexture};
 
@@ -1117,17 +1118,79 @@ impl<'a> FuncEmitCtx<'a> {
                 self.val_types.insert(*result, ty.clone());
                 let spv_ty = self.lower_type(ty)?;
                 let vv = self.eval_val(*vec)?;
-                let res = self.b.alloc_id();
-                if let Some(ci) = self.const_u32_val(*index) {
-                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[spv_ty, res, vv, ci]);
-                } else {
+                let vec_ty = self.type_of_val(*vec);
+                let vec_len = match &vec_ty {
+                    LirType::Vec { len, .. } => u32::from(*len),
+                    _ => 0,
+                };
+                let is_spv_vector = (2..=4).contains(&vec_len);
+                let res = if let Some(ci) = self.const_u32_val(*index) {
+                    if vec_len == 0 {
+                        return Err(AirError::Unsupported(
+                            "ExtractElement on non-vector operand".to_string(),
+                        ));
+                    }
+                    if ci < vec_len {
+                        let out = self.b.alloc_id();
+                        push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[spv_ty, out, vv, ci]);
+                        out
+                    } else {
+                        self.b.const_null(spv_ty)
+                    }
+                } else if is_spv_vector {
                     let iv = self.eval_val(*index)?;
+                    let out = self.b.alloc_id();
                     push_inst(
                         &mut self.body,
                         OP_VECTOR_EXTRACT_DYNAMIC,
-                        &[spv_ty, res, vv, iv],
+                        &[spv_ty, out, vv, iv],
                     );
-                }
+                    out
+                } else if vec_len == 1 {
+                    let out = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[spv_ty, out, vv, 0]);
+                    out
+                } else if vec_len > 4 {
+                    // Wide vectors (> 4 lanes) are lowered as OpTypeArray, so dynamic lane
+                    // extraction must go through a function-local array and OpAccessChain.
+                    let arr_spv_ty = self.lower_type(&vec_ty)?;
+                    let ptr_arr = self.b.ty_ptr(SC_FUNCTION, arr_spv_ty);
+                    let ptr_elem = self.b.ty_ptr(SC_FUNCTION, spv_ty);
+                    let tmp_var = self.b.alloc_id();
+                    push_inst(&mut self.vars, OP_VARIABLE, &[ptr_arr, tmp_var, SC_FUNCTION]);
+                    push_inst(&mut self.body, OP_STORE, &[tmp_var, vv]);
+                    let iv_raw = self.eval_val(*index)?;
+                    let iv_u32 = self.coerce_int_to_u32(iv_raw, *index)?;
+                    let ty_bool = self.b.ty_bool();
+                    let ty_u32 = self.b.ty_u32();
+                    let c_len = self.b.const_u32(vec_len);
+                    let c_zero = self.b.const_u32(0);
+                    let in_bounds = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_U_LESS_THAN,
+                        &[ty_bool, in_bounds, iv_u32, c_len],
+                    );
+                    let clamped_idx = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_SELECT,
+                        &[ty_u32, clamped_idx, in_bounds, iv_u32, c_zero],
+                    );
+                    let elem_ptr = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_elem, elem_ptr, tmp_var, clamped_idx],
+                    );
+                    let out = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_LOAD, &[spv_ty, out, elem_ptr]);
+                    out
+                } else {
+                    return Err(AirError::Unsupported(
+                        "ExtractElement on empty or non-vector operand".to_string(),
+                    ));
+                };
                 self.val_map.insert(*result, res);
                 Ok(())
             }
@@ -1142,21 +1205,94 @@ impl<'a> FuncEmitCtx<'a> {
                 let spv_ty = self.lower_type(ty)?;
                 let vv = self.eval_val(*vec)?;
                 let ev = self.eval_val(*elem)?;
-                let res = self.b.alloc_id();
-                if let Some(ci) = self.const_u32_val(*index) {
-                    push_inst(
-                        &mut self.body,
-                        OP_COMPOSITE_INSERT,
-                        &[spv_ty, res, ev, vv, ci],
-                    );
-                } else {
+                let (elem_ty, vec_len) = match ty {
+                    LirType::Vec { elem, len } => (elem.as_ref().clone(), u32::from(*len)),
+                    _ => {
+                        return Err(AirError::Unsupported(
+                            "InsertElement on non-vector type".to_string(),
+                        ));
+                    }
+                };
+                let is_spv_vector = (2..=4).contains(&vec_len);
+                let res = if let Some(ci) = self.const_u32_val(*index) {
+                    if vec_len == 0 {
+                        return Err(AirError::Unsupported(
+                            "InsertElement on zero-length vector".to_string(),
+                        ));
+                    }
+                    if ci < vec_len {
+                        let out = self.b.alloc_id();
+                        push_inst(
+                            &mut self.body,
+                            OP_COMPOSITE_INSERT,
+                            &[spv_ty, out, ev, vv, ci],
+                        );
+                        out
+                    } else {
+                        vv
+                    }
+                } else if is_spv_vector {
                     let iv = self.eval_val(*index)?;
+                    let out = self.b.alloc_id();
                     push_inst(
                         &mut self.body,
                         OP_VECTOR_INSERT_DYNAMIC,
-                        &[spv_ty, res, vv, ev, iv],
+                        &[spv_ty, out, vv, ev, iv],
                     );
-                }
+                    out
+                } else if vec_len == 1 {
+                    let out = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_COMPOSITE_INSERT,
+                        &[spv_ty, out, ev, vv, 0],
+                    );
+                    out
+                } else if vec_len > 4 {
+                    // Wide vectors (> 4 lanes) are lowered as OpTypeArray, so dynamic lane
+                    // insertion must store into a function-local array via OpAccessChain.
+                    let elem_spv_ty = self.lower_type(&elem_ty)?;
+                    let ptr_arr = self.b.ty_ptr(SC_FUNCTION, spv_ty);
+                    let ptr_elem = self.b.ty_ptr(SC_FUNCTION, elem_spv_ty);
+                    let tmp_var = self.b.alloc_id();
+                    push_inst(&mut self.vars, OP_VARIABLE, &[ptr_arr, tmp_var, SC_FUNCTION]);
+                    push_inst(&mut self.body, OP_STORE, &[tmp_var, vv]);
+                    let iv_raw = self.eval_val(*index)?;
+                    let iv_u32 = self.coerce_int_to_u32(iv_raw, *index)?;
+                    let ty_bool = self.b.ty_bool();
+                    let c_len = self.b.const_u32(vec_len);
+                    let in_bounds = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_U_LESS_THAN,
+                        &[ty_bool, in_bounds, iv_u32, c_len],
+                    );
+                    let lbl_then = self.b.alloc_id();
+                    let lbl_merge = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_SELECTION_MERGE, &[lbl_merge, 0]);
+                    push_inst(
+                        &mut self.body,
+                        OP_BRANCH_CONDITIONAL,
+                        &[in_bounds, lbl_then, lbl_merge],
+                    );
+                    push_inst(&mut self.body, OP_LABEL, &[lbl_then]);
+                    let elem_ptr = self.b.alloc_id();
+                    push_inst(
+                        &mut self.body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_elem, elem_ptr, tmp_var, iv_u32],
+                    );
+                    push_inst(&mut self.body, OP_STORE, &[elem_ptr, ev]);
+                    push_inst(&mut self.body, OP_BRANCH, &[lbl_merge]);
+                    push_inst(&mut self.body, OP_LABEL, &[lbl_merge]);
+                    let out = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_LOAD, &[spv_ty, out, tmp_var]);
+                    out
+                } else {
+                    return Err(AirError::Unsupported(
+                        "InsertElement on zero-length vector".to_string(),
+                    ));
+                };
                 self.val_map.insert(*result, res);
                 Ok(())
             }
@@ -1171,15 +1307,61 @@ impl<'a> FuncEmitCtx<'a> {
                 let spv_ty = self.lower_type(ty)?;
                 let a = self.eval_val(*v1)?;
                 let b_val = self.eval_val(*v2)?;
-                let res_len = match ty {
-                    LirType::Vec { len, .. } => *len as usize,
-                    _ => 1,
+                let (elem_ty, res_len) = match ty {
+                    LirType::Vec { elem, len } => (elem.as_ref().clone(), *len as usize),
+                    _ => (ty.clone(), 1),
+                };
+                let v1_len = match self.type_of_val(*v1) {
+                    LirType::Vec { len, .. } => len as usize,
+                    _ => 0,
+                };
+                let v2_len = match self.type_of_val(*v2) {
+                    LirType::Vec { len, .. } => len as usize,
+                    _ => 0,
                 };
                 let lanes = self.extract_shuffle_mask(*mask, res_len)?;
                 let res = self.b.alloc_id();
-                let mut ops = vec![spv_ty, res, a, b_val];
-                ops.extend(lanes);
-                push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &ops);
+                if (2..=4).contains(&res_len)
+                    && (2..=4).contains(&v1_len)
+                    && (2..=4).contains(&v2_len)
+                {
+                    let mut ops = vec![spv_ty, res, a, b_val];
+                    ops.extend(lanes);
+                    push_inst(&mut self.body, OP_VECTOR_SHUFFLE, &ops);
+                } else {
+                    let elem_spv_ty = self.lower_type(&elem_ty)?;
+                    let mut elems = Vec::with_capacity(res_len);
+                    for &lane in lanes.iter().take(res_len) {
+                        let idx = lane as usize;
+                        if lane == 0xFFFF_FFFF {
+                            elems.push(self.b.const_null(elem_spv_ty));
+                        } else if idx < v1_len {
+                            let e = self.b.alloc_id();
+                            push_inst(
+                                &mut self.body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[elem_spv_ty, e, a, lane],
+                            );
+                            elems.push(e);
+                        } else if idx - v1_len < v2_len {
+                            let e = self.b.alloc_id();
+                            push_inst(
+                                &mut self.body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[elem_spv_ty, e, b_val, (idx - v1_len) as u32],
+                            );
+                            elems.push(e);
+                        } else {
+                            elems.push(self.b.const_null(elem_spv_ty));
+                        }
+                    }
+                    while elems.len() < res_len {
+                        elems.push(self.b.const_null(elem_spv_ty));
+                    }
+                    let mut ops = vec![spv_ty, res];
+                    ops.extend(elems);
+                    push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &ops);
+                }
                 self.val_map.insert(*result, res);
                 Ok(())
             }

@@ -3986,3 +3986,399 @@ fn unused_subgroup_builtins_do_not_require_subgroup_capabilities_in_spirv_bda() 
         "unused subgroup params must not emit GroupNonUniform capability"
     );
 }
+
+#[test]
+fn spirv_bda_rejects_dynamic_size_alloca_and_masks_binding_slot_31() {
+    use air2_core::error::AirError;
+    use air2_lower::LocalId;
+
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let dyn_alloca = make_minimal_compute_prog(
+        "dyn_alloca_spv",
+        Vec::new(),
+        air2_lower::LirGraphicsMeta::default(),
+        vec![LirParam {
+            value: LirValId(1),
+            ty: u32_ty.clone(),
+            kind: LirParamKind::Builtin(AirBuiltin::LocalInvocationIndex),
+        }],
+        BTreeMap::new(),
+        vec![
+            LirInst::Alloca {
+                result: LirValId(2),
+                local: LocalId(0),
+                elem_ty: u32_ty,
+                count: LirValId(1),
+            },
+            LirInst::Return { val: None },
+        ],
+    );
+    let err = emit_spirv_bda(&dyn_alloca, &caps, &opts)
+        .expect_err("SPIR-V BDA must reject runtime-sized alloca fail-closed");
+    assert!(
+        matches!(err, AirError::Unsupported(_)),
+        "expected AirError::Unsupported, got {err:?}"
+    );
+
+    let slot31_prog = make_minimal_compute_prog(
+        "slot31_mask_check",
+        vec![
+            LirBinding {
+                root: RootId(0),
+                group: 0,
+                binding: 0,
+                space: PtrSpace::Device,
+                read_only: false,
+                atomic: false,
+                elem_kind: StorageElemKind::U32,
+                immediate_bytes: None,
+                push_ssbo_eligible: false,
+                push_ssbo_kind: PushSsboKind::U32,
+            },
+            LirBinding {
+                root: RootId(1),
+                group: 0,
+                binding: 31,
+                space: PtrSpace::Device,
+                read_only: true,
+                atomic: false,
+                elem_kind: StorageElemKind::U32,
+                immediate_bytes: None,
+                push_ssbo_eligible: false,
+                push_ssbo_kind: PushSsboKind::U32,
+            },
+        ],
+        air2_lower::LirGraphicsMeta::default(),
+        Vec::new(),
+        BTreeMap::new(),
+        vec![LirInst::Return { val: None }],
+    );
+    let out = emit_spirv_bda(&slot31_prog, &caps, &opts).expect("emit slot31 check");
+    check_spv_valid(&out.words, "slot31_mask_check");
+    assert_eq!(out.binding_mask, 1u32 << 0);
+    assert_eq!(out.binding_mask & (1u32 << 31), 0);
+    assert_eq!(out.readonly_mask & (1u32 << 31), 0);
+}
+
+#[test]
+fn spirv_bda_wide_vector_dynamic_extract_insert_and_shuffle_validate() {
+    use std::sync::Arc;
+
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    let i32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let v8_ty = LirType::Vec {
+        elem: Arc::new(i32_ty.clone()),
+        len: 8,
+    };
+    let mut consts = BTreeMap::new();
+    consts.insert(
+        LirValId(10),
+        (i32_ty.clone(), LirConst::Int { bits: 32, value: 7 }),
+    );
+    consts.insert(
+        LirValId(11),
+        (
+            i32_ty.clone(),
+            LirConst::Int {
+                bits: 32,
+                value: 99,
+            },
+        ),
+    );
+    consts.insert(
+        LirValId(12),
+        (
+            v8_ty.clone(),
+            LirConst::Aggregate(vec![
+                LirConst::Int { bits: 32, value: 7 },
+                LirConst::Int { bits: 32, value: 6 },
+                LirConst::Int { bits: 32, value: 5 },
+                LirConst::Int { bits: 32, value: 4 },
+                LirConst::Int { bits: 32, value: 3 },
+                LirConst::Int { bits: 32, value: 2 },
+                LirConst::Int { bits: 32, value: 1 },
+                LirConst::Int { bits: 32, value: 0 },
+            ]),
+        ),
+    );
+
+    let (bindings, mut params) = default_test_dev_bindings();
+    params.push(LirParam {
+        value: LirValId(3),
+        ty: i32_ty.clone(),
+        kind: LirParamKind::Builtin(AirBuiltin::LocalInvocationIndex),
+    });
+    let prog = make_minimal_compute_prog(
+        "wide_vec_dyn_index",
+        bindings,
+        air2_lower::LirGraphicsMeta::default(),
+        params,
+        consts,
+        vec![
+            LirInst::Load {
+                result: LirValId(20),
+                ty: v8_ty.clone(),
+                ptr: LirPtr {
+                    val: LirValId(1),
+                    space: PtrSpace::Device,
+                    root: PtrRoot::Arg(RootId(0)),
+                    const_offset: Some(0),
+                    align_mul: 4,
+                    align_off: 0,
+                    access: PtrAccess::ReadOnly,
+                },
+                align: 4,
+                atomic: false,
+                atomic_sem: LirAtomicSem::RELAXED,
+            },
+            LirInst::BinOp {
+                result: LirValId(21),
+                ty: i32_ty.clone(),
+                op: LirBinOp::And,
+                lhs: LirValId(3),
+                rhs: LirValId(10),
+            },
+            LirInst::InsertElement {
+                result: LirValId(22),
+                ty: v8_ty.clone(),
+                vec: LirValId(20),
+                elem: LirValId(11),
+                index: LirValId(21),
+            },
+            LirInst::ShuffleVector {
+                result: LirValId(23),
+                ty: v8_ty,
+                v1: LirValId(22),
+                v2: LirValId(20),
+                mask: LirValId(12),
+            },
+            LirInst::ExtractElement {
+                result: LirValId(24),
+                ty: i32_ty,
+                vec: LirValId(23),
+                index: LirValId(21),
+            },
+            LirInst::Store {
+                ptr: LirPtr {
+                    val: LirValId(2),
+                    space: PtrSpace::Device,
+                    root: PtrRoot::Arg(RootId(1)),
+                    const_offset: Some(0),
+                    align_mul: 4,
+                    align_off: 0,
+                    access: PtrAccess::ReadWrite,
+                },
+                val: LirValId(24),
+                align: 4,
+                atomic: false,
+                atomic_sem: LirAtomicSem::RELAXED,
+            },
+            LirInst::Return { val: None },
+        ],
+    );
+    let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit wide vector dynamic ops");
+    check_spv_valid(&out.words, "wide_vec_dyn_index");
+    assert!(
+        !contains_opcode(&out.words, crate::spv::OP_VECTOR_EXTRACT_DYNAMIC),
+        "wide array-backed vectors must not emit OpVectorExtractDynamic"
+    );
+    assert!(
+        !contains_opcode(&out.words, crate::spv::OP_VECTOR_INSERT_DYNAMIC),
+        "wide array-backed vectors must not emit OpVectorInsertDynamic"
+    );
+    assert!(
+        !contains_opcode(&out.words, crate::spv::OP_VECTOR_SHUFFLE),
+        "wide array-backed vectors must not emit OpVectorShuffle"
+    );
+}
+
+#[test]
+fn spirv_bda_uint_rw_storage_image_and_1d_image_capabilities_validate() {
+    use std::sync::Arc;
+    use air2_core::graphics_ir::{TextureAccess, TextureDim, TextureSampleKind};
+    use air2_lower::{LirGraphicsMeta, LirTextureMeta};
+
+    let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    caps.has_storage_image_read_without_format = false;
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let uv2_ty = LirType::Vec {
+        elem: Arc::new(u32_ty.clone()),
+        len: 2,
+    };
+    let uv4_ty = LirType::Vec {
+        elem: Arc::new(u32_ty.clone()),
+        len: 4,
+    };
+    let mut consts = BTreeMap::new();
+    consts.insert(
+        LirValId(10),
+        (u32_ty.clone(), LirConst::Int { bits: 32, value: 0 }),
+    );
+    consts.insert(
+        LirValId(11),
+        (
+            uv2_ty,
+            LirConst::Aggregate(vec![
+                LirConst::Int { bits: 32, value: 0 },
+                LirConst::Int { bits: 32, value: 0 },
+            ]),
+        ),
+    );
+    consts.insert(
+        LirValId(12),
+        (
+            uv4_ty.clone(),
+            LirConst::Aggregate(vec![
+                LirConst::Int { bits: 32, value: 1 },
+                LirConst::Int { bits: 32, value: 2 },
+                LirConst::Int { bits: 32, value: 3 },
+                LirConst::Int { bits: 32, value: 4 },
+            ]),
+        ),
+    );
+
+    let gfx = LirGraphicsMeta {
+        textures: vec![
+            LirTextureMeta {
+                root: RootId(0),
+                group: 2,
+                binding: 32,
+                metal_slot: 0,
+                dim: TextureDim::D2,
+                sample_kind: TextureSampleKind::Uint,
+                access: TextureAccess::ReadWrite,
+                is_storage: true,
+                name: "tex_u32_rw".to_string(),
+            },
+            LirTextureMeta {
+                root: RootId(1),
+                group: 2,
+                binding: 33,
+                metal_slot: 1,
+                dim: TextureDim::D1,
+                sample_kind: TextureSampleKind::Uint,
+                access: TextureAccess::Write,
+                is_storage: true,
+                name: "tex_1d_w".to_string(),
+            },
+            LirTextureMeta {
+                root: RootId(2),
+                group: 2,
+                binding: 34,
+                metal_slot: 2,
+                dim: TextureDim::D1,
+                sample_kind: TextureSampleKind::Float,
+                access: TextureAccess::Sample,
+                is_storage: false,
+                name: "tex_1d_s".to_string(),
+            },
+        ],
+        ..Default::default()
+    };
+    let params = vec![
+        LirParam {
+            value: LirValId(1),
+            ty: LirType::Ptr {
+                space: PtrSpace::Device,
+            },
+            kind: LirParamKind::Binding(RootId(0)),
+        },
+        LirParam {
+            value: LirValId(2),
+            ty: LirType::Ptr {
+                space: PtrSpace::Device,
+            },
+            kind: LirParamKind::Binding(RootId(1)),
+        },
+        LirParam {
+            value: LirValId(3),
+            ty: LirType::Ptr {
+                space: PtrSpace::Device,
+            },
+            kind: LirParamKind::Binding(RootId(2)),
+        },
+    ];
+    let prog = make_minimal_compute_prog(
+        "uint_rw_and_1d_images",
+        Vec::new(),
+        gfx,
+        params,
+        consts,
+        vec![
+            LirInst::TexRead {
+                result: Some(LirValId(20)),
+                ty: uv4_ty,
+                tex: LirPtr {
+                    val: LirValId(1),
+                    space: PtrSpace::Device,
+                    root: PtrRoot::Arg(RootId(0)),
+                    const_offset: Some(0),
+                    align_mul: 4,
+                    align_off: 0,
+                    access: PtrAccess::ReadWrite,
+                },
+                coord: LirValId(11),
+                array_index: None,
+                lod: None,
+                sample: None,
+                is_depth: false,
+            },
+            LirInst::TexWrite {
+                tex: LirPtr {
+                    val: LirValId(2),
+                    space: PtrSpace::Device,
+                    root: PtrRoot::Arg(RootId(1)),
+                    const_offset: Some(0),
+                    align_mul: 4,
+                    align_off: 0,
+                    access: PtrAccess::ReadWrite,
+                },
+                coord: LirValId(10),
+                array_index: None,
+                val: LirValId(20),
+            },
+            LirInst::Return { val: None },
+        ],
+    );
+    let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit uint rw + 1d storage image");
+    check_spv_valid(&out.words, "uint_rw_and_1d_images");
+
+    assert_eq!(crate::spv::IMG_FMT_RGBA32UI, 30);
+    assert_eq!(crate::spv::CAP_SAMPLED_1D, 43);
+    assert_eq!(crate::spv::CAP_IMAGE_1D, 44);
+    assert!(contains_capability(&out.words, 43));
+    assert!(contains_capability(&out.words, 44));
+
+    let mut saw_rgba32ui = false;
+    let mut pos = 5usize;
+    while pos < out.words.len() {
+        let wc = (out.words[pos] >> 16) as usize;
+        let op = (out.words[pos] & 0xFFFF) as u16;
+        if op == crate::spv::OP_TYPE_IMAGE && wc >= 9 {
+            assert_ne!(
+                out.words[pos + 8],
+                14,
+                "OpTypeImage must never emit R16 (14) for uint storage image"
+            );
+            if out.words[pos + 8] == 30 {
+                saw_rgba32ui = true;
+            }
+        }
+        pos += wc.max(1);
+    }
+    assert!(saw_rgba32ui, "expected OpTypeImage with Rgba32ui (30)");
+}

@@ -1105,3 +1105,233 @@ fn lir_arc_sharing_allows_repeated_large_structs_while_budget_bounds_distinct_ty
         "distinct 7,937-node structs must trip module-wide LIR type node budget"
     );
 }
+
+#[test]
+fn dynamic_size_alloca_is_rejected_during_lir_lowering() {
+    let mut m = empty_air_module();
+    let ty_void = 0;
+    let ty_i32 = 1;
+    let ty_ptr_dev = 2;
+    let ty_ptr_local = 3;
+    let ty_fn = 4;
+    m.types = vec![
+        AirType::Void,
+        AirType::Int(32),
+        AirType::Pointer {
+            addr_space: 1,
+            pointee: Some(ty_i32),
+        },
+        AirType::Pointer {
+            addr_space: 0,
+            pointee: Some(ty_i32),
+        },
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_dev, ty_i32],
+            vararg: false,
+        },
+    ];
+    let c0 = 1;
+    let c1 = 2;
+    let c7 = 3;
+    m.module_values = vec![
+        AirValue {
+            ty: ty_fn,
+            kind: AirValueKind::Function(0),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(0)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(1)),
+        },
+        AirValue {
+            ty: ty_i32,
+            kind: AirValueKind::Const(AirConst::Int(7)),
+        },
+    ];
+    let base = m.module_values.len();
+    let a_out = base;
+    let a_n = base + 1;
+    let v_alloca = base + 2;
+    let v_gep = base + 3;
+    m.functions.push(AirFunction {
+        name: "dyn_alloca_kernel".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_dev, ty_i32],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue {
+                ty: ty_ptr_dev,
+                kind: AirValueKind::Arg(0),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Arg(1),
+            },
+            AirValue {
+                ty: ty_ptr_local,
+                kind: AirValueKind::Inst,
+            },
+            AirValue {
+                ty: ty_ptr_local,
+                kind: AirValueKind::Inst,
+            },
+        ],
+        blocks: vec![AirBasicBlock {
+            insts: vec![
+                AirInst::Alloca {
+                    result: v_alloca,
+                    ty: ty_ptr_local,
+                    alloc_ty: ty_i32,
+                    count: a_n,
+                },
+                AirInst::Gep {
+                    result: v_gep,
+                    ty: ty_ptr_local,
+                    source_elem_ty: Some(ty_i32),
+                    base: v_alloca,
+                    indices: vec![c1],
+                },
+                AirInst::Store {
+                    ptr: v_gep,
+                    val: c7,
+                    align: 4,
+                },
+                AirInst::Store {
+                    ptr: a_out,
+                    val: c7,
+                    align: 4,
+                },
+                AirInst::Ret { val: None },
+            ],
+        }],
+    });
+    let mut md = Vec::new();
+    let mut add_md = |node: AirMd| -> MdId {
+        let id = md.len();
+        md.push(node);
+        id
+    };
+    let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+    let m_0 = add_md(AirMd::Value {
+        ty: ty_i32,
+        val: c0,
+    });
+    let m_1 = add_md(AirMd::Value {
+        ty: ty_i32,
+        val: c1,
+    });
+    let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+    let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+    let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+    let m_as = add_md(AirMd::String("air.address_space".to_string()));
+    let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+    let empty = add_md(AirMd::Node(vec![]));
+    let a0 = add_md(AirMd::Node(vec![
+        Some(m_0),
+        Some(m_buf),
+        Some(m_loc),
+        Some(m_0),
+        Some(m_rw),
+        Some(m_as),
+        Some(m_1),
+    ]));
+    let a1 = add_md(AirMd::Node(vec![Some(m_1), Some(m_tid)]));
+    let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1)]));
+    let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+    m.metadata = md;
+    m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    let err = lower_air_to_lir(&m, "dyn_alloca_kernel", Some(ShaderStageKind::Compute), &opts)
+        .expect_err("runtime-sized alloca must be rejected fail-closed");
+    assert!(
+        matches!(err, AirError::Unsupported(_)),
+        "expected AirError::Unsupported for runtime-sized alloca, got {err:?}"
+    );
+}
+
+#[test]
+fn i64_switch_marks_loaded_selector_as_high_word_consumer() {
+    let mut m = empty_air_module();
+    let ty_void = 0;
+    let ty_i64 = 1;
+    let ty_ptr_dev = 2;
+    let ty_fn = 3;
+    m.types = vec![
+        AirType::Void,
+        AirType::Int(64),
+        AirType::Pointer {
+            addr_space: 1,
+            pointee: Some(ty_i64),
+        },
+        AirType::Function {
+            ret: ty_void,
+            params: vec![ty_ptr_dev],
+            vararg: false,
+        },
+    ];
+    m.module_values = vec![AirValue {
+        ty: ty_fn,
+        kind: AirValueKind::Function(0),
+    }];
+    let base = m.module_values.len();
+    let a_in = base;
+    let v_sel = base + 1;
+    m.functions.push(AirFunction {
+        name: "switch_i64_liveness".to_string(),
+        value_id: 0,
+        func_ty: ty_fn,
+        ret_ty: ty_void,
+        param_tys: vec![ty_ptr_dev],
+        is_proto: false,
+        section: String::new(),
+        strtab_range: None,
+        arg_value_base: base,
+        local_values: vec![
+            AirValue {
+                ty: ty_ptr_dev,
+                kind: AirValueKind::Arg(0),
+            },
+            AirValue {
+                ty: ty_i64,
+                kind: AirValueKind::Inst,
+            },
+        ],
+        blocks: vec![
+            AirBasicBlock {
+                insts: vec![
+                    AirInst::Load {
+                        result: v_sel,
+                        ty: ty_i64,
+                        ptr: a_in,
+                        align: 8,
+                    },
+                    AirInst::Switch {
+                        cond: v_sel,
+                        default_dest: 1,
+                        cases: vec![(0, 1), (1u64 << 32, 1)],
+                    },
+                ],
+            },
+            AirBasicBlock {
+                insts: vec![AirInst::Ret { val: None }],
+            },
+        ],
+    });
+    let helpers = BTreeMap::new();
+    let res = compute_i64_needs_hi(&m, &m.functions[0], &helpers, [], |_| false, false);
+    assert!(
+        res.needs_hi.contains(&v_sel),
+        "64-bit switch selector load must preserve upper 32-bit tracking"
+    );
+}

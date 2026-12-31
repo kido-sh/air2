@@ -506,6 +506,15 @@ impl<'a> LowerCtx<'a> {
                 }
                 if matches!(self.air.get_type(*ty)?, AirType::Pointer { .. }) {
                     self.emit_ptr_load(*result, pinfo, out)?;
+                } else if let PtrBase::FuncConst(spec_id) = pinfo.base {
+                    let val = self.eval_func_const(spec_id, *ty, out)?;
+                    if !self.use_native_i64() && matches!(self.air.get_type(*ty)?, AirType::Int(64))
+                    {
+                        let hi = self.eval_func_const_i64_hi(spec_id);
+                        self.bind_val_i64(*result, val, Some(hi), out);
+                    } else {
+                        self.bind_val(*result, val, out);
+                    }
                 } else if !self.use_native_i64()
                     && matches!(self.air.get_type(*ty)?, AirType::Int(64))
                     && self.i64_needs_hi.contains(result)

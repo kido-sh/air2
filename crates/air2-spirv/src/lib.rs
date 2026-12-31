@@ -132,7 +132,7 @@ impl LirEmitter for SpirvBdaEmitter {
         let mut binding_mask = 0u32;
         let mut readonly_mask = 0u32;
         for b in &module.bindings {
-            if b.binding < 32 {
+            if b.binding < 31 {
                 binding_mask |= 1u32 << b.binding;
                 if b.read_only {
                     readonly_mask |= 1u32 << b.binding;

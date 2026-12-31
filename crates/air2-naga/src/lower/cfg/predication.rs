@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use air2_core::air_ir::{AirBuiltin, AirInst, AirValueKind, BlockId, ValueId};
+use air2_core::air_ir::{AirBuiltin, AirInst, AirType, AirValueKind, BlockId, ValueId};
 use air2_core::cfg::StructuredNode;
 use air2_core::error::AirError;
 use air2_core::graphics_ir::ShaderArgKind;
@@ -741,6 +741,96 @@ impl<'a> LowerCtx<'a> {
                     default_body,
                 } => {
                     let cond_ty = self.air.resolve_value(self.func, *cond_val)?.ty;
+                    if matches!(self.air.get_type(cond_ty)?, AirType::Int(64)) {
+                        let sel64 = self.eval_switch_selector_i64(*cond_val, out)?;
+                        if let Some(const_sel) = self.try_eval_const_switch_selector_i64(sel64) {
+                            let mut matched: Option<&[StructuredNode]> = None;
+                            for (vals, body_nodes) in cases {
+                                if vals.contains(&const_sel) {
+                                    matched = Some(body_nodes.as_slice());
+                                    break;
+                                }
+                            }
+                            let chosen = matched.unwrap_or(default_body.as_slice());
+                            self.emit_nodes_predicated(
+                                chosen,
+                                pred,
+                                branch_blocks,
+                                in_pred_loop,
+                                out,
+                            )?;
+                            continue;
+                        }
+                        let mut seen_u64: BTreeSet<u64> = BTreeSet::new();
+                        let mut arm_vals: Vec<Vec<u64>> = Vec::new();
+                        let mut arm_bodies: Vec<&[StructuredNode]> = Vec::new();
+                        for (vals, body_nodes) in cases {
+                            let dedup_vals: Vec<u64> = vals
+                                .iter()
+                                .copied()
+                                .filter(|v| seen_u64.insert(*v))
+                                .collect();
+                            if dedup_vals.is_empty() {
+                                continue;
+                            }
+                            arm_vals.push(dedup_vals);
+                            arm_bodies.push(body_nodes.as_slice());
+                        }
+                        if arm_vals.is_empty() {
+                            self.push_scope();
+                            self.emit_nodes_predicated(
+                                default_body,
+                                pred,
+                                branch_blocks,
+                                in_pred_loop,
+                                out,
+                            )?;
+                            self.pop_scope();
+                            continue;
+                        }
+                        let selector = self.emit_i64_switch_arm_selector(sel64, &arm_vals, out)?;
+                        let mut naga_cases = Vec::with_capacity(arm_bodies.len() + 1);
+                        for (idx, body_nodes) in arm_bodies.iter().enumerate() {
+                            let mut cblk = naga::Block::new();
+                            self.push_scope();
+                            self.emit_nodes_predicated(
+                                body_nodes,
+                                pred,
+                                branch_blocks,
+                                in_pred_loop,
+                                &mut cblk,
+                            )?;
+                            self.pop_scope();
+                            naga_cases.push(naga::SwitchCase {
+                                value: naga::SwitchValue::U32(idx as u32),
+                                body: cblk,
+                                fall_through: false,
+                            });
+                        }
+                        let mut dblk = naga::Block::new();
+                        self.push_scope();
+                        self.emit_nodes_predicated(
+                            default_body,
+                            pred,
+                            branch_blocks,
+                            in_pred_loop,
+                            &mut dblk,
+                        )?;
+                        self.pop_scope();
+                        naga_cases.push(naga::SwitchCase {
+                            value: naga::SwitchValue::Default,
+                            body: dblk,
+                            fall_through: false,
+                        });
+                        out.push(
+                            naga::Statement::Switch {
+                                selector,
+                                cases: naga_cases,
+                            },
+                            naga::Span::UNDEFINED,
+                        );
+                        continue;
+                    }
                     let raw_sel = self.eval_value(*cond_val, out)?;
                     let selector = self.normalize_switch_selector(raw_sel, cond_ty, out)?;
                     let case_mask = self.switch_case_mask(cond_ty);

@@ -430,3 +430,69 @@ fn airn_subgroup_flag_tracks_actual_shader_usage() {
         "atomics_tg_and_ballot uses subgroup ballot and must set AIRN_FLAG_HAS_SUBGROUPS"
     );
 }
+
+#[test]
+fn airn_rejects_dynamic_size_alloca_fail_closed() {
+    use air2_core::air_ir::AirBuiltin;
+    use air2_core::error::AirError;
+    use air2_lower::{
+        AirLowerOptions, LirBlock, LirFunc, LirInst, LirParam, LirParamKind, LirProgram, LirType,
+        LirValId, LocalId, PointerModel,
+    };
+    use std::collections::BTreeMap;
+
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    let u32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let prog = LirProgram {
+        entry_point: "dyn_alloca_airn".to_string(),
+        stage: air2_core::graphics_ir::ShaderStageKind::Compute,
+        pointer_model: PointerModel::Physical64,
+        workgroup_size: [1, 1, 1],
+        bindings: Vec::new(),
+        tg_slots: Vec::new(),
+        stage_outputs: Vec::new(),
+        graphics: air2_lower::LirGraphicsMeta::default(),
+        globals: Vec::new(),
+        select_roots: Vec::new(),
+        immediate_slot: None,
+        function_constants: Vec::new(),
+        push_ssbo_mask: 0,
+        uses_subgroups: false,
+        shader_flags: 0,
+        funcs: vec![LirFunc {
+            name: "dyn_alloca_airn".to_string(),
+            is_entry: true,
+            stage: Some(air2_core::graphics_ir::ShaderStageKind::Compute),
+            workgroup_size: [1, 1, 1],
+            ret_ty: LirType::Void,
+            params: vec![LirParam {
+                value: LirValId(1),
+                ty: u32_ty.clone(),
+                kind: LirParamKind::Builtin(AirBuiltin::LocalInvocationIndex),
+            }],
+            consts: BTreeMap::new(),
+            blocks: vec![LirBlock {
+                id: 0,
+                insts: vec![
+                    LirInst::Alloca {
+                        result: LirValId(2),
+                        local: LocalId(0),
+                        elem_ty: u32_ty,
+                        count: LirValId(1),
+                    },
+                    LirInst::Return { val: None },
+                ],
+            }],
+        }],
+    };
+    let err = crate::emit_airn(&prog, &caps, &opts)
+        .expect_err("AIRN backend must reject runtime-sized alloca fail-closed");
+    assert!(
+        matches!(err, AirError::Unsupported(_)),
+        "expected AirError::Unsupported, got {err:?}"
+    );
+}

@@ -192,7 +192,7 @@ pub(crate) fn encode_func(
     }
 
     // 3. Pre-register all PHIs, allocas, and any SSA defs escaping their lexical CFG scope.
-    ctx.prescan_phis_and_allocas(&func.blocks);
+    ctx.prescan_phis_and_allocas(&func.blocks)?;
     ctx.prescan_escaped_vals(&func.blocks);
 
     // 4. Emit structured instruction stream.
@@ -368,7 +368,7 @@ impl<'a> FuncEncCtx<'a> {
         self.lookup_ssa(lp.val)
     }
 
-    fn prescan_phis_and_allocas(&mut self, blocks: &[LirBlock]) {
+    fn prescan_phis_and_allocas(&mut self, blocks: &[LirBlock]) -> Result<(), AirError> {
         for bb in blocks {
             for inst in &bb.insts {
                 match inst {
@@ -379,11 +379,26 @@ impl<'a> FuncEncCtx<'a> {
                         count,
                     } => {
                         let (es, _) = lir_type_layout(elem_ty);
-                        let n = match self.func.consts.get(count) {
-                            Some((_, LirConst::Int { value, .. })) => (*value as u32).max(1),
-                            _ => 1,
+                        let raw_n = match self.func.consts.get(count) {
+                            Some((_, LirConst::Int { value, .. }))
+                                if *value <= u64::from(u32::MAX) =>
+                            {
+                                *value as u32
+                            }
+                            Some((_, LirConst::Null)) => 0,
+                            _ => {
+                                return Err(AirError::Unsupported(
+                                    "dynamic-size alloca is unsupported in AIRN".to_string(),
+                                ));
+                            }
                         };
-                        let byte_size = es.saturating_mul(n).max(4);
+                        let n = raw_n.max(1);
+                        let byte_size = es
+                            .checked_mul(n)
+                            .ok_or_else(|| {
+                                AirError::Unsupported("alloca byte size overflow".to_string())
+                            })?
+                            .max(4);
                         let ety_id = self.types.intern(elem_ty);
                         let dense_lid = self.locals.len() as u32;
                         self.locals.push([dense_lid, ety_id, n, byte_size]);
@@ -412,8 +427,8 @@ impl<'a> FuncEncCtx<'a> {
                         else_blocks,
                         ..
                     } => {
-                        self.prescan_phis_and_allocas(then_blocks);
-                        self.prescan_phis_and_allocas(else_blocks);
+                        self.prescan_phis_and_allocas(then_blocks)?;
+                        self.prescan_phis_and_allocas(else_blocks)?;
                     }
                     LirInst::Switch {
                         cases,
@@ -421,17 +436,18 @@ impl<'a> FuncEncCtx<'a> {
                         ..
                     } => {
                         for (_, cb) in cases {
-                            self.prescan_phis_and_allocas(cb);
+                            self.prescan_phis_and_allocas(cb)?;
                         }
-                        self.prescan_phis_and_allocas(default_blocks);
+                        self.prescan_phis_and_allocas(default_blocks)?;
                     }
                     LirInst::Loop { body, .. } => {
-                        self.prescan_phis_and_allocas(body);
+                        self.prescan_phis_and_allocas(body)?;
                     }
                     _ => {}
                 }
             }
         }
+        Ok(())
     }
 
     fn prescan_escaped_vals(&mut self, blocks: &[LirBlock]) {

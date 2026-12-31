@@ -10,8 +10,8 @@ use air2_core::air_ir::AirBuiltin;
 use air2_core::caps::TargetCaps;
 use air2_core::error::AirError;
 use air2_lower::{
-    lir_type_layout, AirLowerOptions, LirBlock, LirFunc, LirInst, LirProgram, LirType, LirValId,
-    PtrSpace, PushSsboKind, RootId,
+    lir_type_layout, AirLowerOptions, LirBlock, LirConst, LirFunc, LirInst, LirProgram, LirType,
+    LirValId, PtrSpace, PushSsboKind, RootId,
 };
 
 use crate::emit::{FuncEmitCtx, PhiSlot, SpvPtrVal};
@@ -159,8 +159,26 @@ impl<'a> FuncEmitCtx<'a> {
                         count,
                     } => {
                         let (es, _) = lir_type_layout(elem_ty);
-                        let n = self.const_u32_val(*count).unwrap_or(1).max(1);
-                        let byte_size = es.saturating_mul(n).max(4);
+                        let raw_n = match self.func.consts.get(count) {
+                            Some((_, LirConst::Int { value, .. }))
+                                if *value <= u64::from(u32::MAX) =>
+                            {
+                                *value as u32
+                            }
+                            Some((_, LirConst::Null)) => 0,
+                            _ => {
+                                return Err(AirError::Unsupported(
+                                    "dynamic-size alloca is unsupported in SPIR-V BDA".to_string(),
+                                ));
+                            }
+                        };
+                        let n = raw_n.max(1);
+                        let byte_size = es
+                            .checked_mul(n)
+                            .ok_or_else(|| {
+                                AirError::Unsupported("alloca byte size overflow".to_string())
+                            })?
+                            .max(4);
                         let words = byte_size.div_ceil(4).max(1);
                         let ty_u32 = self.b.ty_u32();
                         let c_len = self.b.const_u32(words);

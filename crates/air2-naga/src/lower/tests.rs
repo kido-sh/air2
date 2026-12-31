@@ -19354,3 +19354,388 @@ fn unused_subgroup_builtin_params_do_not_require_subgroup_capability() {
         "unused subgroup params must not appear in WGSL:\n{wgsl}"
     );
 }
+
+#[test]
+fn i64_switch_preserves_upper_32_bits_in_wgsl_and_spirv_and_state_machine() {
+    let build_i64_switch_module = |irreducible: bool| -> AirModule {
+        let mut m = empty_air_module();
+        let ty_void = 0;
+        let ty_i32 = 1;
+        let ty_i64 = 2;
+        let ty_ptr_i64 = 3;
+        let ty_ptr_i32 = 4;
+        let ty_fn = 5;
+        let ty_i1 = 6;
+        m.types = vec![
+            AirType::Void,
+            AirType::Int(32),
+            AirType::Int(64),
+            AirType::Pointer {
+                addr_space: 1,
+                pointee: Some(ty_i64),
+            },
+            AirType::Pointer {
+                addr_space: 1,
+                pointee: Some(ty_i32),
+            },
+            AirType::Function {
+                ret: ty_void,
+                params: vec![ty_ptr_i64, ty_ptr_i32, ty_i32],
+                vararg: false,
+            },
+            AirType::Int(1),
+        ];
+        let c0 = 1;
+        let c1 = 2;
+        let c2 = 3;
+        let c11 = 4;
+        let c22 = 5;
+        let c33 = 6;
+        m.module_values = vec![
+            AirValue {
+                ty: ty_fn,
+                kind: AirValueKind::Function(0),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(0)),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(1)),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(2)),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(11)),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(22)),
+            },
+            AirValue {
+                ty: ty_i32,
+                kind: AirValueKind::Const(AirConst::Int(33)),
+            },
+        ];
+        let base = m.module_values.len();
+        let a_in = base;
+        let a_out = base + 1;
+        let a_tid = base + 2;
+        let v_in_p = base + 3;
+        let v_sel = base + 4;
+        let v_out_p = base + 5;
+        let v_cmp = base + 6;
+        let blocks = if !irreducible {
+            vec![
+                AirBasicBlock {
+                    insts: vec![
+                        AirInst::Gep {
+                            result: v_in_p,
+                            ty: ty_ptr_i64,
+                            source_elem_ty: Some(ty_i64),
+                            base: a_in,
+                            indices: vec![a_tid],
+                        },
+                        AirInst::Load {
+                            result: v_sel,
+                            ty: ty_i64,
+                            ptr: v_in_p,
+                            align: 8,
+                        },
+                        AirInst::Gep {
+                            result: v_out_p,
+                            ty: ty_ptr_i32,
+                            source_elem_ty: Some(ty_i32),
+                            base: a_out,
+                            indices: vec![a_tid],
+                        },
+                        AirInst::Switch {
+                            cond: v_sel,
+                            default_dest: 3,
+                            cases: vec![(0u64, 1), (4_294_967_296u64, 2)],
+                        },
+                    ],
+                },
+                AirBasicBlock {
+                    insts: vec![
+                        AirInst::Store {
+                            ptr: v_out_p,
+                            val: c11,
+                            align: 4,
+                        },
+                        AirInst::Br { dest: 4 },
+                    ],
+                },
+                AirBasicBlock {
+                    insts: vec![
+                        AirInst::Store {
+                            ptr: v_out_p,
+                            val: c22,
+                            align: 4,
+                        },
+                        AirInst::Br { dest: 4 },
+                    ],
+                },
+                AirBasicBlock {
+                    insts: vec![
+                        AirInst::Store {
+                            ptr: v_out_p,
+                            val: c33,
+                            align: 4,
+                        },
+                        AirInst::Br { dest: 4 },
+                    ],
+                },
+                AirBasicBlock {
+                    insts: vec![AirInst::Ret { val: None }],
+                },
+            ]
+        } else {
+            // Irreducible 2-entry loop (blocks 1 <-> 2) forces state-machine lowering on AirInst::Switch.
+            vec![
+                AirBasicBlock {
+                    insts: vec![
+                        AirInst::Gep {
+                            result: v_in_p,
+                            ty: ty_ptr_i64,
+                            source_elem_ty: Some(ty_i64),
+                            base: a_in,
+                            indices: vec![a_tid],
+                        },
+                        AirInst::Load {
+                            result: v_sel,
+                            ty: ty_i64,
+                            ptr: v_in_p,
+                            align: 8,
+                        },
+                        AirInst::Gep {
+                            result: v_out_p,
+                            ty: ty_ptr_i32,
+                            source_elem_ty: Some(ty_i32),
+                            base: a_out,
+                            indices: vec![a_tid],
+                        },
+                        AirInst::Cmp {
+                            result: v_cmp,
+                            ty: ty_i1,
+                            pred: CmpPred::IEq,
+                            lhs: a_tid,
+                            rhs: c0,
+                        },
+                        AirInst::CondBr {
+                            cond: v_cmp,
+                            true_dest: 1,
+                            false_dest: 2,
+                        },
+                    ],
+                },
+                AirBasicBlock {
+                    insts: vec![AirInst::Switch {
+                        cond: v_sel,
+                        default_dest: 4,
+                        cases: vec![(0u64, 2), (4_294_967_296u64, 3)],
+                    }],
+                },
+                AirBasicBlock {
+                    insts: vec![
+                        AirInst::Store {
+                            ptr: v_out_p,
+                            val: c11,
+                            align: 4,
+                        },
+                        AirInst::CondBr {
+                            cond: v_cmp,
+                            true_dest: 5,
+                            false_dest: 1,
+                        },
+                    ],
+                },
+                AirBasicBlock {
+                    insts: vec![
+                        AirInst::Store {
+                            ptr: v_out_p,
+                            val: c22,
+                            align: 4,
+                        },
+                        AirInst::Br { dest: 5 },
+                    ],
+                },
+                AirBasicBlock {
+                    insts: vec![
+                        AirInst::Store {
+                            ptr: v_out_p,
+                            val: c33,
+                            align: 4,
+                        },
+                        AirInst::Br { dest: 5 },
+                    ],
+                },
+                AirBasicBlock {
+                    insts: vec![AirInst::Ret { val: None }],
+                },
+            ]
+        };
+        m.functions.push(AirFunction {
+            name: "i64_switch_k".to_string(),
+            value_id: 0,
+            func_ty: ty_fn,
+            ret_ty: ty_void,
+            param_tys: vec![ty_ptr_i64, ty_ptr_i32, ty_i32],
+            is_proto: false,
+            section: String::new(),
+            strtab_range: None,
+            arg_value_base: base,
+            local_values: vec![
+                AirValue {
+                    ty: ty_ptr_i64,
+                    kind: AirValueKind::Arg(0),
+                },
+                AirValue {
+                    ty: ty_ptr_i32,
+                    kind: AirValueKind::Arg(1),
+                },
+                AirValue {
+                    ty: ty_i32,
+                    kind: AirValueKind::Arg(2),
+                },
+                AirValue {
+                    ty: ty_ptr_i64,
+                    kind: AirValueKind::Inst,
+                },
+                AirValue {
+                    ty: ty_i64,
+                    kind: AirValueKind::Inst,
+                },
+                AirValue {
+                    ty: ty_ptr_i32,
+                    kind: AirValueKind::Inst,
+                },
+                AirValue {
+                    ty: ty_i1,
+                    kind: AirValueKind::Inst,
+                },
+            ],
+            blocks,
+        });
+        let mut md = Vec::new();
+        let mut add_md = |node: AirMd| -> MdId {
+            let id = md.len();
+            md.push(node);
+            id
+        };
+        let m_fn = add_md(AirMd::Value { ty: ty_fn, val: 0 });
+        let m_0 = add_md(AirMd::Value {
+            ty: ty_i32,
+            val: c0,
+        });
+        let m_1 = add_md(AirMd::Value {
+            ty: ty_i32,
+            val: c1,
+        });
+        let m_2 = add_md(AirMd::Value {
+            ty: ty_i32,
+            val: c2,
+        });
+        let m_buf = add_md(AirMd::String("air.buffer".to_string()));
+        let m_loc = add_md(AirMd::String("air.location_index".to_string()));
+        let m_ro = add_md(AirMd::String("air.read".to_string()));
+        let m_rw = add_md(AirMd::String("air.read_write".to_string()));
+        let m_as = add_md(AirMd::String("air.address_space".to_string()));
+        let m_tid = add_md(AirMd::String("air.thread_index_in_threadgroup".to_string()));
+        let empty = add_md(AirMd::Node(vec![]));
+        let a0 = add_md(AirMd::Node(vec![
+            Some(m_0),
+            Some(m_buf),
+            Some(m_loc),
+            Some(m_0),
+            Some(m_ro),
+            Some(m_as),
+            Some(m_1),
+        ]));
+        let a1 = add_md(AirMd::Node(vec![
+            Some(m_1),
+            Some(m_buf),
+            Some(m_loc),
+            Some(m_1),
+            Some(m_rw),
+            Some(m_as),
+            Some(m_1),
+        ]));
+        let a2 = add_md(AirMd::Node(vec![Some(m_2), Some(m_tid)]));
+        let args_md = add_md(AirMd::Node(vec![Some(a0), Some(a1), Some(a2)]));
+        let root = add_md(AirMd::Node(vec![Some(m_fn), Some(empty), Some(args_md)]));
+        m.metadata = md;
+        m.named_metadata.insert("air.kernel".to_string(), vec![root]);
+        m
+    };
+
+    for irreducible in [false, true] {
+        let m = build_i64_switch_module(irreducible);
+
+        // 1. WGSL / split-u32 path: both 11u and 22u arms must be preserved with upper-word checks.
+        let lowered_wgsl = lower_kernel(&m, "i64_switch_k", &CompileOptions::default())
+            .expect("lower split i64 switch");
+        let wgsl = assert_valid_wgsl_and_spirv(
+            &lowered_wgsl,
+            naga::ShaderStage::Compute,
+            &lowered_wgsl.entry_point,
+        );
+        assert!(
+            wgsl.contains("11u") && wgsl.contains("22u") && wgsl.contains("33u"),
+            "split i64 switch (irreducible={irreducible}) must keep distinct 0 and 2^32 arms:\n{wgsl}"
+        );
+
+        // 2. Native-i64 SPIR-V path: must preserve full 64-bit literals and pass spirv-val.
+        let spv_opts = CompileOptions {
+            has_int64: true,
+            ..Default::default()
+        };
+        let lowered_spv =
+            lower_kernel(&m, "i64_switch_k", &spv_opts).expect("lower native i64 switch");
+        let words = crate::to_spirv(&lowered_spv).expect("emit native i64 switch SPIR-V");
+        let mut saw_11 = false;
+        let mut saw_22 = false;
+        let mut saw_2_32 = false;
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let wc = (words[pos] >> 16) as usize;
+            let op = (words[pos] & 0xFFFF) as u16;
+            if op == 43 && wc == 4 {
+                if words[pos + 3] == 11 {
+                    saw_11 = true;
+                }
+                if words[pos + 3] == 22 {
+                    saw_22 = true;
+                }
+            } else if op == 43 && wc == 5 && words[pos + 3] == 0 && words[pos + 4] == 1 {
+                saw_2_32 = true;
+            }
+            pos += wc.max(1);
+        }
+        assert!(
+            saw_11 && saw_22 && saw_2_32,
+            "native i64 switch (irreducible={irreducible}) must preserve 64-bit case 1<<32 and both arms"
+        );
+        if let Ok(mut child) = std::process::Command::new("spirv-val")
+            .arg("--target-env")
+            .arg("vulkan1.3")
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::Write;
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            child.stdin.take().unwrap().write_all(&bytes).unwrap();
+            let res = child.wait_with_output().unwrap();
+            assert!(
+                res.status.success(),
+                "spirv-val failed for native i64 switch (irreducible={irreducible}): {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+    }
+}

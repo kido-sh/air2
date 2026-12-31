@@ -1149,6 +1149,28 @@ int main(int argc, char **argv) {
     CHECK(fc_res.target_format == AIR2_TARGET_SPIRV_BDA && fc_res.data_len >= 20u);
     air2_result_free(&fc_res);
 
+    /* AIR2_TARGET_SPIRV via air2-naga must specialize function constants instead of zero-folding. */
+    air2_func_const_t fcs_false[2];
+    fcs_false[0].index = 0u;
+    fcs_false[0].type = AIR2_FC_TYPE_BOOL;
+    fcs_false[0].value_bits = 0u;
+    fcs_false[1].index = 1u;
+    fcs_false[1].type = AIR2_FC_TYPE_F32;
+    fcs_false[1].value_bits = 0x3F800000u; /* 1.0f */
+    air2_compile_result_t spv_fc_true, spv_fc_false;
+    CHECK(air2_compile_with_fc(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV,
+                               "saxpy_fc", fcs, 2u, &vk_caps, &spv_fc_true, err, sizeof(err)) ==
+          AIR2_OK);
+    CHECK(air2_compile_with_fc(ctx, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV,
+                               "saxpy_fc", fcs_false, 2u, &vk_caps, &spv_fc_false, err,
+                               sizeof(err)) == AIR2_OK);
+    CHECK(spv_fc_true.target_format == AIR2_TARGET_SPIRV && spv_fc_true.data_len >= 20u);
+    CHECK(spv_fc_false.target_format == AIR2_TARGET_SPIRV && spv_fc_false.data_len >= 20u);
+    CHECK(spv_fc_true.data_len != spv_fc_false.data_len ||
+          memcmp(spv_fc_true.data, spv_fc_false.data, spv_fc_true.data_len) != 0);
+    air2_result_free(&spv_fc_true);
+    air2_result_free(&spv_fc_false);
+
     /* Reject null fc with non-zero count and invalid fc type. */
     CHECK(air2_compile_with_fc(NULL, mlib, mlib_len, AIR2_INPUT_METALLIB, AIR2_TARGET_SPIRV_BDA,
                                "saxpy_fc", NULL, 1u, &vk_caps, &fc_res, err, sizeof(err)) ==
