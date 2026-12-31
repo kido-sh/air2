@@ -1336,6 +1336,13 @@ impl<'a> FuncEmitCtx<'a> {
         let ty = self.type_of_val(vid);
         let ty_u32 = self.b.ty_u32();
         match ty {
+            LirType::Bool | LirType::Int { bits: 1, .. } => {
+                let c1 = self.b.const_u32(1);
+                let c0 = self.b.const_u32(0);
+                let u = self.b.alloc_id();
+                push_inst(&mut self.body, OP_SELECT, &[ty_u32, u, val, c1, c0]);
+                Ok(u)
+            }
             LirType::Int { bits: 32, .. } => Ok(val),
             LirType::Int { bits: 8, .. } if !self.caps.has_int8 => Ok(val),
             LirType::Int { bits: 16, .. } if !self.caps.has_int16 => Ok(val),

@@ -4202,6 +4202,110 @@ fn spirv_bda_wide_vector_dynamic_extract_insert_and_shuffle_validate() {
 }
 
 #[test]
+fn spirv_bda_wide_vector_bool_index_validates() {
+    use std::sync::Arc;
+
+    let caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
+    let opts = AirLowerOptions::from_caps(&caps, PointerModel::Physical64);
+    let i32_ty = LirType::Int {
+        bits: 32,
+        signed: false,
+    };
+    let v8_ty = LirType::Vec {
+        elem: Arc::new(i32_ty.clone()),
+        len: 8,
+    };
+    let mut consts = BTreeMap::new();
+    consts.insert(
+        LirValId(10),
+        (i32_ty.clone(), LirConst::Int { bits: 32, value: 0 }),
+    );
+    consts.insert(
+        LirValId(11),
+        (
+            i32_ty.clone(),
+            LirConst::Int {
+                bits: 32,
+                value: 77,
+            },
+        ),
+    );
+
+    let (bindings, mut params) = default_test_dev_bindings();
+    params.push(LirParam {
+        value: LirValId(3),
+        ty: i32_ty.clone(),
+        kind: LirParamKind::Builtin(AirBuiltin::LocalInvocationIndex),
+    });
+    let prog = make_minimal_compute_prog(
+        "wide_vec_bool_index",
+        bindings,
+        air2_lower::LirGraphicsMeta::default(),
+        params,
+        consts,
+        vec![
+            LirInst::Load {
+                result: LirValId(20),
+                ty: v8_ty.clone(),
+                ptr: LirPtr {
+                    val: LirValId(1),
+                    space: PtrSpace::Device,
+                    root: PtrRoot::Arg(RootId(0)),
+                    const_offset: Some(0),
+                    align_mul: 4,
+                    align_off: 0,
+                    access: PtrAccess::ReadOnly,
+                },
+                align: 4,
+                atomic: false,
+                atomic_sem: LirAtomicSem::RELAXED,
+            },
+            LirInst::Cmp {
+                result: LirValId(21),
+                pred: LirCmpPred::INe,
+                lhs: LirValId(3),
+                rhs: LirValId(10),
+            },
+            LirInst::InsertElement {
+                result: LirValId(22),
+                ty: v8_ty,
+                vec: LirValId(20),
+                elem: LirValId(11),
+                index: LirValId(21),
+            },
+            LirInst::ExtractElement {
+                result: LirValId(23),
+                ty: i32_ty,
+                vec: LirValId(22),
+                index: LirValId(21),
+            },
+            LirInst::Store {
+                ptr: LirPtr {
+                    val: LirValId(2),
+                    space: PtrSpace::Device,
+                    root: PtrRoot::Arg(RootId(1)),
+                    const_offset: Some(0),
+                    align_mul: 4,
+                    align_off: 0,
+                    access: PtrAccess::ReadWrite,
+                },
+                val: LirValId(23),
+                align: 4,
+                atomic: false,
+                atomic_sem: LirAtomicSem::RELAXED,
+            },
+            LirInst::Return { val: None },
+        ],
+    );
+    let out = emit_spirv_bda(&prog, &caps, &opts).expect("emit wide vector i1 index ops");
+    check_spv_valid(&out.words, "wide_vec_bool_index");
+    assert!(
+        contains_opcode(&out.words, crate::spv::OP_SELECT),
+        "i1 index coercion to u32 must use OpSelect rather than OpUConvert"
+    );
+}
+
+#[test]
 fn spirv_bda_uint_rw_storage_image_and_1d_image_capabilities_validate() {
     use std::sync::Arc;
     use air2_core::graphics_ir::{TextureAccess, TextureDim, TextureSampleKind};
