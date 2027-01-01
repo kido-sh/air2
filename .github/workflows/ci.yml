@@ -44,8 +44,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Homebrew LLVM
-        run: brew install llvm
+      - name: Install Homebrew LLVM and SPIR-V validation tools
+        run: brew install llvm spirv-tools
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace tests

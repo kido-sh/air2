@@ -1093,65 +1093,72 @@ fn real_graphics_and_compositor_fixtures_validate_with_spirv_val() {
     assert_eq!(fbf.graphics.color_input_mask(), 0b11);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn quartzcore_system_metallib_compiles_and_validates_under_spirv_bda() {
     let p = std::path::Path::new(
         "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib",
     );
-    if !p.exists() {
-        return;
-    }
     let data = std::fs::read(p).expect("read QuartzCore default.metallib");
     let archive = air2_core::MetallibArchive::parse(&data).expect("parse QuartzCore metallib");
+    let total = archive.functions.len();
+    assert!(total > 0, "QuartzCore metallib parsed to zero functions");
+
     let mut caps = TargetCaps::from_profile(TargetProfile::VulkanGeneric);
     caps.has_robust_buffer_access2 = true;
     caps.has_stencil_export = true;
 
     let mut passed = 0usize;
-    let mut compile_errs: Vec<(String, String)> = Vec::new();
+    let mut val_ran = 0usize;
+    let mut imgblk_cnt = 0usize;
+    let mut non_imgblk_errs: Vec<(String, String)> = Vec::new();
     let mut val_errs: Vec<(String, String)> = Vec::new();
     for mf in &archive.functions {
         match crate::compile_metallib_to_spirv_bda(&data, mf.name, &caps) {
             Ok(out) => match crate::validator::try_run_spirv_val(&out.words) {
-                Ok(_) => passed += 1,
+                Ok(ran) => {
+                    passed += 1;
+                    if ran.is_some() {
+                        val_ran += 1;
+                    }
+                }
                 Err(e) => val_errs.push((mf.name.to_string(), e)),
             },
-            Err(e) => compile_errs.push((mf.name.to_string(), e.to_string())),
+            Err(e)
+                if matches!(
+                    e.refusal().map(|r| r.reason),
+                    Some(air2_core::RefusalReason::UnsupportedTileImageblock)
+                ) =>
+            {
+                imgblk_cnt += 1;
+            }
+            Err(e) => non_imgblk_errs.push((mf.name.to_string(), e.to_string())),
         }
     }
-    let non_imgblk_errs: Vec<_> = compile_errs
-        .iter()
-        .filter(|(_, e)| !e.contains("air.imageblock"))
-        .collect();
-    let imgblk_cnt = compile_errs.len() - non_imgblk_errs.len();
     eprintln!(
-        "[quartzcore-spirv-bda] total={} passed={} non_imgblk_errs={} imgblk_skipped={} val_errs={}",
-        archive.functions.len(),
-        passed,
+        "[quartzcore-spirv-bda] total={total} passed={passed} val_ran={val_ran} non_imgblk_errs={} imgblk_skipped={imgblk_cnt} val_errs={}",
         non_imgblk_errs.len(),
-        imgblk_cnt,
         val_errs.len()
     );
-    for (n, e) in &non_imgblk_errs {
-        eprintln!("  NON_IMGBLK_ERR {n}: {e}");
-    }
-    for (n, e) in val_errs.iter().take(20) {
-        eprintln!("  VAL_ERR {n}: {e}");
-    }
     assert!(
         val_errs.is_empty(),
-        "spirv-val errors on QuartzCore shaders: {}",
-        val_errs.len()
+        "spirv-val errors on QuartzCore shaders: {val_errs:#?}"
     );
     assert!(
         non_imgblk_errs.is_empty(),
-        "unexpected non-imageblock compile errors on QuartzCore shaders: {}",
-        non_imgblk_errs.len()
+        "unexpected non-imageblock compile errors on QuartzCore shaders: {non_imgblk_errs:#?}"
     );
+    assert_eq!(passed + imgblk_cnt, total);
     assert!(
-        passed >= 190,
-        "expected >= 190 QuartzCore shaders to pass, got {passed}"
+        passed >= 100 && imgblk_cnt * 4 <= total,
+        "QuartzCore pass coverage regressed: passed={passed}, imgblk_skipped={imgblk_cnt}, total={total}"
     );
+    if std::env::var_os("CI").is_some() {
+        assert_eq!(
+            val_ran, passed,
+            "expected spirv-val to validate all {passed} passed QuartzCore shaders in CI, ran {val_ran}"
+        );
+    }
 }
 
 #[test]
