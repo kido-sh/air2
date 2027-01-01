@@ -382,9 +382,25 @@ fn quartzcore_glass_sdf_shaders_emit_outlined_helpers_and_validate() {
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
     use wgpu::util::DeviceExt;
 
-    fn try_create_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serialize `wgpu::Instance` creation, execution, and teardown across test
+    /// threads (Mesa llvmpipe / Vulkan shader cache is not safe under parallel
+    /// multi-instance init/destroy). Field order guarantees `device` and `queue`
+    /// drop before `_guard` releases the lock.
+    struct GpuTestSession {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    fn try_create_device() -> Option<GpuTestSession> {
+        let guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -422,7 +438,11 @@ mod gpu_tests {
             ..Default::default()
         }))
         .ok()?;
-        Some((device, queue))
+        Some(GpuTestSession {
+            device,
+            queue,
+            _guard: guard,
+        })
     }
 
     fn readback_rgba8_texture(
@@ -485,9 +505,10 @@ mod gpu_tests {
 
     #[test]
     fn wgpu_render_colored_triangle_attributes_uniforms_and_flat_varying() {
-        let Some((device, queue)) = try_create_device() else {
+        let Some(gpu) = try_create_device() else {
             return;
         };
+        let (device, queue) = (&gpu.device, &gpu.queue);
         let opts = CompileOptions::default();
         let vs = compile_metallib_shader_to_wgsl(
             GRAPHICS_METALLIB,
@@ -698,7 +719,7 @@ mod gpu_tests {
         }
         queue.submit(Some(enc.finish()));
 
-        let pixels = readback_rgba8_texture(&device, &queue, &rt, w, h);
+        let pixels = readback_rgba8_texture(device, queue, &rt, w, h);
         let center = ((16 * w + 16) * 4) as usize;
         let rgba = &pixels[center..center + 4];
         assert!(
@@ -712,9 +733,10 @@ mod gpu_tests {
 
     #[test]
     fn wgpu_render_textured_quad_sampler_discard_and_derivatives() {
-        let Some((device, queue)) = try_create_device() else {
+        let Some(gpu) = try_create_device() else {
             return;
         };
+        let (device, queue) = (&gpu.device, &gpu.queue);
         let opts = CompileOptions::default();
         let vs = compile_metallib_shader_to_wgsl(
             GRAPHICS_METALLIB,
@@ -936,7 +958,7 @@ mod gpu_tests {
         }
         queue.submit(Some(enc.finish()));
 
-        let pixels = readback_rgba8_texture(&device, &queue, &rt, w, h);
+        let pixels = readback_rgba8_texture(device, queue, &rt, w, h);
         let px = |x: u32, y: u32| -> [u8; 4] {
             let i = ((y * w + x) * 4) as usize;
             [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
@@ -953,9 +975,10 @@ mod gpu_tests {
 
     #[test]
     fn wgpu_render_mrt_two_color_targets_and_frag_depth() {
-        let Some((device, queue)) = try_create_device() else {
+        let Some(gpu) = try_create_device() else {
             return;
         };
+        let (device, queue) = (&gpu.device, &gpu.queue);
         let opts = CompileOptions::default();
         let vs = compile_metallib_shader_to_wgsl(
             GRAPHICS_METALLIB,
@@ -1173,8 +1196,8 @@ mod gpu_tests {
         }
         queue.submit(Some(enc.finish()));
 
-        let p0 = readback_rgba8_texture(&device, &queue, &rt0, w, h);
-        let p1 = readback_rgba8_texture(&device, &queue, &rt1, w, h);
+        let p0 = readback_rgba8_texture(device, queue, &rt0, w, h);
+        let p1 = readback_rgba8_texture(device, queue, &rt1, w, h);
         let c = ((8 * w + 8) * 4) as usize;
         assert!(
             (p0[c] as i32 - 64).abs() <= 2
@@ -1196,9 +1219,10 @@ mod gpu_tests {
 
     #[test]
     fn wgpu_compute_texture2d_read_write() {
-        let Some((device, queue)) = try_create_device() else {
+        let Some(gpu) = try_create_device() else {
             return;
         };
+        let (device, queue) = (&gpu.device, &gpu.queue);
         let cs = compile_metallib_shader_to_wgsl(
             GRAPHICS_METALLIB,
             "texture_invert_compute",

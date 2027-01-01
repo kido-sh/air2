@@ -90,10 +90,56 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
+/// Reentrant per-process lock serializing `wgpu::Instance` init/execution/teardown
+/// across test threads so Mesa llvmpipe / Vulkan drivers do not race on global
+/// LLVM or shader-cache state while still allowing one test to hold both a
+/// baseline and a subgroup device concurrently.
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuTestGuard;
+
+#[cfg(not(target_arch = "wasm32"))]
+static WGPU_LOCK_STATE: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)> =
+    std::sync::Mutex::new((None, 0));
+#[cfg(not(target_arch = "wasm32"))]
+static WGPU_LOCK_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuTestGuard {
+    fn acquire() -> Self {
+        let me = std::thread::current().id();
+        let mut st = WGPU_LOCK_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while matches!(st.0, Some(owner) if owner != me) {
+            st = WGPU_LOCK_CV
+                .wait(st)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        st.0 = Some(me);
+        st.1 += 1;
+        Self
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for GpuTestGuard {
+    fn drop(&mut self) {
+        let mut st = WGPU_LOCK_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.1 = st.1.saturating_sub(1);
+        if st.1 == 0 {
+            st.0 = None;
+            WGPU_LOCK_CV.notify_one();
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct WgpuHarness {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    _guard: GpuTestGuard,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -103,6 +149,7 @@ impl WgpuHarness {
     }
 
     fn try_new_with_subgroups(require_subgroups: bool) -> Option<Self> {
+        let guard = GpuTestGuard::acquire();
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -142,7 +189,11 @@ impl WgpuHarness {
             ..Default::default()
         }))
         .expect("failed to create WebGPU device");
-        Some(Self { device, queue })
+        Some(Self {
+            device,
+            queue,
+            _guard: guard,
+        })
     }
 
     fn run_compute(
