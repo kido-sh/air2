@@ -103,11 +103,7 @@ fn blocks_use_guest_va(blocks: &[LirBlock]) -> bool {
                         return true;
                     }
                 }
-                LirInst::Loop { body, .. } => {
-                    if blocks_use_guest_va(body) {
-                        return true;
-                    }
-                }
+                LirInst::Loop { body, .. } if blocks_use_guest_va(body) => return true,
                 _ => {}
             }
         }

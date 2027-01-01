@@ -1003,11 +1003,7 @@ fn block_definitely_returns(block: &naga::Block) -> bool {
                     return true;
                 }
             }
-            naga::Statement::Block(inner) => {
-                if block_definitely_returns(inner) {
-                    return true;
-                }
-            }
+            naga::Statement::Block(inner) if block_definitely_returns(inner) => return true,
             _ => {}
         }
     }

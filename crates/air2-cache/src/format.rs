@@ -201,10 +201,8 @@ pub fn validate_artifact(art: &CachedArtifact) -> Result<(), FormatError> {
                 return Err(FormatError::InvalidArtifact("AIRN magic word mismatch"));
             }
         }
-        TARGET_WGSL | TARGET_GLSL => {
-            if std::str::from_utf8(&art.bytecode).is_err() {
-                return Err(FormatError::InvalidArtifact("WGSL/GLSL payload is not valid UTF-8"));
-            }
+        TARGET_WGSL | TARGET_GLSL if std::str::from_utf8(&art.bytecode).is_err() => {
+            return Err(FormatError::InvalidArtifact("WGSL/GLSL payload is not valid UTF-8"));
         }
         _ => {}
     }

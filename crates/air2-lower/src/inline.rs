@@ -478,12 +478,8 @@ fn helper_pointer_params_are_safe(air: &AirModule, f: &AirFunction) -> bool {
                         true_val,
                         false_val,
                         ..
-                    } => {
-                        if (derived.contains(true_val) || derived.contains(false_val))
-                            && derived.insert(*result)
-                        {
-                            changed = true;
-                        }
+                    } if derived.contains(true_val) || derived.contains(false_val) => {
+                        changed |= derived.insert(*result);
                     }
                     _ => {}
                 }

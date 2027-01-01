@@ -946,10 +946,8 @@ fn find_extended_type_group_ops(words: &[u32]) -> Vec<(u16, u32)> {
             OP_TYPE_VECTOR if ops.len() >= 3 && ext_types.contains(&ops[1]) => {
                 ext_types.insert(ops[0]);
             }
-            333..=366 if ops.len() >= 2 => {
-                if ext_types.contains(&ops[0]) {
-                    hits.push((op, ops[0]));
-                }
+            333..=366 if ops.len() >= 2 && ext_types.contains(&ops[0]) => {
+                hits.push((op, ops[0]));
             }
             _ => {}
         }

@@ -152,10 +152,10 @@ pub(super) fn build_shape_table(module: &Module, func: &Function) -> Vec<ScalarS
                 | Expression::Relational { argument: dep, .. }
                 | Expression::As { expr: dep, .. }
                 | Expression::Derivative { expr: dep, .. }
-                | Expression::Math { arg: dep, .. } => {
-                    if dep.index() < n && visited[dep.index()] == 0 {
-                        stack.push((dep, false));
-                    }
+                | Expression::Math { arg: dep, .. }
+                    if dep.index() < n && visited[dep.index()] == 0 =>
+                {
+                    stack.push((dep, false));
                 }
                 _ => {}
             }
@@ -708,11 +708,7 @@ pub(crate) fn visit_stmt_input_handles(stmt: &Statement, f: &mut impl FnMut(Hand
         Statement::WorkGroupUniformLoad { pointer, result: _ } => {
             f(*pointer);
         }
-        Statement::Call {
-            arguments,
-            result: _,
-            ..
-        } => {
+        Statement::Call { arguments, .. } => {
             for &a in arguments {
                 f(a);
             }
@@ -781,11 +777,7 @@ pub(crate) fn visit_stmt_input_handles(stmt: &Statement, f: &mut impl FnMut(Hand
                 f(*p);
             }
         }
-        Statement::SubgroupCollectiveOperation {
-            argument,
-            result: _,
-            ..
-        } => {
+        Statement::SubgroupCollectiveOperation { argument, .. } => {
             f(*argument);
         }
         Statement::SubgroupGather {
@@ -805,11 +797,7 @@ pub(crate) fn visit_stmt_input_handles(stmt: &Statement, f: &mut impl FnMut(Hand
             }
             f(*argument);
         }
-        Statement::SubgroupBallotFindBit {
-            argument,
-            result: _,
-            ..
-        } => {
+        Statement::SubgroupBallotFindBit { argument, .. } => {
             f(*argument);
         }
         Statement::CooperativeStore { target, data } => {
@@ -948,11 +936,7 @@ pub(crate) fn map_stmt_input_handles(
         Statement::WorkGroupUniformLoad { pointer, result: _ } => {
             f(pointer);
         }
-        Statement::Call {
-            arguments,
-            result: _,
-            ..
-        } => {
+        Statement::Call { arguments, .. } => {
             for a in arguments.iter_mut() {
                 f(a);
             }
@@ -1021,11 +1005,7 @@ pub(crate) fn map_stmt_input_handles(
                 f(p);
             }
         }
-        Statement::SubgroupCollectiveOperation {
-            argument,
-            result: _,
-            ..
-        } => {
+        Statement::SubgroupCollectiveOperation { argument, .. } => {
             f(argument);
         }
         Statement::SubgroupGather {
@@ -1045,11 +1025,7 @@ pub(crate) fn map_stmt_input_handles(
             }
             f(argument);
         }
-        Statement::SubgroupBallotFindBit {
-            argument,
-            result: _,
-            ..
-        } => {
+        Statement::SubgroupBallotFindBit { argument, .. } => {
             f(argument);
         }
         Statement::CooperativeStore { target, data } => {

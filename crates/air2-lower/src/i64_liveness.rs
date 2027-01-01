@@ -197,14 +197,13 @@ where
                         }
                     }
                 }
-                AirInst::Ret { val: Some(v) } => {
+                AirInst::Ret { val: Some(v) }
                     if air
                         .resolve_value(func, *v)
                         .ok()
-                        .is_some_and(|val| matches!(air.get_type(val.ty), Ok(AirType::Int(64))))
-                    {
-                        i64_hi_consumers.insert(*v);
-                    }
+                        .is_some_and(|val| matches!(air.get_type(val.ty), Ok(AirType::Int(64)))) =>
+                {
+                    i64_hi_consumers.insert(*v);
                 }
                 _ => {}
             }

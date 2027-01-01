@@ -615,8 +615,8 @@ pub(crate) fn serialize_lir_const_words(
         write_const_bytes(ty, c, &mut bytes, 0);
     }
     let mut words = Vec::with_capacity(num_words);
-    for chunk in bytes.chunks_exact(4) {
-        words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in bytes.as_chunks::<4>().0 {
+        words.push(u32::from_le_bytes(chunk));
     }
     words
 }

@@ -214,11 +214,7 @@ fn blocks_have_vft_calls(blocks: &[LirBlock]) -> bool {
                         return true;
                     }
                 }
-                LirInst::Loop { body, .. } => {
-                    if blocks_have_vft_calls(body) {
-                        return true;
-                    }
-                }
+                LirInst::Loop { body, .. } if blocks_have_vft_calls(body) => return true,
                 _ => {}
             }
         }
@@ -716,11 +712,7 @@ fn blocks_have_non_tail_return(blocks: &[LirBlock], has_following: bool) -> bool
                         return true;
                     }
                 }
-                LirInst::Loop { body, .. } => {
-                    if blocks_have_return_in_loop(body, true) {
-                        return true;
-                    }
-                }
+                LirInst::Loop { body, .. } if blocks_have_return_in_loop(body, true) => return true,
                 _ => {}
             }
         }
@@ -757,11 +749,7 @@ pub(crate) fn blocks_have_return_in_loop(blocks: &[LirBlock], in_loop: bool) -> 
                         return true;
                     }
                 }
-                LirInst::Loop { body, .. } => {
-                    if blocks_have_return_in_loop(body, true) {
-                        return true;
-                    }
-                }
+                LirInst::Loop { body, .. } if blocks_have_return_in_loop(body, true) => return true,
                 _ => {}
             }
         }

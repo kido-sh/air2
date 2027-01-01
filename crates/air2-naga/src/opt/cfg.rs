@@ -87,42 +87,13 @@ fn record_bool_fact(
             condition,
             accept,
             reject,
-        } => {
-            if shape_of(shapes, condition) == Some((None, Scalar::BOOL)) {
-                if val && eval_const_bool(module, func, reject) == Some(false) {
-                    record_bool_fact(
-                        module,
-                        func,
-                        shapes,
-                        condition,
-                        true,
-                        facts,
-                        trail,
-                        depth + 1,
-                    );
-                    record_bool_fact(module, func, shapes, accept, true, facts, trail, depth + 1);
-                } else if !val && eval_const_bool(module, func, accept) == Some(true) {
-                    record_bool_fact(
-                        module,
-                        func,
-                        shapes,
-                        condition,
-                        false,
-                        facts,
-                        trail,
-                        depth + 1,
-                    );
-                    record_bool_fact(
-                        module,
-                        func,
-                        shapes,
-                        reject,
-                        false,
-                        facts,
-                        trail,
-                        depth + 1,
-                    );
-                }
+        } if shape_of(shapes, condition) == Some((None, Scalar::BOOL)) => {
+            if val && eval_const_bool(module, func, reject) == Some(false) {
+                record_bool_fact(module, func, shapes, condition, true, facts, trail, depth + 1);
+                record_bool_fact(module, func, shapes, accept, true, facts, trail, depth + 1);
+            } else if !val && eval_const_bool(module, func, accept) == Some(true) {
+                record_bool_fact(module, func, shapes, condition, false, facts, trail, depth + 1);
+                record_bool_fact(module, func, shapes, reject, false, facts, trail, depth + 1);
             }
         }
         _ => {}

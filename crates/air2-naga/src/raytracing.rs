@@ -1272,12 +1272,10 @@ mod tests {
                 }
                 naga::Statement::Loop {
                     body, continuing, ..
-                } => {
-                    if block_has_confirm_intersection(body)
-                        || block_has_confirm_intersection(continuing)
-                    {
-                        return true;
-                    }
+                } if block_has_confirm_intersection(body)
+                    || block_has_confirm_intersection(continuing) =>
+                {
+                    return true;
                 }
                 _ => {}
             }
@@ -1364,12 +1362,10 @@ mod tests {
                 }
                 naga::Statement::Loop {
                     body, continuing, ..
-                } => {
-                    if block_stores_dynamic_front_face_flip(body, exprs)
-                        || block_stores_dynamic_front_face_flip(continuing, exprs)
-                    {
-                        return true;
-                    }
+                } if block_stores_dynamic_front_face_flip(body, exprs)
+                    || block_stores_dynamic_front_face_flip(continuing, exprs) =>
+                {
+                    return true;
                 }
                 _ => {}
             }

@@ -222,13 +222,7 @@ impl<'a> LowerCtx<'a> {
         let hi_bits = match self.options.function_constants.get(&spec_id) {
             Some(&FunctionConstantValue::U64(u)) => (u >> 32) as u32,
             Some(&FunctionConstantValue::I64(i)) => ((i as u64) >> 32) as u32,
-            Some(&FunctionConstantValue::I32(i)) => {
-                if i < 0 {
-                    u32::MAX
-                } else {
-                    0
-                }
-            }
+            Some(&FunctionConstantValue::I32(i)) if i < 0 => u32::MAX,
             _ => 0,
         };
         self.add_pre_emit(naga::Expression::Literal(naga::Literal::U32(hi_bits)))

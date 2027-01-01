@@ -693,10 +693,8 @@ where
                                             }
                                         }
                                     }
-                                    Some(ConstOffset::Dynamic) | Some(ConstOffset::Const(_)) => {
-                                        if state.alloca_clobbered_locals.insert(local) {
-                                            changed = true;
-                                        }
+                                    Some(_) => {
+                                        changed |= state.alloca_clobbered_locals.insert(local);
                                     }
                                     None => {}
                                 }

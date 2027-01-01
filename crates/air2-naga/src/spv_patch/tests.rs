@@ -76,10 +76,8 @@ fn decode_spirv(words: &[u32]) -> DecodedSpv {
                 assert!(inst[2] < info.bound, "SpecConstantComposite ID exceeds header bound");
                 info.spec_comp_members.insert(inst[2], inst[3..].to_vec());
             }
-            OP_COPY_OBJECT if wc == 4 => {
-                if info.spec_comp_members.contains_key(&inst[3]) {
-                    info.has_copy_object_from_spec_comp = true;
-                }
+            OP_COPY_OBJECT if wc == 4 && info.spec_comp_members.contains_key(&inst[3]) => {
+                info.has_copy_object_from_spec_comp = true;
             }
             _ => {}
         }
@@ -148,8 +146,10 @@ fn real_metallib_compute_kernels_emit_local_size_id_for_g18_and_vulkan13() {
             assert_eq!(out.bytes.len() % 4, 0);
             let words: Vec<u32> = out
                 .bytes
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| u32::from_le_bytes(chunk))
                 .collect();
             let info = decode_spirv(&words);
             assert!(info.version >= SPV_VER_1_4);

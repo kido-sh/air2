@@ -384,8 +384,10 @@ kernel void tg_copy(
             let bytes = unsafe { std::slice::from_raw_parts(res.data, res.data_len) };
             assert_eq!(bytes.len() % 4, 0);
             let words: Vec<u32> = bytes
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| u32::from_le_bytes(chunk))
                 .collect();
             assert_eq!(words[0], 0x0723_0203);
             assert!(words[1] >= 0x0001_0400);
